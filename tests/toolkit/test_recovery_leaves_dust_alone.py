@@ -26,6 +26,7 @@ pytest.importorskip("nautilus_trader")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _strategy_harness import Harness  # noqa: E402
+from custos_toolkit_nautilus.adapter.config import TickMonitoringConfig  # noqa: E402
 from custos_toolkit_nautilus.adapter.coordinators import OrderReconciler  # noqa: E402
 from custos_toolkit_nautilus.adapter.orders import NativeTrailingStopSubmitter  # noqa: E402
 from custos_toolkit_nautilus.adapter.sltp_mode import SLTPMode  # noqa: E402
@@ -150,7 +151,7 @@ def _restarted(mode: SLTPMode, *, bought: str, held: str) -> Harness:
                 )
             ),
         ),
-        tick_monitoring=h.config.risk.tick_monitoring,
+        tick_monitoring=TickMonitoringConfig(enabled=True, tick_type="trade"),
     )
     return h
 
