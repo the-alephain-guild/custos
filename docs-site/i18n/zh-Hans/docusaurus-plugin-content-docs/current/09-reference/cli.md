@@ -19,6 +19,7 @@ sidebar_position: 1
 | `publish-capability` | 使用已注册身份发布签名能力版本 |
 | `release-policy generate-development-authority/issue` | 创建本地发布信任策略材料；开发 authority 不构成生产批准 |
 | `start` | 启动所选通道 |
+| `toolkit-identity check` | live runner 升级前，用目标镜像检查 live 发布材料 |
 | `health` | 读取本地就绪文档 |
 
 ## 启动 runner
@@ -35,7 +36,33 @@ sidebar_position: 1
 
 能力回执声明的运行时与当前运行的不一致时，`start` 拒绝启动签名通道。更换镜像或引擎之后，在新的运行环境里重新发布能力并重启。详见[运行时身份](/operator-guide/production-preparation#runtime-identity)。
 
-## 配置要点
+## runner 升级前检查 live 策略 {#checking-live-strategies-before-a-runner-upgrade}
+
+`toolkit-identity check` 在 live runner 升级之前回答：每个 live 实例在目标镜像上能否通过工具包与引擎检查。要在目标镜像里运行，发布材料以只读方式挂载。它只读取给定的文件和所在的镜像，不连接交易所，不读取凭据，也不写任何状态。升级的先后顺序见[升级路径](/release-governance/upgrade-paths#live-runner-upgrades)。
+
+每个 live 实例传一份 `--material` 文件，重复该参数即可。每个文件是一个 JSON 对象：
+
+| 字段 | 必填 | 内容 |
+|---|---|---|
+| `deployment_instance_id` | 是 | 该材料所属的实例 |
+| `release_bom_canonical_json` | 是 | 该实例策略发布物的 release BOM，规范 JSON 文本 |
+| `release_bom_digest` | 是 | 该文本的 SHA-256，64 位小写十六进制 |
+| `testnet_qualification` | 否 | 含 `runtime_image_digest` 与 `engine_version` 的对象：该实例 live 晋升时取得资格所用的镜像与引擎 |
+
+读取 BOM 之前先核对摘要；摘要不符，或缺少工具包与引擎记录的 BOM，都报告为不可读。`testnet_qualification` 只作提示：检查会说明它是否就是目标镜像与引擎。已经在运行的实例在 runner 重启时不会重新晋升，但为新镜像重新发布的策略会，那时它的 testnet 资格必须在目标镜像上取得。
+
+其余五个参数是目标镜像的运行环境批准材料，与 `start` 开启 live 时要求的输入相同（见[生产准备](/operator-guide/production-preparation#runtime-approval)）。只有它们通过验证、并且批准的正是 `--runtime-image-digest` 指定的镜像，检查才可能通过。
+
+输出为每个实例一行 JSON，最后一行是总体结果。实例行包括 `deployment_instance_id`、`state`（`consistent`、`differs`、`runtime_source_build` 或 `build_unreadable`）、`mismatches`、`refusal_reason`（live 会给出的拒绝原因，或 `null`）、构建侧工具包摘要前缀与引擎版本、镜像的工具包版本与引擎版本，以及 `qualification_image_is_target` 与 `qualification_engine_is_target`（材料没有资格信息时为 `null`）。总体行包括 `overall`（`pass` 或 `fail`）、`instances`、`not_consistent`、`image_admitted`、`admission_error`、`target_image_digest`，以及镜像的工具包与引擎版本。诊断信息（例如镜像的工具包身份为何不可信）写到标准错误。
+
+| 退出码 | 含义 |
+|---|---|
+| `0` | 所有实例都一致，镜像已获批准 |
+| `1` | 至少一个实例需要处置，或镜像未获批准 |
+| `2` | 某个材料文件读不出、不是 JSON 对象，或没有写明实例 |
+
+`pass` 只说明对给定材料而言工具包与引擎检查会通过。它不能证明这些材料就是实例当前的发布物，不能证明实例清单完整，也不能证明实例的其他部署检查会通过。
+
 
 - `vault put` 要求选择一种秘密输入方式。优先使用 `--api-secret-stdin`，命令行秘密可能出现在进程列表和历史记录中。
 - `--scope-digest` 绑定签名通道的凭据范围。离线 spec 引用本地 key id，并单独派生宿主范围。
