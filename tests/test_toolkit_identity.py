@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import importlib.metadata
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -294,3 +297,147 @@ def test_an_untrusted_runtime_gives_no_candidate_version_rather_than_a_default(
 
     assert result.consistent is False
     assert result.runtime_candidate_version is None
+
+
+# What makes a runtime identity untrusted, case by case.
+
+
+@pytest.mark.parametrize(
+    ("installed", "overrides"),
+    [
+        (
+            {
+                "custos-strategy-toolkit": RC,
+                "custos-strategy-toolkit-nautilus": "0.1.0",
+                "nautilus-trader": ENGINE,
+            },
+            {},
+        ),
+        (None, {"schema_version": 2}),
+        (None, {"schema_version": None}),
+    ],
+    ids=["adapter-version-differs", "schema-2", "schema-missing"],
+)
+def test_an_identity_failing_one_cross_check_is_untrusted_and_logged(
+    tmp_path: Path, installed: dict[str, str] | None, overrides: dict[str, object]
+) -> None:
+    path = _identity_file(tmp_path, **overrides)
+    if overrides.get("schema_version", 1) is None:
+        document = json.loads(path.read_text())
+        del document["schema_version"]
+        path.write_text(json.dumps(document))
+    with structlog.testing.capture_logs() as logs:
+        runtime = observe_runtime_toolkit_identity(
+            path, _installed(installed) if installed else INSTALLED_RC
+        )
+
+    assert runtime.trusted is False
+    assert [e["event"] for e in logs] == ["runtime_toolkit_identity_untrusted"]
+
+
+def test_an_identity_path_that_is_a_fifo_is_refused_without_blocking(tmp_path: Path) -> None:
+    """Opening a FIFO with no writer would wait forever; the check must not open it."""
+
+    fifo = tmp_path / "toolkit-identity.json"
+    os.mkfifo(fifo)
+    code = (
+        "from pathlib import Path; import sys; "
+        "from custos.core.toolkit_identity import observe_runtime_toolkit_identity as o; "
+        "print(o(Path(sys.argv[1]), report=lambda e, f: print(e)).trusted)"
+    )
+
+    completed = subprocess.run(
+        [sys.executable, "-c", code, str(fifo)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.split() == ["runtime_toolkit_identity_untrusted", "False"]
+
+
+def test_an_engine_whose_metadata_cannot_be_read_is_no_engine_and_is_reported(
+    tmp_path: Path,
+) -> None:
+    def broken(name: str) -> str:
+        if name == "nautilus-trader":
+            raise ValueError("corrupt METADATA")
+        return RC
+
+    reported: list[str] = []
+    runtime = observe_runtime_toolkit_identity(
+        _identity_file(tmp_path), broken, report=lambda event, _fields: reported.append(event)
+    )
+    result = judge(build_identity_from_release_bom(_bom()), runtime)
+
+    assert runtime.engine_version is None
+    assert reported == ["runtime_engine_version_unreadable"]
+    assert result.refusal_reason() == "runtime_engine_differs_from_build"
+
+
+def test_wheel_metadata_that_is_not_utf8_is_unreadable(tmp_path: Path) -> None:
+    dist_info = tmp_path / "example_strategy-2.1.1.dist-info"
+    dist_info.mkdir()
+    (dist_info / "METADATA").write_bytes(b"Metadata-Version: 2.1\nName: \xff\xfe\n")
+
+    build = build_identity_from_activation_root(tmp_path)
+
+    assert build.unreadable is not None
+    assert judge(build, _runtime()).state is ToolkitConsistencyState.BUILD_UNREADABLE
+
+
+# Which pins of a development snapshot apply here.
+
+
+def test_only_the_pin_whose_marker_holds_here_is_read() -> None:
+    build = build_identity_from_wheel_metadata(
+        _metadata(
+            f"custos-strategy-toolkit=={RC}",
+            'nautilus-trader==2.0.0rc5+sodex.3 ; python_version < "3.0"',
+            'nautilus-trader==2.0.0rc5+sodex.1 ; python_version >= "3.0"',
+            'nautilus-trader==9.9.9 ; extra == "research"',
+        )
+    )
+
+    assert build.engine_version == "2.0.0rc5+sodex.1"
+    assert judge(build, _runtime()).mismatches == (Mismatch.ENGINE,)
+
+
+@pytest.mark.parametrize(
+    "requires",
+    [
+        (
+            f"custos-strategy-toolkit=={RC}",
+            "nautilus-trader==2.0.0rc5+sodex.3",
+            "nautilus-trader==2.0.0rc5+sodex.1",
+        ),
+        (
+            f"custos-strategy-toolkit=={RC}",
+            "custos-strategy-toolkit-nautilus==0.1.0",
+            "nautilus-trader==2.0.0rc5+sodex.3",
+        ),
+        (
+            f"custos-strategy-toolkit=={RC}",
+            "nautilus-trader @ https://example.invalid/nautilus_trader-2.0.0-py3-none-any.whl",
+        ),
+    ],
+    ids=["two-engine-pins-apply", "base-and-adapter-differ", "engine-by-url"],
+)
+def test_pins_that_do_not_name_one_version_are_unreadable(requires: tuple[str, ...]) -> None:
+    build = build_identity_from_wheel_metadata(_metadata(*requires))
+
+    assert judge(build, _runtime()).state is ToolkitConsistencyState.BUILD_UNREADABLE
+
+
+def test_base_and_adapter_pinned_to_the_same_version_read_as_that_version() -> None:
+    build = build_identity_from_wheel_metadata(
+        _metadata(
+            f"custos-strategy-toolkit=={RC}",
+            f"custos-strategy-toolkit-nautilus=={RC}",
+            f"nautilus-trader=={ENGINE}",
+        )
+    )
+
+    assert judge(build, _runtime()).state is ToolkitConsistencyState.CONSISTENT

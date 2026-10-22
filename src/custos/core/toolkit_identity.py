@@ -17,15 +17,20 @@ bytes. The two sides are compared at deployment:
   version: neither the runner nor the image carries the receipts that would do it.
 - ``judge`` compares them and returns one of four states.
 
-Live refuses anything but ``consistent`` before the strategy is built; testnet and
-sandbox deploy and warn. The upgrade check runs the same ``judge``.
+Live refuses anything but ``consistent`` before the artifact is activated, so no
+strategy code is imported or constructed; the engine host judges again before it
+builds a node. Testnet and sandbox deploy and warn. The upgrade check runs the
+same ``judge``. Nothing here raises: whatever cannot be read becomes an untrusted
+runtime or an unreadable build, which live refuses.
 """
 
 from __future__ import annotations
 
 import importlib.metadata
 import json
+import os
 import re
+import stat
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from email.parser import Parser
@@ -44,12 +49,8 @@ _IDENTITY_SCHEMA_VERSION = 1
 _MANIFEST_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _VERSION = re.compile(r"[0-9A-Za-z.+!_-]{1,64}")
-# A Requires-Dist line pinned to one version: "name==1.0", "name[extra]==1.0",
-# "name (==1.0)", with an optional environment marker after a semicolon.
-_EXACT_PIN = re.compile(
-    r"^\s*(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*"
-    r"\(?\s*==\s*(?P<version>[^\s;,()]+)\s*\)?\s*(?:;.*)?$"
-)
+_REQUIREMENT_NAME = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+_IDENTITY_MAX_BYTES = 64 * 1024
 
 
 class ToolkitConsistencyState(StrEnum):
@@ -150,28 +151,80 @@ def _prefix(digest: str | None) -> str | None:
     return digest.removeprefix("sha256:")[:12]
 
 
+Report = Callable[[str, dict[str, object]], None]
+
+
+def _log_error(event: str, fields: dict[str, object]) -> None:
+    log.error(event, **fields)
+
+
 def _installed_engine_version(
-    installed_version: Callable[[str], str],
+    installed_version: Callable[[str], str], report: Report
 ) -> str | None:
+    """The installed engine version, or None when it cannot be read.
+
+    None differs from every build engine, so live refuses; a failure other than
+    an absent distribution is reported as well.
+    """
+
     try:
-        return installed_version(ENGINE_DISTRIBUTION)
+        version = installed_version(ENGINE_DISTRIBUTION)
     except importlib.metadata.PackageNotFoundError:
         return None
+    except Exception as error:  # noqa: BLE001 - unreadable metadata is no engine
+        report(
+            "runtime_engine_version_unreadable",
+            {"error_type": type(error).__name__, "detail": str(error)[:200]},
+        )
+        return None
+    if not isinstance(version, str) or not _VERSION.fullmatch(version):
+        report("runtime_engine_version_unreadable", {"error_type": "malformed_version"})
+        return None
+    return version
 
 
 def _read_identity_file(path: Path) -> bytes:
-    from custos.artifacts.sigstore_verifier import _read_stable_regular_file
+    """Read the identity only if it is a regular file, without waiting on anything else.
 
-    return _read_stable_regular_file(path, "runtime toolkit identity")
+    The path is checked with lstat before it is opened, and opened non-blocking, so
+    a FIFO or a device there is refused rather than opened and waited on. The open
+    descriptor must still be that regular file, unchanged while it is read.
+    """
+
+    before = os.lstat(path)
+    if not stat.S_ISREG(before.st_mode):
+        raise ValueError("toolkit identity is not a regular file")
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        opened = os.fstat(descriptor)
+        if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (
+            before.st_dev,
+            before.st_ino,
+        ):
+            raise ValueError("toolkit identity changed while it was opened")
+        payload = os.read(descriptor, _IDENTITY_MAX_BYTES + 1)
+        after = os.fstat(descriptor)
+    finally:
+        os.close(descriptor)
+    if len(payload) > _IDENTITY_MAX_BYTES or len(payload) != after.st_size:
+        raise ValueError("toolkit identity size differs from what was read")
+    if (opened.st_size, opened.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        raise ValueError("toolkit identity changed while it was read")
+    return payload
 
 
 def observe_runtime_toolkit_identity(
     path: Path = TOOLKIT_IDENTITY_FILE,
     installed_version: Callable[[str], str] = importlib.metadata.version,
+    report: Report = _log_error,
 ) -> RuntimeToolkitIdentity:
-    """Read the image identity and cross-check it against the installed toolkit."""
+    """Read the image identity and cross-check it against the installed toolkit.
 
-    engine_version = _installed_engine_version(installed_version)
+    ``report`` receives what made an identity untrusted; by default it is a local
+    ERROR log. A command whose standard output is its result passes its own.
+    """
+
+    engine_version = _installed_engine_version(installed_version, report)
     untrusted = RuntimeToolkitIdentity(
         trusted=False,
         candidate_version=None,
@@ -207,11 +260,13 @@ def observe_runtime_toolkit_identity(
                 + f" against {candidate}"
             )
     except Exception as error:  # noqa: BLE001 - an untrusted identity is a source build
-        log.error(
+        report(
             "runtime_toolkit_identity_untrusted",
-            path=str(path),
-            error_type=type(error).__name__,
-            detail=str(error)[:200],
+            {
+                "path": str(path),
+                "error_type": type(error).__name__,
+                "detail": str(error)[:200],
+            },
         )
         return untrusted
     return RuntimeToolkitIdentity(
@@ -248,21 +303,70 @@ def _normalized(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-def build_identity_from_wheel_metadata(metadata: str) -> BuildToolkitIdentity:
-    """The toolkit and engine a development snapshot's wheel pins."""
+_PINNED = (BASE_DISTRIBUTION, NAUTILUS_DISTRIBUTION, ENGINE_DISTRIBUTION)
 
-    pins: dict[str, str] = {}
-    for requirement in Parser().parsestr(metadata).get_all("Requires-Dist") or []:
-        match = _EXACT_PIN.match(requirement)
-        if match is not None:
-            pins.setdefault(_normalized(match["name"]), match["version"])
-    toolkit = pins.get(BASE_DISTRIBUTION) or pins.get(NAUTILUS_DISTRIBUTION)
+
+class _UnreadablePins(ValueError):
+    """The wheel's pins on the toolkit or the engine cannot be read as one version."""
+
+
+def _effective_pins(requirements: list[str]) -> dict[str, str]:
+    """The one exact version each toolkit and engine requirement takes in this process.
+
+    A requirement whose environment marker does not hold here does not apply. An
+    applying requirement on one of these distributions must be a single ``==``
+    without a URL, and every applying requirement on it must name the same version.
+    """
+
+    # The adapter toolkit depends on packaging, so it is present wherever a
+    # development snapshot runs; the upgrade check, which reads no wheel metadata,
+    # does not need it.
+    from packaging.requirements import InvalidRequirement, Requirement
+
+    versions: dict[str, set[str]] = {}
+    for line in requirements:
+        named = _REQUIREMENT_NAME.match(line)
+        if named is None or _normalized(named.group(1)) not in _PINNED:
+            continue
+        try:
+            requirement = Requirement(line)
+        except InvalidRequirement as error:
+            raise _UnreadablePins(f"unparsable requirement: {line[:80]}") from error
+        name = _normalized(requirement.name)
+        if requirement.marker is not None and not requirement.marker.evaluate({"extra": ""}):
+            continue
+        specifiers = list(requirement.specifier)
+        if requirement.url or len(specifiers) != 1 or specifiers[0].operator != "==":
+            raise _UnreadablePins(f"{name} is not pinned to one exact version")
+        versions.setdefault(name, set()).add(specifiers[0].version)
+    ambiguous = sorted(name for name, found in versions.items() if len(found) > 1)
+    if ambiguous:
+        raise _UnreadablePins(f"conflicting pins for {', '.join(ambiguous)}")
+    return {name: next(iter(found)) for name, found in versions.items()}
+
+
+def build_identity_from_wheel_metadata(metadata: str) -> BuildToolkitIdentity:
+    """The toolkit and engine a development snapshot's wheel pins in this process."""
+
+    try:
+        pins = _effective_pins(Parser().parsestr(metadata).get_all("Requires-Dist") or [])
+    except (_UnreadablePins, ImportError) as error:
+        return BuildToolkitIdentity("development", unreadable=str(error)[:200])
+    toolkit_pins = {
+        pins[name] for name in (BASE_DISTRIBUTION, NAUTILUS_DISTRIBUTION) if name in pins
+    }
     engine = pins.get(ENGINE_DISTRIBUTION)
-    if toolkit is None:
+    if not toolkit_pins:
         return BuildToolkitIdentity("development", unreadable="no exact toolkit pin")
+    if len(toolkit_pins) > 1:
+        return BuildToolkitIdentity(
+            "development", unreadable="base and adapter toolkit pins name different versions"
+        )
     if engine is None:
         return BuildToolkitIdentity("development", unreadable="no exact engine pin")
-    return BuildToolkitIdentity("development", toolkit_version=toolkit, engine_version=engine)
+    return BuildToolkitIdentity(
+        "development", toolkit_version=toolkit_pins.pop(), engine_version=engine
+    )
 
 
 def build_identity_from_activation_root(root: Path) -> BuildToolkitIdentity:
@@ -275,11 +379,32 @@ def build_identity_from_activation_root(root: Path) -> BuildToolkitIdentity:
         )
     try:
         metadata = (dist_infos[0] / "METADATA").read_text(encoding="utf-8")
-    except OSError as error:
+    except (OSError, UnicodeDecodeError) as error:
         return BuildToolkitIdentity(
             "development", unreadable=f"wheel metadata is unreadable: {type(error).__name__}"
         )
     return build_identity_from_wheel_metadata(metadata)
+
+
+def build_identity_of_prepared(prepared: object) -> BuildToolkitIdentity:
+    """The build identity of a prepared artifact, before anything of it is imported.
+
+    A strategy release carries its verified BOM; a development snapshot has been
+    extracted to its quarantine directory, where its wheel metadata is read.
+    """
+
+    release_authority = getattr(prepared, "release_authority", None)
+    if release_authority is not None:
+        bom = getattr(release_authority, "release_bom", None)
+        if isinstance(bom, Mapping):
+            return build_identity_from_release_bom(bom)
+        return BuildToolkitIdentity("release", unreadable="release BOM is missing")
+    if getattr(prepared, "verified_artifact", None) is not None:
+        root = getattr(prepared, "quarantine_root", None)
+        if isinstance(root, Path):
+            return build_identity_from_activation_root(root)
+        return BuildToolkitIdentity("development", unreadable="quarantine root is missing")
+    return BuildToolkitIdentity("unknown", unreadable="artifact carries no build identity")
 
 
 def build_identity_of(artifact: object) -> BuildToolkitIdentity:
@@ -348,6 +473,7 @@ __all__ = [
     "build_identity_from_release_bom",
     "build_identity_from_wheel_metadata",
     "build_identity_of",
+    "build_identity_of_prepared",
     "judge",
     "observe_runtime_toolkit_identity",
 ]
