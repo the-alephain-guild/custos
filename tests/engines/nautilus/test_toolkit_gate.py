@@ -9,6 +9,7 @@ per deployment.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -276,3 +277,58 @@ async def test_a_toolkit_log_that_fails_to_sign_is_signed_on_the_next_valuation(
     assert len(logs.attempts) == 2
     # The retry is the same deployment's log: same correlation, so the same event id.
     assert logs.attempts[0]["correlation_id"] == logs.attempts[1]["correlation_id"]
+
+
+class _ScriptedLogs:
+    """Each emit follows the next step: fail, succeed, or wait for an event and succeed."""
+
+    def __init__(self, *script) -> None:
+        self.script = list(script)
+        self.attempts: list[dict] = []
+        self.emitted: list[dict] = []
+
+    async def emit(self, authority, **event) -> None:
+        self.attempts.append(event)
+        step = self.script.pop(0)
+        if step == "fail":
+            raise OSError("outbox unavailable")
+        if isinstance(step, asyncio.Event):
+            await step.wait()
+        self.emitted.append(event)
+
+
+@pytest.mark.asyncio
+async def test_a_late_retry_of_an_earlier_deployment_keeps_the_next_deployments_log_pending() -> (
+    None
+):
+    """Retry of deployment 1 waits in the outbox; the instance is redeployed meanwhile.
+
+    Deployment 2's first signing fails, so its log is pending. When deployment 1's
+    retry then lands, it must not clear what is pending: that is deployment 2's.
+    """
+
+    released = asyncio.Event()
+    logs = _ScriptedLogs("fail", released, "fail", "ok")
+    spec = _fact_spec("testnet-sign-race", "binance_perpetual", trading_mode="testnet")
+    instance = spec["deployment_instance_id"]
+    bom = release_bom(engine_version="2.0.0rc5+sodex.2")
+    host = _host(logs)
+
+    await host.deploy(spec, _credential(), release_artifact(_strategy_for(spec), bom=bom))
+    late_retry = asyncio.create_task(_valuation(host, instance))
+    await asyncio.sleep(0)
+    assert len(logs.attempts) == 2  # deployment 1's retry is waiting in the outbox
+    await host.stop(instance)
+    await host.deploy(spec, _credential(), release_artifact(_strategy_for(spec), bom=bom))
+    second_deployment = logs.attempts[2]["correlation_id"]
+    released.set()
+    await late_retry
+    try:
+        await _valuation(host, instance)
+    finally:
+        await host.stop(instance)
+
+    assert [event["correlation_id"] for event in logs.emitted] == [
+        logs.attempts[0]["correlation_id"],
+        second_deployment,
+    ]

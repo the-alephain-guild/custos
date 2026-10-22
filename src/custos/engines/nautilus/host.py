@@ -1295,7 +1295,10 @@ class NtTradingNodeHost:
                 error_type=type(exc).__name__,
             )
             return
-        self._unsigned_toolkit_differences.pop(deployment_instance_id, None)
+        # Only this deployment's log: while the outbox was being written, the
+        # instance may have been stopped and deployed again with a log of its own.
+        if self._unsigned_toolkit_differences.get(deployment_instance_id) is pending:
+            self._unsigned_toolkit_differences.pop(deployment_instance_id, None)
 
     async def deploy(
         self,
