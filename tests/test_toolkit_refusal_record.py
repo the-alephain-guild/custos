@@ -241,3 +241,74 @@ async def test_a_second_refusal_keeps_the_first_quarantine(tmp_path: Path) -> No
         )
 
     assert await _outcomes(path) == [("retry_exhausted", REASON, "term")]
+
+
+class _RefusesTheNextGeneration(Engine):
+    """Deploys generation 1, then refuses the next deployment as the host does on live."""
+
+    async def deploy(self, spec, credential, artifact):
+        if self.deploy_calls:
+            self.deploy_calls += 1
+            raise EngineDeploymentRefused(REASON, "live runs a strategy only on its build toolkit")
+        return await super().deploy(spec, credential, artifact)
+
+
+async def _generation_two_refused(path: Path, *, before_activation: bool) -> dict:
+    from tests.test_runner_command_runtime_failure_modes import _lifecycle_command
+
+    outbox, store, first = await _store(path, activated=True)
+    engine = _RefusesTheNextGeneration("generation-1")
+    lifecycle = supervisor(store, engine)
+    spec = {"trading_mode": "sandbox", "connector": "binance"}
+    await lifecycle.apply(
+        delivery_id="delivery-1",
+        verified=first,
+        runtime_spec=spec,
+        credential={},
+        artifact=SimpleNamespace(activation_id="activation-1", strategy=object()),
+        artifact_policy_id="policy-1",
+    )
+    second = _lifecycle_command("running", 2)
+    await store.record_desired_command(
+        command=second.command,
+        command_fingerprint=second.command_fingerprint,
+        verification_receipt=second.verification_receipt,
+    )
+    with pytest.raises(EngineLifecycleQuarantined, match=REASON):
+        if before_activation:
+            await lifecycle.refuse_before_activation(
+                delivery_id="delivery-2", verified=second, reason_code=REASON
+            )
+        else:
+            await store.record_artifact_activation(
+                verified=second,
+                activation_id="activation-2",
+                artifact_identity_digest="e" * 64,
+                artifact_authority_digest="f" * 64,
+            )
+            await lifecycle.apply(
+                delivery_id="delivery-2",
+                verified=second,
+                runtime_spec=spec,
+                credential={},
+                artifact=SimpleNamespace(activation_id="activation-2", strategy=object()),
+                artifact_policy_id="policy-2",
+            )
+    return await _record(path, outbox, store, second)
+
+
+@pytest.mark.asyncio
+async def test_after_an_applied_generation_both_refusals_record_the_same(tmp_path: Path) -> None:
+    by_engine = await _generation_two_refused(tmp_path / "engine.sqlite", before_activation=False)
+    before_activation = await _generation_two_refused(
+        tmp_path / "before-activation.sqlite", before_activation=True
+    )
+
+    assert ("retry_exhausted", REASON, "term") in by_engine["outcomes"]
+    assert sorted(outcome for outcome, _reason, _disposition in by_engine["outcomes"]) == [
+        "applied",
+        "retry_exhausted",
+    ]
+    assert by_engine["desired_status"] == "quarantined"
+    assert by_engine["quarantine_reason"] == REASON
+    assert before_activation == by_engine
