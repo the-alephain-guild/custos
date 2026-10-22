@@ -24,7 +24,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from inspect import isawaitable
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from custos.core.engine_protocol import (
     ActivatedEngineArtifactV1,
@@ -59,6 +59,13 @@ from custos.core.runner_fact_producer import (
     strategy_signal_metadata,
 )
 from custos.core.runtime_log_fact import RunnerRuntimeLogEmitter, RuntimeLogRedactor
+from custos.core.toolkit_identity import (
+    RuntimeToolkitIdentity,
+    ToolkitConsistency,
+    build_identity_of,
+    judge,
+    observe_runtime_toolkit_identity,
+)
 from custos.core.venue_proxy import VenueProxy
 from custos.engines.nautilus.cancel_discipline import CancelDiscipline, PartitionGate
 from custos.engines.nautilus.portfolio_snapshot import (
@@ -600,6 +607,9 @@ class NtTradingNodeHost:
         portfolio_snapshot_provider: NautilusPortfolioSnapshotProvider | None = None,
         runner_safety_boundary_factory: Callable[[dict], object] | None = None,
         venue_proxy: VenueProxy | None = None,
+        runtime_toolkit_identity: Callable[
+            [], RuntimeToolkitIdentity
+        ] = observe_runtime_toolkit_identity,
     ) -> None:
         # deployment_instance_id -> its running node and the state captured with it.
         # Never holds credentials.
@@ -671,6 +681,7 @@ class NtTradingNodeHost:
         self._capability_receipt = capability_receipt
         self._runner_safety_boundary_factory = runner_safety_boundary_factory
         self._venue_proxy = venue_proxy
+        self._runtime_toolkit_identity = runtime_toolkit_identity
         # Receivers of every order and position event, given the instance they
         # belong to. Installed after the safety and fact sinks, and never a source
         # of anything this host decides.
@@ -824,6 +835,67 @@ class NtTradingNodeHost:
                 f"or run another runner process before deploying {deployment_instance_id!r}",
             )
 
+    def _judge_toolkit(
+        self, artifact: ActivatedEngineArtifactV1, identity: _DeploymentIdentity
+    ) -> ToolkitConsistency:
+        """Compare the toolkit and engine the strategy was built against with this image's.
+
+        Live refuses anything but consistent: a strategy built against another toolkit
+        or engine would run on code nobody qualified it with. The refusal is final, so
+        it spends no restart. Testnet and sandbox deploy and warn.
+        """
+        toolkit = judge(build_identity_of(artifact), self._runtime_toolkit_identity())
+        if toolkit.consistent:
+            return toolkit
+        summary = toolkit.summary()
+        if identity.trading_mode == "live":
+            reason = toolkit.refusal_reason() or "runtime_toolkit_differs_from_build"
+            raise EngineDeploymentRefused(
+                reason,
+                "live runs a strategy only on the toolkit and engine it was built against; "
+                f"build toolkit {summary['build_toolkit_manifest'] or summary['build_toolkit_version']}"
+                f" engine {summary['build_engine_version']}, runtime toolkit "
+                f"{summary['runtime_candidate_version']} engine {summary['runtime_engine_version']}"
+                f" ({toolkit.state.value}); republish the strategy for this runner image",
+            )
+        _log.warning(
+            "runtime_toolkit_differs",
+            deployment_instance_id=identity.instance_id,
+            trading_mode=identity.trading_mode,
+            **summary,
+        )
+        return toolkit
+
+    async def _sign_toolkit_difference(
+        self, deployment_instance_id: str, toolkit: ToolkitConsistency
+    ) -> None:
+        """Sign one runtime log for this deployment saying the toolkit differs.
+
+        One per deploy, including the deploy that recovers an instance after a runner
+        restart, and none from heartbeats or snapshots. The correlation id is new each
+        time so a recovery deploy is a second log rather than a replay of the first.
+        """
+        logs = self._runtime_log()
+        context = self._runner_fact_contexts.get(deployment_instance_id)
+        if logs is None or context is None:
+            return
+        authority = context[0].authority
+        try:
+            await logs.emit(
+                authority,
+                level="WARN",
+                component="custos.runtime",
+                message="runtime_toolkit_differs",
+                structured_fields=toolkit.summary(),
+                correlation_id=uuid4(),
+            )
+        except Exception as exc:  # noqa: BLE001 - the local warning above already said it
+            _log.error(
+                "runtime_toolkit_differs_fact_failed",
+                deployment_instance_id=deployment_instance_id,
+                error_type=type(exc).__name__,
+            )
+
     async def deploy(
         self,
         spec: dict,
@@ -852,6 +924,9 @@ class NtTradingNodeHost:
         # and before anything of the contender is built. Running more than one
         # deployment per runner needs a thread or a process per node.
         self._require_the_only_node(deployment_instance_id)
+        # Judged before the strategy is built, so on live a strategy constructor never
+        # runs once on a toolkit or engine it was not built against.
+        toolkit = self._judge_toolkit(artifact, identity)
         create_strategy = getattr(artifact, "create_strategy", None)
         strategy = create_strategy() if callable(create_strategy) else artifact.strategy
 
@@ -986,6 +1061,8 @@ class NtTradingNodeHost:
         # no positions, and the startup guards read equity immediately.
         self._settlement_currencies[deployment_instance_id] = identity.settlement_currency
         self._shutdown_policies[deployment_instance_id] = shutdown_policy
+        if not toolkit.consistent:
+            await self._sign_toolkit_difference(deployment_instance_id, toolkit)
 
         _log.info(
             "nt_deploy_started",
