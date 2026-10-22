@@ -78,6 +78,17 @@ sequences.
 
 ### Changed
 
+- **The documentation describes the live toolkit and engine check.** The
+  [strategy toolkit](https://custos.alephain.com/toolkit/overview) page says
+  which toolkit a strategy runs on and what live, testnet and sandbox do when a
+  release was built against another toolkit or engine;
+  [execution admission](https://custos.alephain.com/concepts/live-execution-gate)
+  lists the check with its four refusal reasons;
+  [upgrade paths](https://custos.alephain.com/release-governance/upgrade-paths)
+  gives the order of a live runner upgrade: check the target image, close the
+  positions of any instance that would be refused, republish and promote it, and
+  only then upgrade; and the [CLI reference](https://custos.alephain.com/reference/cli)
+  documents `toolkit-identity check` and its material file format.
 - **A live Binance USDT-perpetual start is admitted on Binance's own reading of
   the key, not only on the scope the operator declared.** The runner reads
   `GET /sapi/v1/account/apiRestrictions` from the live host, signed with the
