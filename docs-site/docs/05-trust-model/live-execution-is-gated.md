@@ -14,9 +14,11 @@ The complete condition table is maintained in [execution admission](/concepts/li
 ```bash
 uv run pytest tests/test_engine_lifecycle.py \
   tests/test_nautilus_host_capability.py \
-  tests/test_nt_venue_wiring.py tests/test_offline_mode_guard.py
+  tests/test_nt_venue_wiring.py tests/test_offline_mode_guard.py \
+  tests/engines/nautilus/test_toolkit_gate_before_activation.py \
+  tests/engines/nautilus/test_toolkit_gate.py
 ```
 
-The tests cover refusal before engine actions, per-mode connector declarations and offline mode boundaries. They are source-level evidence; they do not certify a deployed image or a venue account. See [release status](/release-governance/release-status) for current acceptance limits.
+The tests cover refusal before engine actions, the toolkit and engine check before activation, per-mode connector declarations and offline mode boundaries. They are source-level evidence; they do not certify a deployed image or a venue account. See [release status](/release-governance/release-status) for current acceptance limits.
 
 After admission, local safety continues enforcing exposure and drawdown. A permitted deployment can still be stopped by those guards.
