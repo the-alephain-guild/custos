@@ -343,6 +343,19 @@ The following tables are generated from the actual parser. Defaults are shown wi
 | `--runtime-source-revision` | optional | — | — |
 | `--production-state-root` | optional | — | — |
 
+### toolkit-identity
+
+### toolkit-identity check
+
+| Option | Requirement | Default | Choices / repetition |
+|---|---|---|---|
+| `--material` | required | — | —; repeatable |
+| `--runtime-image-digest` | required | — | — |
+| `--runtime-source-revision` | required | — | — |
+| `--runtime-promotion-receipt` | required | — | — |
+| `--runtime-promotion-bundle` | required | — | — |
+| `--runtime-sigstore-trusted-root` | required | — | — |
+
 ### vault
 
 ### vault put

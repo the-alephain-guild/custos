@@ -343,6 +343,19 @@ sidebar_position: 1
 | `--runtime-source-revision` | 可选 | — | — |
 | `--production-state-root` | 可选 | — | — |
 
+### toolkit-identity
+
+### toolkit-identity check
+
+| 参数 | 要求 | 默认值 | 可选值 / 重复 |
+|---|---|---|---|
+| `--material` | 必填 | — | —; 可重复 |
+| `--runtime-image-digest` | 必填 | — | — |
+| `--runtime-source-revision` | 必填 | — | — |
+| `--runtime-promotion-receipt` | 必填 | — | — |
+| `--runtime-promotion-bundle` | 必填 | — | — |
+| `--runtime-sigstore-trusted-root` | 必填 | — | — |
+
 ### vault
 
 ### vault put
