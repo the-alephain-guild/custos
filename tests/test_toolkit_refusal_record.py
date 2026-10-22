@@ -294,7 +294,19 @@ async def _generation_two_refused(path: Path, *, before_activation: bool) -> dic
                 artifact=SimpleNamespace(activation_id="activation-2", strategy=object()),
                 artifact_policy_id="policy-2",
             )
-    return await _record(path, outbox, store, second)
+    record = await _record(path, outbox, store, second)
+    # The applied deployment is generation 1's: the store answers it only to the
+    # identity it was applied under, so it is read with generation 1.
+    applied = await store.load_engine_lifecycle_state(first)
+    record["applied"] = {
+        "applied_generation": applied.applied_generation,
+        "applied_command_fingerprint": applied.applied_command_fingerprint,
+        "engine_handle": applied.engine_handle,
+        "observed_status": applied.observed_status,
+        "quarantine_reason": applied.quarantine_reason,
+        "restart_count": applied.restart_count,
+    }
+    return record
 
 
 @pytest.mark.asyncio
@@ -311,4 +323,9 @@ async def test_after_an_applied_generation_both_refusals_record_the_same(tmp_pat
     ]
     assert by_engine["desired_status"] == "quarantined"
     assert by_engine["quarantine_reason"] == REASON
+    # Generation 1's applied record is there, and the refusal marked it quarantined.
+    assert by_engine["applied"]["applied_generation"] == 1
+    assert by_engine["applied"]["engine_handle"] is not None
+    assert by_engine["applied"]["observed_status"] == "quarantined"
+    assert by_engine["applied"]["quarantine_reason"] == REASON
     assert before_activation == by_engine
