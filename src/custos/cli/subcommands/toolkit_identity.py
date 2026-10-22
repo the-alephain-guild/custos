@@ -2,10 +2,12 @@
 
 ``arx-runner toolkit-identity check`` runs inside the target runner image, with
 each live instance's release material mounted read-only. For every instance it
-verifies the release BOM against its digest and runs the same judgement the host
-applies before a live deployment starts, so an instance it reports as consistent
-is one the upgraded runner will start. It also requires the target image digest
-to carry a runtime promotion receipt, the input live admission requires.
+verifies the release BOM against its digest and runs the same judgement live
+applies before it activates an artifact, so an instance it reports as consistent
+passes that toolkit and engine check on the upgraded runner. Whether it then
+starts depends on the other gates as well, which this check does not evaluate.
+It also requires the target image digest to carry a runtime promotion receipt,
+the input live admission requires.
 
 It reads only the files it is given and the image it runs in: it does not reach a
 venue, read a credential or write any state.
@@ -18,7 +20,8 @@ the instance's live promotion qualified on; the check then says whether those
 equal the target. That is a hint only: an instance already running is not
 promoted again on restart, but a strategy republished for the new image is.
 
-The output is one JSON line per instance and a last line with the overall result.
+The output is one JSON line per instance and a last line with the overall result;
+diagnostics, such as why the image identity is untrusted, go to standard error.
 Exit 0 means every instance is consistent and the image is admitted; 1 means some
 instance needs handling or the image is not admitted; 2 means the input is unusable.
 """
@@ -71,6 +74,10 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     check.add_argument("--runtime-promotion-bundle", required=True, type=Path)
     check.add_argument("--runtime-sigstore-trusted-root", required=True, type=Path)
     check.set_defaults(handler=_check)
+
+
+def _report_to_stderr(event: str, fields: dict[str, object]) -> None:
+    print(json.dumps({"diagnostic": event, **fields}, sort_keys=True), file=sys.stderr)
 
 
 def _read_material(path: Path) -> dict[str, Any]:
@@ -142,7 +149,7 @@ def run_check(
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Judge every material against this image and check the image's admission."""
 
-    runtime = runtime or observe_runtime_toolkit_identity
+    runtime = runtime or (lambda: observe_runtime_toolkit_identity(report=_report_to_stderr))
     load_admission = load_admission or load_runtime_admission
     materials = [_read_material(path) for path in material_paths]
     target_image_digest = str(getattr(admission_args, "runtime_image_digest", ""))
