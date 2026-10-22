@@ -22,13 +22,13 @@ The host now admits only one active node per event loop. An initialized portfoli
 On live, a runner refuses a strategy that was not built against the toolkit and engine in its own image (see [the strategy toolkit](/toolkit/overview#toolkit-and-engine-in-the-runner-image)). A new runner image can change either, so check every live instance against the target image before upgrading:
 
 1. **Have the target image ready for live.** It needs its own runtime approval (see [production preparation](/operator-guide/production-preparation#runtime-approval)).
-2. **Check.** Run [`arx-runner toolkit-identity check`](/reference/cli#checking-live-strategies-before-a-runner-upgrade) in the target image, with each live instance's release material and the target image's approval inputs. Keep its output as the evidence for this upgrade.
+2. **Check.** Run [`arx-runner toolkit-identity check`](/reference/cli#checking-live-strategies-before-a-runner-upgrade) in the target image, with each live instance's release material and the target image's approval inputs. Custos does not export that material yet: request it from your deployment administrator, one file per live instance, and do not assemble it yourself. Keep the check's output as the evidence for this upgrade.
 3. **If every instance is consistent and the image is approved**, upgrade the runner.
 4. **If an instance is not consistent, do not upgrade the runner while that instance holds positions.**
-   1. Close its positions according to its shutdown policy: stop the instance if its policy flattens on stop; otherwise close them manually.
+   1. Close its positions according to its shutdown policy, which is set in its deployment and shown as `shutdown_position_policy` in the runner's `nt_deploy_started` log: stop the instance if it is `flatten`; with `preserve`, close them manually (see [emergency recovery](/operator-guide/emergency-playbook)).
    2. At the venue, confirm that the account is flat and has no remaining open orders.
    3. Republish the strategy against the target image's toolkit and engine, qualify it on testnet on the target image, and promote it to live as a new deployment.
-5. **Confirm that the instance now runs the new release.** In the runner's `nt_deploy_started` log, the activation must belong to the new release, whose release BOM digest equals the one you republished; and the check, run again with the new release material, must report it consistent. A new wheel alone does not show this.
+5. **Confirm that the instance now runs the new release.** Request the new deployment's release material in the same way as in step 2 and run the check again in the target image: it must report the instance consistent. The runner's `nt_deploy_started` log names the activation, not the release, so it cannot show this on its own, and neither can a new wheel.
 6. **When every instance has been handled and the check passes**, upgrade the runner. Stop at the first step that fails.
 
 A live instance refused on an upgraded runner does not start. Nothing on the runner manages its positions or orders until it is redeployed, so close them at the venue yourself. The refusal is final for that deployment and does not spend its restart budget; republishing is the only way back.
