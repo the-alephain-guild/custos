@@ -5,7 +5,7 @@ sidebar_position: 3
 
 Live 执行要求签名部署授权、兼容引擎与 connector、允许的凭据、验证后的产物能力和正确绑定的晋升证据。live 默认关闭，另需验证匹配当前安装版本的运行环境批准材料。
 
-在 live 上，策略还必须基于 runner 镜像中安装的工具包与引擎构建；否则在策略激活之前就拒绝这次部署，策略代码一行都不会执行。testnet 与 sandbox 则照常部署，并记录一条签名告警。
+在 live 上，策略还必须基于 runner 镜像中安装的工具包与引擎构建；否则在策略激活之前就拒绝这次部署，策略代码一行都不会执行。在 Nautilus 宿主上，testnet 与 sandbox 照常部署，并记录一条签名告警。
 
 完整条件表统一维护在[执行准入](/concepts/live-execution-gate)。`SandboxSimulationHost` 只声明 sandbox，离线通道也独立拒绝 live。建立 live 传输会话不会改变这些执行检查。
 

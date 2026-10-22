@@ -15,11 +15,11 @@ sidebar_position: 3
 | 凭据声明 `trade_no_withdraw` | Testnet/live |
 | 运行组合已启用 live 执行 | Live |
 | 存在正确绑定的签名晋升证据 | Live |
-| 策略基于 runner 镜像中的工具包与引擎构建 | Live 拒绝；testnet 与 sandbox 告警 |
+| 策略基于 runner 镜像中的工具包与引擎构建 | Live 拒绝；testnet 与 sandbox 告警（Nautilus 宿主） |
 
 live 默认关闭。签名 daemon 会验证与当前镜像及源码版本匹配的运行环境批准材料。通过后仍须验证每次部署的签名晋升证据、产物和风险策略，详见[生产准备](/operator-guide/production-preparation)。
 
-工具包与引擎检查在发布材料通过验证之后、策略激活之前进行，所以在 live 上被拒绝的策略，其代码既不会被导入，也不会被构造。这次拒绝对该部署是终局的，不消耗重启预算。拒绝原因为 `runtime_toolkit_differs_from_build`、`runtime_engine_differs_from_build`、`runtime_toolkit_source_build`（无法确认镜像中的工具包）或 `build_toolkit_unreadable`（发布物没有记录构建时使用的工具包与引擎）。testnet 与 sandbox 则照常部署，并签一条告警；见[策略工具包](/toolkit/overview#toolkit-and-engine-in-the-runner-image)。
+工具包与引擎检查在发布材料通过验证之后、策略激活之前进行，所以在 live 上被拒绝的策略，其代码既不会被导入，也不会被构造。这次拒绝对该部署是终局的，不消耗重启预算。拒绝原因为 `runtime_toolkit_differs_from_build`、`runtime_engine_differs_from_build`、`runtime_toolkit_source_build`（无法确认镜像中的工具包）或 `build_toolkit_unreadable`（发布物没有记录构建时使用的工具包与引擎）。在 Nautilus 宿主上，testnet 与 sandbox 照常部署，并签一条告警；`sandbox-sim` 不加载策略代码，也不做这项检查。见[策略工具包](/toolkit/overview#toolkit-and-engine-in-the-runner-image)。
 
 `sandbox-sim` 仅支持 sandbox。Nautilus 的 connector 声明按模式区分，详见自动生成的[支持表](/engines/nautilus-trader)。Binance、SoDEX 和 OKX 均提供现货及线性永续配置路径；账户与发布验收仍需分别完成。
 
