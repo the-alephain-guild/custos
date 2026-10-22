@@ -20,6 +20,9 @@ sidebar_position: 6
 | `strategy config ... does not set trading.<key>` | spec 中 `strategy_path` 下的 `config.yaml` | 在该文件中设置 `trading.connector`、`trading.pairs` 和 `trading.leverage`；不会使用内置默认值 |
 | 签名部署以 `strategy_trading_scope_mismatch` 被隔离 | 拒绝信息中策略一侧与部署一侧的 connector、品种和杠杆 | 按策略 release 声明的交易范围创建部署；runner 不会在部署未授权的品种或杠杆上运行策略 |
 | 以 `strategy_trading_scope_undeclared` 或 `signed_strategy_config_overrides_trading` 被隔离 | 策略配置，以及签名的 strategy config | 策略须在配置中声明 `trading`；签名的 strategy config 不得包含 `trading` 段 |
+| live 部署以 `runtime_toolkit_differs_from_build`、`runtime_engine_differs_from_build`、`runtime_toolkit_source_build` 或 `build_toolkit_unreadable` 被隔离 | 拒绝信息中发布物一侧与 runner 镜像一侧的工具包和引擎；runner 运行的是否为官方发布镜像 | 用 runner 镜像的工具包与引擎重新发布策略并晋升；这类拒绝不会重试。详见[升级路径](/release-governance/upgrade-paths#live-runner-upgrades) |
+| testnet 或 sandbox 上出现本地告警 `runtime_toolkit_differs` | 告警中的 `mismatches` 与两侧版本；对应的签名[运行日志](/operator-guide/runtime-log-observability)，每次部署一条 | 部署照常运行；上 live 之前，用这个镜像重新发布策略 |
+| 出现本地错误 `runtime_toolkit_differs_unsigned_at_stop` | 它的字段：判定摘要、`mismatches` 与部署的 `attempt`；该部署的签名运行日志中，这个 `attempt` 没有 `runtime_toolkit_differs`；此前的本地错误 `runtime_toolkit_differs_fact_failed` 说明了签名为何失败 | 部署在告警签名之前就停止了，这行本地日志是它唯一的记录，请随部署证据一起保存。runner 进程没有经过停止就结束时，告警可能丢失，连这行日志也没有 |
 | `portfolio_prices_missing:<instrument>` | 缺失标的及其标记/计价资产 | 检查名称、网络和行情可用性，不以零代替 |
 | `portfolio_equity_missing:<currency>` | 账户与结算币种 | 检查账户余额和估值所需价格 |
 | `asset_conversion_unavailable:<asset>/<currency>` | 该资产的账户余额，以及按结算币种为它定价的现货交易对 | 为该交易对订阅价格，或把余额移出该账户；达到或超过最小下单量的余额是真实库存，不会按零估值 |

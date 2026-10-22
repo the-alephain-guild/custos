@@ -45,7 +45,7 @@ runner 通过认证后的发布解析接口取得完整 release BOM，验证所�
 | Live | 拒绝这次部署，策略代码不会被导入，也不会被构造 |
 | Testnet 与 sandbox | 照常部署；runner 写一条本地告警，并为每次部署签一条运行日志，组件为 `custos.runtime`，消息为 `runtime_toolkit_differs` |
 
-告警来自 Nautilus 宿主。`sandbox-sim` 引擎不加载策略代码，所以既不检查也不告警。sandbox 使用的开发快照，按其 wheel 元数据里对工具包与引擎的精确版本约束比对。
+runner 会持续尝试签这条日志，直到记录下来；部署停止时若仍未签上，会改为留下一条本地错误（见[排障](/operator-guide/troubleshooting)）。告警来自 Nautilus 宿主。`sandbox-sim` 引擎不加载策略代码，所以既不检查也不告警。sandbox 使用的开发快照，按其 wheel 元数据里对工具包与引擎的精确版本约束比对。
 
 升级 runner 镜像或其引擎之前，要先用新镜像的工具包与引擎重新发布每个 live 策略，否则升级后会被拒绝。先后顺序与升级前检查见[升级路径](/release-governance/upgrade-paths#live-runner-upgrades)。
 
