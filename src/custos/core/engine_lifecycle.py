@@ -923,6 +923,45 @@ class EngineLifecycleSupervisor:
         )
         raise EngineLifecycleQuarantined(reason_code)
 
+    async def refuse_before_activation(
+        self,
+        *,
+        delivery_id: str,
+        verified: Any,
+        reason_code: str,
+        artifact_activation_id: str,
+        artifact_policy_id: str | None,
+    ) -> None:
+        """Quarantine a command refused before its artifact is activated; always raises.
+
+        The same outcome as a deployment the engine refuses: committed as
+        ``retry_exhausted`` with the refusal's reason and raised as quarantined,
+        so it is never retried and records no restart. It comes before the
+        readiness probe of a recovery as well, so a recovered instance refused
+        here keeps the restart count it had. A node this process started for the
+        instance is stopped first; a node of an earlier process ended with it.
+        """
+
+        state = await self._store.load_engine_lifecycle_state(verified)
+        if state.desired_status == "quarantined":
+            raise EngineLifecycleQuarantined(state.quarantine_reason or reason_code)
+        instance = str(verified.command.deployment_instance_id)
+        log.warning(
+            "engine_deployment_refused",
+            deployment_instance_id=instance,
+            reason_code=reason_code,
+            stage="before_activation",
+        )
+        if instance in self._started_here:
+            await self._engine.stop(instance)
+        await self._quarantine(
+            delivery_id=delivery_id,
+            verified=verified,
+            reason_code=reason_code,
+            artifact_activation_id=artifact_activation_id,
+            artifact_policy_id=artifact_policy_id,
+        )
+
     async def commit_refusal(
         self,
         *,

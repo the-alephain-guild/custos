@@ -757,6 +757,9 @@ class NtTradingNodeHost:
         # what a stop leaves behind, asked for once the node is gone.
         self._dust_at_stop: dict[str, list[dict[str, str | None]] | None] = {}
         self._runtime_logs: RunnerRuntimeLogPort | None = None
+        # deployment_instance_id -> the toolkit difference of its current deployment
+        # and that deployment's attempt id, until its runtime log is signed.
+        self._unsigned_toolkit_differences: dict[str, tuple[ToolkitConsistency, str]] = {}
         self._tenant_id = tenant_id
         self._runner_id = runner_id
         self._runner_fact_emitter = runner_fact_emitter
@@ -1227,9 +1230,12 @@ class NtTradingNodeHost:
     ) -> ToolkitConsistency:
         """Compare the toolkit and engine the strategy was built against with this image's.
 
-        Live refuses anything but consistent: a strategy built against another toolkit
-        or engine would run on code nobody qualified it with. The refusal is final, so
-        it spends no restart. Testnet and sandbox deploy and warn.
+        On live the command runtime has already refused a mismatch before activating
+        the artifact, which is the refusal that keeps strategy code from running.
+        This second judgement, the same ``judge`` on the same identities, is the
+        last check before a node is built, for any deployment that reaches the host
+        another way; it refuses the same mismatch with the same reason, finally and
+        without a restart. Testnet and sandbox deploy and warn here.
         """
         toolkit = judge(build_identity_of(artifact), self._runtime_toolkit_identity())
         if toolkit.consistent:
@@ -1253,19 +1259,23 @@ class NtTradingNodeHost:
         )
         return toolkit
 
-    async def _sign_toolkit_difference(
-        self, deployment_instance_id: str, toolkit: ToolkitConsistency
-    ) -> None:
-        """Sign one runtime log for this deployment saying the toolkit differs.
+    async def _sign_toolkit_difference(self, deployment_instance_id: str) -> None:
+        """Sign the one runtime log of this deployment that says the toolkit differs.
 
-        One per deploy, including the deploy that recovers an instance after a runner
-        restart, and none from heartbeats or snapshots. The correlation id is new each
-        time so a recovery deploy is a second log rather than a replay of the first.
+        Each deploy records the difference with a deployment attempt drawn for that
+        deploy, and the log is signed until it commits: a failure keeps it pending
+        and the next valuation asks again. The correlation id is derived from the
+        stream and the attempt, and the event id from the correlation id and the
+        content, so a retry of the same deployment is the same event and the outbox
+        keeps one; a recovery deploy after a runner restart draws a new attempt and
+        is a second log rather than a replay of the first.
         """
+        pending = self._unsigned_toolkit_differences.get(deployment_instance_id)
         logs = self._runtime_log()
         context = self._runner_fact_contexts.get(deployment_instance_id)
-        if logs is None or context is None:
+        if pending is None or logs is None or context is None:
             return
+        toolkit, attempt = pending
         authority = context[0].authority
         try:
             await logs.emit(
@@ -1274,14 +1284,18 @@ class NtTradingNodeHost:
                 component="custos.runtime",
                 message="runtime_toolkit_differs",
                 structured_fields=toolkit.summary(),
-                correlation_id=uuid4(),
+                correlation_id=runner_fact_event_id(
+                    authority.stream_key, "runtime_toolkit_differs", attempt
+                ),
             )
-        except Exception as exc:  # noqa: BLE001 - the local warning above already said it
+        except Exception as exc:  # noqa: BLE001 - asked again on the next valuation
             _log.error(
                 "runtime_toolkit_differs_fact_failed",
                 deployment_instance_id=deployment_instance_id,
                 error_type=type(exc).__name__,
             )
+            return
+        self._unsigned_toolkit_differences.pop(deployment_instance_id, None)
 
     async def deploy(
         self,
@@ -1626,8 +1640,8 @@ class NtTradingNodeHost:
         # and before anything of the contender is built. Running more than one
         # deployment per runner needs a thread or a process per node.
         self._require_the_only_node(deployment_instance_id)
-        # Judged before the strategy is built, so on live a strategy constructor never
-        # runs once on a toolkit or engine it was not built against.
+        # Judged before the host builds anything; on live the command runtime refused
+        # the same mismatch before the artifact was activated.
         toolkit = self._judge_toolkit(artifact, identity)
         create_strategy = getattr(artifact, "create_strategy", None)
         strategy = create_strategy() if callable(create_strategy) else artifact.strategy
@@ -1804,7 +1818,8 @@ class NtTradingNodeHost:
         self._settlement_currencies[deployment_instance_id] = identity.settlement_currency
         self._shutdown_policies[deployment_instance_id] = shutdown_policy
         if not toolkit.consistent:
-            await self._sign_toolkit_difference(deployment_instance_id, toolkit)
+            self._unsigned_toolkit_differences[deployment_instance_id] = (toolkit, uuid4().hex)
+            await self._sign_toolkit_difference(deployment_instance_id)
 
         _log.info(
             "nt_deploy_started",
@@ -2676,6 +2691,7 @@ class NtTradingNodeHost:
         self._runner_safety_boundaries.pop(deployment_instance_id, None)
         self._cancel_disciplines.pop(deployment_instance_id, None)
         self._signed_unpriced_dust.pop(deployment_instance_id, None)
+        self._unsigned_toolkit_differences.pop(deployment_instance_id, None)
         self._event_forwarding_failures.pop(deployment_instance_id, None)
         if self._active_nodes.get(deployment_instance_id) is runtime:
             self._active_nodes.pop(deployment_instance_id, None)
@@ -3457,6 +3473,8 @@ class NtTradingNodeHost:
     async def runner_fact_risk_snapshot(
         self, deployment_instance_id: str, currency: str
     ) -> tuple[Decimal, list[dict]]:
+        # A toolkit difference whose log failed to sign at deploy is asked again here.
+        await self._sign_toolkit_difference(deployment_instance_id)
         context = self._runner_fact_contexts.get(deployment_instance_id)
         runtime = self._active_nodes.get(deployment_instance_id)
         if runtime is None or context is None:

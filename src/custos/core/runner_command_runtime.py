@@ -56,6 +56,12 @@ from custos.core.runner_fact import (
     RunnerStateSupersededError,
 )
 from custos.core.runtime_authority import RuntimeStopEvidencePending
+from custos.core.toolkit_identity import (
+    RuntimeToolkitIdentity,
+    build_identity_of_prepared,
+    judge,
+    observe_runtime_toolkit_identity,
+)
 
 logger = logging.getLogger(__name__)
 _slog = get_logger("custos.runner_command_runtime")
@@ -183,6 +189,9 @@ class RunnerCommandRuntimeCoordinator:
         papertrade_opening_verifier: Callable[[VerifiedRunnerCommand], Awaitable[None]]
         | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        runtime_toolkit_identity: Callable[
+            [], RuntimeToolkitIdentity
+        ] = observe_runtime_toolkit_identity,
     ) -> None:
         self._intake = intake
         self._durability = durability
@@ -204,6 +213,7 @@ class RunnerCommandRuntimeCoordinator:
         # The engine's one-node limit, or None for an engine without one.
         self._node_capacity = node_capacity
         self._papertrade_opening_verifier = papertrade_opening_verifier
+        self._runtime_toolkit_identity = runtime_toolkit_identity
         self._engine_supervisions: dict[object, asyncio.Task[None]] = {}
         self._engine_supervision_contexts: dict[object, dict[str, Any]] = {}
         # Background stops of refusals kept until their instance's node is stopped.
@@ -715,6 +725,9 @@ class RunnerCommandRuntimeCoordinator:
             prepared = await development_artifact_runtime.prepare(
                 deployment_instance_id=verified.command.deployment_instance_id,
             )
+            await self._refuse_live_toolkit_mismatch(
+                delivery_id, verified, prepared, prepared.receipt.artifact_policy_id
+            )
             activated = await development_artifact_runtime.activate(
                 prepared,
                 loader=self._entry_point_loader,
@@ -734,6 +747,12 @@ class RunnerCommandRuntimeCoordinator:
                 detached_bundle_path=resolved.detached_bundle_path,
                 member_paths=resolved.member_paths,
                 verified_at=resolved.verified_at,
+            )
+            await self._refuse_live_toolkit_mismatch(
+                delivery_id,
+                verified,
+                prepared,
+                prepared.receipt.runner_local_policy_decision.policy_id,
             )
             activated = await artifact_runtime.activate(
                 prepared,
@@ -776,6 +795,43 @@ class RunnerCommandRuntimeCoordinator:
             artifact_policy_id=artifact_policy_id,
         )
         return prepared, activated, ready
+
+    async def _refuse_live_toolkit_mismatch(
+        self,
+        delivery_id: str,
+        verified: VerifiedRunnerCommand,
+        prepared: PreparedStrategyArtifact | PreparedDevelopmentStrategyArtifact,
+        artifact_policy_id: str | None,
+    ) -> None:
+        """On live, refuse before activation a strategy not built against this image.
+
+        Activation imports the strategy and constructs it once, so judging here,
+        with the verified build identity and nothing of the strategy loaded, is
+        what keeps its code from running on another toolkit or engine. The
+        refusal is the lifecycle's own quarantine: final, with the toolkit reason,
+        and no restart. Testnet and sandbox go on; the host warns there.
+        """
+
+        if verified.command.trading_mode != "live":
+            return
+        toolkit = judge(build_identity_of_prepared(prepared), self._runtime_toolkit_identity())
+        reason = toolkit.refusal_reason()
+        if reason is None:
+            return
+        _slog.warning(
+            "runtime_toolkit_refused_before_activation",
+            deployment_instance_id=str(verified.command.deployment_instance_id),
+            generation=verified.command.generation,
+            reason_code=reason,
+            **toolkit.summary(),
+        )
+        await self._engine_lifecycle.refuse_before_activation(
+            delivery_id=delivery_id,
+            verified=verified,
+            reason_code=reason,
+            artifact_activation_id=prepared.activation_id,
+            artifact_policy_id=artifact_policy_id,
+        )
 
     def _require_node_capacity(self, verified: VerifiedRunnerCommand) -> None:
         """Refuse before anything is resolved, activated or imported.

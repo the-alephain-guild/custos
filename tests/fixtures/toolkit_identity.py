@@ -12,6 +12,7 @@ from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 
+from custos.artifacts.activation import ActivatedStrategyProviderV1
 from custos.artifacts.development_runtime import ActivatedDevelopmentStrategyArtifact
 from custos.artifacts.runtime import ActivatedStrategyArtifact
 from custos.core.toolkit_identity import RuntimeToolkitIdentity
@@ -50,15 +51,30 @@ def release_bom(**overrides: object) -> dict[str, object]:
     }
 
 
-class _Provider:
+class CountingProvider:
+    """The runtime's own provider, counted.
+
+    ``ActivatedStrategyProviderV1`` is what activation hands a host: the strategy
+    it constructed while activating, then fresh ones. ``constructed`` counts every
+    construction, the one during activation included; ``handed_out`` counts what
+    the host asked for.
+    """
+
     def __init__(self, strategy_factory: Callable[[], object]) -> None:
-        self._strategy_factory = strategy_factory
-        self.created: list[object] = []
+        self.constructed: list[object] = []
+        self.handed_out = 0
+
+        def build() -> object:
+            strategy = strategy_factory()
+            self.constructed.append(strategy)
+            return strategy
+
+        # Constructed now, as activation does, before any host sees the artifact.
+        self._provider = ActivatedStrategyProviderV1(initial_strategy=build(), factory=build)
 
     def create_strategy(self) -> object:
-        strategy = self._strategy_factory()
-        self.created.append(strategy)
-        return strategy
+        self.handed_out += 1
+        return self._provider.create_strategy()
 
 
 def release_artifact(
@@ -70,8 +86,8 @@ def release_artifact(
     """An activated strategy release, the class the runner hands a host, carrying a BOM.
 
     Only the parts a host reads are real; the verification that produced them is
-    out of scope here. ``artifact.strategy_provider.created`` lists every strategy
-    the host built.
+    out of scope here. As in production, the strategy is constructed once when the
+    artifact is activated, here when it is made.
     """
 
     prepared = SimpleNamespace(
@@ -81,8 +97,22 @@ def release_artifact(
     return ActivatedStrategyArtifact(
         prepared=prepared,  # type: ignore[arg-type]
         activation_root=Path("/nonexistent/activation"),
-        strategy_provider=_Provider(strategy_factory),  # type: ignore[arg-type]
+        strategy_provider=CountingProvider(strategy_factory),  # type: ignore[arg-type]
     )
+
+
+def write_wheel_metadata(root: Path, *, toolkit: str = RC, engine: str = ENGINE) -> Path:
+    dist_info = root / "example_strategy-2.1.1.dist-info"
+    dist_info.mkdir(parents=True, exist_ok=True)
+    (dist_info / "METADATA").write_text(
+        "Metadata-Version: 2.1\n"
+        "Name: example-strategy\n"
+        "Version: 2.1.1\n"
+        f"Requires-Dist: custos-strategy-toolkit=={toolkit}\n"
+        f"Requires-Dist: nautilus-trader=={engine}\n\n",
+        encoding="utf-8",
+    )
+    return root
 
 
 def development_artifact(
@@ -94,21 +124,12 @@ def development_artifact(
 ) -> ActivatedDevelopmentStrategyArtifact:
     """An activated sandbox development snapshot whose wheel metadata pins the build."""
 
-    dist_info = activation_root / "example_strategy-2.1.1.dist-info"
-    dist_info.mkdir(parents=True, exist_ok=True)
-    (dist_info / "METADATA").write_text(
-        "Metadata-Version: 2.1\n"
-        "Name: example-strategy\n"
-        "Version: 2.1.1\n"
-        f"Requires-Dist: custos-strategy-toolkit=={toolkit}\n"
-        f"Requires-Dist: nautilus-trader=={engine}\n\n",
-        encoding="utf-8",
-    )
+    write_wheel_metadata(activation_root, toolkit=toolkit, engine=engine)
     prepared = SimpleNamespace(
         activation_id="activation-development", verified_artifact=SimpleNamespace()
     )
     return ActivatedDevelopmentStrategyArtifact(
         prepared=prepared,  # type: ignore[arg-type]
         activation_root=activation_root,
-        strategy_provider=_Provider(strategy_factory),  # type: ignore[arg-type]
+        strategy_provider=CountingProvider(strategy_factory),  # type: ignore[arg-type]
     )
