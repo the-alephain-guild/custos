@@ -84,7 +84,8 @@ and again by the host as defence in depth:
    more when the node stops; if it is still unsigned when the node is released,
    a local ERROR `runtime_toolkit_differs_unsigned_at_stop` records its summary
    and attempt before it is dropped (a process that ends without a stop can
-   still lose it).
+   still lose it). A signing still in flight when the node stops can complete
+   after that ERROR, so the ERROR alone does not prove the log was lost.
    `SandboxSimulationHost` loads no strategy code and does not judge.
    `arx-runner toolkit-identity check` applies the same judgement to release
    material before a live runner upgrade.
