@@ -80,7 +80,11 @@ and again by the host as defence in depth:
    mismatch with the same reason, for any deployment that reaches the host
    another way. Testnet and sandbox are not refused: the host writes a local
    `runtime_toolkit_differs` warning and signs one `custos.runtime` runtime log
-   per deployment, asked again on the next valuation until it commits.
+   per deployment, asked again on the next valuation until it commits and once
+   more when the node stops; if it is still unsigned when the node is released,
+   a local ERROR `runtime_toolkit_differs_unsigned_at_stop` records its summary
+   and attempt before it is dropped (a process that ends without a stop can
+   still lose it).
    `SandboxSimulationHost` loads no strategy code and does not judge.
    `arx-runner toolkit-identity check` applies the same judgement to release
    material before a live runner upgrade.
