@@ -1,8 +1,10 @@
-"""A strategy runs on live only on the toolkit and engine it was built against.
+"""The engine host's judgement: live refuses again, testnet and sandbox warn.
 
-The host judges the strategy's build identity against its image before the
-strategy is built. Live refuses anything but consistent, finally; testnet and
-sandbox deploy, warn locally and sign one runtime log per deployment.
+On live the command runtime refuses a mismatch before the artifact is activated
+(see ``test_toolkit_gate_before_activation.py``). The host judges the same build
+identity against its image once more before it builds a node: live refuses there
+too, finally; testnet and sandbox deploy, warn locally and sign one runtime log
+per deployment.
 """
 
 from __future__ import annotations
@@ -60,9 +62,24 @@ def _live_spec(label: str) -> dict:
 @dataclass
 class _RuntimeLogs:
     emitted: list[dict] = field(default_factory=list)
+    attempts: list[dict] = field(default_factory=list)
+    failures: int = 0
 
     async def emit(self, authority, **event) -> None:
+        self.attempts.append(event)
+        if self.failures:
+            self.failures -= 1
+            raise OSError("outbox unavailable")
         self.emitted.append({"authority": authority, **event})
+
+
+async def _valuation(host: NtTradingNodeHost, instance: str) -> None:
+    """One valuation cycle of the fact producer; the fake node may not value."""
+
+    try:
+        await host.runner_fact_risk_snapshot(instance, "USDT")
+    except RuntimeError:
+        pass
 
 
 def _host(logs: _RuntimeLogs | None = None, **runtime: object) -> NtTradingNodeHost:
@@ -124,7 +141,7 @@ async def test_live_refuses_a_strategy_not_built_against_this_image(
             await host.deploy(spec, _credential(), artifact)
 
     assert refused.value.reason_code == reason
-    assert artifact.strategy_provider.created == []
+    assert artifact.strategy_provider.handed_out == 0
     assert FakeBuilder.instances == []
     assert FakeLiveNode.instances == []
     assert host._active_nodes == {}  # noqa: SLF001
@@ -146,7 +163,7 @@ async def test_live_deploys_a_strategy_built_against_this_image_without_a_warnin
     with structlog.testing.capture_logs() as local:
         await host.deploy(spec, _credential(), artifact)
     try:
-        assert len(artifact.strategy_provider.created) == 1
+        assert artifact.strategy_provider.handed_out == 1
         assert "runtime_toolkit_differs" not in [event["event"] for event in local]
         assert logs.emitted == []
     finally:
@@ -169,6 +186,7 @@ async def test_testnet_deploys_and_signs_one_warning_per_deployment() -> None:
     try:
         for _ in range(5):
             await host.get_engine_status(instance)
+            await _valuation(host, instance)
         assert len(logs.emitted) == 1
     finally:
         await host.stop(instance)
@@ -221,7 +239,7 @@ async def test_a_development_snapshot_on_another_engine_deploys_and_warns(tmp_pa
 
     await host.deploy(spec, _credential(), artifact)
     try:
-        assert len(artifact.strategy_provider.created) == 1
+        assert artifact.strategy_provider.handed_out == 1
         (signed,) = logs.emitted
         fields = signed["structured_fields"]
         assert fields["build_channel"] == "development"
@@ -232,114 +250,29 @@ async def test_a_development_snapshot_on_another_engine_deploys_and_warns(tmp_pa
         await host.stop(spec["deployment_instance_id"])
 
 
-# Under the lifecycle, the refusal is final and adds no restart of its own.
-
-
-def _lifecycle(host: NtTradingNodeHost, store, slept: list[float]):
-    from custos.core.engine_lifecycle import EngineLifecycleConfig, EngineLifecycleSupervisor
-    from tests.test_engine_lifecycle import _capability
-
-    async def record_sleep(delay: float) -> None:
-        slept.append(delay)
-
-    return EngineLifecycleSupervisor(
-        engine=host,
-        state_store=store,
-        artifact_capability=_capability(),
-        config=EngineLifecycleConfig(
-            readiness_timeout_secs=0.01, restart_budget=3, live_execution_enabled=True
-        ),
-        sleep=record_sleep,
-    )
-
-
-def _verified_live(spec: dict):
-    from types import SimpleNamespace
-    from uuid import UUID
-
-    return SimpleNamespace(
-        command=SimpleNamespace(
-            deployment_instance_id=UUID(spec["deployment_instance_id"]),
-            deployment_spec_id=UUID(spec["deployment_spec_id"]),
-            deployment_spec_digest=spec["deployment_spec_digest"],
-            generation=1,
-            trading_mode="live",
-            lifecycle_state="running",
-        ),
-        command_fingerprint="b" * 64,
-    )
-
-
 @pytest.mark.asyncio
-async def test_a_first_live_deployment_refused_by_the_toolkit_gate_spends_no_restart() -> None:
-    from custos.core.engine_lifecycle import EngineLifecycleQuarantined
-    from tests.test_engine_lifecycle import _Store
+async def test_a_toolkit_log_that_fails_to_sign_is_signed_on_the_next_valuation() -> None:
+    """As the unpriced dust log: kept pending, asked again, the same event when it lands."""
 
-    host = _host()
-    spec = _live_spec("lifecycle-first")
+    logs = _RuntimeLogs(failures=1)
+    spec = _fact_spec("testnet-sign-retry", "binance_perpetual", trading_mode="testnet")
+    instance = spec["deployment_instance_id"]
     artifact = release_artifact(
         _strategy_for(spec), bom=release_bom(engine_version="2.0.0rc5+sodex.2")
     )
-    store = _Store()
-    slept: list[float] = []
+    host = _host(logs)
 
-    with pytest.raises(EngineLifecycleQuarantined, match="runtime_engine_differs_from_build"):
-        await _lifecycle(host, store, slept).apply(
-            delivery_id="delivery-first",
-            verified=_verified_live(spec),
-            runtime_spec=spec,
-            credential=_credential(),
-            artifact=artifact,
-        )
+    with structlog.testing.capture_logs() as local:
+        await host.deploy(spec, _credential(), artifact)
+    try:
+        assert logs.emitted == []
+        assert "runtime_toolkit_differs_fact_failed" in [event["event"] for event in local]
+        await _valuation(host, instance)
+        await _valuation(host, instance)
+    finally:
+        await host.stop(instance)
 
-    assert store.state.restart_count == 0
-    assert "restart" not in store.events
-    assert slept == []
-    assert artifact.strategy_provider.created == []
-    assert store.terminal == [("retry_exhausted", "runtime_engine_differs_from_build")]
-
-
-@pytest.mark.asyncio
-async def test_a_live_recovery_refused_by_the_toolkit_gate_adds_only_the_recovery_restart() -> None:
-    """After a runner upgrade the instance was ready, and its engine is gone.
-
-    The recovery records engine_missing_after_restart once before it deploys; the
-    gate then refuses, and that refusal must not record a second restart.
-    """
-    from custos.core.engine_lifecycle import (
-        EngineLifecycleDurableState,
-        EngineLifecycleQuarantined,
-    )
-    from tests.test_engine_lifecycle import _Store
-
-    host = _host()
-    spec = _live_spec("lifecycle-recovery")
-    verified = _verified_live(spec)
-    store = _Store(
-        state=EngineLifecycleDurableState(
-            desired_status="applied",
-            applied_generation=1,
-            applied_command_fingerprint=verified.command_fingerprint,
-            engine_handle="handle-before-the-upgrade",
-            observed_status="ready",
-            restart_count=1,
-            quarantine_reason=None,
-        )
-    )
-    artifact = release_artifact(_strategy_for(spec), bom=release_bom(toolkit_wheel_sha256="e" * 64))
-    slept: list[float] = []
-
-    with pytest.raises(EngineLifecycleQuarantined, match="runtime_toolkit_differs_from_build"):
-        await _lifecycle(host, store, slept).apply(
-            delivery_id="startup-recovery",
-            verified=verified,
-            runtime_spec=spec,
-            credential=_credential(),
-            artifact=artifact,
-        )
-
-    assert store.state.restart_count == 2
-    assert store.events.count("restart") == 1
-    assert slept == []
-    assert artifact.strategy_provider.created == []
-    assert store.terminal == [("retry_exhausted", "runtime_toolkit_differs_from_build")]
+    assert len(logs.emitted) == 1
+    assert len(logs.attempts) == 2
+    # The retry is the same deployment's log: same correlation, so the same event id.
+    assert logs.attempts[0]["correlation_id"] == logs.attempts[1]["correlation_id"]
