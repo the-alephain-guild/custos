@@ -14,9 +14,11 @@ Live 执行要求签名部署授权、兼容引擎与 connector、允许的凭�
 ```bash
 uv run pytest tests/test_engine_lifecycle.py \
   tests/test_nautilus_host_capability.py \
-  tests/test_nt_venue_wiring.py tests/test_offline_mode_guard.py
+  tests/test_nt_venue_wiring.py tests/test_offline_mode_guard.py \
+  tests/engines/nautilus/test_toolkit_gate_before_activation.py \
+  tests/engines/nautilus/test_toolkit_gate.py
 ```
 
-测试覆盖引擎操作前的拒绝、按模式声明的 connector 支持和离线模式边界。这些是源码级证据，不能认证已部署镜像或交易所账户。当前验收边界见[发布状态](/release-governance/release-status)。
+测试覆盖引擎操作前的拒绝、激活前的工具包与引擎检查、按模式声明的 connector 支持和离线模式边界。这些是源码级证据，不能认证已部署镜像或交易所账户。当前验收边界见[发布状态](/release-governance/release-status)。
 
 准入后仍持续执行本地敞口和回撤检查。通过准入的部署也可能被安全保护停止。
