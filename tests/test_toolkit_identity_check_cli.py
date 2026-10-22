@@ -291,3 +291,36 @@ def test_diagnostics_go_to_standard_error_and_the_output_stays_one_line_per_inst
     assert json.loads(captured.err.splitlines()[-1])["diagnostic"] == (
         "runtime_toolkit_identity_untrusted"
     )
+
+
+def test_an_identity_that_cannot_be_examined_still_gives_every_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A permission error on the identity path is a diagnostic, not a crash."""
+
+    from functools import partial
+
+    from custos.core.toolkit_identity import observe_runtime_toolkit_identity
+
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    (locked / "toolkit-identity.json").write_text("{}")
+    monkeypatch.setattr(
+        check_cli,
+        "observe_runtime_toolkit_identity",
+        partial(observe_runtime_toolkit_identity, locked / "toolkit-identity.json"),
+    )
+    monkeypatch.setattr(check_cli, "load_runtime_admission", _admitted)
+    materials = [_material(tmp_path, "consistent", release_bom())]
+    locked.chmod(0)
+    try:
+        code = subcommands.main(_main(tmp_path, materials))
+    finally:
+        locked.chmod(0o755)
+
+    captured = capsys.readouterr()
+    printed = [json.loads(line) for line in captured.out.splitlines()]
+    assert code == 1
+    assert [line.get("state") for line in printed[:-1]] == ["runtime_source_build"]
+    assert printed[-1]["overall"] == "fail"
+    assert json.loads(captured.err.splitlines()[-1])["error_type"] == "PermissionError"
