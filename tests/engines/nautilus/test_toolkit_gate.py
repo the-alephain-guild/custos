@@ -308,7 +308,9 @@ async def test_a_late_retry_of_an_earlier_deployment_keeps_the_next_deployments_
     """
 
     released = asyncio.Event()
-    logs = _ScriptedLogs("fail", released, "fail", "ok")
+    # Deployment 1 fails, its retry waits, the stop signs it once more and fails,
+    # deployment 2 fails, and deployment 2's retry succeeds.
+    logs = _ScriptedLogs("fail", released, "fail", "fail", "ok")
     spec = _fact_spec("testnet-sign-race", "binance_perpetual", trading_mode="testnet")
     instance = spec["deployment_instance_id"]
     bom = release_bom(engine_version="2.0.0rc5+sodex.2")
@@ -320,7 +322,8 @@ async def test_a_late_retry_of_an_earlier_deployment_keeps_the_next_deployments_
     assert len(logs.attempts) == 2  # deployment 1's retry is waiting in the outbox
     await host.stop(instance)
     await host.deploy(spec, _credential(), release_artifact(_strategy_for(spec), bom=bom))
-    second_deployment = logs.attempts[2]["correlation_id"]
+    assert logs.attempts[2]["correlation_id"] == logs.attempts[0]["correlation_id"]
+    second_deployment = logs.attempts[3]["correlation_id"]
     released.set()
     await late_retry
     try:
@@ -332,3 +335,48 @@ async def test_a_late_retry_of_an_earlier_deployment_keeps_the_next_deployments_
         logs.attempts[0]["correlation_id"],
         second_deployment,
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_stop_signs_a_pending_toolkit_log_once_more() -> None:
+    logs = _ScriptedLogs("fail", "ok")
+    spec = _fact_spec("testnet-sign-at-stop", "binance_perpetual", trading_mode="testnet")
+    instance = spec["deployment_instance_id"]
+    bom = release_bom(engine_version="2.0.0rc5+sodex.2")
+    host = _host(logs)
+    await host.deploy(spec, _credential(), release_artifact(_strategy_for(spec), bom=bom))
+
+    with structlog.testing.capture_logs() as local:
+        await host.stop(instance)
+
+    assert [event["correlation_id"] for event in logs.emitted] == [
+        logs.attempts[0]["correlation_id"]
+    ]
+    assert "runtime_toolkit_differs_unsigned_at_stop" not in [e["event"] for e in local]
+    assert instance not in host._unsigned_toolkit_differences  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+async def test_a_toolkit_log_still_unsigned_at_stop_is_recorded_locally_and_dropped() -> None:
+    logs = _ScriptedLogs("fail", "fail")
+    spec = _fact_spec("testnet-unsigned-at-stop", "binance_perpetual", trading_mode="testnet")
+    instance = spec["deployment_instance_id"]
+    bom = release_bom(engine_version="2.0.0rc5+sodex.2")
+    host = _host(logs)
+    await host.deploy(spec, _credential(), release_artifact(_strategy_for(spec), bom=bom))
+    attempt = host._unsigned_toolkit_differences[instance][1]  # noqa: SLF001
+
+    with structlog.testing.capture_logs() as local:
+        await host.stop(instance)
+
+    assert logs.emitted == []
+    (lost,) = [e for e in local if e["event"] == "runtime_toolkit_differs_unsigned_at_stop"]
+    assert lost["log_level"] == "error"
+    assert lost["deployment_instance_id"] == instance
+    assert lost["attempt"] == attempt
+    assert lost["state"] == "differs"
+    assert lost["mismatches"] == ["engine"]
+    assert lost["build_engine_version"] == "2.0.0rc5+sodex.2"
+    assert instance not in host._unsigned_toolkit_differences  # noqa: SLF001
+    for secret in (SECRET_KEY, SECRET, PASSPHRASE):
+        assert secret not in repr(local)
