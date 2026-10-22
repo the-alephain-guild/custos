@@ -8,6 +8,7 @@ the runtime loader does, the real lifecycle supervisor and the real host.
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import NAMESPACE_URL, UUID, uuid5
@@ -44,7 +45,7 @@ from custos.core.runner_command_runtime import (  # noqa: E402
 from custos.engines.nautilus import host as nautilus_host  # noqa: E402
 from custos.engines.nautilus.host import NtTradingNodeHost  # noqa: E402
 from tests.fixtures.fake_live_node import FakeBuilder, FakeLiveNode, FakeLiveNodeType  # noqa: E402
-from tests.fixtures.toolkit_identity import release_bom, running  # noqa: E402
+from tests.fixtures.toolkit_identity import release_artifact, release_bom, running  # noqa: E402
 from tests.test_engine_lifecycle import _capability, _Store  # noqa: E402
 from tests.test_nt_trading_node_host import _StrategyDouble  # noqa: E402
 
@@ -131,11 +132,14 @@ class _Delivery:
 
 
 class _Intake:
+    def __init__(self, verified=VERIFIED) -> None:
+        self.verified = verified
+
     async def process(self, delivery):
         return CommandIntakeResult(
             status=CommandIntakeStatus.PREPARED_FOR_APPLY,
             disposition=InboundCommandDisposition.NONE,
-            verified=VERIFIED,
+            verified=self.verified,
         )
 
 
@@ -249,7 +253,7 @@ class _Credentials:
         return {"permission_scope": "trade_no_withdraw", "api_key": "k" * 16}
 
 
-def _compose(tmp_path: Path, store: _Store, *, bom: dict, loader: _Loader):
+def _compose(tmp_path: Path, store: _Store, *, bom: dict, loader: _Loader, verified=VERIFIED):
     host = NtTradingNodeHost(runtime_toolkit_identity=running())
     lifecycle = EngineLifecycleSupervisor(
         engine=host,
@@ -262,7 +266,7 @@ def _compose(tmp_path: Path, store: _Store, *, bom: dict, loader: _Loader):
     )
     artifacts = _ArtifactRuntime(tmp_path, bom)
     coordinator = RunnerCommandRuntimeCoordinator(
-        intake=_Intake(),
+        intake=_Intake(verified),
         durability=_Durability(),
         release_resolver=_Resolver(bom),
         artifact_runtime=artifacts,  # type: ignore[arg-type]
@@ -378,3 +382,69 @@ async def test_a_live_strategy_built_against_this_image_is_activated(tmp_path: P
     assert store.terminal == []
     assert len(_CountedStrategy.constructed) == 1
     assert activated.create_strategy() is _CountedStrategy.constructed[0]
+
+
+class _NextCommand(_Command):
+    generation = 2
+
+
+VERIFIED_NEXT = SimpleNamespace(command=_NextCommand(), command_fingerprint="c" * 64)
+
+
+@pytest.mark.asyncio
+async def test_a_live_refusal_ends_the_running_generations_supervision_before_stopping_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Generation 1 runs supervised in this process; generation 2 is refused on live.
+
+    The live entry must take the refusal path that cancels the watcher of the
+    running generation before the lifecycle stops its node, or the watcher wakes on
+    that stop and acts on an instance that is being quarantined.
+    """
+
+    store = _Store()
+    loader = _Loader()
+    coordinator, _artifacts = _compose(
+        tmp_path, store, bom=ENGINE_DIFFERS, loader=loader, verified=VERIFIED_NEXT
+    )
+    lifecycle = coordinator._engine_lifecycle  # noqa: SLF001
+    host = lifecycle._engine  # noqa: SLF001
+    running_spec = _RuntimeSpec().model_dump(mode="python")
+    credential = {
+        "api_key": "k" * 16,
+        "api_secret": "s" * 16,
+        "permission_scope": "trade_no_withdraw",
+    }
+    running_artifact = release_artifact(_StrategyDouble, bom=release_bom())
+    await host.deploy(running_spec, credential, running_artifact)
+    # Generation 1 was started by this process, as lifecycle.apply records it.
+    lifecycle._started_here.add(str(INSTANCE))  # noqa: SLF001
+    coordinator._start_engine_supervision(  # noqa: SLF001
+        delivery_id="delivery-generation-1",
+        verified=VERIFIED,
+        runtime_spec=running_spec,
+        credential=credential,
+        artifact=running_artifact,
+        artifact_policy_id="policy-1",
+    )
+    watcher = coordinator._engine_supervisions[INSTANCE]  # noqa: SLF001
+    await asyncio.sleep(0)
+    assert not watcher.done()
+
+    watched_at_stop: list[bool] = []
+    stop = host.stop
+
+    async def recording_stop(instance: str):
+        watched_at_stop.append(not watcher.done())
+        return await stop(instance)
+
+    monkeypatch.setattr(host, "stop", recording_stop)
+
+    result = await coordinator.process(_Delivery())
+
+    assert result.status is RunnerCommandRuntimeStatus.TERMINAL_QUARANTINED
+    assert watched_at_stop == [False]
+    assert watcher.cancelled()
+    assert store.terminal == [("retry_exhausted", "runtime_engine_differs_from_build")]
+    assert loader.loads == 0
+    assert host.node_holder() is None
