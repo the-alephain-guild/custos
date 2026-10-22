@@ -19,6 +19,7 @@ sidebar_position: 1
 | `publish-capability` | Publish a signed capability revision using an enrolled identity |
 | `release-policy generate-development-authority/issue` | Create local trust-policy material; development authorities are not production approval |
 | `start` | Start the selected lane |
+| `toolkit-identity check` | Before a live runner upgrade, check live release material against the target image |
 | `health` | Read the local readiness document |
 
 ## Starting a runner
@@ -37,7 +38,33 @@ See [signed sandbox](/getting-started/first-sandbox-run), [standalone sandbox](/
 
 `start` refuses the signed lane when the capability receipt declares a different runtime from the one running. After changing the image or the engine, publish the capability again from the new runtime and restart. See [runtime identity](/operator-guide/production-preparation#runtime-identity).
 
-## Provisioning notes
+## Checking live strategies before a runner upgrade
+
+`toolkit-identity check` answers, before a live runner upgrade, whether each live instance would pass the toolkit and engine check on the target image. Run it inside the target image, with the release material mounted read-only. It reads only the files it is given and the image it runs in: it does not reach a venue, read a credential or write any state. The order of an upgrade is described in [upgrade paths](/release-governance/upgrade-paths#live-runner-upgrades).
+
+Pass one `--material` file per live instance; repeat the option. Each file is a JSON object:
+
+| Field | Required | Content |
+|---|---|---|
+| `deployment_instance_id` | yes | The instance the material belongs to |
+| `release_bom_canonical_json` | yes | The release BOM of the instance's strategy release, as its canonical JSON text |
+| `release_bom_digest` | yes | SHA-256 of that text, 64 lowercase hexadecimal digits |
+| `testnet_qualification` | no | An object with `runtime_image_digest` and `engine_version`: the image and engine the instance's live promotion qualified on |
+
+The BOM is checked against its digest before it is read; a BOM that does not match, or that lacks its toolkit or engine record, is reported as unreadable. `testnet_qualification` is a hint only: the check says whether it names the target image and engine. An instance that is already running is not promoted again when the runner restarts, but a strategy republished for the new image is, and its testnet qualification then has to come from the target image.
+
+The other five options are the target image's runtime approval, the same inputs `start` takes for live (see [production preparation](/operator-guide/production-preparation#runtime-approval)). The check fails as a whole unless they verify and approve the image named by `--runtime-image-digest`.
+
+Output is one JSON line per instance, then one line with the overall result. An instance line carries `deployment_instance_id`, `state` (`consistent`, `differs`, `runtime_source_build` or `build_unreadable`), `mismatches`, `refusal_reason` (the reason live would give, or `null`), the build's toolkit digest prefix and engine version, the image's toolkit version and engine version, and `qualification_image_is_target` and `qualification_engine_is_target` (`null` when the material carries no qualification). The overall line carries `overall` (`pass` or `fail`), `instances`, `not_consistent`, `image_admitted`, `admission_error`, `target_image_digest` and the image's toolkit and engine versions. Diagnostics, such as why the image's toolkit identity is not trusted, go to standard error.
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Every instance is consistent and the image is approved |
+| `1` | At least one instance needs handling, or the image is not approved |
+| `2` | A material file cannot be read, is not a JSON object, or names no instance |
+
+`pass` means only that the toolkit and engine check will pass for the material given. It does not show that the material is the instance's current release, that the list of instances is complete, or that the instance's other deployment checks will pass.
+
 
 - `vault put` requires exactly one secret input method. Prefer `--api-secret-stdin`; command-line secrets can appear in process listings/history.
 - `--scope-digest` binds signed-lane credential scope. Offline specs reference a local key id and derive their host scope separately.

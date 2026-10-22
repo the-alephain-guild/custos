@@ -17,6 +17,24 @@ sidebar_position: 2
 
 宿主在同一 event loop 上只接受一个活动 node。投资组合初始化后还需可靠估值，引擎就绪才会通过。SoDEX 的模式和输入限制见[此处](/engines/sodex)。
 
+## live runner 升级 {#live-runner-upgrades}
+
+在 live 上，runner 拒绝运行不是基于其自身镜像中的工具包与引擎构建的策略（见[策略工具包](/toolkit/overview#toolkit-and-engine-in-the-runner-image)）。新的 runner 镜像可能改变其中任何一项，所以升级前要对照目标镜像检查每个 live 实例：
+
+1. **准备好可用于 live 的目标镜像。** 它需要有自己的运行环境批准（见[生产准备](/operator-guide/production-preparation#runtime-approval)）。
+2. **检查。** 在目标镜像里运行 [`arx-runner toolkit-identity check`](/reference/cli#checking-live-strategies-before-a-runner-upgrade)，输入每个 live 实例的发布材料和目标镜像的批准材料。把输出保存为这次升级的证据。
+3. **所有实例都一致、镜像也已批准时**，升级 runner。
+4. **有实例不一致时，不要在它持仓的情况下升级 runner。**
+   1. 按它的停机策略处置持仓：停机策略为停止时平仓的，停止该实例；否则人工平仓。
+   2. 在交易所确认账户已空仓，也没有残留的挂单。
+   3. 用目标镜像的工具包与引擎重新发布策略，在目标镜像上取得 testnet 资格，再晋升到 live，作为一次新的部署。
+5. **确认实例确实运行新的发布物。** runner 的 `nt_deploy_started` 日志里的激活，必须属于新发布物，其 release BOM 摘要等于重新发布的那一个；用新的发布材料再跑一次检查，结果必须是一致。只看到新的 wheel 不能说明这一点。
+6. **全部实例都处置完、检查也通过后**，再升级 runner。任何一步失败即停止。
+
+升级后被拒绝的 live 实例不会启动。重新部署之前，runner 上没有任何东西管理它的持仓与挂单，所以要自己在交易所处置。这次拒绝对该部署是终局的，不消耗重启预算；只能通过重新发布恢复。
+
+runner 镜像每次更换引擎版本都有同样的代价：升级前，所有 live 策略都要用新引擎重新发布。
+
 ## 签名与离线输入
 
 签名部署仍由 ARX 提供。本地 `deployment validate/publish` 处理独立的 `OfflineDeploymentSpec`，仅支持 sandbox/testnet，不能校验或发布正式签名部署指令。
