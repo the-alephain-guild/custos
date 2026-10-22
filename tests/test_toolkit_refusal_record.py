@@ -1,0 +1,106 @@
+"""A refusal before activation leaves the same durable record as a refusal by the engine.
+
+Consumers read the quarantine from the runner state store and the lifecycle fact
+it enqueues. Moving the toolkit refusal ahead of activation must not change that
+shape: the same outcome, reason, desired and applied state and the same signed
+lifecycle fact, through the real state store.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from custos.core.engine_lifecycle import EngineLifecycleQuarantined
+from custos.core.engine_protocol import EngineDeploymentRefused
+from tests.test_engine_recovery_persistence import Engine, supervisor
+from tests.test_runner_fact_store import _runner_fact_store, _verified_command
+
+REASON = "runtime_engine_differs_from_build"
+_CLOCK_FIELDS = frozenset({"occurred_at", "observed_at"})
+
+
+class _RefusingEngine(Engine):
+    """Refuses as the host does on live: a final EngineDeploymentRefused."""
+
+    async def deploy(self, spec, credential, artifact):
+        self.deploy_calls += 1
+        raise EngineDeploymentRefused(REASON, "live runs a strategy only on its build toolkit")
+
+
+async def _store(path: Path, *, activated: bool):
+    outbox, store = _runner_fact_store(path)
+    _, _, verified = _verified_command()
+    await store.record_desired_command(
+        command=verified.command,
+        command_fingerprint=verified.command_fingerprint,
+        verification_receipt=verified.verification_receipt,
+    )
+    if activated:
+        await store.record_artifact_activation(
+            verified=verified,
+            activation_id="activation-1",
+            artifact_identity_digest="c" * 64,
+            artifact_authority_digest="d" * 64,
+        )
+    return outbox, store, verified
+
+
+async def _record(path: Path, outbox, store, verified) -> dict:
+    state = await store.load_engine_lifecycle_state(verified)
+    facts = []
+    for batch in await outbox.pending():
+        document = json.loads(batch.payload)
+        for fact in document["facts"]:
+            # Only the clock differs between two runs; the event id is deterministic.
+            facts.append({key: value for key, value in fact.items() if key not in _CLOCK_FIELDS})
+    with sqlite3.connect(path) as connection:
+        outcomes = connection.execute(
+            "SELECT outcome, reason_code, durable_disposition FROM command_outcomes"
+        ).fetchall()
+    return {
+        "desired_status": state.desired_status,
+        "observed_status": state.observed_status,
+        "quarantine_reason": state.quarantine_reason,
+        "restart_count": state.restart_count,
+        "outcomes": outcomes,
+        "facts": facts,
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_before_activation_records_what_an_engine_refusal_records(
+    tmp_path: Path,
+) -> None:
+    # The engine refuses inside the lifecycle, after activation.
+    engine_db = tmp_path / "engine-refusal.sqlite"
+    outbox, store, verified = await _store(engine_db, activated=True)
+    with pytest.raises(EngineLifecycleQuarantined, match=REASON):
+        await supervisor(store, _RefusingEngine("host")).apply(
+            delivery_id="delivery-1",
+            verified=verified,
+            runtime_spec={"trading_mode": "sandbox", "connector": "binance"},
+            credential={},
+            artifact=SimpleNamespace(activation_id="activation-1", strategy=object()),
+            artifact_policy_id="policy-1",
+        )
+    by_engine = await _record(engine_db, outbox, store, verified)
+
+    # The command runtime refuses before anything is activated.
+    early_db = tmp_path / "before-activation.sqlite"
+    outbox, store, verified = await _store(early_db, activated=False)
+    with pytest.raises(EngineLifecycleQuarantined, match=REASON):
+        await supervisor(store, Engine("unused")).refuse_before_activation(
+            delivery_id="delivery-1", verified=verified, reason_code=REASON
+        )
+    before_activation = await _record(early_db, outbox, store, verified)
+
+    assert by_engine["outcomes"] == [("retry_exhausted", REASON, "term")]
+    assert by_engine["desired_status"] == "quarantined"
+    assert by_engine["quarantine_reason"] == REASON
+    assert [fact["kind"] for fact in by_engine["facts"]] == ["RunnerDeploymentLifecycleFact.v1"]
+    assert before_activation == by_engine
