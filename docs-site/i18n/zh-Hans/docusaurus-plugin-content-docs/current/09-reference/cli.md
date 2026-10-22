@@ -57,7 +57,7 @@ Custos 目前还不能自行导出这份材料。请向部署管理员索取每�
 
 其余五个参数是目标镜像的运行环境批准材料，与 `start` 开启 live 时要求的输入相同（见[生产准备](/operator-guide/production-preparation#runtime-approval)）。只有它们通过验证、并且批准的正是 `--runtime-image-digest` 指定的镜像，检查才可能通过。
 
-输出为每个实例一行 JSON，最后一行是总体结果。实例行包括 `deployment_instance_id`、`state`（`consistent`、`differs`、`runtime_source_build` 或 `build_unreadable`）、`mismatches`、`refusal_reason`（live 会给出的拒绝原因，或 `null`）、构建侧工具包摘要前缀与引擎版本、镜像的工具包版本与引擎版本，以及 `qualification_image_is_target` 与 `qualification_engine_is_target`（材料没有资格信息时为 `null`）。总体行包括 `overall`（`pass` 或 `fail`）、`instances`、`not_consistent`、`image_admitted`、`admission_error`、`target_image_digest`，以及镜像的工具包与引擎版本。诊断信息（例如镜像的工具包身份为何不可信）写到标准错误。
+输出为每个实例一行 JSON，最后一行是总体结果。实例行包括 `deployment_instance_id`、`state`（`consistent`、`differs`、`runtime_source_build` 或 `build_unreadable`）、`mismatches`、`refusal_reason`（live 会给出的拒绝原因，或 `null`）、构建侧工具包摘要前缀（`build_toolkit_manifest`）与引擎版本（`build_engine_version`）、镜像的工具包版本与引擎版本（`runtime_engine_version`），以及 `qualification_image_is_target` 与 `qualification_engine_is_target`（材料没有资格信息时为 `null`）。总体行包括 `overall`（`pass` 或 `fail`）、`instances`、`not_consistent`、`image_admitted`、`admission_error`、`target_image_digest`，以及镜像的工具包与引擎版本。诊断信息（例如镜像的工具包身份为何不可信）写到标准错误。
 
 | 退出码 | 含义 |
 |---|---|
