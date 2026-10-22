@@ -15,11 +15,11 @@ Signed deployments pass admission before engine construction. A refused deployme
 | Credential declares `trade_no_withdraw` | Testnet/live |
 | Live execution enabled in the composition | Live |
 | Bound signed promotion evidence present | Live |
-| Strategy built against the runner image's toolkit and engine | Live refuses; testnet and sandbox warn |
+| Strategy built against the runner image's toolkit and engine | Live refuses; testnet and sandbox warn (Nautilus host) |
 
 Live execution is disabled by default. The signed daemon accepts a verified runtime approval bound to the installed image and source revision. This approval does not replace the signed deployment promotion, artifact checks or current risk policy. See [production preparation](/operator-guide/production-preparation).
 
-The toolkit and engine check runs once the release material has been verified and before the strategy is activated, so on live a refused strategy has none of its code imported or constructed. The refusal is final for the deployment and does not spend the restart budget. Its reason is `runtime_toolkit_differs_from_build`, `runtime_engine_differs_from_build`, `runtime_toolkit_source_build` (the image's toolkit cannot be identified) or `build_toolkit_unreadable` (the release does not record what it was built against). Testnet and sandbox deploy and sign a warning instead; see [the strategy toolkit](/toolkit/overview#toolkit-and-engine-in-the-runner-image).
+The toolkit and engine check runs once the release material has been verified and before the strategy is activated, so on live a refused strategy has none of its code imported or constructed. The refusal is final for the deployment and does not spend the restart budget. Its reason is `runtime_toolkit_differs_from_build`, `runtime_engine_differs_from_build`, `runtime_toolkit_source_build` (the image's toolkit cannot be identified) or `build_toolkit_unreadable` (the release does not record what it was built against). On the Nautilus host, testnet and sandbox deploy and sign a warning instead; `sandbox-sim` loads no strategy code and does not check. See [the strategy toolkit](/toolkit/overview#toolkit-and-engine-in-the-runner-image).
 
 `sandbox-sim` supports sandbox only. Nautilus connector declarations vary by mode; see the generated [connector table](/engines/nautilus-trader). Binance, SoDEX and OKX each have spot and linear perpetual configuration paths; account and release acceptance remain separate requirements.
 
