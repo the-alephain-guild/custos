@@ -114,12 +114,14 @@ sequences.
   same comparison again before it builds a node. On testnet and sandbox the
   deployment proceeds, with a local warning and one signed runtime log
   (component `custos.runtime`, message `runtime_toolkit_differs`) per
-  deployment; a log that fails to sign is signed again at the next valuation, as
-  the same event. A sandbox development snapshot is compared by the toolkit and
-  engine versions its wheel pins in the running environment; pins that name no
-  single version are unreadable. Because the engine is compared too, a runner
-  image with a new engine needs every live strategy republished with that engine
-  first.
+  deployment; a log that fails to sign is signed again at the next valuation and
+  once more when the node stops, as the same event; one still unsigned when the
+  node is released is recorded in a local ERROR
+  `runtime_toolkit_differs_unsigned_at_stop` and dropped. A sandbox development
+  snapshot is compared by the toolkit and engine versions its wheel pins in the
+  running environment; pins that name no single version are unreadable. Because
+  the engine is compared too, a runner image with a new engine needs every live
+  strategy republished with that engine first.
 - **`arx-runner toolkit-identity check`** runs in a target runner image before a
   live upgrade. Given each live instance's release BOM and its digest, it
   applies the same comparison and prints one JSON line per instance and an
