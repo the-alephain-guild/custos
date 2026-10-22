@@ -40,6 +40,8 @@ See [signed sandbox](/getting-started/first-sandbox-run), [standalone sandbox](/
 
 `toolkit-identity check` answers, before a live runner upgrade, whether each live instance would pass the toolkit and engine check on the target image. Run it inside the target image, with the release material mounted read-only. It reads only the files it is given and the image it runs in: it does not reach a venue, read a credential or write any state. The order of an upgrade is described in [upgrade paths](/release-governance/upgrade-paths#live-runner-upgrades).
 
+Custos does not export this material yet. Request each live instance's release material from your deployment administrator; do not assemble it yourself. Material that does not come from the instance's actual release can pass the check and still say nothing about the instance.
+
 Pass one `--material` file per live instance; repeat the option. Each file is a JSON object:
 
 | Field | Required | Content |
@@ -53,7 +55,7 @@ The BOM is checked against its digest before it is read; a BOM that does not mat
 
 The other five options are the target image's runtime approval, the same inputs `start` takes for live (see [production preparation](/operator-guide/production-preparation#runtime-approval)). The check fails as a whole unless they verify and approve the image named by `--runtime-image-digest`.
 
-Output is one JSON line per instance, then one line with the overall result. An instance line carries `deployment_instance_id`, `state` (`consistent`, `differs`, `runtime_source_build` or `build_unreadable`), `mismatches`, `refusal_reason` (the reason live would give, or `null`), the build's toolkit digest prefix and engine version, the image's toolkit version and engine version, and `qualification_image_is_target` and `qualification_engine_is_target` (`null` when the material carries no qualification). The overall line carries `overall` (`pass` or `fail`), `instances`, `not_consistent`, `image_admitted`, `admission_error`, `target_image_digest` and the image's toolkit and engine versions. Diagnostics, such as why the image's toolkit identity is not trusted, go to standard error.
+Output is one JSON line per instance, then one line with the overall result. An instance line carries `deployment_instance_id`, `state` (`consistent`, `differs`, `runtime_source_build` or `build_unreadable`), `mismatches`, `refusal_reason` (the reason live would give, or `null`), the build's toolkit digest prefix (`build_toolkit_manifest`) and engine version (`build_engine_version`), the image's toolkit version and engine version (`runtime_engine_version`), and `qualification_image_is_target` and `qualification_engine_is_target` (`null` when the material carries no qualification). The overall line carries `overall` (`pass` or `fail`), `instances`, `not_consistent`, `image_admitted`, `admission_error`, `target_image_digest` and the image's toolkit and engine versions. Diagnostics, such as why the image's toolkit identity is not trusted, go to standard error.
 
 | Exit code | Meaning |
 |---|---|
@@ -63,6 +65,7 @@ Output is one JSON line per instance, then one line with the overall result. An 
 
 `pass` means only that the toolkit and engine check will pass for the material given. It does not show that the material is the instance's current release, that the list of instances is complete, or that the instance's other deployment checks will pass.
 
+## Provisioning notes
 
 - `vault put` requires exactly one secret input method. Prefer `--api-secret-stdin`; command-line secrets can appear in process listings/history.
 - `--scope-digest` binds signed-lane credential scope. Offline specs reference a local key id and derive their host scope separately.
