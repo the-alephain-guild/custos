@@ -57,6 +57,21 @@ Before engine start, `EngineLifecycleSupervisor` requires:
    quarantined at once under `strategy_trading_scope_mismatch`,
    `strategy_trading_scope_undeclared` or `signed_strategy_config_overrides_trading`
    without spending the restart budget.
+9. on live, the strategy was built against the toolkit and engine this runner
+   image runs. The toolkit and engine the release BOM records (toolkit manifest
+   digest, adapter wheel digest, engine version) are judged against the image's
+   toolkit identity file, read as a stable regular file and cross-checked with
+   the installed toolkit versions, and the installed engine version. The check
+   runs after the release material is verified and before the artifact is
+   activated, so a refused strategy is neither imported nor constructed. Anything
+   but a match is a terminal refusal: the instance is quarantined at once under
+   `runtime_toolkit_differs_from_build`, `runtime_engine_differs_from_build`,
+   `runtime_toolkit_source_build` or `build_toolkit_unreadable` without spending
+   the restart budget; a recovered instance refused here keeps the restart count
+   it had. Testnet and sandbox are not refused: the host writes a local
+   `runtime_toolkit_differs` warning and signs one `custos.runtime` runtime log
+   per deployment. `arx-runner toolkit-identity check` applies the same judgement
+   to release material before a live runner upgrade.
 
 The default live enable gate is false. It becomes true only in the composition
 root that consumes the final exact-image receipt; it is not a compatibility or
