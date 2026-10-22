@@ -172,3 +172,72 @@ async def test_a_refusal_before_activation_ends_the_running_supervision_before_s
     assert engine.deploy_calls == 1
     state = await store.load_engine_lifecycle_state(verified)
     assert (state.desired_status, state.quarantine_reason) == ("quarantined", REASON)
+
+
+async def _applied(path: Path):
+    """A deployment this process applied and saw ready, as a recovery finds it."""
+
+    outbox, store, verified = await _store(path, activated=True)
+    await supervisor(store, Engine("previous")).apply(
+        delivery_id="delivery-1",
+        verified=verified,
+        runtime_spec={"trading_mode": "sandbox", "connector": "binance"},
+        credential={},
+        artifact=SimpleNamespace(activation_id="activation-1", strategy=object()),
+        artifact_policy_id="policy-1",
+    )
+    return outbox, store, verified
+
+
+async def _outcomes(path: Path) -> list[tuple]:
+    with sqlite3.connect(path) as connection:
+        return connection.execute(
+            "SELECT outcome, reason_code, durable_disposition FROM command_outcomes"
+            " ORDER BY outcome"
+        ).fetchall()
+
+
+@pytest.mark.parametrize("activation", ["kept-active", "quarantined"])
+@pytest.mark.asyncio
+async def test_a_recovery_refused_before_activation_is_quarantined_whatever_its_activation(
+    tmp_path: Path, activation: str
+) -> None:
+    """After a restart the earlier activation may still be active, or already quarantined."""
+
+    path = tmp_path / f"recovery-{activation}.sqlite"
+    _outbox, store, verified = await _applied(path)
+    if activation == "quarantined":
+        await store.quarantine_artifact_activation(
+            command=verified.command, activation_id="activation-1", reason="test"
+        )
+    before = await store.load_engine_lifecycle_state(verified)
+
+    with pytest.raises(EngineLifecycleQuarantined, match=REASON):
+        await supervisor(store, Engine("restarted")).refuse_before_activation(
+            delivery_id="startup-recovery", verified=verified, reason_code=REASON
+        )
+
+    after = await store.load_engine_lifecycle_state(verified)
+    assert (after.desired_status, after.quarantine_reason) == ("quarantined", REASON)
+    assert after.restart_count == before.restart_count
+    assert ("retry_exhausted", REASON, "term") in await _outcomes(path)
+
+
+@pytest.mark.asyncio
+async def test_a_second_refusal_keeps_the_first_quarantine(tmp_path: Path) -> None:
+    path = tmp_path / "twice.sqlite"
+    _outbox, store, verified = await _store(path, activated=False)
+    lifecycle = supervisor(store, Engine("unused"))
+    with pytest.raises(EngineLifecycleQuarantined, match=REASON):
+        await lifecycle.refuse_before_activation(
+            delivery_id="delivery-1", verified=verified, reason_code=REASON
+        )
+
+    with pytest.raises(EngineLifecycleQuarantined, match=REASON):
+        await lifecycle.refuse_before_activation(
+            delivery_id="delivery-1-redelivered",
+            verified=verified,
+            reason_code="runtime_toolkit_differs_from_build",
+        )
+
+    assert await _outcomes(path) == [("retry_exhausted", REASON, "term")]
