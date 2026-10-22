@@ -39,6 +39,7 @@ from tests.fixtures.fake_live_node import (  # noqa: E402
     FakeLiveNodeType,
     only_exec_client,
 )
+from tests.fixtures.toolkit_identity import release_artifact, running  # noqa: E402
 from tests.fixtures.trading_scope import declare_trading_scope_of  # noqa: E402
 
 
@@ -660,7 +661,8 @@ async def test_deploy_testnet_uses_binance_exec_factory(monkeypatch) -> None:
 @pytest.mark.asyncio
 async def test_deploy_live_success_with_owner_evidence(monkeypatch) -> None:
     monkeypatch.setattr(nautilus_host, "LiveNode", FakeLiveNodeType)
-    host = NtTradingNodeHost()
+    # Live also requires the strategy to be built against the image's toolkit.
+    host = NtTradingNodeHost(runtime_toolkit_identity=running())
     spec = _spec(
         "live-ok",
         trading_mode="live",
@@ -669,7 +671,7 @@ async def test_deploy_live_success_with_owner_evidence(monkeypatch) -> None:
     )
     deployment_instance_id = spec["deployment_instance_id"]
     with structlog.testing.capture_logs() as logs:
-        await host.deploy(spec, _credential(), _Artifact())
+        await host.deploy(spec, _credential(), release_artifact(_StrategyDouble))
     try:
         node = FakeLiveNode.instances[-1]
         assert isinstance(node.builder.exec_clients[0][1], BinanceExecutionClientFactory)
@@ -683,9 +685,13 @@ async def test_deploy_live_success_with_owner_evidence(monkeypatch) -> None:
 async def test_deploy_live_rejects_missing_owner_evidence(monkeypatch) -> None:
     # Custos verifies the immutable Crucible promotion receipt, not human SoD.
     monkeypatch.setattr(nautilus_host, "LiveNode", FakeLiveNodeType)
-    host = NtTradingNodeHost()
+    host = NtTradingNodeHost(runtime_toolkit_identity=running())
     with pytest.raises(RuntimeError, match="live_owner_evidence_missing"):
-        await host.deploy(_spec("live-bad", trading_mode="live"), _credential(), _Artifact())
+        await host.deploy(
+            _spec("live-bad", trading_mode="live"),
+            _credential(),
+            release_artifact(_StrategyDouble),
+        )
     assert FakeLiveNode.instances == []
     assert host._active_nodes == {}
 
