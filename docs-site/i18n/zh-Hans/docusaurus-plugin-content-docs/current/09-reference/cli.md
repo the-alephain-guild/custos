@@ -42,6 +42,8 @@ sidebar_position: 1
 
 `toolkit-identity check` 在 live runner 升级之前回答：每个 live 实例在目标镜像上能否通过工具包与引擎检查。要在目标镜像里运行，发布材料以只读方式挂载。它只读取给定的文件和所在的镜像，不连接交易所，不读取凭据，也不写任何状态。升级的先后顺序见[升级路径](/release-governance/upgrade-paths#live-runner-upgrades)。
 
+Custos 目前还不能自行导出这份材料。请向部署管理员索取每个 live 实例的发布材料，不要自己拼凑。不是取自实例实际发布物的材料，也可能通过检查，但那样的结果不能说明实例本身的任何情况。
+
 每个 live 实例传一份 `--material` 文件，重复该参数即可。每个文件是一个 JSON 对象：
 
 | 字段 | 必填 | 内容 |
@@ -65,6 +67,7 @@ sidebar_position: 1
 
 `pass` 只说明对给定材料而言工具包与引擎检查会通过。它不能证明这些材料就是实例当前的发布物，不能证明实例清单完整，也不能证明实例的其他部署检查会通过。
 
+## 配置要点 {#provisioning-notes}
 
 - `vault put` 要求选择一种秘密输入方式。优先使用 `--api-secret-stdin`，命令行秘密可能出现在进程列表和历史记录中。
 - `--scope-digest` 绑定签名通道的凭据范围。离线 spec 引用本地 key id，并单独派生宿主范围。
