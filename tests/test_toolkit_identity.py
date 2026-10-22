@@ -82,7 +82,7 @@ def _bom(**overrides: object) -> dict[str, object]:
     }
 
 
-# FM-19-4: the runtime identity.
+# The runtime identity.
 
 
 def test_an_identity_that_agrees_with_the_installed_toolkit_is_the_runtime_rc(
@@ -137,7 +137,7 @@ def test_an_identity_file_that_is_a_symbolic_link_is_untrusted_and_logged(
     assert [e["event"] for e in logs] == ["runtime_toolkit_identity_untrusted"]
 
 
-# FM-19-5: the judgement.
+# The judgement.
 
 
 def test_a_release_built_on_the_running_toolkit_and_engine_is_consistent() -> None:
@@ -266,7 +266,7 @@ def test_the_engine_is_compared_for_a_source_build_too() -> None:
     assert result.mismatches == (Mismatch.ENGINE,)
 
 
-# FM-19-10: the interface the decision-mode and strategy-log gates read.
+# The interface the decision-mode and strategy-log gates read.
 
 
 def test_a_consistent_live_judgement_names_the_runtime_candidate(tmp_path: Path) -> None:

@@ -91,7 +91,7 @@ def _strategy_for(spec: dict):
     return lambda: _StrategyDouble(spec)
 
 
-# FM-19-6 and FM-19-11: live refuses before the strategy or a node exists.
+# Live refuses before the strategy or a node exists.
 
 
 @pytest.mark.parametrize(
@@ -133,7 +133,7 @@ async def test_live_refuses_a_strategy_not_built_against_this_image(
         assert secret not in text
 
 
-# FM-19-7: a consistent live deployment is neither refused nor reported.
+# A consistent live deployment is neither refused nor reported.
 
 
 @pytest.mark.asyncio
@@ -153,7 +153,7 @@ async def test_live_deploys_a_strategy_built_against_this_image_without_a_warnin
         await host.stop(spec["deployment_instance_id"])
 
 
-# FM-19-8 and FM-19-11: testnet deploys, warns once and signs once per deployment.
+# Testnet deploys, warns once and signs once per deployment.
 
 
 @pytest.mark.asyncio
@@ -207,7 +207,7 @@ async def test_testnet_deploys_and_signs_one_warning_per_deployment() -> None:
         assert secret not in text
 
 
-# FM-19-9: a sandbox development snapshot pinned to another engine warns, never refuses.
+# A sandbox development snapshot pinned to another engine warns, never refuses.
 
 
 @pytest.mark.asyncio
@@ -232,7 +232,7 @@ async def test_a_development_snapshot_on_another_engine_deploys_and_warns(tmp_pa
         await host.stop(spec["deployment_instance_id"])
 
 
-# FM-19-6b: under the lifecycle, the refusal is final and adds no restart of its own.
+# Under the lifecycle, the refusal is final and adds no restart of its own.
 
 
 def _lifecycle(host: NtTradingNodeHost, store, slept: list[float]):
