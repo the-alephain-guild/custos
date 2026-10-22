@@ -441,3 +441,37 @@ def test_base_and_adapter_pinned_to_the_same_version_read_as_that_version() -> N
     )
 
     assert judge(build, _runtime()).state is ToolkitConsistencyState.CONSISTENT
+
+
+def test_an_identity_in_a_directory_without_permission_is_untrusted_and_reported(
+    tmp_path: Path,
+) -> None:
+    """Examining the path raises PermissionError there; that is an unreadable identity."""
+
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    path = _identity_file(locked)
+    reported: list[str] = []
+    locked.chmod(0)
+    try:
+        runtime = observe_runtime_toolkit_identity(
+            path, INSTALLED_RC, report=lambda event, _fields: reported.append(event)
+        )
+    finally:
+        locked.chmod(0o755)
+
+    assert runtime.trusted is False
+    assert runtime.engine_version == ENGINE
+    assert reported == ["runtime_toolkit_identity_untrusted"]
+
+
+def test_a_pin_whose_marker_cannot_be_evaluated_is_unreadable() -> None:
+    build = build_identity_from_wheel_metadata(
+        _metadata(
+            f"custos-strategy-toolkit=={RC}",
+            'nautilus-trader==2.0.0rc5+sodex.3 ; os_name ~= "posix"',
+        )
+    )
+
+    assert build.unreadable is not None and "unevaluable marker" in build.unreadable
+    assert judge(build, _runtime()).state is ToolkitConsistencyState.BUILD_UNREADABLE

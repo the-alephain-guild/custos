@@ -232,10 +232,21 @@ def observe_runtime_toolkit_identity(
         nautilus_wheel_sha256=None,
         engine_version=engine_version,
     )
-    if not path.exists() and not path.is_symlink():
+    try:
+        payload = _read_identity_file(path)
+    except FileNotFoundError:
+        # No identity: a source build. A path that cannot be examined at all, a
+        # directory without permission for one, is reported below like any other
+        # unreadable identity rather than raised.
+        return untrusted
+    except Exception as error:  # noqa: BLE001 - an unreadable identity is a source build
+        report(
+            "runtime_toolkit_identity_untrusted",
+            {"path": str(path), "error_type": type(error).__name__, "detail": str(error)[:200]},
+        )
         return untrusted
     try:
-        document = json.loads(_read_identity_file(path))
+        document = json.loads(payload)
         candidate = document["candidate_version"]
         manifest = document["manifest_digest"]
         wheel = document["nautilus_wheel_sha256"]
@@ -333,7 +344,11 @@ def _effective_pins(requirements: list[str]) -> dict[str, str]:
         except InvalidRequirement as error:
             raise _UnreadablePins(f"unparsable requirement: {line[:80]}") from error
         name = _normalized(requirement.name)
-        if requirement.marker is not None and not requirement.marker.evaluate({"extra": ""}):
+        try:
+            applies = requirement.marker is None or requirement.marker.evaluate({"extra": ""})
+        except Exception as error:  # noqa: BLE001 - a marker that cannot be evaluated here
+            raise _UnreadablePins(f"unevaluable marker on {name}: {error}"[:200]) from error
+        if not applies:
             continue
         specifiers = list(requirement.specifier)
         if requirement.url or len(specifiers) != 1 or specifiers[0].operator != "==":
