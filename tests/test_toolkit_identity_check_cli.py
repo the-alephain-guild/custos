@@ -208,7 +208,7 @@ def test_the_output_carries_no_credential_material(
     assert SECRET not in capsys.readouterr().out
 
 
-# FM-19-12: the check and the live gate are one judgement.
+# The check and the live gate are one judgement.
 
 
 @pytest.mark.parametrize(
