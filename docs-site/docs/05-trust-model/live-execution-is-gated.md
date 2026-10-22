@@ -5,7 +5,7 @@ sidebar_position: 3
 
 Live execution requires signed deployment authority, a compatible engine and connector, a permitted credential, verified artifact capability and bound promotion evidence. Live is disabled by default and requires verified runtime approval in addition to these deployment checks.
 
-On live, the strategy must also have been built against the toolkit and engine installed in the runner image. Otherwise the deployment is refused before the strategy is activated, and none of its code runs. Testnet and sandbox deploy and record a signed warning instead.
+On live, the strategy must also have been built against the toolkit and engine installed in the runner image. Otherwise the deployment is refused before the strategy is activated, and none of its code runs. On the Nautilus host, testnet and sandbox deploy and record a signed warning instead.
 
 The complete condition table is maintained in [execution admission](/concepts/live-execution-gate). `SandboxSimulationHost` declares only sandbox, and the offline lane rejects live independently. Starting a live transport session cannot change these execution checks.
 

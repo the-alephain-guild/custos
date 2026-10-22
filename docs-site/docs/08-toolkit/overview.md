@@ -45,7 +45,7 @@ Every strategy release records the toolkit and the engine version it was built a
 | Live | The deployment is refused before any strategy code is imported or constructed |
 | Testnet and sandbox | The deployment proceeds; the runner writes a local warning and signs one runtime log, component `custos.runtime`, message `runtime_toolkit_differs`, for each deployment |
 
-A development snapshot used in sandbox is compared through the exact toolkit and engine pins in its wheel metadata.
+The warning comes from the Nautilus host. The `sandbox-sim` engine loads no strategy code, so it neither checks nor warns. A development snapshot used in sandbox is compared through the exact toolkit and engine pins in its wheel metadata.
 
 Before upgrading the runner image or its engine, republish every live strategy against the new image's toolkit and engine, or it will be refused after the upgrade. [Upgrade paths](/release-governance/upgrade-paths#live-runner-upgrades) gives the order and the pre-upgrade check.
 

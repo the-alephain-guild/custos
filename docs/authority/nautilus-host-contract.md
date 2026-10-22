@@ -81,6 +81,7 @@ and again by the host as defence in depth:
    another way. Testnet and sandbox are not refused: the host writes a local
    `runtime_toolkit_differs` warning and signs one `custos.runtime` runtime log
    per deployment, asked again on the next valuation until it commits.
+   `SandboxSimulationHost` loads no strategy code and does not judge.
    `arx-runner toolkit-identity check` applies the same judgement to release
    material before a live runner upgrade.
 
