@@ -535,9 +535,7 @@ class RunnerCommandRuntimeCoordinator:
             prepared = await development_artifact_runtime.prepare(
                 deployment_instance_id=verified.command.deployment_instance_id,
             )
-            await self._refuse_live_toolkit_mismatch(
-                delivery_id, verified, prepared, prepared.receipt.artifact_policy_id
-            )
+            await self._refuse_live_toolkit_mismatch(delivery_id, verified, prepared)
             activated = await development_artifact_runtime.activate(
                 prepared,
                 loader=self._entry_point_loader,
@@ -558,12 +556,7 @@ class RunnerCommandRuntimeCoordinator:
                 member_paths=resolved.member_paths,
                 verified_at=resolved.verified_at,
             )
-            await self._refuse_live_toolkit_mismatch(
-                delivery_id,
-                verified,
-                prepared,
-                prepared.receipt.runner_local_policy_decision.policy_id,
-            )
+            await self._refuse_live_toolkit_mismatch(delivery_id, verified, prepared)
             activated = await artifact_runtime.activate(
                 prepared,
                 loader=self._entry_point_loader,
@@ -606,7 +599,6 @@ class RunnerCommandRuntimeCoordinator:
         delivery_id: str,
         verified: VerifiedRunnerCommand,
         prepared: PreparedStrategyArtifact | PreparedDevelopmentStrategyArtifact,
-        artifact_policy_id: str | None,
     ) -> None:
         """On live, refuse before activation a strategy not built against this image.
 
@@ -631,11 +623,7 @@ class RunnerCommandRuntimeCoordinator:
             **toolkit.summary(),
         )
         await self._engine_lifecycle.refuse_before_activation(
-            delivery_id=delivery_id,
-            verified=verified,
-            reason_code=reason,
-            artifact_activation_id=prepared.activation_id,
-            artifact_policy_id=artifact_policy_id,
+            delivery_id=delivery_id, verified=verified, reason_code=reason
         )
 
     def _require_node_capacity(self, verified: VerifiedRunnerCommand) -> None:

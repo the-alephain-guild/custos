@@ -372,7 +372,7 @@ async def test_a_live_strategy_built_against_this_image_is_activated(tmp_path: P
     coordinator, artifacts = _compose(tmp_path, store, bom=release_bom(), loader=loader)
     prepared = await artifacts.prepare(release_authority=SimpleNamespace(release_bom=release_bom()))
 
-    await coordinator._refuse_live_toolkit_mismatch("delivery", VERIFIED, prepared, "policy-1")  # noqa: SLF001
+    await coordinator._refuse_live_toolkit_mismatch("delivery", VERIFIED, prepared)  # noqa: SLF001
     activated = await artifacts.activate(prepared, loader=loader)
 
     assert store.terminal == []

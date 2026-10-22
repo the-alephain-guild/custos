@@ -656,7 +656,7 @@ class EngineLifecycleSupervisor:
         delivery_id: str,
         verified: Any,
         reason_code: str,
-        artifact_activation_id: str,
+        artifact_activation_id: str | None,
         artifact_policy_id: str | None,
     ) -> None:
         await self._store.commit_verified_command_outcome_and_enqueue_fact(
@@ -680,8 +680,6 @@ class EngineLifecycleSupervisor:
         delivery_id: str,
         verified: Any,
         reason_code: str,
-        artifact_activation_id: str,
-        artifact_policy_id: str | None,
     ) -> None:
         """Quarantine a command refused before its artifact is activated; always raises.
 
@@ -691,6 +689,8 @@ class EngineLifecycleSupervisor:
         readiness probe of a recovery as well, so a recovered instance refused
         here keeps the restart count it had. A node this process started for the
         instance is stopped first; a node of an earlier process ended with it.
+        No activation is named: this command activated nothing, and the store
+        accepts an activation only once it is durably active.
         """
 
         state = await self._store.load_engine_lifecycle_state(verified)
@@ -709,8 +709,8 @@ class EngineLifecycleSupervisor:
             delivery_id=delivery_id,
             verified=verified,
             reason_code=reason_code,
-            artifact_activation_id=artifact_activation_id,
-            artifact_policy_id=artifact_policy_id,
+            artifact_activation_id=None,
+            artifact_policy_id=None,
         )
 
     async def commit_refusal(
