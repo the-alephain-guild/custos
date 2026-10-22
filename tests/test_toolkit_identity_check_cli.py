@@ -166,7 +166,9 @@ def _main(tmp_path: Path, materials: list[Path]) -> list[str]:
 def test_the_command_prints_one_line_per_instance_and_exits_by_the_overall_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(check_cli, "observe_runtime_toolkit_identity", running())
+    monkeypatch.setattr(
+        check_cli, "observe_runtime_toolkit_identity", lambda **_report: running()()
+    )
     monkeypatch.setattr(check_cli, "load_runtime_admission", _admitted)
     passing = [_material(tmp_path, "consistent", release_bom())]
 
@@ -181,7 +183,9 @@ def test_the_command_prints_one_line_per_instance_and_exits_by_the_overall_resul
 def test_an_unreadable_material_file_is_a_usage_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(check_cli, "observe_runtime_toolkit_identity", running())
+    monkeypatch.setattr(
+        check_cli, "observe_runtime_toolkit_identity", lambda **_report: running()()
+    )
     monkeypatch.setattr(check_cli, "load_runtime_admission", _admitted)
     broken = tmp_path / "broken.json"
     broken.write_text("{not json")
@@ -192,7 +196,9 @@ def test_an_unreadable_material_file_is_a_usage_error(
 def test_the_output_carries_no_credential_material(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(check_cli, "observe_runtime_toolkit_identity", running())
+    monkeypatch.setattr(
+        check_cli, "observe_runtime_toolkit_identity", lambda **_report: running()()
+    )
     monkeypatch.setattr(check_cli, "load_runtime_admission", _admitted)
     materials = [
         _material(
@@ -255,3 +261,33 @@ async def test_the_check_reports_what_the_live_gate_decides(tmp_path: Path, bom:
             await host.stop(spec["deployment_instance_id"])
 
     assert line["refusal_reason"] == gate
+
+
+def test_diagnostics_go_to_standard_error_and_the_output_stays_one_line_per_instance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The real observer, on an identity file it cannot trust."""
+
+    from functools import partial
+
+    from custos.core.toolkit_identity import observe_runtime_toolkit_identity
+
+    broken = tmp_path / "toolkit-identity.json"
+    broken.write_text('{"schema_version": 1}')
+    monkeypatch.setattr(
+        check_cli,
+        "observe_runtime_toolkit_identity",
+        partial(observe_runtime_toolkit_identity, broken),
+    )
+    monkeypatch.setattr(check_cli, "load_runtime_admission", _admitted)
+    materials = [_material(tmp_path, "consistent", release_bom())]
+
+    assert subcommands.main(_main(tmp_path, materials)) == 1
+    captured = capsys.readouterr()
+    printed = [json.loads(line) for line in captured.out.splitlines()]
+    assert [line.get("deployment_instance_id") for line in printed] == ["consistent", None]
+    assert printed[0]["state"] == "runtime_source_build"
+    assert printed[-1]["overall"] == "fail"
+    assert json.loads(captured.err.splitlines()[-1])["diagnostic"] == (
+        "runtime_toolkit_identity_untrusted"
+    )
