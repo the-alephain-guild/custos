@@ -2488,6 +2488,9 @@ class NtTradingNodeHost:
             )
 
         task = runtime.task
+        # A toolkit difference still unsigned is signed once more now, while the
+        # node and its fact context still exist; the node's end drops the context.
+        await self._sign_toolkit_difference(deployment_instance_id)
         self._dust_at_stop.pop(deployment_instance_id, None)
         policy = self._shutdown_policies.get(
             deployment_instance_id,
@@ -2593,6 +2596,7 @@ class NtTradingNodeHost:
             self._dust_at_stop[deployment_instance_id] = self._position_dust_rows(
                 deployment_instance_id, runtime
             )
+        await self._settle_toolkit_difference_at_stop(deployment_instance_id)
         self._release_stopped_node(deployment_instance_id, runtime)
         return EngineStopBoundary(
             stop_requested_at=requested_at,
@@ -2617,6 +2621,7 @@ class NtTradingNodeHost:
         except (asyncio.CancelledError, Exception):  # noqa: BLE001 — reaping the run task
             pass
         if runtime.task.done():
+            await self._settle_toolkit_difference_at_stop(deployment_instance_id)
             self._release_stopped_node(deployment_instance_id, runtime)
 
     def _value_stop_boundary(
@@ -2673,11 +2678,32 @@ class NtTradingNodeHost:
                 if not runtime.task.done():
                     raise
             reaped_at = datetime.now(UTC)
+            await self._settle_toolkit_difference_at_stop(deployment_instance_id)
             self._release_stopped_node(deployment_instance_id, runtime)
             _log.info("nt_stop_reaped", deployment_instance_id=deployment_instance_id)
             return reaped_at
         finally:
             self._pending_reaps.pop(deployment_instance_id, None)
+
+    async def _settle_toolkit_difference_at_stop(self, deployment_instance_id: str) -> None:
+        """Before the node is released, sign what is still pending or say it is lost.
+
+        The stop has already asked once, before the node was stopped. Releasing the
+        node forgets what is pending for it, so if it is still unsigned here (that
+        attempt failed, or the context ended with the node) a local ERROR records
+        what the log would have said and under which attempt: the loss is not silent.
+        """
+        await self._sign_toolkit_difference(deployment_instance_id)
+        pending = self._unsigned_toolkit_differences.get(deployment_instance_id)
+        if pending is None:
+            return
+        toolkit, attempt = pending
+        _log.error(
+            "runtime_toolkit_differs_unsigned_at_stop",
+            deployment_instance_id=deployment_instance_id,
+            attempt=attempt,
+            **toolkit.summary(),
+        )
 
     def _release_stopped_node(self, deployment_instance_id: str, runtime: _NodeRuntime) -> None:
         # Only once the run has ended: run_async holds the node until then, and
