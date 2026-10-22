@@ -622,8 +622,23 @@ class RunnerCommandRuntimeCoordinator:
             reason_code=reason,
             **toolkit.summary(),
         )
+        await self._refuse_before_activation(delivery_id, verified, reason)
+
+    async def _refuse_before_activation(
+        self, delivery_id: str, verified: VerifiedRunnerCommand, reason_code: str
+    ) -> None:
+        """Quarantine a command refused before activation, its predecessor unsupervised first.
+
+        A running generation of the instance may still be supervised here. Its
+        watcher is cancelled before the lifecycle stops the node, as on the other
+        paths that touch the engine, so it cannot wake on that stop and act on
+        the instance; this does not rely on the newer command having reached the
+        store first.
+        """
+
+        await self._cancel_engine_supervision(verified.command.deployment_instance_id)
         await self._engine_lifecycle.refuse_before_activation(
-            delivery_id=delivery_id, verified=verified, reason_code=reason
+            delivery_id=delivery_id, verified=verified, reason_code=reason_code
         )
 
     def _require_node_capacity(self, verified: VerifiedRunnerCommand) -> None:
