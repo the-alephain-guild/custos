@@ -8,6 +8,7 @@ lifecycle fact, through the real state store.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 from pathlib import Path
@@ -17,6 +18,8 @@ import pytest
 
 from custos.core.engine_lifecycle import EngineLifecycleQuarantined
 from custos.core.engine_protocol import EngineDeploymentRefused
+from custos.core.runner_command_intake import CommandDeliveryPolicy
+from custos.core.runner_command_runtime import RunnerCommandRuntimeCoordinator
 from tests.test_engine_recovery_persistence import Engine, supervisor
 from tests.test_runner_fact_store import _runner_fact_store, _verified_command
 
@@ -104,3 +107,68 @@ async def test_a_refusal_before_activation_records_what_an_engine_refusal_record
     assert by_engine["quarantine_reason"] == REASON
     assert [fact["kind"] for fact in by_engine["facts"]] == ["RunnerDeploymentLifecycleFact.v1"]
     assert before_activation == by_engine
+
+
+class _SupervisedEngine(Engine):
+    """A running node whose terminal wait ends when it is stopped, as a real one does."""
+
+    def __init__(self, name):
+        super().__init__(name)
+        self.stopped = asyncio.Event()
+        self.watcher: asyncio.Task | None = None
+        self.watched_at_stop: list[bool] = []
+
+    async def stop(self, instance):
+        # Was the previous generation still being supervised when the node stopped?
+        self.watched_at_stop.append(self.watcher is not None and not self.watcher.done())
+        await super().stop(instance)
+        self.stopped.set()
+
+    async def wait_terminal(self, authority):
+        await self.stopped.wait()
+        return await super().wait_terminal(authority)
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_before_activation_ends_the_running_supervision_before_stopping(
+    tmp_path: Path,
+) -> None:
+    """The order the other refusal paths keep: unsupervise first, then touch the engine."""
+
+    outbox, store, verified = await _store(tmp_path / "supervised.sqlite", activated=True)
+    engine = _SupervisedEngine("running")
+    lifecycle = supervisor(store, engine)
+    context = dict(
+        delivery_id="delivery-1",
+        verified=verified,
+        runtime_spec={"trading_mode": "sandbox", "connector": "binance"},
+        credential={},
+        artifact=SimpleNamespace(activation_id="activation-1", strategy=object()),
+        artifact_policy_id="policy-1",
+    )
+    await lifecycle.apply(**context)
+    coordinator = RunnerCommandRuntimeCoordinator(
+        intake=None,
+        durability=store,
+        release_resolver=None,
+        artifact_runtime=None,
+        entry_point_loader=None,
+        credential_resolver=None,
+        engine_lifecycle=lifecycle,
+        delivery_policy=CommandDeliveryPolicy(),
+        capability_binding=lambda verified: None,
+    )
+    coordinator._start_engine_supervision(**context)  # noqa: SLF001
+    engine.watcher = coordinator._engine_supervisions[  # noqa: SLF001
+        verified.command.deployment_instance_id
+    ]
+    await asyncio.sleep(0)
+
+    with pytest.raises(EngineLifecycleQuarantined, match=REASON):
+        await coordinator._refuse_before_activation("delivery-2", verified, REASON)  # noqa: SLF001
+
+    assert engine.watched_at_stop == [False]
+    assert engine.watcher.cancelled()
+    assert engine.deploy_calls == 1
+    state = await store.load_engine_lifecycle_state(verified)
+    assert (state.desired_status, state.quarantine_reason) == ("quarantined", REASON)
