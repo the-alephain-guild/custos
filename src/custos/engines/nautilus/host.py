@@ -656,6 +656,10 @@ class NtTradingNodeHost:
         # confirmation has to finish well inside one and never outlive it.
         self._containment_confirm_secs = 5.0
         self._containment_retry_secs = 2.0
+        # The most a stop waits for the toolkit log it signs once more. The outbox
+        # write is local and takes milliseconds; a stuck store must not hold back
+        # the cancels, the flatten and the node stop that come after it.
+        self._stop_sign_timeout_secs = 2.0
         # One bit per instance: has containment ever been confirmed on this node.
         # It is what separates "we closed it and it stayed closed" from "we have
         # never seen anything here", which look identical in the cache. Cleared
@@ -1496,7 +1500,7 @@ class NtTradingNodeHost:
         task = runtime.task
         # A toolkit difference still unsigned is signed once more now, while the
         # node and its fact context still exist; the node's end drops the context.
-        await self._sign_toolkit_difference(deployment_instance_id)
+        await self._sign_toolkit_difference_within_stop(deployment_instance_id)
         self._dust_at_stop.pop(deployment_instance_id, None)
         policy = self._shutdown_policies.get(
             deployment_instance_id,
@@ -1671,6 +1675,24 @@ class NtTradingNodeHost:
         finally:
             self._pending_reaps.pop(deployment_instance_id, None)
 
+    async def _sign_toolkit_difference_within_stop(self, deployment_instance_id: str) -> None:
+        """Sign once more, but give up after ``_stop_sign_timeout_secs``.
+
+        Giving up is a failed attempt: the log stays pending, and the check before
+        the node is released records it as lost. The stop goes on either way.
+        """
+        try:
+            await asyncio.wait_for(
+                self._sign_toolkit_difference(deployment_instance_id),
+                timeout=self._stop_sign_timeout_secs,
+            )
+        except TimeoutError:
+            _log.error(
+                "runtime_toolkit_differs_fact_failed",
+                deployment_instance_id=deployment_instance_id,
+                error_type="TimeoutError",
+            )
+
     async def _settle_toolkit_difference_at_stop(self, deployment_instance_id: str) -> None:
         """Before the node is released, sign what is still pending or say it is lost.
 
@@ -1679,7 +1701,7 @@ class NtTradingNodeHost:
         attempt failed, or the context ended with the node) a local ERROR records
         what the log would have said and under which attempt: the loss is not silent.
         """
-        await self._sign_toolkit_difference(deployment_instance_id)
+        await self._sign_toolkit_difference_within_stop(deployment_instance_id)
         pending = self._unsigned_toolkit_differences.get(deployment_instance_id)
         if pending is None:
             return
