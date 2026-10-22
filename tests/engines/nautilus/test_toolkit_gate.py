@@ -380,3 +380,35 @@ async def test_a_toolkit_log_still_unsigned_at_stop_is_recorded_locally_and_drop
     assert instance not in host._unsigned_toolkit_differences  # noqa: SLF001
     for secret in (SECRET_KEY, SECRET, PASSPHRASE):
         assert secret not in repr(local)
+
+
+@pytest.mark.asyncio
+async def test_a_stuck_outbox_does_not_hold_the_stop_back(monkeypatch) -> None:
+    """The stop's extra signing gives up on time; cancels, flatten and stop still run."""
+
+    stuck = asyncio.Event()  # never set: the outbox write never returns
+    logs = _ScriptedLogs("fail", stuck, stuck)
+    spec = _fact_spec("testnet-stuck-outbox", "binance_perpetual", trading_mode="testnet")
+    instance = spec["deployment_instance_id"]
+    bom = release_bom(engine_version="2.0.0rc5+sodex.2")
+    host = _host(logs)
+    host._stop_sign_timeout_secs = 0.05  # noqa: SLF001
+    await host.deploy(spec, _credential(), release_artifact(_strategy_for(spec), bom=bom))
+    handle = host._active_nodes[instance].handle  # noqa: SLF001
+    policies: list[str] = []
+    apply_policy = host._apply_shutdown_policy  # noqa: SLF001
+
+    async def recording_policy(deployment_instance_id, runtime, policy):
+        policies.append(deployment_instance_id)
+        return await apply_policy(deployment_instance_id, runtime, policy)
+
+    monkeypatch.setattr(host, "_apply_shutdown_policy", recording_policy)
+
+    with structlog.testing.capture_logs() as local:
+        await asyncio.wait_for(host.stop(instance), timeout=5)
+
+    assert policies == [instance]
+    assert handle.stop_requests == 1
+    assert instance not in host._active_nodes  # noqa: SLF001
+    assert logs.emitted == []
+    assert "runtime_toolkit_differs_unsigned_at_stop" in [event["event"] for event in local]
