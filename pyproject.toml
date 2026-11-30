@@ -7,6 +7,7 @@ dependencies = [
     "cryptography>=42",
     "custos-strategy-toolkit==0.1.0",
     "jsonschema>=4.20",
+    "pycryptodome>=3.23,<4",
     "nats-py[nkeys]>=2.9",
     "pydantic>=2.5",
     "referencing>=0.28.4",

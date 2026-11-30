@@ -37,9 +37,18 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     start.add_argument("--operator-id", required=True)
     start.add_argument("--simulation-origin", required=True)
     start.set_defaults(handler=_start)
+    production = actions.add_parser(
+        "production-preflight",
+        help="Verify protected production inputs and read the venue account.",
+    )
+    _register_material(production, allow_identity_override=False)
+    production.add_argument("--permit", type=Path, required=True)
+    production.set_defaults(handler=_production_preflight)
 
 
-def _register_material(parser: argparse.ArgumentParser) -> None:
+def _register_material(
+    parser: argparse.ArgumentParser, *, allow_identity_override: bool = True
+) -> None:
     for name in (
         "run-manifest",
         "strategy-wheel",
@@ -48,7 +57,8 @@ def _register_material(parser: argparse.ArgumentParser) -> None:
         "effective-config",
     ):
         parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--toolkit-identity", type=Path, default=TOOLKIT_IDENTITY_FILE)
+    if allow_identity_override:
+        parser.add_argument("--toolkit-identity", type=Path, default=TOOLKIT_IDENTITY_FILE)
 
 
 def _read_input(path: Path, *, private: bool = False) -> bytes:
@@ -216,3 +226,27 @@ def _prepare(args: argparse.Namespace) -> int:
         )
     )
     return 0
+
+
+async def _production_preflight(args: argparse.Namespace) -> int:
+    from custos.artifacts.errors import ArtifactVerificationError
+    from custos.local.production_identity import load_production_identity, read_system_file
+
+    try:
+        profile = load_production_identity()
+        from custos.engines.nautilus.production_preflight import preflight_production
+
+        result = await preflight_production(
+            profile=profile,
+            manifest_bytes=read_system_file(args.run_manifest),
+            permit_bytes=read_system_file(args.permit),
+            wheel=args.strategy_wheel,
+            artifact_manifest=read_system_file(args.strategy_manifest),
+            bom=read_system_file(args.release_bom),
+            effective_config=read_system_file(args.effective_config),
+        )
+    except (OSError, ValueError, RuntimeError, ImportError, ArtifactVerificationError) as error:
+        print(f"local production preflight refused: {type(error).__name__}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, sort_keys=True))
+    return 0 if result["account_preconditions_passed"] is True else 1

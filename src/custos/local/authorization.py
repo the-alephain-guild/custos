@@ -99,6 +99,13 @@ class LocalRunPermitV1(LocalVersionedDocument):
         _native_seconds(self.exit_until_utc)
         return self
 
+    @property
+    def execution_window(self) -> LocalExecutionWindow:
+        return LocalExecutionWindow(
+            risk_increase_until=_native_seconds(self.expires_at_utc),
+            exit_until=_native_seconds(self.exit_until_utc),
+        )
+
 
 class SignedLocalRunPermitV1(LocalVersionedDocument):
     permit: LocalRunPermitV1
@@ -162,10 +169,7 @@ class VerifiedLocalRunAuthorization:
 
     @property
     def execution_window(self) -> LocalExecutionWindow:
-        return LocalExecutionWindow(
-            risk_increase_until=_native_seconds(self.permit.expires_at_utc),
-            exit_until=_native_seconds(self.permit.exit_until_utc),
-        )
+        return self.permit.execution_window
 
 
 @dataclass(frozen=True)
@@ -182,16 +186,16 @@ class LocalPermitAuthenticator:
             raise ValueError("trusted local operator keys are invalid")
         object.__setattr__(self, "signature_keys", MappingProxyType(keys))
 
-    def verify(
+    def inspect_permit(
         self,
         *,
         manifest_bytes: bytes,
         signed_permit_bytes: bytes,
         account: RuntimeAccountIdentity,
         control_registry_id: UUID,
-        checkpoint: PreparedRuntimeClaim,
         now: datetime,
-    ) -> VerifiedLocalRunAuthorization:
+    ) -> tuple[LocalRunManifestV1, LocalRunPermitV1]:
+        """Verify exact signed inputs without creating a lease or execution authorization."""
         envelope = parse_canonical_document(signed_permit_bytes, SignedLocalRunPermitV1)
         permit = envelope.permit
         authority = self.signature_keys.get(permit.key_id)
@@ -205,28 +209,17 @@ class LocalPermitAuthenticator:
         except InvalidSignature:
             raise ValueError("local permit signature is invalid") from None
         manifest = parse_local_manifest(manifest_bytes)
-        digest = local_permit_digest(signed_permit_bytes)
-        if (
-            not isinstance(account, RuntimeAccountIdentity)
-            or not isinstance(checkpoint, PreparedRuntimeClaim)
-            or not isinstance(control_registry_id, UUID)
+        if not isinstance(account, RuntimeAccountIdentity) or not isinstance(
+            control_registry_id, UUID
         ):
-            raise ValueError("local authorization requires kernel account and checkpoint")
+            raise ValueError("local authorization requires kernel account and registry")
         uuid4_identity(control_registry_id)
         if (
             authority.operator_id != permit.operator_id
             or permit.manifest_digest != manifest.digest
-            or checkpoint.run_id != manifest.run_id
             or permit.run_id != manifest.run_id
-            or checkpoint.control_source != manifest.control_source
-            or checkpoint.control_source != "local"
-            or checkpoint.permit_digest != digest
-            or type(checkpoint.authorization_epoch) is not int
-            or checkpoint.authorization_epoch != permit.authorization_epoch
-            or checkpoint.account_scope != account.scope_digest
             or permit.account_scope != account.scope_digest
             or manifest.account_identity != account
-            or checkpoint.control_registry_id != control_registry_id
             or permit.control_registry_id != control_registry_id
         ):
             raise ValueError("local permit differs from prepared runtime authority")
@@ -239,4 +232,37 @@ class LocalPermitAuthenticator:
             < _utc_instant(permit.expires_at_utc)
         ):
             raise ValueError("local permit is not currently valid")
+        return manifest, permit
+
+    def verify(
+        self,
+        *,
+        manifest_bytes: bytes,
+        signed_permit_bytes: bytes,
+        account: RuntimeAccountIdentity,
+        control_registry_id: UUID,
+        checkpoint: PreparedRuntimeClaim,
+        now: datetime,
+    ) -> VerifiedLocalRunAuthorization:
+        manifest, permit = self.inspect_permit(
+            manifest_bytes=manifest_bytes,
+            signed_permit_bytes=signed_permit_bytes,
+            account=account,
+            control_registry_id=control_registry_id,
+            now=now,
+        )
+        if not isinstance(checkpoint, PreparedRuntimeClaim):
+            raise ValueError("local authorization requires kernel account and checkpoint")
+        digest = hashlib.sha256(signed_permit_bytes).hexdigest()
+        if (
+            checkpoint.run_id != manifest.run_id
+            or checkpoint.control_source != manifest.control_source
+            or checkpoint.control_source != "local"
+            or checkpoint.permit_digest != digest
+            or type(checkpoint.authorization_epoch) is not int
+            or checkpoint.authorization_epoch != permit.authorization_epoch
+            or checkpoint.account_scope != account.scope_digest
+            or checkpoint.control_registry_id != control_registry_id
+        ):
+            raise ValueError("local permit differs from prepared runtime authority")
         return VerifiedLocalRunAuthorization(manifest, permit, digest, checkpoint)

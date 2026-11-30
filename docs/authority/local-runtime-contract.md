@@ -69,6 +69,31 @@ until the Native task has actually stopped, including during coroutine
 cancellation. These endpoints are for simulation and do not qualify the
 production identity, transport, or vault.
 
+`arx-runner local production-preflight` is a separate foreground startup path
+for read-only validation. Run it with the protected production interpreter as
+`<runtime>/bin/python -I -B <runtime>/bin/arx-runner local production-preflight` and supply
+the protected manifest, permit, strategy wheel, strategy manifest, release BOM
+and effective configuration. On macOS it reads the fixed root-owned policy at
+`/private/etc/custos/plan43/runtime.json`. The policy pins the dedicated
+non-login service UID, the separate operator and public key, the control
+registry UUID, the SOPS executable and age vault paths, and the runtime wheel
+and toolkit identities. The service must receive a permission denial when it
+opens the designated management key path. Deployment acceptance must also
+exercise a failed management signing attempt and trust-root replacement under
+that actual identity.
+
+The command verifies the installed runtime and the signed inputs. It decrypts
+the scoped age vault entry to derive its public Papertrade session address and
+then creates a disposable Native observation journal. The Native node has no
+signer or strategy. For initial admission, the public flat account material,
+including the session list and available and reserved funds, must match the
+Native material digest. Each source must satisfy the signed maximum age. The
+balance must cover the signed order margin and the registered session must
+outlast the exit window. The command reports `execution_enabled: false` and
+returns an error status when the account preconditions fail. Treat its result
+as point-in-time evidence. A live startup must establish its own fresh
+account evidence and acquire the registered account lease.
+
 `arx-runner local prepare` runs this preflight using local manifest, wheel, BOM,
 effective configuration and toolkit identity input files. It verifies material
 in a disposable private directory and reports the exact digests. A successful
