@@ -46,7 +46,7 @@ from custos.engines.nautilus.runtime_loader import (
 from custos.engines.nautilus.runtime_storage import PapertradeRuntimeStorageProbe
 from custos.engines.nautilus.strategy_event_forwarding import StrategyEventForwarder
 from custos.engines.nautilus.strategy_hooks import install_hook
-from custos.local.authorization import LocalPermitAuthenticator, local_permit_digest
+from custos.local.authorization import LocalPermitAuthenticator
 from custos.local.manifest import parse_local_manifest
 from custos.local.reservations import LocalReservationStore
 
@@ -390,21 +390,16 @@ async def run_simulated_papertrade(
     blocker.set_observation_valid_until_ns(0)
     with ExitStack() as lifetime:
         with registry.account_guard(identity) as guard:
-            existing = registry.read(identity)
-            checkpoint = guard.prepare_claim(
+            authorization, recovering = authenticator.prepare_run(
+                registry=registry,
+                guard=guard,
+                account=identity,
                 run_id=manifest.run_id,
-                permit_digest=local_permit_digest(permit_bytes),
-                expected_authorization_epoch=existing.authorization_epoch if existing else 0,
-            )
-            authorization = authenticator.verify(
                 manifest_bytes=manifest_bytes,
                 signed_permit_bytes=permit_bytes,
-                account=identity,
-                control_registry_id=registry.registry_id,
-                checkpoint=checkpoint,
                 now=datetime.now(UTC),
             )
-            recovering = existing is not None and existing.phase == "recovery_required"
+            checkpoint = authorization.checkpoint
             window = authorization.execution_window
             stop_by = papertrade_stop_cutoff(
                 window.risk_increase_until,

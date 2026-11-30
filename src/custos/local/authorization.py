@@ -18,7 +18,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 from custos_toolkit.contracts.strategy_execution import Sha256Hex
 from pydantic import AfterValidator, StrictStr, field_validator, model_validator
 
-from custos.core.runtime_account_guard import PreparedRuntimeClaim
+from custos.core.local_runtime_state import RuntimeAuthorityRegistry
+from custos.core.runtime_account_guard import PreparedRuntimeClaim, RuntimeAccountGuard
 from custos.core.runtime_authority import RuntimeAccountIdentity
 from custos.local.manifest import (
     LocalRunManifestV1,
@@ -233,6 +234,34 @@ class LocalPermitAuthenticator:
         ):
             raise ValueError("local permit is not currently valid")
         return manifest, permit
+
+    def prepare_run(
+        self,
+        *,
+        registry: RuntimeAuthorityRegistry,
+        guard: RuntimeAccountGuard,
+        account: RuntimeAccountIdentity,
+        run_id: UUID,
+        manifest_bytes: bytes,
+        signed_permit_bytes: bytes,
+        now: datetime,
+    ) -> tuple[VerifiedLocalRunAuthorization, bool]:
+        """Verify the permit against a held account claim without granting its lease."""
+        existing = registry.read(account)
+        checkpoint = guard.prepare_claim(
+            run_id=run_id,
+            permit_digest=local_permit_digest(signed_permit_bytes),
+            expected_authorization_epoch=existing.authorization_epoch if existing else 0,
+        )
+        authorization = self.verify(
+            manifest_bytes=manifest_bytes,
+            signed_permit_bytes=signed_permit_bytes,
+            account=account,
+            control_registry_id=registry.registry_id,
+            checkpoint=checkpoint,
+            now=now,
+        )
+        return authorization, existing is not None and existing.phase == "recovery_required"
 
     def verify(
         self,

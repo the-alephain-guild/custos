@@ -14,6 +14,9 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from custos_toolkit.contracts.strategy_execution import Sha256Hex
 from pydantic import Field, StrictInt, StrictStr, StringConstraints
 
+from custos.core.execution_events import ExecutionEventStore
+from custos.core.local_runtime_state import RuntimeAuthorityRegistry
+from custos.core.runtime_authority import RuntimeStorageUnavailable
 from custos.local.authorization import (
     LocalOperatorAuthority,
     LocalPermitAuthenticator,
@@ -27,6 +30,7 @@ from custos.local.manifest import (
 )
 
 PRODUCTION_POLICY = Path("/private/etc/custos/plan43/runtime.json")
+PRODUCTION_STATE_ROOT = Path("/private/var/db/custos/plan43")
 _NO_LOGIN = {"/usr/bin/false", "/bin/false", "/usr/sbin/nologin", "/sbin/nologin"}
 
 
@@ -117,6 +121,30 @@ def read_system_file(path: Path, *, maximum: int = 128 * 1024) -> bytes:
     ):
         raise ValueError("production input is oversized or changed during read")
     return payload
+
+
+def open_production_registry(profile: ProductionIdentity) -> RuntimeAuthorityRegistry:
+    """Open the one provisioned registry without initializing replacement storage."""
+    root = PRODUCTION_STATE_ROOT
+    system_path(root.parent, directory=True)
+    control = root / "control"
+    for path in (root, control):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            raise RuntimeStorageUnavailable("production control directory is missing") from None
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != profile.service_uid
+            or info.st_mode & 0o077
+        ):
+            raise RuntimeStorageUnavailable("production control directory is not private")
+    registry = RuntimeAuthorityRegistry.open(
+        control, identity_probe=lambda path: ExecutionEventStore.open(path).identity()
+    )
+    if registry.registry_id != profile.control_registry_id:
+        raise RuntimeStorageUnavailable("production control registry identity differs")
+    return registry
 
 
 def load_production_identity() -> ProductionIdentity:

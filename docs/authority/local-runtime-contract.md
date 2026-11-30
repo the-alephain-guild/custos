@@ -82,6 +82,19 @@ opens the designated management key path. Deployment acceptance must also
 exercise a failed management signing attempt and trust-root replacement under
 that actual identity.
 
+The fixed production state directory on macOS is
+`/private/var/db/custos/plan43`. Provision its private `control` directory
+once as the service identity, then pin the generated registry UUID in the
+administrator policy and signed permit. Startup requires the existing
+registry and the pinned UUID. It refuses missing or substituted state.
+Preflight holds the account lock while verifying the candidate authorization
+epoch, registered store paths and the SQLite continuity floor. It can report
+that a previous run requires recovery, without claiming an execution lease or
+validating recovery of the Native journal. Recovery is ineligible for fresh
+opening. After the asynchronous read completes, preflight rechecks that the
+held file still names the registered lock and that preparation still matches
+the registry and original stores.
+
 The command verifies the installed runtime and the signed inputs. It decrypts
 the scoped age vault entry to derive its public Papertrade session address and
 then creates a disposable Native observation journal. The Native node has no

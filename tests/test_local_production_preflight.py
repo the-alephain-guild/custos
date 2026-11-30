@@ -2,8 +2,168 @@
 
 import os
 from copy import deepcopy
+from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
+
+from custos.core.execution_events import ExecutionEventStore
+from custos.core.local_runtime_state import RuntimeAuthorityRegistry
+from custos.core.runtime_authority import (
+    RuntimeAccountOccupied,
+    RuntimeFenceStale,
+    RuntimeStorageUnavailable,
+)
+from tests.test_local_permit import materials
+from tests.test_local_runtime_state import probe, stores
+from tests.test_runtime_authority import account
+
+
+@pytest.fixture
+def production_state(tmp_path, monkeypatch):
+    from custos.local import production_identity
+
+    root = tmp_path.resolve() / "state"
+    root.mkdir(mode=0o700)
+    monkeypatch.setattr(production_identity, "PRODUCTION_STATE_ROOT", root, raising=False)
+    monkeypatch.setattr(production_identity, "system_path", lambda path, **options: path)
+    return root
+
+
+def test_production_refuses_missing_registry_without_creating_one(production_state):
+    from custos.local.production_identity import open_production_registry
+
+    with pytest.raises(RuntimeStorageUnavailable, match="registered|control"):
+        open_production_registry(
+            SimpleNamespace(control_registry_id=uuid4(), service_uid=os.getuid())
+        )
+    assert not list(production_state.iterdir())
+
+
+def test_production_requires_admin_pinned_registry_identity(production_state):
+    from custos.local.production_identity import open_production_registry
+
+    original = RuntimeAuthorityRegistry.initialize(
+        production_state / "control",
+        identity_probe=lambda path: ExecutionEventStore.open(path).identity(),
+    )
+    with pytest.raises(RuntimeStorageUnavailable, match="identity"):
+        open_production_registry(
+            SimpleNamespace(control_registry_id=uuid4(), service_uid=os.getuid())
+        )
+    registry = open_production_registry(
+        SimpleNamespace(control_registry_id=original.registry_id, service_uid=os.getuid())
+    )
+    assert registry.registry_id == original.registry_id
+    assert registry.root == production_state / "control"
+
+
+def test_production_refuses_alternate_control_directory(production_state):
+    from custos.local.production_identity import open_production_registry
+
+    replacement = RuntimeAuthorityRegistry.initialize(
+        production_state / "other",
+        identity_probe=lambda path: ExecutionEventStore.open(path).identity(),
+    )
+    (production_state / "control").symlink_to(replacement.root, target_is_directory=True)
+    with pytest.raises(RuntimeStorageUnavailable, match="control"):
+        open_production_registry(
+            SimpleNamespace(control_registry_id=replacement.registry_id, service_uid=os.getuid())
+        )
+
+
+def test_production_preparation_proves_signed_epoch_without_claiming_lease(tmp_path):
+    manifest, _, _, verifier, args = materials(tmp_path)
+    registry = RuntimeAuthorityRegistry.open(tmp_path / "control", identity_probe=lambda _: None)
+    with registry.account_guard(account()) as guard:
+        authorization, recovering = verifier.prepare_run(
+            registry=registry,
+            guard=guard,
+            account=account(),
+            run_id=manifest.run_id,
+            manifest_bytes=args["manifest_bytes"],
+            signed_permit_bytes=args["signed_permit_bytes"],
+            now=args["now"],
+        )
+        assert authorization.checkpoint.authorization_epoch == 1
+        assert recovering is False
+        assert registry.read(account()) is None
+        with pytest.raises(RuntimeAccountOccupied):
+            with registry.account_guard(account()):
+                pytest.fail("another owner reached guarded preparation")
+    assert registry.read(account()) is None
+
+
+def test_production_preparation_refuses_signed_wrong_epoch(tmp_path):
+    manifest, _, _, verifier, args = materials(tmp_path, permit_changes={"authorization_epoch": 2})
+    registry = RuntimeAuthorityRegistry.open(tmp_path / "control", identity_probe=lambda _: None)
+    with registry.account_guard(account()) as guard:
+        with pytest.raises(ValueError, match="prepared runtime authority"):
+            verifier.prepare_run(
+                registry=registry,
+                guard=guard,
+                account=account(),
+                run_id=manifest.run_id,
+                manifest_bytes=args["manifest_bytes"],
+                signed_permit_bytes=args["signed_permit_bytes"],
+                now=args["now"],
+            )
+    assert registry.read(account()) is None
+
+
+def test_observation_cannot_finish_with_replaced_account_lock(tmp_path):
+    manifest, _, _, verifier, args = materials(tmp_path)
+    registry = RuntimeAuthorityRegistry.open(tmp_path / "control", identity_probe=lambda _: None)
+    with registry.account_guard(account()) as guard:
+        authorization, _ = verifier.prepare_run(
+            registry=registry,
+            guard=guard,
+            account=account(),
+            run_id=manifest.run_id,
+            manifest_bytes=args["manifest_bytes"],
+            signed_permit_bytes=args["signed_permit_bytes"],
+            now=args["now"],
+        )
+        guard.require_current(authorization.checkpoint)
+        (registry.root / f"{account().scope_digest}.lock").unlink()
+        with registry.account_guard(account()):
+            with pytest.raises(RuntimeStorageUnavailable, match="no longer names"):
+                guard.require_current(authorization.checkpoint)
+
+
+def test_recovery_preparation_keeps_original_stores_and_rechecks_the_state_floor(tmp_path):
+    from custos.local.authorization import local_permit_digest
+
+    manifest, _, _, verifier, args = materials(tmp_path)
+    registry = RuntimeAuthorityRegistry.open(tmp_path / "control", identity_probe=probe)
+    bindings = stores(tmp_path / "existing")
+    with registry.claim(
+        account(),
+        run_id=manifest.run_id,
+        permit_digest=local_permit_digest(args["signed_permit_bytes"]),
+        expected_authorization_epoch=0,
+        stores=bindings,
+    ):
+        registered = registry.read(account())
+    with registry.account_guard(account()) as guard:
+        authorization, recovering = verifier.prepare_run(
+            registry=registry,
+            guard=guard,
+            account=account(),
+            run_id=manifest.run_id,
+            manifest_bytes=args["manifest_bytes"],
+            signed_permit_bytes=args["signed_permit_bytes"],
+            now=args["now"],
+        )
+        checkpoint = authorization.checkpoint
+        assert recovering is True
+        assert checkpoint.state.store_id == bindings.state.store_id
+        assert checkpoint.journal.store_id == bindings.journal.store_id
+        assert registry.read(account()).process_generation == registered.process_generation
+        guard.require_current(checkpoint)
+        bindings.state.path.write_text(f"{bindings.state.store_id}:5")
+        with pytest.raises(RuntimeFenceStale, match="changed after preparation"):
+            guard.require_current(checkpoint)
 
 
 def test_current_uid_cannot_act_as_both_operator_and_daemon():

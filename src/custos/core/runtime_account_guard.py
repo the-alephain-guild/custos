@@ -1,4 +1,4 @@
-"""Hold the account lock across synchronous preparation and ownership transfer."""
+"""Hold the account lock across preparation, observation and ownership transfer."""
 
 from __future__ import annotations
 
@@ -129,6 +129,22 @@ class RuntimeAccountGuard:
         )
         self._transferred = True
         return lease
+
+    def require_current(self, checkpoint: PreparedRuntimeClaim) -> None:
+        """Recheck a held preparation after observation without creating an owner."""
+        self._require_preparing()
+        if checkpoint is not self._checkpoint or checkpoint is None:
+            raise RuntimeFenceStale("prepared claim belongs to another guard")
+        current = self._registry._prepare_claim_locked(
+            self._account,
+            run_id=checkpoint.run_id,
+            permit_digest=checkpoint.permit_digest,
+            expected_authorization_epoch=checkpoint.expected_authorization_epoch,
+            control_source=checkpoint.control_source,
+            lock_descriptor=self._descriptor,
+        )
+        if current != checkpoint:
+            raise RuntimeFenceStale("runtime registration changed after preparation")
 
     def close(self) -> None:
         self._require_process()

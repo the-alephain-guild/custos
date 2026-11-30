@@ -39,7 +39,12 @@ from custos.engines.nautilus.local_host import (
 from custos.engines.nautilus.native_runtime_artifact import measure_native_runtime_archive
 from custos.engines.nautilus.order_evidence import decode_document
 from custos.local.manifest import parse_local_manifest
-from custos.local.production_identity import InstalledWheel, ProductionIdentity, system_path
+from custos.local.production_identity import (
+    InstalledWheel,
+    ProductionIdentity,
+    open_production_registry,
+    system_path,
+)
 from custos.local.production_vault import read_registered_session_address
 
 _FIXED_ORIGIN = "https://exchange.papertrade.xyz"
@@ -331,6 +336,8 @@ async def preflight_production(
     """Run only local verification and confirmed account reads; no order entry exists here."""
     from nautilus_trader.adapters.papertrade import PapertradeExecutionClientFactory
 
+    registry = open_production_registry(profile)
+    authenticator = profile.authenticator()
     for spec, distribution, package in (
         (profile.runner, "custos-runner", "custos"),
         (profile.toolkit_base, "custos-strategy-toolkit", "custos_toolkit"),
@@ -345,11 +352,11 @@ async def preflight_production(
     )
     manifest = parse_local_manifest(manifest_bytes)
     identity = _account_from_factory(PapertradeExecutionClientFactory(), manifest.account)
-    profile.authenticator().inspect_permit(
+    authenticator.inspect_permit(
         manifest_bytes=manifest_bytes,
         signed_permit_bytes=permit_bytes,
         account=identity,
-        control_registry_id=profile.control_registry_id,
+        control_registry_id=registry.registry_id,
         now=datetime.now(UTC),
     )
     toolkit = observe_runtime_toolkit_snapshot(system_path(profile.toolkit_identity))
@@ -370,17 +377,29 @@ async def preflight_production(
             effective_config_bytes=effective_config,
             toolkit=toolkit,
         )
-    session = read_registered_session_address(profile, manifest)
-    account, public = await observe_readonly_account(
-        identity, manifest.data_policy.max_account_age_seconds
-    )
-    _, current = profile.authenticator().inspect_permit(
-        manifest_bytes=manifest_bytes,
-        signed_permit_bytes=permit_bytes,
-        account=identity,
-        control_registry_id=profile.control_registry_id,
-        now=datetime.now(UTC),
-    )
+    with registry.account_guard(identity) as guard:
+        prepared, recovering = authenticator.prepare_run(
+            registry=registry,
+            guard=guard,
+            account=identity,
+            run_id=manifest.run_id,
+            manifest_bytes=manifest_bytes,
+            signed_permit_bytes=permit_bytes,
+            now=datetime.now(UTC),
+        )
+        session = read_registered_session_address(profile, manifest)
+        account, public = await observe_readonly_account(
+            identity, manifest.data_policy.max_account_age_seconds
+        )
+        guard.require_current(prepared.checkpoint)
+        current = authenticator.verify(
+            manifest_bytes=manifest_bytes,
+            signed_permit_bytes=permit_bytes,
+            account=identity,
+            control_registry_id=registry.registry_id,
+            checkpoint=prepared.checkpoint,
+            now=datetime.now(UTC),
+        )
     window = current.execution_window
     cutoff = papertrade_stop_cutoff(
         window.risk_increase_until,
@@ -422,8 +441,14 @@ async def preflight_production(
         "funded_for_one_order": funded,
         "session_covers_exit": protected_session,
         "permit_has_exit_reserve": permits_exit,
+        "registered_recovery_required": recovering,
         "account_preconditions_passed": (
-            material_matches and clean and funded and protected_session and permits_exit
+            not recovering
+            and material_matches
+            and clean
+            and funded
+            and protected_session
+            and permits_exit
         ),
         "execution_enabled": False,
     }
