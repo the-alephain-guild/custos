@@ -10,7 +10,16 @@ from dataclasses import asdict, dataclass
 from typing import Literal
 from uuid import UUID
 
-from custos.core.runtime_authority import RuntimeAuthorityError, RuntimeStorageUnavailable
+from custos.core.runtime_authority import (
+    RuntimeAuthorityError,
+    RuntimeFence,
+    RuntimeFenceStale,
+    RuntimeStorageUnavailable,
+)
+
+
+class RuntimeHandoffConflict(RuntimeAuthorityError):
+    """A request collides with an already recorded handoff."""
 
 
 @dataclass(frozen=True)
@@ -53,8 +62,18 @@ class RuntimeHandoffRequest:
     def canonical_payload(self) -> str:
         return json.dumps(asdict(self), default=str, sort_keys=True, separators=(",", ":"))
 
+    def require_source(self, registry_id: UUID, fence: RuntimeFence) -> None:
+        if (
+            self.control_registry_id != registry_id
+            or self.account_scope != fence.account_scope
+            or self.source_run_id != fence.run_id
+            or self.source_control != fence.control_source
+            or self.source_epoch != fence.authorization_epoch
+        ):
+            raise RuntimeFenceStale("handoff request does not name the current source")
 
-def _read_payload(payload: str) -> RuntimeHandoffRequest:
+
+def parse_handoff_request(payload: str) -> RuntimeHandoffRequest:
     data = json.loads(payload)
     for key in ("transfer_id", "control_registry_id", "source_run_id", "target_run_id"):
         data[key] = UUID(data[key])
@@ -80,7 +99,7 @@ def read_drain(connection: sqlite3.Connection, scope: str) -> RuntimeHandoffRequ
         payload = row["payload"]
         if type(payload) is not str or not 0 < len(payload) <= 4096:
             raise ValueError("handoff record payload is invalid")
-        request = _read_payload(payload)
+        request = parse_handoff_request(payload)
         if (
             request.account_scope != scope
             or str(request.transfer_id) != row["transfer_id"]
@@ -100,7 +119,7 @@ def require_unused_transfer_id(connection: sqlite3.Connection, transfer_id: UUID
         ).fetchone()
         is not None
     ):
-        raise RuntimeAuthorityError("handoff transfer ID is already recorded for another account")
+        raise RuntimeHandoffConflict("handoff transfer ID is already recorded for another account")
 
 
 def persist_drain(connection: sqlite3.Connection, request: RuntimeHandoffRequest) -> None:

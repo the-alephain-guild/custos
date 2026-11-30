@@ -40,8 +40,26 @@ in one transaction. A runner that understands only schema 1 refuses a changed
 registry. While the record exists, the original permit can recover an
 unretired source for exit. A retired source cannot establish another run
 through the ordinary claim path. The drain grants no target authority.
-Operator-signed request ingress, the independent flat proof, credential
-revocation proof and the target ownership transaction are separate steps.
+The independent flat proof, credential revocation proof and target ownership
+transaction are separate steps.
+
+### Local operator ingress
+
+`arx-runner local authorize-handoff` signs a local-to-platform drain request
+under the same protected operator identity used for permit issuance. It uses
+the protected interpreter with `-I -B`, the original run manifest, source
+authorization epoch, transfer UUID, proposed target run UUID and exact target
+descriptor digest. The command emits one canonical envelope under a distinct
+Ed25519 signing domain. Only the configured operator UID can read the key.
+
+Install the signed bytes under the administrator-owned path
+`/private/etc/custos/plan43/handoff-drain.json`. The running production Host
+verifies the envelope and matches it against the held registry, account,
+source run and authorization epoch. A rejected envelope leaves the original
+run unchanged. An accepted request freezes the actual Native blocker and
+enters the durable drain under the original lease. The confirmed local
+`handoff_draining` status follows the committed record. The durable record
+remains effective even if the inbox file is removed.
 
 ## Failure, retry and cancellation
 

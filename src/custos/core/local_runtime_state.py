@@ -26,6 +26,7 @@ from custos.core.runtime_authority import (
     RuntimeStorageUnavailable,
 )
 from custos.core.runtime_handoff import (
+    RuntimeHandoffConflict,
     RuntimeHandoffRequest,
     persist_drain,
     read_drain,
@@ -784,14 +785,9 @@ class RuntimeLease:
     ) -> RuntimeHandoffRequest:
         """Freeze the current source before recording the durable drain interlock."""
         self._require_open()
-        if not isinstance(request, RuntimeHandoffRequest) or (
-            request.control_registry_id != self.control_registry_id
-            or request.account_scope != self.fence.account_scope
-            or request.source_run_id != self.fence.run_id
-            or request.source_control != self.fence.control_source
-            or request.source_epoch != self.fence.authorization_epoch
-        ):
-            raise RuntimeFenceStale("handoff request does not name the current source")
+        if type(request) is not RuntimeHandoffRequest:
+            raise RuntimeFenceStale("handoff requires a typed request")
+        request.require_source(self.control_registry_id, self.fence)
         with self._action_guard:
             self.assert_current()
             with self._registry._transaction() as connection:
@@ -800,7 +796,7 @@ class RuntimeLease:
                     connection, self.fence.account_scope, row
                 )
                 if pending is not None and pending != request:
-                    raise RuntimeAuthorityError("handoff conflicts with recorded request")
+                    raise RuntimeHandoffConflict("handoff conflicts with recorded request")
                 if pending is None:
                     require_unused_transfer_id(connection, request.transfer_id)
                 freeze()

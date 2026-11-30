@@ -12,6 +12,7 @@ import sys
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from uuid import UUID
 
 from custos.core.toolkit_identity import TOOLKIT_IDENTITY_FILE
 
@@ -35,6 +36,15 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     authorize.add_argument("--expires-at-utc", required=True)
     authorize.add_argument("--exit-until-utc", required=True)
     authorize.set_defaults(handler=_authorize)
+    handoff = actions.add_parser(
+        "authorize-handoff", help="Sign a local source drain request as the configured operator."
+    )
+    handoff.add_argument("--run-manifest", type=Path, required=True)
+    handoff.add_argument("--authorization-epoch", type=int, required=True)
+    handoff.add_argument("--transfer-id", type=UUID, required=True)
+    handoff.add_argument("--target-run-id", type=UUID, required=True)
+    handoff.add_argument("--target-descriptor-sha256", required=True)
+    handoff.set_defaults(handler=_authorize_handoff)
     initialize = actions.add_parser(
         "simulation-init", help="Initialize a private state directory for a simulated venue."
     )
@@ -117,6 +127,24 @@ def _authorize(args: argparse.Namespace) -> int:
         )
     except (OSError, ValueError) as error:
         print(f"local permit issuance refused: {type(error).__name__}", file=sys.stderr)
+        return 1
+    sys.stdout.buffer.write(envelope)
+    return 0
+
+
+def _authorize_handoff(args: argparse.Namespace) -> int:
+    from custos.local.permit_issuer import issue_operator_handoff
+
+    try:
+        envelope = issue_operator_handoff(
+            run_manifest=args.run_manifest,
+            authorization_epoch=args.authorization_epoch,
+            transfer_id=args.transfer_id,
+            target_run_id=args.target_run_id,
+            target_descriptor_sha256=args.target_descriptor_sha256,
+        )
+    except (OSError, ValueError) as error:
+        print(f"local handoff issuance refused: {type(error).__name__}", file=sys.stderr)
         return 1
     sys.stdout.buffer.write(envelope)
     return 0

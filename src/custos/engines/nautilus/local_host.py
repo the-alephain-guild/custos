@@ -51,6 +51,7 @@ from custos.engines.nautilus.runtime_storage import PapertradeRuntimeStorageProb
 from custos.engines.nautilus.strategy_event_forwarding import StrategyEventForwarder
 from custos.engines.nautilus.strategy_hooks import install_hook
 from custos.local.authorization import LocalPermitAuthenticator
+from custos.local.handoff_authorization import LocalHandoffIngress
 from custos.local.manifest import parse_local_manifest
 from custos.local.production_identity import (
     ProductionIdentity,
@@ -661,7 +662,11 @@ async def run_local_papertrade(
                 fault=fault,
                 emit=emit,
                 recovering=recovering,
-                handoff_pending=lambda: lease.pending_handoff() is not None,
+                handoff_pending=(
+                    LocalHandoffIngress(venue, lease, freeze=blocker.freeze)
+                    if isinstance(venue, ProductionIdentity)
+                    else lambda: lease.pending_handoff() is not None
+                ),
                 stop_by=window.exit_until - _NATIVE_SIGNATURE_SECONDS - 1
                 if recovering
                 else stop_by,

@@ -7,13 +7,15 @@ import stat
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
+from custos.core.runtime_handoff import RuntimeHandoffRequest
 from custos.local.authorization import LocalRunPermitV1, local_operator_key_id, sign_local_permit
+from custos.local.handoff_authorization import sign_handoff_request
 from custos.local.manifest import parse_canonical_document, parse_local_manifest
 from custos.local.production_identity import (
     PRODUCTION_POLICY,
@@ -65,6 +67,17 @@ def _read_operator_key(path: Path, uid: int) -> Ed25519PrivateKey:
     return key
 
 
+def _operator_signing_policy() -> ProductionIdentity:
+    _require_isolated_interpreter()
+    profile = _read_policy()
+    uid = os.getuid()
+    if uid <= 0 or uid != os.geteuid() or uid != profile.operator_uid or uid == profile.service_uid:
+        raise ValueError("management signing requires the actual distinct operator UID")
+    system_path(Path(sys.prefix).resolve(strict=True), directory=True)
+    system_path(Path(sys.executable).resolve(strict=True))
+    return profile
+
+
 def issue_operator_permit(
     *,
     run_manifest: Path,
@@ -74,13 +87,7 @@ def issue_operator_permit(
     exit_until_utc: str,
 ) -> bytes:
     """Bind the selected manifest and explicit UTC interval without acquiring a lease."""
-    _require_isolated_interpreter()
-    profile = _read_policy()
-    uid = os.getuid()
-    if uid <= 0 or uid != os.geteuid() or uid != profile.operator_uid or uid == profile.service_uid:
-        raise ValueError("permit issuance requires the actual distinct operator UID")
-    system_path(Path(sys.prefix).resolve(strict=True), directory=True)
-    system_path(Path(sys.executable).resolve(strict=True))
+    profile = _operator_signing_policy()
     manifest = parse_local_manifest(read_system_file(run_manifest))
     public = Ed25519PublicKey.from_public_bytes(bytes.fromhex(profile.operator_public_key))
     issued = datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
@@ -99,4 +106,34 @@ def issue_operator_permit(
         expires_at_utc=expires_at_utc,
         exit_until_utc=exit_until_utc,
     )
-    return sign_local_permit(permit, _read_operator_key(profile.management_private_key, uid))
+    return sign_local_permit(
+        permit, _read_operator_key(profile.management_private_key, profile.operator_uid)
+    )
+
+
+def issue_operator_handoff(
+    *,
+    run_manifest: Path,
+    authorization_epoch: int,
+    transfer_id: UUID,
+    target_run_id: UUID,
+    target_descriptor_sha256: str,
+) -> bytes:
+    """Issue a local-to-platform drain request as the independent operator."""
+    profile = _operator_signing_policy()
+    manifest = parse_local_manifest(read_system_file(run_manifest))
+    request = RuntimeHandoffRequest(
+        transfer_id=transfer_id,
+        control_registry_id=profile.control_registry_id,
+        account_scope=manifest.account_identity.scope_digest,
+        source_run_id=manifest.run_id,
+        source_control="local",
+        source_epoch=authorization_epoch,
+        target_run_id=target_run_id,
+        target_control="platform",
+        target_descriptor_sha256=target_descriptor_sha256,
+    )
+    key = _read_operator_key(profile.management_private_key, profile.operator_uid)
+    if key.public_key().public_bytes_raw().hex() != profile.operator_public_key:
+        raise ValueError("management signing key differs from handoff authority")
+    return sign_handoff_request(request, operator_id=profile.operator_id, key=key)

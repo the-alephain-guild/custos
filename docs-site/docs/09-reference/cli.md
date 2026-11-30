@@ -220,6 +220,16 @@ The following tables are generated from the actual parser. Defaults are shown wi
 | `--expires-at-utc` | required | — | — |
 | `--exit-until-utc` | required | — | — |
 
+### local authorize-handoff
+
+| Option | Requirement | Default | Choices / repetition |
+|---|---|---|---|
+| `--run-manifest` | required | — | — |
+| `--authorization-epoch` | required | — | — |
+| `--transfer-id` | required | — | — |
+| `--target-run-id` | required | — | — |
+| `--target-descriptor-sha256` | required | — | — |
+
 ### local simulation-init
 
 | Option | Requirement | Default | Choices / repetition |

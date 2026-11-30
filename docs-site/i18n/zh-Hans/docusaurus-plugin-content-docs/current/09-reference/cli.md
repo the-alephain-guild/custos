@@ -220,6 +220,16 @@ sidebar_position: 1
 | `--expires-at-utc` | 必填 | — | — |
 | `--exit-until-utc` | 必填 | — | — |
 
+### local authorize-handoff
+
+| 参数 | 要求 | 默认值 | 可选值 / 重复 |
+|---|---|---|---|
+| `--run-manifest` | 必填 | — | — |
+| `--authorization-epoch` | 必填 | — | — |
+| `--transfer-id` | 必填 | — | — |
+| `--target-run-id` | 必填 | — | — |
+| `--target-descriptor-sha256` | 必填 | — | — |
+
 ### local simulation-init
 
 | 参数 | 要求 | 默认值 | 可选值 / 重复 |
