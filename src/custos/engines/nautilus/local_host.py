@@ -48,6 +48,7 @@ from custos.engines.nautilus.strategy_event_forwarding import StrategyEventForwa
 from custos.engines.nautilus.strategy_hooks import install_hook
 from custos.local.authorization import LocalPermitAuthenticator
 from custos.local.manifest import parse_local_manifest
+from custos.local.production_identity import require_simulation_state_path
 from custos.local.reservations import LocalReservationStore
 
 _log = get_logger("custos.local_host")
@@ -85,8 +86,12 @@ def _private_state_root(path: Path) -> Path:
 
 
 def open_simulation_registry(root: Path) -> RuntimeAuthorityRegistry:
+    root = _private_state_root(root)
+    require_simulation_state_path(root)
+    control = (root / "control").resolve()
+    require_simulation_state_path(control)
     return RuntimeAuthorityRegistry.open(
-        _private_state_root(root) / "control",
+        control,
         identity_probe=lambda path: ExecutionEventStore.open(path).identity(),
     )
 

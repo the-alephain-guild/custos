@@ -123,6 +123,15 @@ def read_system_file(path: Path, *, maximum: int = 128 * 1024) -> bytes:
     return payload
 
 
+def require_simulation_state_path(path: Path) -> None:
+    """Keep simulation initialization and execution out of production storage."""
+    # Reserve case aliases even before the directory exists on macOS.
+    candidate = Path(str(path).casefold())
+    production = Path(str(PRODUCTION_STATE_ROOT).casefold())
+    if candidate.is_relative_to(production):
+        raise ValueError("simulation cannot use the production state directory")
+
+
 def open_production_registry(profile: ProductionIdentity) -> RuntimeAuthorityRegistry:
     """Open the one provisioned registry without initializing replacement storage."""
     root = PRODUCTION_STATE_ROOT

@@ -30,6 +30,55 @@ def production_state(tmp_path, monkeypatch):
     return root
 
 
+@pytest.mark.parametrize("child", [False, True])
+def test_simulation_initializer_refuses_production_state(production_state, child):
+    from custos.cli.subcommands.local import _simulation_init
+
+    state = production_state / "simulation" if child else production_state
+    if not child:
+        production_state.rmdir()
+    assert _simulation_init(SimpleNamespace(state_root=state)) == 1
+    assert not state.exists()
+
+
+def test_simulation_initializer_reserves_macos_case_aliases(production_state):
+    from custos.cli.subcommands.local import _simulation_init
+
+    production_state.rmdir()
+    alias = production_state.with_name(production_state.name.upper())
+    assert _simulation_init(SimpleNamespace(state_root=alias)) == 1
+    assert not alias.exists()
+
+
+@pytest.mark.parametrize("child", [False, True])
+def test_simulation_host_does_not_open_production_state(production_state, child):
+    from custos.engines.nautilus.local_host import open_simulation_registry
+
+    state = production_state / "simulation" if child else production_state
+    if child:
+        state.mkdir(mode=0o700)
+    RuntimeAuthorityRegistry.initialize(
+        state / "control",
+        identity_probe=lambda path: ExecutionEventStore.open(path).identity(),
+    )
+    with pytest.raises(ValueError, match="production"):
+        open_simulation_registry(state)
+
+
+def test_simulation_control_symlink_cannot_open_production_registry(production_state):
+    from custos.engines.nautilus.local_host import open_simulation_registry
+
+    production = RuntimeAuthorityRegistry.initialize(
+        production_state / "control",
+        identity_probe=lambda path: ExecutionEventStore.open(path).identity(),
+    )
+    simulation = production_state.parent / "simulation"
+    simulation.mkdir(mode=0o700)
+    (simulation / "control").symlink_to(production.root, target_is_directory=True)
+    with pytest.raises(ValueError, match="production"):
+        open_simulation_registry(simulation)
+
+
 def test_production_refuses_missing_registry_without_creating_one(production_state):
     from custos.local.production_identity import open_production_registry
 

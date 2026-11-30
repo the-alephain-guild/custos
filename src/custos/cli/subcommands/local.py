@@ -83,11 +83,13 @@ def _read_input(path: Path, *, private: bool = False) -> bytes:
 def _simulation_init(args: argparse.Namespace) -> int:
     from custos.core.execution_events import ExecutionEventStore
     from custos.core.local_runtime_state import RuntimeAuthorityRegistry
+    from custos.local.production_identity import require_simulation_state_path
 
     root = args.state_root
     try:
         if not root.is_absolute() or root.resolve() != root:
             raise ValueError("simulation state root must be canonical")
+        require_simulation_state_path(root)
         root.mkdir(mode=0o700)
         registry = RuntimeAuthorityRegistry.initialize(
             root / "control", identity_probe=lambda path: ExecutionEventStore.open(path).identity()

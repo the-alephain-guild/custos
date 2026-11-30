@@ -87,6 +87,10 @@ The fixed production state directory on macOS is
 once as the service identity, then pin the generated registry UUID in the
 administrator policy and signed permit. Startup requires the existing
 registry and the pinned UUID. It refuses missing or substituted state.
+The simulation commands refuse this directory, its descendants and macOS
+case aliases before opening or initializing simulation state. They also
+refuse a simulation control directory whose resolved path points into
+production storage.
 Preflight holds the account lock while verifying the candidate authorization
 epoch, registered store paths and the SQLite continuity floor. It can report
 that a previous run requires recovery, without claiming an execution lease or
