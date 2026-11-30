@@ -273,6 +273,13 @@ The following tables are generated from the actual parser. Defaults are shown wi
 | `--run-manifest` | required | — | — |
 | `--permit` | required | — | — |
 
+### local production-handoff-export
+
+| Option | Requirement | Default | Choices / repetition |
+|---|---|---|---|
+| `--run-manifest` | required | — | — |
+| `--permit` | required | — | — |
+
 ### local production-preflight
 
 | Option | Requirement | Default | Choices / repetition |

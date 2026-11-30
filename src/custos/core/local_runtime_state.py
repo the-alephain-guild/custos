@@ -42,6 +42,7 @@ from custos.core.runtime_handoff import (
 )
 from custos.core.runtime_handoff_flat import (
     HandoffFlatWitness,
+    export_source_boundary,
     persist_flat_witness,
     read_flat_witness,
 )
@@ -417,6 +418,25 @@ class RuntimeAuthorityRegistry:
         with self._transaction(read_only=True) as connection:
             source, row = self._handoff_source_evidence(connection, account.scope_digest)
             return read_flat_witness(connection, source, row["process_generation"])
+
+    def read_handoff_source_boundary(
+        self, account: RuntimeAccountIdentity, expected: HandoffSourceEvidence
+    ) -> bytes:
+        before = self.observe(account)
+        if before.lock_state != "free":
+            raise RuntimeAuthorityError("handoff source lock must be free for export")
+        with self._transaction(read_only=True) as connection:
+            source, row = self._handoff_source_evidence(connection, account.scope_digest)
+            if source != expected or self._snapshot(row) != before.registration:
+                raise RuntimeFenceStale("handoff source changed during export")
+            generation = row["process_generation"]
+            witness = read_flat_witness(connection, source, generation)
+            if witness is None:
+                raise RuntimeAuthorityError("handoff has no recorded flat witness")
+            boundary = export_source_boundary(account, source, generation, witness)
+        if self.observe(account) != before:
+            raise RuntimeFenceStale("handoff source changed during export")
+        return boundary
 
     def _record_verified_flat_locked(
         self,

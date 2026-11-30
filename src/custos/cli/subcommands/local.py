@@ -76,6 +76,12 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     handoff_flat.add_argument("--run-manifest", type=Path, required=True)
     handoff_flat.add_argument("--permit", dest="source_permit", type=Path, required=True)
     handoff_flat.set_defaults(handler=_production_handoff_check, chain_check=False)
+    handoff_export = actions.add_parser(
+        "production-handoff-export", help="Export the recorded flat handoff boundary."
+    )
+    handoff_export.add_argument("--run-manifest", type=Path, required=True)
+    handoff_export.add_argument("--permit", type=Path, required=True)
+    handoff_export.set_defaults(handler=_production_handoff_export)
     for name, help_text, handler in (
         (
             "production-preflight",
@@ -384,6 +390,23 @@ async def _production_handoff_check(args: argparse.Namespace) -> int:
         print(f"local handoff observation refused: {type(error).__name__}", file=sys.stderr)
         return 1
     print(json.dumps(report, sort_keys=True))
+    return 0
+
+
+def _production_handoff_export(args: argparse.Namespace) -> int:
+    from custos.engines.nautilus.production_handoff import export_handoff_source_boundary
+    from custos.local.production_identity import load_production_service_identity, read_system_file
+
+    try:
+        boundary = export_handoff_source_boundary(
+            load_production_service_identity(),
+            read_system_file(args.run_manifest),
+            read_system_file(args.permit),
+        )
+    except (OSError, ValueError, RuntimeError, ImportError, KeyError) as error:
+        print(f"local handoff export refused: {type(error).__name__}", file=sys.stderr)
+        return 1
+    sys.stdout.buffer.write(boundary)
     return 0
 
 

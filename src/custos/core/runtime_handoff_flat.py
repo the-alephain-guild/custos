@@ -7,7 +7,11 @@ import re
 import sqlite3
 from dataclasses import asdict, dataclass
 
-from custos.core.runtime_authority import RuntimeAuthorityError, RuntimeStorageUnavailable
+from custos.core.runtime_authority import (
+    RuntimeAccountIdentity,
+    RuntimeAuthorityError,
+    RuntimeStorageUnavailable,
+)
 from custos.core.runtime_handoff import (
     HandoffSourceEvidence,
     _source_session_digest,
@@ -91,6 +95,37 @@ def _record_identity(source: HandoffSourceEvidence, generation: int) -> tuple[st
             *(session.canonical_payload() for session in source.sessions),
         ),
     )
+
+
+def export_source_boundary(
+    account: RuntimeAccountIdentity,
+    source: HandoffSourceEvidence,
+    generation: int,
+    witness: HandoffFlatWitness,
+) -> bytes:
+    if (
+        account.scope_digest != source.request.account_scope
+        or source.request.source_control != "local"
+        or type(generation) is not int
+        or not 0 < generation < 2**63
+    ):
+        raise RuntimeAuthorityError("handoff source boundary identity differs")
+    witness.require_source(source)
+    return json.dumps(
+        {
+            "schema_version": 1,
+            "account": asdict(account),
+            "request": asdict(source.request),
+            "source_process_generation": generation,
+            "source_evidence_sha256": _record_identity(source, generation)[3],
+            "source_stop_covered_block": source.stop.trading_covered_block,
+            "source_stop_timestamp": source.stop.checkpoint.source_timestamp,
+            "flat": asdict(witness),
+        },
+        default=str,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("ascii")
 
 
 def read_flat_witness(

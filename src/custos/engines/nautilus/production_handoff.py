@@ -107,6 +107,18 @@ def _require_original_permit(
         raise ValueError("handoff requires the original registered signed permit and manifest")
 
 
+def export_handoff_source_boundary(
+    profile: ProductionIdentity, manifest_bytes: bytes, permit_bytes: bytes
+) -> bytes:
+    measure_installed_python_wheel(profile.runner, "custos-runner", "custos")
+    manifest = parse_local_manifest(manifest_bytes)
+    account = manifest.account_identity
+    registry = open_production_registry(profile, read_only=True)
+    source = registry.read_handoff_source(account)
+    _require_original_permit(source, manifest, permit_bytes)
+    return registry.read_handoff_source_boundary(account, source)
+
+
 async def observe_handoff_venue(
     profile: ProductionIdentity,
     manifest_bytes: bytes,

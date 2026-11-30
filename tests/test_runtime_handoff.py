@@ -371,3 +371,74 @@ def test_flat_write_rolls_back_if_the_held_lock_is_replaced(retired_handoff, mon
     with sqlite3.connect(registry.path) as connection:
         assert connection.execute("SELECT schema_version FROM registry_meta").fetchone()[0] == 4
     assert registry.read(owner) == registration
+
+
+def test_source_boundary_produces_the_shared_canonical_vector():
+    from pathlib import Path
+    from uuid import UUID
+
+    from custos.core.runtime_handoff import (
+        HandoffSourceEvidence,
+        RuntimeHandoffRequest,
+        SourceSessionWitness,
+        SourceStopWitness,
+    )
+    from custos.core.runtime_handoff_flat import export_source_boundary
+
+    owner = account()
+    source = RuntimeHandoffRequest(
+        transfer_id=UUID("11111111-1111-4111-8111-111111111111"),
+        control_registry_id=UUID("22222222-2222-4222-8222-222222222222"),
+        account_scope=owner.scope_digest,
+        source_run_id=UUID("33333333-3333-4333-8333-333333333333"),
+        source_control="local",
+        source_epoch=1,
+        target_run_id=UUID("44444444-4444-4444-8444-444444444444"),
+        target_control="platform",
+        target_descriptor_sha256="b" * 64,
+    )
+    selected = SourceSessionWitness(
+        session_address="0x" + "2" * 40,
+        journal_id=UUID("55555555-5555-4555-8555-555555555555"),
+        checkpoint_revision=9,
+        account_snapshot_keccak256="0x" + "b" * 64,
+        source_block=100,
+        source_timestamp=200,
+    )
+    stop = SourceStopWitness(
+        checkpoint=replace(selected, source_block=103, source_timestamp=205),
+        trading_covered_block=104,
+    )
+    evidence = HandoffSourceEvidence(source, stop, (selected,), "a" * 64)
+    actual = export_source_boundary(owner, evidence, 1, flat_witness())
+    expected = Path(__file__).with_name("fixtures") / "runtime_handoff_source_boundary_v1.json"
+    assert actual == expected.read_bytes()
+    assert selected.session_address.encode() not in actual
+    assert evidence.permit_digest.encode() not in actual
+
+
+def test_boundary_read_requires_a_recorded_witness_and_original_free_lock(
+    retired_handoff, monkeypatch
+):
+    import json
+
+    registry = retired_handoff
+    owner = account()
+    source = registry.read_handoff_source(owner)
+    registration = registry.read(owner)
+    readonly = RuntimeAuthorityRegistry.open(registry.root, identity_probe=probe, read_only=True)
+    with pytest.raises(RuntimeAuthorityError, match="flat witness"):
+        readonly.read_handoff_source_boundary(owner, source)
+    monkeypatch.setattr("custos.core.local_runtime_state.time.time", lambda: 210)
+    with registry.account_guard(owner) as guard:
+        guard.record_verified_flat(source, registration, flat_witness(), maximum_age=15)
+        with pytest.raises(RuntimeAuthorityError, match="free"):
+            readonly.read_handoff_source_boundary(owner, source)
+    raw = readonly.read_handoff_source_boundary(owner, source)
+    result = json.loads(raw)
+    assert result["request"]["transfer_id"] == str(source.request.transfer_id)
+    assert result["source_process_generation"] == registration.process_generation
+    assert result["flat"]["finalized_block"] == flat_witness().finalized_block
+    with pytest.raises(RuntimeFenceStale, match="source changed"):
+        readonly.read_handoff_source_boundary(owner, replace(source, permit_digest="c" * 64))
+    assert readonly.read(owner) == registration

@@ -273,6 +273,13 @@ sidebar_position: 1
 | `--run-manifest` | 必填 | — | — |
 | `--permit` | 必填 | — | — |
 
+### local production-handoff-export
+
+| 参数 | 要求 | 默认值 | 可选值 / 重复 |
+|---|---|---|---|
+| `--run-manifest` | 必填 | — | — |
+| `--permit` | 必填 | — | — |
+
 ### local production-preflight
 
 | 参数 | 要求 | 默认值 | 可选值 / 重复 |

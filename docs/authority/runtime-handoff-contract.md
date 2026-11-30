@@ -123,6 +123,29 @@ target ownership requires another current account and session check
 alongside target authority. Recording flat confirmation leaves the original
 registration retired and preserves its ownership and epoch.
 
+### Source boundary exchange
+
+`arx-runner local production-handoff-export --run-manifest <path> --permit <path>`
+reads the retired source and its first recorded flat witness in one
+read-only registry transaction. The service checks the original signed
+permit and its manifest, the installed runner and the registered account
+lock before returning the boundary. The command does not contact the venue.
+
+The V1 body is compact ASCII JSON with recursively sorted object keys and
+no final newline. It carries the normalized Papertrade account, exact
+transfer request, source process generation, stop coverage, flat witness
+and a digest of the retained source evidence. The retained evidence digest
+binds the original request, stop witness, signed permit digest and each
+generation's session witness. The export omits session addresses, raw
+permits and credentials. It contains the public account address.
+
+Crucible's strict domain parser validates the account scope, transfer
+direction, normalized identities and post-revocation coverage. It computes
+the SHA-256 of the whole canonical boundary for the owner to bind to
+its future preparation. The boundary is historical input. Its identity
+and current safety still require authenticated owner submission, the
+original host state, a fresh venue check and normal target admission.
+
 ### Local operator ingress
 
 `arx-runner local authorize-handoff` signs a local-to-platform drain request

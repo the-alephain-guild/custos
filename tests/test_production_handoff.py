@@ -165,3 +165,34 @@ def test_flat_confirmation_binds_the_exact_historical_permit_to_the_original_man
         _require_original_permit(source, changed, raw)
     with pytest.raises(ValueError, match="original registered"):
         _require_original_permit(source, manifest, reissued)
+
+
+def test_handoff_export_cli_outputs_the_exact_bytes(monkeypatch, capsys):
+    from custos.cli.subcommands import main
+    from custos.engines.nautilus import production_handoff
+    from custos.local import production_identity
+
+    profile = object()
+    boundary = b'{"schema_version":1}'
+    monkeypatch.setattr(production_identity, "load_production_service_identity", lambda: profile)
+    monkeypatch.setattr(production_identity, "read_system_file", lambda path: path.name.encode())
+
+    def export(supplied, manifest, permit):
+        assert supplied is profile and manifest == b"manifest" and permit == b"permit"
+        return boundary
+
+    monkeypatch.setattr(production_handoff, "export_handoff_source_boundary", export)
+    assert (
+        main(
+            [
+                "local",
+                "production-handoff-export",
+                "--run-manifest",
+                "/manifest",
+                "--permit",
+                "/permit",
+            ]
+        )
+        == 0
+    )
+    assert capsys.readouterr().out.encode() == boundary
