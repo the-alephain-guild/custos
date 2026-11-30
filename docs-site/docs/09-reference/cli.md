@@ -243,6 +243,12 @@ The following tables are generated from the actual parser. Defaults are shown wi
 | `--operator-id` | required | — | — |
 | `--simulation-origin` | required | — | — |
 
+### local production-status
+
+| Option | Requirement | Default | Choices / repetition |
+|---|---|---|---|
+| `--run-manifest` | required | — | — |
+
 ### local production-preflight
 
 | Option | Requirement | Default | Choices / repetition |

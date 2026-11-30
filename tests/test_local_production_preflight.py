@@ -1,5 +1,6 @@
 """Refusals at the production identity and read-only venue boundaries."""
 
+import json
 import os
 import time
 from copy import deepcopy
@@ -88,6 +89,36 @@ def test_production_refuses_missing_registry_without_creating_one(production_sta
             SimpleNamespace(control_registry_id=uuid4(), service_uid=os.getuid())
         )
     assert not list(production_state.iterdir())
+
+
+def test_production_status_samples_lock_and_registration_without_credentials(
+    production_state,
+    monkeypatch,
+    capsys,
+):
+    from custos.cli.subcommands import main
+    from custos.local import production_identity
+
+    manifest, _, _, _, _ = materials(production_state.parent / "manifest-fixture")
+    registry = RuntimeAuthorityRegistry.initialize(
+        production_state / "control", identity_probe=probe
+    )
+    profile = SimpleNamespace(control_registry_id=registry.registry_id, service_uid=os.getuid())
+    monkeypatch.setattr(production_identity, "load_production_service_identity", lambda: profile)
+    monkeypatch.setattr(production_identity, "read_system_file", lambda path: path.read_bytes())
+    run = production_state / "run.json"
+    run.write_bytes(manifest.canonical_bytes())
+    arguments = ["local", "production-status", "--run-manifest", str(run)]
+    assert main(arguments) == 0
+    unregistered = json.loads(capsys.readouterr().out)
+    assert unregistered["status"] == "unregistered"
+    assert unregistered["account_lock"] == "absent"
+    assert unregistered["requested_run_id"] == str(manifest.run_id)
+    with registry.account_guard(manifest.account_identity):
+        assert main(arguments) == 0
+        preparing = json.loads(capsys.readouterr().out)
+        assert preparing["status"] == "occupied"
+        assert preparing["registered_run_id"] is None
 
 
 def test_production_requires_admin_pinned_registry_identity(production_state):

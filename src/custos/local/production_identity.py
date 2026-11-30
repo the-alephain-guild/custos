@@ -132,7 +132,9 @@ def require_simulation_state_path(path: Path) -> None:
         raise ValueError("simulation cannot use the production state directory")
 
 
-def open_production_registry(profile: ProductionIdentity) -> RuntimeAuthorityRegistry:
+def open_production_registry(
+    profile: ProductionIdentity, *, read_only: bool = False
+) -> RuntimeAuthorityRegistry:
     """Open the one provisioned registry without initializing replacement storage."""
     root = PRODUCTION_STATE_ROOT
     system_path(root.parent, directory=True)
@@ -149,19 +151,19 @@ def open_production_registry(profile: ProductionIdentity) -> RuntimeAuthorityReg
         ):
             raise RuntimeStorageUnavailable("production control directory is not private")
     registry = RuntimeAuthorityRegistry.open(
-        control, identity_probe=lambda path: ExecutionEventStore.open(path).identity()
+        control,
+        identity_probe=lambda path: ExecutionEventStore.open(path).identity(),
+        read_only=read_only,
     )
     if registry.registry_id != profile.control_registry_id:
         raise RuntimeStorageUnavailable("production control registry identity differs")
     return registry
 
 
-def load_production_identity() -> ProductionIdentity:
+def load_production_service_identity() -> ProductionIdentity:
     """Use the fixed administrator-owned trust root; never select it from run inputs."""
     if os.getuid() == 0 or not sys.flags.isolated or not sys.dont_write_bytecode:
-        raise ValueError(
-            "production preflight requires an isolated unprivileged service interpreter"
-        )
+        raise ValueError("production requires an isolated unprivileged service interpreter")
     profile = parse_canonical_document(read_system_file(PRODUCTION_POLICY), ProductionIdentity)
     require_separate_uids(profile.service_uid, profile.operator_uid)
     daemon = pwd.getpwuid(profile.service_uid)
@@ -178,6 +180,11 @@ def load_production_identity() -> ProductionIdentity:
             raise ValueError("production service has administrator group membership")
     system_path(Path(sys.prefix).resolve(strict=True), directory=True)
     system_path(Path(sys.executable).resolve(strict=True))
+    return profile
+
+
+def load_production_identity() -> ProductionIdentity:
+    profile = load_production_service_identity()
     system_path(profile.sops_executable)
     if not os.access(profile.sops_executable, os.X_OK):
         raise ValueError("provisioned SOPS executable is unavailable")

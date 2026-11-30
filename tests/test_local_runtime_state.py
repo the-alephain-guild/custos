@@ -42,6 +42,88 @@ def stores(root: Path) -> RuntimeStorageBindings:
     )
 
 
+def test_status_does_not_create_an_unregistered_account_lock(tmp_path):
+    registry = RuntimeAuthorityRegistry.initialize(tmp_path / "control", identity_probe=probe)
+    observed = registry.observe(account())
+    assert observed.registration is None
+    assert observed.lock_state == "absent"
+    assert not list(registry.root.glob("*.lock"))
+
+
+def test_readonly_registry_cannot_create_an_account_guard(tmp_path):
+    original = RuntimeAuthorityRegistry.initialize(tmp_path / "control", identity_probe=probe)
+    registry = RuntimeAuthorityRegistry.open(original.root, identity_probe=probe, read_only=True)
+    with pytest.raises(RuntimeAuthorityError, match="read-only registry"):
+        with registry.account_guard(account()):
+            pytest.fail("readonly status acquired account control")
+    assert not list(original.root.glob("*.lock"))
+
+
+def test_status_reports_preparation_before_a_registration_exists(tmp_path):
+    registry = RuntimeAuthorityRegistry.initialize(tmp_path / "control", identity_probe=probe)
+    with registry.account_guard(account()):
+        observed = registry.observe(account())
+        assert observed.registration is None
+        assert observed.lock_state == "held"
+    assert registry.observe(account()).lock_state == "free"
+    assert registry.read(account()) is None
+
+
+def test_status_reads_archived_registration_after_lease_release(tmp_path):
+    registry = RuntimeAuthorityRegistry.initialize(tmp_path / "control", identity_probe=probe)
+    with registry.claim(
+        account(),
+        run_id=uuid4(),
+        permit_digest="a" * 64,
+        expected_authorization_epoch=0,
+        stores=stores(tmp_path / "run"),
+    ) as lease:
+        lease.retire()
+        assert registry.observe(account()).lock_state == "held"
+    observed = registry.observe(account())
+    assert observed.lock_state == "free"
+    assert observed.registration.phase == "retired"
+    assert observed.registration.owner_id is None
+
+
+def test_status_refuses_replaced_registered_lock(tmp_path):
+    registry = RuntimeAuthorityRegistry.initialize(tmp_path / "control", identity_probe=probe)
+    with registry.claim(
+        account(),
+        run_id=uuid4(),
+        permit_digest="a" * 64,
+        expected_authorization_epoch=0,
+        stores=stores(tmp_path / "run"),
+    ):
+        lock = registry.root / f"{account().scope_digest}.lock"
+        lock.rename(lock.with_suffix(".original"))
+        lock.touch(mode=0o600)
+        with pytest.raises(RuntimeStorageUnavailable, match="lock was replaced"):
+            registry.observe(account())
+
+
+def test_status_refuses_a_registration_that_changed_during_observation(tmp_path, monkeypatch):
+    registry = RuntimeAuthorityRegistry.initialize(tmp_path / "control", identity_probe=probe)
+    bindings = stores(tmp_path / "run")
+    original = registry._observe_lock
+
+    def observe_then_claim(scope, registered):
+        result = original(scope, registered)
+        with registry.claim(
+            account(),
+            run_id=uuid4(),
+            permit_digest="a" * 64,
+            expected_authorization_epoch=0,
+            stores=bindings,
+        ):
+            pass
+        return result
+
+    monkeypatch.setattr(registry, "_observe_lock", observe_then_claim)
+    with pytest.raises(RuntimeStorageUnavailable, match="registration changed"):
+        registry.observe(account())
+
+
 def test_control_ownership_does_not_depend_on_readable_risk_storage(tmp_path):
     registry = RuntimeAuthorityRegistry.initialize(tmp_path / "control", identity_probe=probe)
     bindings = stores(tmp_path / "run")
@@ -547,9 +629,15 @@ def test_a_killed_owner_releases_only_the_process_lock_not_the_registered_identi
     try:
         assert select.select([child.stdout], [], [], 10)[0], "owner did not acknowledge acquisition"
         first = json.loads(child.stdout.readline())
+        assert registry.observe(account()).lock_state == "held"
         child.kill()
         child.communicate(timeout=10)
         assert child.returncode < 0
+        observed = registry.observe(account())
+        assert observed.lock_state == "free"
+        assert observed.registration.phase == "recovery_required"
+        assert observed.registration.owner_id is not None
+        assert observed.registration.process_generation == first["process_generation"]
         with registry.claim(
             account(),
             run_id=run_id,

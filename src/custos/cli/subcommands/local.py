@@ -47,6 +47,11 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     start.add_argument("--operator-id", required=True)
     start.add_argument("--simulation-origin", required=True)
     start.set_defaults(handler=_start)
+    status = actions.add_parser(
+        "production-status", help="Inspect the registered local production account state."
+    )
+    status.add_argument("--run-manifest", type=Path, required=True)
+    status.set_defaults(handler=_production_status)
     for name, help_text, handler in (
         (
             "production-preflight",
@@ -268,6 +273,50 @@ def _prepare(args: argparse.Namespace) -> int:
                 "release_bom_sha256": run.release_bom_sha256,
                 "toolkit_identity_sha256": run.toolkit_identity_sha256,
                 "effective_config_sha256": run.effective_config_digest,
+            },
+            sort_keys=True,
+        )
+    )
+    return 0
+
+
+def _production_status(args: argparse.Namespace) -> int:
+    from custos.local.manifest import parse_local_manifest
+    from custos.local.production_identity import (
+        load_production_service_identity,
+        open_production_registry,
+        read_system_file,
+    )
+
+    try:
+        profile = load_production_service_identity()
+        manifest = parse_local_manifest(read_system_file(args.run_manifest))
+        registry = open_production_registry(profile, read_only=True)
+        account = manifest.account_identity
+        observed = registry.observe(account)
+    except (OSError, ValueError, RuntimeError, KeyError) as error:
+        print(f"local production status unavailable: {type(error).__name__}", file=sys.stderr)
+        return 1
+    registration = observed.registration
+    status = (
+        "occupied"
+        if observed.lock_state == "held"
+        else (registration.phase if registration else "unregistered")
+    )
+    print(
+        json.dumps(
+            {
+                "status": status,
+                "source": "local_registry",
+                "account_lock": observed.lock_state,
+                "control_registry_id": str(registry.registry_id),
+                "account_scope": account.scope_digest,
+                "requested_run_id": str(manifest.run_id),
+                "registered_run_id": str(registration.run_id) if registration else None,
+                "registered_phase": registration.phase if registration else None,
+                "control_source": registration.control_source if registration else None,
+                "authorization_epoch": registration.authorization_epoch if registration else None,
+                "process_generation": registration.process_generation if registration else None,
             },
             sort_keys=True,
         )

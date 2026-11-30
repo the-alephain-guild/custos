@@ -123,6 +123,19 @@ returns an error status when the account preconditions fail. Treat its result
 as point-in-time evidence. A live startup must establish its own fresh
 account evidence and acquire the registered account lease.
 
+`arx-runner local production-status --run-manifest <path>` reports a point-in-time
+sample from the protected local registry. Invoke it as the service identity
+with the protected interpreter and `-I -B`. It opens SQLite in read-only mode,
+checks the named lock against the registered inode and briefly probes it with a
+nonblocking shared lock. The command creates no account guard or execution
+lease. The output names the requested and registered run IDs, the registered
+phase, authorization epoch, process generation and the observed lock state.
+An occupied lock can reflect preparation or shutdown. A free lock and an
+unretired registration indicate recovery is required. A retired registration
+records the prior run's retirement. Venue exposure and strategy readiness
+require their own observations. The status command does not access credentials
+or open a venue connection.
+
 `arx-runner local production-start` takes the same protected material inputs.
 It uses the production registry, profile, vault and compiled Papertrade
 endpoints. The account lock covers permit preparation, the public wallet read

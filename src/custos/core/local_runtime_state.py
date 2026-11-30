@@ -102,14 +102,27 @@ class RuntimeAuthoritySnapshot:
     phase: str
 
 
+@dataclass(frozen=True)
+class RuntimeAuthorityObservation:
+    registration: RuntimeAuthoritySnapshot | None
+    lock_state: Literal["held", "free", "absent"]
+
+
 class RuntimeAuthorityRegistry:
     """Persist internal ownership, independently of permit and venue validation."""
 
-    def __init__(self, root: Path, identity_probe: Callable[[Path], RuntimeStoreIdentity]) -> None:
+    def __init__(
+        self,
+        root: Path,
+        identity_probe: Callable[[Path], RuntimeStoreIdentity],
+        *,
+        read_only: bool = False,
+    ) -> None:
         self.root = root.resolve()
         self.path = self.root / "registry.sqlite3"
         self._marker = self.root / "registry.identity"
         self._probe = identity_probe
+        self._read_only = read_only
         try:
             self.registry_id = UUID(self._marker.read_text().strip())
         except (OSError, ValueError) as error:
@@ -177,7 +190,11 @@ class RuntimeAuthorityRegistry:
 
     @classmethod
     def open(
-        cls, root: Path, *, identity_probe: Callable[[Path], RuntimeStoreIdentity]
+        cls,
+        root: Path,
+        *,
+        identity_probe: Callable[[Path], RuntimeStoreIdentity],
+        read_only: bool = False,
     ) -> RuntimeAuthorityRegistry:
         root = Path(root)
         if (
@@ -188,13 +205,14 @@ class RuntimeAuthorityRegistry:
         ):
             raise RuntimeStorageUnavailable("registered authority storage is missing")
         cls._require_private_root(root)
-        registry = cls(root, identity_probe)
+        registry = cls(root, identity_probe, read_only=read_only)
         with registry._transaction():
             pass
         return registry
 
     @contextmanager
-    def _transaction(self):
+    def _transaction(self, *, read_only: bool = False):
+        read_only = read_only or self._read_only
         self._require_private_root(self.root)
         if (
             not self.path.is_file()
@@ -206,13 +224,17 @@ class RuntimeAuthorityRegistry:
         with self.path.open("rb") as stream:
             if stream.read(16) != b"SQLite format 3\x00":
                 raise RuntimeStorageUnavailable("registered authority database is not initialized")
+        mode = "ro" if read_only else "rw"
         connection = sqlite3.connect(
-            f"{self.path.as_uri()}?mode=rw", uri=True, isolation_level=None
+            f"{self.path.as_uri()}?mode={mode}", uri=True, isolation_level=None
         )
         connection.row_factory = sqlite3.Row
         try:
-            connection.execute("PRAGMA synchronous=FULL")
-            connection.execute("BEGIN IMMEDIATE")
+            if read_only:
+                connection.execute("BEGIN")
+            else:
+                connection.execute("PRAGMA synchronous=FULL")
+                connection.execute("BEGIN IMMEDIATE")
             row = connection.execute("SELECT * FROM registry_meta").fetchall()
             if (
                 len(row) != 1
@@ -294,6 +316,54 @@ class RuntimeAuthorityRegistry:
             ).fetchone()
             return self._snapshot(row) if row else None
 
+    def _registered_lock(
+        self, scope: str
+    ) -> tuple[RuntimeAuthoritySnapshot, tuple[str, str]] | None:
+        with self._transaction(read_only=True) as connection:
+            row = connection.execute(
+                "SELECT * FROM account_authority WHERE scope=?", (scope,)
+            ).fetchone()
+            if row is None:
+                return None
+            return self._snapshot(row), (row["lock_device"], row["lock_inode"])
+
+    def _observe_lock(
+        self, scope: str, registered: tuple[str, str] | None
+    ) -> Literal["held", "free", "absent"]:
+        path = self.root / f"{scope}.lock"
+        try:
+            with _LOCK_DESCRIPTOR_GUARD:
+                descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                _LOCK_DESCRIPTORS.add(descriptor)
+        except FileNotFoundError as error:
+            if registered is None:
+                return "absent"
+            raise RuntimeStorageUnavailable("registered account lock is unavailable") from error
+        except OSError as error:
+            raise RuntimeStorageUnavailable("account lock cannot be observed") from error
+        try:
+            actual = self._lock_identity(scope, descriptor)
+            if registered is not None and actual != registered:
+                raise RuntimeStorageUnavailable("registered account lock was replaced")
+            lock_state: Literal["held", "free"] = "free"
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                lock_state = "held"
+            self._lock_identity(scope, descriptor)
+            return lock_state
+        finally:
+            _release_lock(descriptor)
+
+    def observe(self, account: RuntimeAccountIdentity) -> RuntimeAuthorityObservation:
+        """Sample local control without creating a lock file or acquiring execution."""
+        scope = account.scope_digest
+        before = self._registered_lock(scope)
+        lock_state = self._observe_lock(scope, before[1] if before else None)
+        if before != self._registered_lock(scope):
+            raise RuntimeStorageUnavailable("account registration changed during status inspection")
+        return RuntimeAuthorityObservation(before[0] if before else None, lock_state)
+
     def claim(
         self,
         account: RuntimeAccountIdentity,
@@ -326,6 +396,8 @@ class RuntimeAuthorityRegistry:
             guard.close()
 
     def _acquire_account_lock(self, account: RuntimeAccountIdentity) -> int:
+        if self._read_only:
+            raise RuntimeAuthorityError("read-only registry cannot acquire account control")
         with self._transaction() as connection:
             registered = connection.execute(
                 "SELECT lock_device,lock_inode FROM account_authority WHERE scope=?",
