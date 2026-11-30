@@ -24,6 +24,7 @@ from nautilus_trader.model import (
     OrderFilled,
     OrderRejected,
     OrderSide,
+    OrderStatus,
     OrderType,
     PositionId,
     Price,
@@ -143,13 +144,13 @@ def close_order(identifier="close-7", *, reduce_only=True):
     )
 
 
-def native_fill(*, account=ACCOUNT, trade="close-trade-7"):
+def native_fill(*, account=ACCOUNT, trade="close-trade-7", venue="venue-7"):
     return OrderFilled(
         trader_id=TraderId("LOCAL-001"),
         strategy_id=StrategyId("LOCAL-001"),
         instrument_id=INSTRUMENT,
         client_order_id=ClientOrderId("close-7"),
-        venue_order_id=VenueOrderId("venue-7"),
+        venue_order_id=VenueOrderId(venue),
         account_id=AccountId(account),
         trade_id=TradeId(trade),
         order_side=OrderSide.SELL,
@@ -247,6 +248,53 @@ def build_gated(risk):
 @pytest.fixture
 def gated(local_risk):
     return build_gated(local_risk)
+
+
+@pytest.mark.parametrize("fault", [None, "other_intent", "new_snapshot", "multiple_fills"])
+def test_recovery_imports_only_a_close_matching_the_held_intent(gated, monkeypatch, fault):
+    assert gated.gate.submit_order(
+        lambda *args, **kwargs: None, close_order(), position_id=PositionId("PT-7")
+    )
+    gated.native_journal.prove_no_fill("close-7")
+    evidence = gated.native_journal.orders["close-7"]
+    evidence["kind"] = "filled"
+    del evidence["proof"]
+    intent = evidence["binding"]["intent_id"]
+    fill = native_fill(
+        trade="PTC-" + "b" * 32, venue="other" if fault == "other_intent" else intent
+    )
+    gated.cache.order = lambda _: SimpleNamespace(
+        status=OrderStatus.FILLED,
+        events=lambda: [fill, fill] if fault == "multiple_fills" else [fill],
+        filled_qty=fill.last_qty,
+        venue_order_id=fill.venue_order_id,
+    )
+    account_observation = SimpleNamespace(
+        account_source_healthy=True,
+        reconciliation_complete=True,
+        trading_covered_block=100,
+        source_block=100,
+        source_timestamp=1,
+        account_snapshot_keccak256="0x" + "a" * 64,
+        positions=(),
+    )
+    current = SimpleNamespace(**vars(account_observation))
+    if fault == "new_snapshot":
+        current.account_snapshot_keccak256 = "0x" + "c" * 64
+    monkeypatch.setattr(gated.storage, "account_observation", lambda: current)
+    matches = fault is None
+    port, store = gated.port, gated.risk.store
+    assert (
+        port.reconcile_recovery(
+            account_observation, store.risk_cohort(), gated.boundary.on_order_event
+        )
+        is matches
+    )
+    assert bool(store.risk_cohort().closings) is not matches
+    if matches:
+        assert not port.reconcile_recovery(
+            account_observation, store.risk_cohort(), gated.boundary.on_order_event
+        )
 
 
 def test_temporary_cash_refusal_compensates_only_the_unsent_prepared_opening(

@@ -9,17 +9,18 @@ from typing import Literal
 
 from custos.core.local_runtime_state import RuntimeLease
 from custos.core.loss_math import adverse_collateral_pnl
-from custos.core.order_nonexecution import NativeDispatchSnapshot
 from custos.core.runtime_authority import RuntimeAuthorityError, RuntimeStorageUnavailable
 from custos.engines.nautilus.account_observation import NativeAccountObservation
-from custos.engines.nautilus.local_reductions import LocalPapertradeReductions
+from custos.engines.nautilus.local_reductions import (
+    LocalPapertradeReductions,
+    matches_native_dispatch,
+)
 from custos.engines.nautilus.local_risk_cache import (
     CacheRiskFrame,
     CacheRiskMarket,
     CacheRiskUnavailable,
     cache_risk_frame,
 )
-from custos.engines.nautilus.order_evidence import NativeOrderEvidence
 from custos.engines.nautilus.runner_safety import NautilusCachedOrderSemantics
 from custos.engines.nautilus.runtime_storage import PapertradeRuntimeStorageProbe
 from custos.local.loss_state import CashRiskObservation, uint
@@ -55,26 +56,6 @@ def _same_account(first: NativeAccountObservation, second: NativeAccountObservat
             account_source_healthy=first.account_source_healthy,
         )
         == first
-    )
-
-
-def _binding_matches(native: NativeOrderEvidence, local: NativeDispatchSnapshot) -> bool:
-    value = native.binding
-    binding = local.binding
-    return (
-        value is not None
-        and native.journal.store_id == local.journal_id
-        and native.journal.sequence > local.missing_revision
-        and native.account_id == binding.native_account_id
-        and native.client_id == binding.client_id
-        and native.client_order_id == binding.client_order_id
-        and value.instrument_id == binding.instrument_id
-        and value.side == binding.side
-        and value.quantity == binding.quantity
-        and value.quote_quantity == binding.quote_quantity
-        and value.reduce_only == binding.reduce_only
-        and value.target == binding.target
-        and value.submission_params_keccak256 == binding.submission_params_keccak256
     )
 
 
@@ -148,7 +129,7 @@ class PapertradeRiskSource:
             if (
                 marker.state != "dispatched"
                 or evidence.kind != "filled"
-                or not _binding_matches(evidence, marker)
+                or not matches_native_dispatch(evidence, marker)
                 or reservation.reserved_notional
             ):
                 pending.add(identifier)

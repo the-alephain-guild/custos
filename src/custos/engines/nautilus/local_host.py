@@ -13,7 +13,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
-from fractions import Fraction
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +30,10 @@ from custos.core.runtime_authority import RuntimeAccountIdentity, RuntimeStorage
 from custos.core.toolkit_identity import RuntimeToolkitSnapshot
 from custos.engines.nautilus.account_observation import NativeAccountObservation
 from custos.engines.nautilus.local_papertrade_orders import PapertradeOrderRouting
-from custos.engines.nautilus.local_reductions import LocalPapertradeReductions
+from custos.engines.nautilus.local_reductions import (
+    LocalPapertradeReductions,
+    papertrade_position_size_matches,
+)
 from custos.engines.nautilus.local_risk_observation import PapertradeRiskSource
 from custos.engines.nautilus.local_risk_supervisor import PapertradeRiskSupervisor
 from custos.engines.nautilus.order_evidence import decode_document
@@ -56,6 +59,7 @@ from custos.local.production_identity import (
 )
 from custos.local.production_vault import read_production_session
 from custos.local.reservations import LocalReservationStore
+from custos.local.risk_cohort import LocalRiskCohort
 
 _log = get_logger("custos.local_host")
 _POLL = 0.1
@@ -156,18 +160,6 @@ def _configure_position_routing(config: object) -> object:
     return ConfigWrapper(raw)
 
 
-def _same_position_quantity(truth: Any, position: Any, instrument: Any) -> bool:
-    if instrument is None or truth.use_debt or truth.entry_price_raw <= 0:
-        return False
-    scale = 10**instrument.size_precision
-    exact = Fraction(
-        truth.margin_raw * truth.leverage * truth.price_scale_raw * scale,
-        10**18 * truth.entry_price_raw,
-    )
-    expected = Fraction(exact.numerator // exact.denominator, scale)
-    return Fraction(position.quantity.as_decimal()) == expected
-
-
 async def _flatten(
     *,
     node_task: asyncio.Task,
@@ -178,6 +170,7 @@ async def _flatten(
     strategy: Any,
     submit: Callable[..., bool],
     emit: Callable[[str], None],
+    reconcile_recovery: Callable[[NativeAccountObservation, LocalRiskCohort], bool] | None = None,
 ) -> bool:
     from nautilus_trader.model import ClientId, OrderSide, TimeInForce
 
@@ -195,6 +188,10 @@ async def _flatten(
             await asyncio.sleep(_POLL)
             continue
         cohort = store.risk_cohort()
+        if reconcile_recovery is not None and reconcile_recovery(account, cohort):
+            # Re-read both sources after mutating the ledger before any exit dispatch.
+            await asyncio.sleep(_POLL)
+            continue
         cache_positions = cache.positions_open(account_id=account_id)
         venue_positions = {position.position_id: position for position in account.positions}
         positions = {str(position.id): position for position in cache_positions}
@@ -230,8 +227,8 @@ async def _flatten(
                 key in requested
                 or truth.is_long != position.is_long
                 or truth.instrument_id != str(position.instrument_id)
-                or not _same_position_quantity(
-                    truth, position, cache.instrument(position.instrument_id)
+                or not papertrade_position_size_matches(
+                    truth, position.quantity.as_decimal(), cache.instrument(position.instrument_id)
                 )
             ):
                 continue
@@ -287,6 +284,7 @@ async def _drive(
     recovering: bool,
     stop_by: int,
     startup: ProductionStartup | None = None,
+    reconcile_recovery: Callable[[NativeAccountObservation, LocalRiskCohort], bool] | None = None,
 ) -> bool:
     handle = node.handle()
     task = asyncio.create_task(node.run_async())
@@ -359,6 +357,7 @@ async def _drive(
             strategy=strategy,
             submit=submit,
             emit=emit,
+            reconcile_recovery=reconcile_recovery,
         )
     finally:
         try:
@@ -662,6 +661,11 @@ async def run_local_papertrade(
                 if recovering
                 else stop_by,
                 startup=startup,
+                reconcile_recovery=partial(
+                    port.reconcile_recovery, record_order_event=boundary.on_order_event
+                )
+                if recovering
+                else None,
             )
         except BaseException:
             emit("recovery_required")

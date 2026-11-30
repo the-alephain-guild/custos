@@ -5,25 +5,72 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Callable
 from dataclasses import asdict
+from decimal import Decimal
+from fractions import Fraction
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 from uuid import UUID
 
-from nautilus_trader.model import ClientId, InstrumentId, OrderFilled
+from Crypto.Hash import keccak
+from nautilus_trader.model import ClientId, ClientOrderId, InstrumentId, OrderFilled, OrderStatus
 
 from custos.core.local_runtime_state import RuntimeLease
-from custos.core.order_nonexecution import NativeDispatchBinding, NativeNoFillSettlement
+from custos.core.order_nonexecution import (
+    NativeDispatchBinding,
+    NativeDispatchSnapshot,
+    NativeNoFillSettlement,
+)
 from custos.core.runtime_authority import RuntimeAuthorityError
+from custos.engines.nautilus.account_observation import (
+    NativeAccountObservation,
+    NativeAccountPosition,
+)
+from custos.engines.nautilus.order_evidence import NativeOrderEvidence
 from custos.engines.nautilus.runner_safety import NautilusCachedOrderSemantics
 from custos.engines.nautilus.runtime_storage import PapertradeRuntimeStorageProbe
 from custos.local.reservations import LocalReservationStore
 
 if TYPE_CHECKING:
     from custos.engines.nautilus.local_risk_supervisor import PapertradeRiskSupervisor
+    from custos.local.risk_cohort import LocalRiskCohort
 
 
 class NativeParamsFactory(Protocol):
     def submission_params_keccak256(self, params: dict[str, Any] | None = None) -> str: ...
+
+
+def papertrade_position_size_matches(
+    truth: NativeAccountPosition, quantity: Decimal, instrument: Any
+) -> bool:
+    if instrument is None or truth.use_debt or truth.entry_price_raw <= 0:
+        return False
+    scale = 10**instrument.size_precision
+    exact = Fraction(
+        truth.margin_raw * truth.leverage * truth.price_scale_raw * scale,
+        10**18 * truth.entry_price_raw,
+    )
+    return Fraction(quantity) == Fraction(exact.numerator // exact.denominator, scale)
+
+
+def matches_native_dispatch(native: NativeOrderEvidence, local: NativeDispatchSnapshot) -> bool:
+    value = native.binding
+    binding = local.binding
+    return (
+        value is not None
+        and native.journal.store_id == local.journal_id
+        and native.journal.sequence > local.missing_revision
+        and native.account_id == binding.native_account_id
+        and native.client_id == binding.client_id
+        and native.client_order_id == binding.client_order_id
+        and value.instrument_id == binding.instrument_id
+        and value.side == binding.side
+        and value.quantity == binding.quantity
+        and value.quote_quantity == binding.quote_quantity
+        and value.reduce_only == binding.reduce_only
+        and value.target == binding.target
+        and value.submission_params_keccak256 == binding.submission_params_keccak256
+    )
 
 
 class LocalPapertradeReductions:
@@ -266,6 +313,111 @@ class LocalPapertradeReductions:
                 client_order_id, reason="native_nonexecution_evidence_unverified"
             )
             raise
+
+    def _recovered_fill(
+        self, observed: NativeOrderEvidence, account: NativeAccountObservation
+    ) -> OrderFilled | None:
+        binding = observed.binding
+        assert binding is not None
+        semantics = self._bound_semantics()
+        cached = semantics.cached_order(ClientOrderId(observed.client_order_id))
+        if (
+            cached is None
+            or cached.status != OrderStatus.FILLED
+            or str(cached.venue_order_id) != binding.intent_id
+        ):
+            return None
+        fills = [event for event in cached.events() if isinstance(event, OrderFilled)]
+        if len(fills) != 1:
+            return None
+        event = fills[0]
+        if (
+            str(event.account_id) != observed.account_id
+            or str(event.client_order_id) != observed.client_order_id
+            or str(event.venue_order_id) != binding.intent_id
+            or str(event.instrument_id) != binding.instrument_id
+            or str(event.order_side) != binding.side
+            or event.last_qty != cached.filled_qty
+            or event.ts_event > account.source_timestamp * 10**9
+        ):
+            return None
+        position_id = str(event.position_id)
+        if binding.reduce_only:
+            if (
+                position_id != f"PT-{binding.target}"
+                or any(position.position_id == position_id for position in account.positions)
+                or event.last_qty.as_decimal() != binding.quantity
+                or re.fullmatch(r"PTC-[0-9a-f]{32}", str(event.trade_id)) is None
+            ):
+                return None
+            return event
+        for position in account.positions:
+            if position.position_id != position_id:
+                continue
+            source = f"papertrade:O:{position_id.removeprefix('PT-')}:".encode()
+            trade_id = "PTO-" + keccak.new(data=source, digest_bits=256).hexdigest()[:32]
+            collateral_value = Fraction(position.margin_raw * position.leverage, 10**18)
+            if (
+                position.opening_intent_id == binding.intent_id
+                and position.instrument_id == binding.instrument_id
+                and position.is_long == (binding.side == "BUY")
+                and position.leverage == self._store.authorization.manifest.limits.leverage
+                and str(event.trade_id) == trade_id
+                and event.ts_event == position.opened_at_ms * 10**6
+                and Fraction(event.last_px.as_decimal())
+                == Fraction(position.entry_price_raw, position.price_scale_raw)
+                and Fraction(binding.quantity) == collateral_value
+                and Fraction(semantics.fill_notional(event)) == collateral_value
+                and papertrade_position_size_matches(
+                    position,
+                    event.last_qty.as_decimal(),
+                    semantics.canonical_cache.instrument(event.instrument_id),
+                )
+            ):
+                return event
+        return None
+
+    def reconcile_recovery(
+        self,
+        account: NativeAccountObservation,
+        cohort: LocalRiskCohort,
+        record_order_event: Callable[[OrderFilled], None],
+    ) -> bool:
+        """Reapply proven startup fills lost before the strategy began receiving events."""
+        if account.trading_covered_block < account.source_block:
+            return False
+        outstanding = [
+            order.native_dispatch for order in cohort.orders if order.reservation.reserved_notional
+        ]
+        outstanding.extend(close.native_dispatch for close in cohort.closings)
+        changed = False
+        with self.runtime_lease.control_action():
+            for marker in outstanding:
+                if marker is None:
+                    continue
+                identifier = marker.binding.client_order_id
+                observed = self._storage.order_evidence(identifier)
+                if observed.kind == "proven_no_fill":
+                    changed = self.reconcile_no_fill(identifier) or changed
+                elif (
+                    observed.kind == "filled"
+                    and marker.state == "dispatched"
+                    and matches_native_dispatch(observed, marker)
+                ):
+                    event = self._recovered_fill(observed, account)
+                    if event is None:
+                        continue
+                    current = self._storage.account_observation()
+                    if (
+                        not current.account_source_healthy
+                        or not current.reconciliation_complete
+                        or current.trading_covered_block < current.source_block
+                        or current.account_snapshot_keccak256 != account.account_snapshot_keccak256
+                    ):
+                        break
+                    record_order_event(event)
+                    changed = True
+        return changed
 
     def dispatch_failed(self, client_order_id: str) -> None:
         if self._claims.load(client_order_id) is not None:

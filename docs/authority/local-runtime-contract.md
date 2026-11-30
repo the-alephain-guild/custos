@@ -152,7 +152,17 @@ material, including reservations. Strategy submit, close, modify and cancel
 calls are blocked while admission is pending. If startup cannot be confirmed,
 the Host stops and preserves the recovery record.
 
-Recovery retains the registered state and journal. It verifies the current
+Recovery retains the registered state and journal. Native startup reconciliation
+can restore a fill before the strategy receives callbacks. Before attempting
+to flatten, the Host checks unsettled dispatch records against the held Native
+journal and the canonical cache. It applies a single terminal fill only when
+the original route, intent, position and quantities agree with reconciled
+account evidence. It uses the same stable venue trade identity as the live
+callback, so a later duplicate does not change economic exposure. A proven
+no-fill outcome uses the existing no-execution settlement. Ambiguous outcomes
+remain outstanding.
+
+Recovery verifies the current
 session and held reconciliation while keeping the Native increase blocker
 frozen. Close and cancel remain subject to the existing ownership, journal and
 venue checks. SIGINT and SIGTERM request a drain in the foreground Host.
