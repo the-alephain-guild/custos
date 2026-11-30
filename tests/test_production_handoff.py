@@ -69,3 +69,26 @@ def test_independent_flat_observation_checks_source_and_old_session(flat_wallet,
         assert reply["old_sessions_absent_from_venue"] is (fault is None)
         assert reply["source_stop_block"] == 100
         assert reply["venue_source_block"] == 101
+
+
+@pytest.mark.parametrize("extra", [[], ["--chain-check"]])
+def test_handoff_cli_explicitly_selects_chain_check(monkeypatch, capsys, extra):
+    import json
+
+    from custos.cli.subcommands import main
+    from custos.engines.nautilus import production_handoff
+    from custos.local import production_identity
+
+    profile = object()
+    monkeypatch.setattr(production_identity, "load_production_service_identity", lambda: profile)
+    monkeypatch.setattr(production_identity, "read_system_file", lambda path: b"manifest bytes")
+
+    async def observe(protected_profile, manifest, *, chain_check):
+        assert protected_profile is profile
+        assert manifest == b"manifest bytes"
+        assert chain_check is bool(extra)
+        return {"venue_flat": True, "chain_checked": chain_check}
+
+    monkeypatch.setattr(production_handoff, "observe_handoff_venue", observe)
+    assert main(["local", "production-handoff-check", "--run-manifest", "/manifest", *extra]) == 0
+    assert json.loads(capsys.readouterr().out) == {"venue_flat": True, "chain_checked": bool(extra)}

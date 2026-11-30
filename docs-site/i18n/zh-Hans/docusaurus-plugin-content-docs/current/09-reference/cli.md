@@ -264,6 +264,7 @@ sidebar_position: 1
 | 参数 | 要求 | 默认值 | 可选值 / 重复 |
 |---|---|---|---|
 | `--run-manifest` | 必填 | — | — |
+| `--chain-check` | 可选 | `False` | — |
 
 ### local production-preflight
 

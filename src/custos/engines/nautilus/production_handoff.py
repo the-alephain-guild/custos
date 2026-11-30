@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import cast
 
@@ -9,6 +10,7 @@ from custos.core.runtime_handoff import SourceSessionWitness, SourceStopWitness
 from custos.engines.nautilus.account_observation import NativeAccountObservation
 from custos.engines.nautilus.local_host import _account_from_factory, _require_direct_connection
 from custos.engines.nautilus.native_runtime_artifact import measure_native_runtime_archive
+from custos.engines.nautilus.production_handoff_chain import observe_old_sessions_on_chain
 from custos.engines.nautilus.production_preflight import (
     _public_funds,
     _public_tip,
@@ -77,7 +79,7 @@ def check_handoff_venue_observation(
 
 
 async def observe_handoff_venue(
-    profile: ProductionIdentity, manifest_bytes: bytes
+    profile: ProductionIdentity, manifest_bytes: bytes, *, chain_check: bool = False
 ) -> dict[str, object]:
     from nautilus_trader.adapters.papertrade import PapertradeExecutionClientFactory
 
@@ -105,9 +107,37 @@ async def observe_handoff_venue(
     )
     maximum_age = manifest.data_policy.max_account_age_seconds
     native, public = await observe_readonly_account(account, maximum_age)
+    chain = None
+    if chain_check:
+        check_handoff_venue_observation(
+            source.stop, source.sessions, native, public, maximum_age=maximum_age, now=time.time()
+        )
+        chain = await asyncio.to_thread(
+            observe_old_sessions_on_chain,
+            account,
+            addresses={witness.session_address for witness in source.sessions},
+            minimum_block=max(
+                native.trading_covered_block, cast(int, public["indexedThroughBlock"])
+            ),
+            minimum_timestamp=max(
+                native.source_timestamp, cast(int, public["indexedThroughTimestamp"])
+            ),
+            maximum_age=maximum_age,
+        )
     if registry.observe(account) != before or registry.read_handoff_source(account) != source:
         raise ValueError("handoff source changed during the independent read")
+    now = time.time()
     report = check_handoff_venue_observation(
-        source.stop, source.sessions, native, public, maximum_age=maximum_age, now=time.time()
+        source.stop, source.sessions, native, public, maximum_age=maximum_age, now=now
     )
+    if chain is not None:
+        if not 0 <= now - chain.finalized_timestamp <= maximum_age:
+            raise ValueError("handoff chain finalized block expired before publication")
+        report.update(
+            revocation_evidence="venue_and_finalized_chain",
+            old_sessions_absent_from_chain=chain.old_sessions_absent,
+            chain_finalized_block=chain.finalized_block,
+            chain_finalized_block_hash=chain.finalized_block_hash,
+            chain_finalized_timestamp=chain.finalized_timestamp,
+        )
     return {**report, "transfer_id": str(source.request.transfer_id)}

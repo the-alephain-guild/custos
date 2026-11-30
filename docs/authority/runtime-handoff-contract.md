@@ -80,6 +80,23 @@ still present in the venue index. `revocation_evidence=venue_index_only`
 identifies the scope of that report. The checker leaves ownership and
 handoff phase unchanged.
 
+With `--chain-check`, the checker also reads the original wallet's full
+session history at one fresh finalized HyperEVM block that covers both
+venue observations. The official HyperEVM JSON-RPC is used without a
+signer, with canonical block-hash selectors for contract and session reads.
+The checker verifies the inspected exchange and session manager proxies,
+their implementations, and the manager currently selected by the
+exchange. Every examined session must return two zero ABI words for
+`old_sessions_absent_from_chain` to be true. A registered but expired
+session still counts as present. Endpoint errors, incompatible contract
+changes or stale observations prevent the combined report.
+
+`revocation_evidence=venue_and_finalized_chain` includes the finalized
+block number, hash and timestamp. Check both absence fields independently.
+This report records state at the sampled block and does not establish the
+identity of a revocation transaction. Like the venue-only check, it does
+not advance handoff or authorize the target.
+
 ### Local operator ingress
 
 `arx-runner local authorize-handoff` signs a local-to-platform drain request

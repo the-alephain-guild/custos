@@ -264,6 +264,7 @@ The following tables are generated from the actual parser. Defaults are shown wi
 | Option | Requirement | Default | Choices / repetition |
 |---|---|---|---|
 | `--run-manifest` | required | — | — |
+| `--chain-check` | optional | `False` | — |
 
 ### local production-preflight
 
