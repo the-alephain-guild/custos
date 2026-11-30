@@ -26,6 +26,15 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     )
     _register_material(prepare)
     prepare.set_defaults(handler=_prepare)
+    authorize = actions.add_parser(
+        "authorize", help="Issue a signed local permit as the configured operator."
+    )
+    authorize.add_argument("--run-manifest", type=Path, required=True)
+    authorize.add_argument("--authorization-epoch", type=int, required=True)
+    authorize.add_argument("--not-before-utc")
+    authorize.add_argument("--expires-at-utc", required=True)
+    authorize.add_argument("--exit-until-utc", required=True)
+    authorize.set_defaults(handler=_authorize)
     initialize = actions.add_parser(
         "simulation-init", help="Initialize a private state directory for a simulated venue."
     )
@@ -88,6 +97,24 @@ def _read_input(path: Path, *, private: bool = False) -> bytes:
     ):
         raise ValueError("local prepare document changed while reading")
     return payload
+
+
+def _authorize(args: argparse.Namespace) -> int:
+    from custos.local.permit_issuer import issue_operator_permit
+
+    try:
+        envelope = issue_operator_permit(
+            run_manifest=args.run_manifest,
+            authorization_epoch=args.authorization_epoch,
+            not_before_utc=args.not_before_utc,
+            expires_at_utc=args.expires_at_utc,
+            exit_until_utc=args.exit_until_utc,
+        )
+    except (OSError, ValueError) as error:
+        print(f"local permit issuance refused: {type(error).__name__}", file=sys.stderr)
+        return 1
+    sys.stdout.buffer.write(envelope)
+    return 0
 
 
 def _simulation_init(args: argparse.Namespace) -> int:

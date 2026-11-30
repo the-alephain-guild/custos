@@ -21,6 +21,18 @@ The strict versioned manifest binds:
 
 A separate operator authorization command signs an immutable local permit using a local management signing identity. It binds the exact manifest digest, operator identity, permit UUID, issue and expiry times and the expected authorization epoch. The daemon verifies the signature against a provisioned local trust root; it cannot authorize itself. The management signing material is not the venue trading session key. Production requires a separately controlled offline signer or an isolated operator identity: the daemon and loaded strategy cannot read or decrypt the management private material, invoke its signer, or replace the provisioned public trust root. In a container, do not mount signing material or its decryption identities; mount the trusted public root read-only, drop mount/admin capabilities, and run as a non-root identity. Bare-host production needs an equivalent independent service identity and file ownership boundary. Sharing an operator UID, writable trust root or management decryption identity is development-only and must not pass production preflight. Test attempted signing, material access and root replacement from the real daemon identity, not a mocked permission check. Untrusted manifests never select the trusted root or signing identity.
 
+`arx-runner local authorize` is the bare-host operator command. Invoke it
+with the protected interpreter and `-I -B`. The fixed administrator policy
+binds the operator UID, management public key, private key path and control
+registry UUID. The command checks the actual operator UID before opening
+the key. The key is an unencrypted PKCS#8 Ed25519 PEM, owned by the operator
+with no group or other access. The key must match the policy public key.
+Pass the protected run manifest, expected authorization epoch, expiry and
+exit deadline. `--not-before-utc` defaults to the issuance time. UTC values
+use six fractional digits and a trailing `Z`. The command emits one exact
+canonical signed envelope on stdout. Install those bytes unchanged where
+the Host can read them. Signing takes no execution lease or venue action.
+
 Permits use explicit UTC instants. Expired, future-invalid, wrong-account, wrong-authorization-epoch, reused-after-supersession or digest-conflicting permits refuse new activation before importing strategy code. Renewal and configuration changes require explicit operator authorization. Expiry blocks new risk; a valid, independently checked reduction/stop path remains available to the extent the venue still accepts the trading credential. No promise of executable exits survives an expired or revoked venue session.
 
 Mutable source directories are not local live artifacts. Material is prepared and verified before activation; the existing toolkit/engine identity judge is reused after its normal review and integration. Local verification is not platform release approval or promotion evidence.

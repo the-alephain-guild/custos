@@ -210,6 +210,16 @@ The following tables are generated from the actual parser. Defaults are shown wi
 | `--effective-config` | required | — | — |
 | `--toolkit-identity` | optional | `/usr/local/share/custos/toolkit-identity.json` | — |
 
+### local authorize
+
+| Option | Requirement | Default | Choices / repetition |
+|---|---|---|---|
+| `--run-manifest` | required | — | — |
+| `--authorization-epoch` | required | — | — |
+| `--not-before-utc` | optional | — | — |
+| `--expires-at-utc` | required | — | — |
+| `--exit-until-utc` | required | — | — |
+
 ### local simulation-init
 
 | Option | Requirement | Default | Choices / repetition |

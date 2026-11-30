@@ -210,6 +210,16 @@ sidebar_position: 1
 | `--effective-config` | 必填 | — | — |
 | `--toolkit-identity` | 可选 | `/usr/local/share/custos/toolkit-identity.json` | — |
 
+### local authorize
+
+| 参数 | 要求 | 默认值 | 可选值 / 重复 |
+|---|---|---|---|
+| `--run-manifest` | 必填 | — | — |
+| `--authorization-epoch` | 必填 | — | — |
+| `--not-before-utc` | 可选 | — | — |
+| `--expires-at-utc` | 必填 | — | — |
+| `--exit-until-utc` | 必填 | — | — |
+
 ### local simulation-init
 
 | 参数 | 要求 | 默认值 | 可选值 / 重复 |
