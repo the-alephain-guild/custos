@@ -25,6 +25,12 @@ from custos.core.runtime_authority import (
     RuntimeFenceStale,
     RuntimeStorageUnavailable,
 )
+from custos.core.runtime_handoff import (
+    RuntimeHandoffRequest,
+    persist_drain,
+    read_drain,
+    require_unused_transfer_id,
+)
 
 if TYPE_CHECKING:
     from custos.core.runtime_account_guard import PreparedRuntimeClaim
@@ -238,11 +244,16 @@ class RuntimeAuthorityRegistry:
             row = connection.execute("SELECT * FROM registry_meta").fetchall()
             if (
                 len(row) != 1
-                or row[0]["schema_version"] != 1
+                or row[0]["schema_version"] not in (1, 2)
                 or row[0]["registry_id"] != str(self.registry_id)
                 or self._marker.read_text().strip() != str(self.registry_id)
             ):
                 raise RuntimeStorageUnavailable("authority registry identity differs")
+            handoff_table = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_handoff'"
+            ).fetchone()
+            if (row[0]["schema_version"] == 2) != (handoff_table is not None):
+                raise RuntimeStorageUnavailable("authority registry handoff schema differs")
             yield connection
             connection.commit()
         except sqlite3.Error as error:
@@ -315,6 +326,36 @@ class RuntimeAuthorityRegistry:
                 "SELECT * FROM account_authority WHERE scope=?", (account.scope_digest,)
             ).fetchone()
             return self._snapshot(row) if row else None
+
+    def _drain_for_registration(
+        self, connection: sqlite3.Connection, scope: str, row: sqlite3.Row | None
+    ) -> RuntimeHandoffRequest | None:
+        pending = read_drain(connection, scope)
+        if pending is not None and (
+            row is None
+            or pending.control_registry_id != self.registry_id
+            or str(pending.source_run_id) != row["run_id"]
+            or pending.source_control != row["control_source"]
+            or pending.source_epoch != row["authorization_epoch"]
+        ):
+            raise RuntimeStorageUnavailable("handoff no longer names the original registration")
+        return pending
+
+    def read_handoff(self, account: RuntimeAccountIdentity) -> RuntimeHandoffRequest | None:
+        scope = account.scope_digest
+        with self._transaction(read_only=True) as connection:
+            row = connection.execute(
+                "SELECT * FROM account_authority WHERE scope=?", (scope,)
+            ).fetchone()
+            return self._drain_for_registration(connection, scope, row)
+
+    def _require_handoff_claim_allowed(
+        self, connection: sqlite3.Connection, scope: str, row: sqlite3.Row | None
+    ) -> None:
+        if self._drain_for_registration(connection, scope, row) is not None and (
+            row is None or row["phase"] != "recovery_required"
+        ):
+            raise RuntimeAuthorityError("handoff draining prevents a replacement run")
 
     def _registered_lock(
         self, scope: str
@@ -506,6 +547,7 @@ class RuntimeAuthorityRegistry:
             row = connection.execute(
                 "SELECT * FROM account_authority WHERE scope=?", (account.scope_digest,)
             ).fetchone()
+            self._require_handoff_claim_allowed(connection, account.scope_digest, row)
             identity = self._lock_identity(account.scope_digest, lock_descriptor)
             epoch, _generation = self._admit_claim(
                 row,
@@ -594,6 +636,7 @@ class RuntimeAuthorityRegistry:
             row = connection.execute(
                 "SELECT * FROM account_authority WHERE scope=?", (account.scope_digest,)
             ).fetchone()
+            self._require_handoff_claim_allowed(connection, account.scope_digest, row)
             if (tuple(row) if row is not None else None) != checkpoint.registration:
                 raise RuntimeFenceStale("runtime registration changed after preparation")
             lock_identity = self._lock_identity(account.scope_digest, lock_descriptor)
@@ -735,6 +778,45 @@ class RuntimeLease:
         self._require_open()
         with self._registry._transaction() as connection:
             self._assert_control(connection)
+
+    def begin_handoff_drain(
+        self, request: RuntimeHandoffRequest, *, freeze: Callable[[], None]
+    ) -> RuntimeHandoffRequest:
+        """Freeze the current source before recording the durable drain interlock."""
+        self._require_open()
+        if not isinstance(request, RuntimeHandoffRequest) or (
+            request.control_registry_id != self.control_registry_id
+            or request.account_scope != self.fence.account_scope
+            or request.source_run_id != self.fence.run_id
+            or request.source_control != self.fence.control_source
+            or request.source_epoch != self.fence.authorization_epoch
+        ):
+            raise RuntimeFenceStale("handoff request does not name the current source")
+        with self._action_guard:
+            self.assert_current()
+            with self._registry._transaction() as connection:
+                row = self._assert_control(connection)
+                pending = self._registry._drain_for_registration(
+                    connection, self.fence.account_scope, row
+                )
+                if pending is not None and pending != request:
+                    raise RuntimeAuthorityError("handoff conflicts with recorded request")
+                if pending is None:
+                    require_unused_transfer_id(connection, request.transfer_id)
+                freeze()
+                if pending is None:
+                    persist_drain(connection, request)
+        return request
+
+    def pending_handoff(self) -> RuntimeHandoffRequest | None:
+        self._require_open()
+        with self._action_guard, self._registry._transaction(read_only=True) as connection:
+            row = self._assert_control(connection)
+            return self._registry._drain_for_registration(connection, self.fence.account_scope, row)
+
+    def assert_increase_allowed(self) -> None:
+        if self.pending_handoff() is not None:
+            raise RuntimeAuthorityError("handoff draining prevents risk increase")
 
     @contextmanager
     def control_action(self):

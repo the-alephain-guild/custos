@@ -28,6 +28,21 @@ No-unresolved-intent is independent of no-open-position. A queued open can recre
 
 This local state machine does not duplicate platform business states. Public platform messages and local transfer records must be distinct contracts. The prepare and commit interfaces do not exist yet and must be implemented and consumed using shared vectors before a real transfer is accepted.
 
+The local source can persist `draining` under its current execution lease.
+The trusted caller supplies the immutable source and target request and freezes
+the actual Native risk-increase blocker under the same process action guard
+before recording it. The prepared order and dispatch boundaries check the
+record. The Host uses the existing reduction and shutdown path on observing the
+drain. Intents already dispatched still require terminal venue proof.
+
+The first drain upgrades the internal registry schema and inserts the request
+in one transaction. A runner that understands only schema 1 refuses a changed
+registry. While the record exists, the original permit can recover an
+unretired source for exit. A retired source cannot establish another run
+through the ordinary claim path. The drain grants no target authority.
+Operator-signed request ingress, the independent flat proof, credential
+revocation proof and the target ownership transaction are separate steps.
+
 ## Failure, retry and cancellation
 
 Every operation is bound to transfer UUID and exact payload digest. Same UUID/content retries are idempotent; same UUID/different content is a conflict. Database commit precedes externally visible transfer success. An acknowledgement cannot claim that the target is trading.

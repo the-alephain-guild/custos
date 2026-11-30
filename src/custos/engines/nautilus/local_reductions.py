@@ -198,6 +198,7 @@ class LocalPapertradeReductions:
         ).endswith(".PAPERTRADE"):
             raise RuntimeAuthorityError("local opening requires a Native Papertrade instrument")
         self._store.require_opening_instrument(str(intent.order.instrument_id))
+        self.runtime_lease.assert_increase_allowed()
         if self._risk_supervisor is not None:
             self._risk_supervisor.require_increase_ready()
         return False
@@ -247,11 +248,12 @@ class LocalPapertradeReductions:
             raise
 
     def begin_dispatch(self, client_order_id: str) -> bool:
-        if self._risk_supervisor is not None:
-            marker = self._dispatch.load(client_order_id)
-            if marker is None:
-                raise RuntimeAuthorityError("risk refresh requires the original prepared marker")
-            if not marker.binding.reduce_only:
+        marker = self._dispatch.load(client_order_id)
+        if marker is None:
+            raise RuntimeAuthorityError("dispatch requires the original prepared marker")
+        if not marker.binding.reduce_only:
+            self.runtime_lease.assert_increase_allowed()
+            if self._risk_supervisor is not None:
                 self._risk_supervisor.require_increase_ready()
         return self._dispatch.begin_dispatch(client_order_id)
 

@@ -285,6 +285,7 @@ async def _drive(
     stop_by: int,
     startup: ProductionStartup | None = None,
     reconcile_recovery: Callable[[NativeAccountObservation, LocalRiskCohort], bool] | None = None,
+    handoff_pending: Callable[[], bool] | None = None,
 ) -> bool:
     handle = node.handle()
     task = asyncio.create_task(node.run_async())
@@ -318,9 +319,12 @@ async def _drive(
                 if not startup.observe(observation):
                     await asyncio.sleep(_POLL)
                     continue
-            if stop_requested.is_set() or fault.is_set() or recovering:
+            draining = handoff_pending is not None and handoff_pending()
+            if stop_requested.is_set() or fault.is_set() or recovering or draining:
                 reason = (
-                    "recovery"
+                    "handoff_draining"
+                    if draining
+                    else "recovery"
                     if recovering
                     else "risk_recording_failed"
                     if fault.is_set()
@@ -657,6 +661,7 @@ async def run_local_papertrade(
                 fault=fault,
                 emit=emit,
                 recovering=recovering,
+                handoff_pending=lambda: lease.pending_handoff() is not None,
                 stop_by=window.exit_until - _NATIVE_SIGNATURE_SECONDS - 1
                 if recovering
                 else stop_by,
