@@ -28,8 +28,11 @@ from custos.core.runtime_authority import (
 from custos.core.runtime_handoff import (
     RuntimeHandoffConflict,
     RuntimeHandoffRequest,
+    SourceSessionWitness,
     persist_drain,
+    persist_source_session,
     read_drain,
+    read_source_sessions,
     require_unused_transfer_id,
 )
 
@@ -245,15 +248,20 @@ class RuntimeAuthorityRegistry:
             row = connection.execute("SELECT * FROM registry_meta").fetchall()
             if (
                 len(row) != 1
-                or row[0]["schema_version"] not in (1, 2)
+                or row[0]["schema_version"] not in (1, 2, 3)
                 or row[0]["registry_id"] != str(self.registry_id)
                 or self._marker.read_text().strip() != str(self.registry_id)
             ):
                 raise RuntimeStorageUnavailable("authority registry identity differs")
-            handoff_table = connection.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_handoff'"
-            ).fetchone()
-            if (row[0]["schema_version"] == 2) != (handoff_table is not None):
+            schema = row[0]["schema_version"]
+            tables = {
+                value["name"]
+                for value in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                    " AND name IN ('runtime_handoff','runtime_source_sessions')"
+                )
+            }
+            if tables != set(("runtime_handoff", "runtime_source_sessions")[: schema - 1]):
                 raise RuntimeStorageUnavailable("authority registry handoff schema differs")
             yield connection
             connection.commit()
@@ -349,6 +357,26 @@ class RuntimeAuthorityRegistry:
                 "SELECT * FROM account_authority WHERE scope=?", (scope,)
             ).fetchone()
             return self._drain_for_registration(connection, scope, row)
+
+    def read_handoff_source_sessions(
+        self, account: RuntimeAccountIdentity
+    ) -> tuple[SourceSessionWitness, ...]:
+        scope = account.scope_digest
+        with self._transaction(read_only=True) as connection:
+            row = connection.execute(
+                "SELECT * FROM account_authority WHERE scope=?", (scope,)
+            ).fetchone()
+            request = self._drain_for_registration(connection, scope, row)
+            if (
+                request is None
+                or row is None
+                or row["phase"] != "retired"
+                or row["owner_id"] is not None
+            ):
+                raise RuntimeAuthorityError(
+                    "source must be retired before reading handoff session history"
+                )
+            return read_source_sessions(connection, request, row)
 
     def _require_handoff_claim_allowed(
         self, connection: sqlite3.Connection, scope: str, row: sqlite3.Row | None
@@ -683,7 +711,14 @@ class RuntimeAuthorityRegistry:
                     *lock_identity,
                 ),
             )
-        return RuntimeLease(self, fence, stores, lock_descriptor, active_probe)
+        return RuntimeLease(
+            self,
+            fence,
+            stores,
+            lock_descriptor,
+            active_probe,
+            new_authorization=row is None or row["phase"] == "retired",
+        )
 
     def _current(self, connection: sqlite3.Connection, fence: RuntimeFence) -> sqlite3.Row:
         row = connection.execute(
@@ -711,6 +746,8 @@ class RuntimeLease:
         stores: RuntimeStorageBindings,
         lock_descriptor: int,
         identity_probe: Callable[[Path], RuntimeStoreIdentity],
+        *,
+        new_authorization: bool,
     ) -> None:
         self._registry = registry
         self.fence = fence
@@ -721,6 +758,7 @@ class RuntimeLease:
         self._lock_descriptor = lock_descriptor
         self._action_guard = threading.RLock()
         self._observed_journal_sequence: int | None = None
+        self._new_authorization = new_authorization
 
     def __enter__(self) -> RuntimeLease:
         return self
@@ -779,6 +817,26 @@ class RuntimeLease:
         self._require_open()
         with self._registry._transaction() as connection:
             self._assert_control(connection)
+
+    def record_source_session(self, witness: SourceSessionWitness) -> None:
+        """Record the first source selection of this process under held Native continuity."""
+        self._require_open()
+        if (
+            type(witness) is not SourceSessionWitness
+            or witness.journal_id != self.journal_store.store_id
+        ):
+            raise RuntimeAuthorityError("source session does not name the held journal")
+        with self._action_guard:
+            self.assert_current()
+            if witness.checkpoint_revision > self.observed_journal_sequence:
+                raise RuntimeAuthorityError(
+                    "source session is ahead of the observed journal revision"
+                )
+            with self._registry._transaction() as connection:
+                self._assert_control(connection)
+                persist_source_session(
+                    connection, self.fence, witness, new_authorization=self._new_authorization
+                )
 
     def begin_handoff_drain(
         self, request: RuntimeHandoffRequest, *, freeze: Callable[[], None]

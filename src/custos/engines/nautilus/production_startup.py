@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from decimal import Decimal
 from fractions import Fraction
@@ -21,7 +22,12 @@ class ProductionStartup:
     flat_material_digest: str | None
     admitted: bool = field(default=False, init=False)
 
-    def observe(self, account: NativeAccountObservation) -> bool:
+    def observe(
+        self,
+        account: NativeAccountObservation,
+        *,
+        before_admission: Callable[[NativeAccountObservation], None] | None = None,
+    ) -> bool:
         if (
             not account.account_source_healthy
             or not account.reconciliation_complete
@@ -45,6 +51,8 @@ class ProductionStartup:
             or account.consumable_debt_raw
         ):
             raise RuntimeAuthorityError("production startup flat account material differs")
+        if before_admission is not None:
+            before_admission(account)
         self.admitted = True
         return True
 

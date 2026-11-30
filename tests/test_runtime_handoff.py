@@ -7,7 +7,11 @@ from uuid import uuid4
 import pytest
 
 from custos.core.local_runtime_state import RuntimeAuthorityRegistry
-from custos.core.runtime_authority import RuntimeAuthorityError, RuntimeFenceStale
+from custos.core.runtime_authority import (
+    RuntimeAuthorityError,
+    RuntimeFenceStale,
+    RuntimeStorageUnavailable,
+)
 from tests.test_local_runtime_state import probe, stores
 from tests.test_runtime_authority import account
 
@@ -136,3 +140,60 @@ def test_registry_upgrade_and_record_roll_back_together(running, monkeypatch):
         )
     assert freezes == [True]
     assert registry.read_handoff(account()) is None
+
+
+def session_witness(lease, address_suffix="1"):
+    from custos.core.runtime_handoff import SourceSessionWitness
+
+    return SourceSessionWitness(
+        session_address="0x" + address_suffix * 40,
+        journal_id=lease.journal_store.store_id,
+        checkpoint_revision=9,
+        account_snapshot_keccak256="0x" + "b" * 64,
+        source_block=100,
+        source_timestamp=200,
+    )
+
+
+def test_review_after_recovery_retains_both_selected_addresses(running):
+    registry, lease, request, arguments = running
+    first = session_witness(lease)
+    lease.record_source_session(first)
+    lease.record_source_session(first)
+    with pytest.raises(RuntimeAuthorityError, match="session conflicts"):
+        lease.record_source_session(session_witness(lease, "2"))
+    lease.begin_handoff_drain(request, freeze=lambda: None)
+    with pytest.raises(RuntimeAuthorityError, match="retired"):
+        registry.read_handoff_source_sessions(account())
+    lease.close()
+    with registry.claim(account(), **(arguments | {"expected_authorization_epoch": 1})) as resumed:
+        rotated = session_witness(resumed, "2")
+        resumed.record_source_session(rotated)
+        resumed.retire()
+    assert registry.read_handoff_source_sessions(account()) == (first, rotated)
+
+
+@pytest.mark.parametrize("record_first", [True, False])
+def test_gaps_cannot_form_complete_source_session_history(running, record_first):
+    registry, lease, request, arguments = running
+    if record_first:
+        lease.record_source_session(session_witness(lease))
+    lease.begin_handoff_drain(request, freeze=lambda: None)
+    lease.close()
+    arguments["expected_authorization_epoch"] = 1
+    with registry.claim(account(), **arguments):
+        pass
+    with registry.claim(account(), **arguments) as resumed:
+        resumed.record_source_session(session_witness(resumed, "2"))
+        resumed.retire()
+    with pytest.raises(RuntimeStorageUnavailable, match="session history is incomplete"):
+        registry.read_handoff_source_sessions(account())
+
+
+def test_session_must_name_the_held_journal_and_observed_floor(running):
+    _, lease, _, _ = running
+    witness = session_witness(lease)
+    with pytest.raises(RuntimeAuthorityError, match="held journal"):
+        lease.record_source_session(replace(witness, journal_id=uuid4()))
+    with pytest.raises(RuntimeAuthorityError, match="journal revision"):
+        lease.record_source_session(replace(witness, checkpoint_revision=10))

@@ -113,7 +113,7 @@ def read_drain(connection: sqlite3.Connection, scope: str) -> RuntimeHandoffRequ
 
 def require_unused_transfer_id(connection: sqlite3.Connection, transfer_id: UUID) -> None:
     if (
-        handoff_schema_version(connection) == 2
+        handoff_schema_version(connection) >= 2
         and connection.execute(
             "SELECT 1 FROM runtime_handoff WHERE transfer_id=?", (str(transfer_id),)
         ).fetchone()
@@ -122,21 +122,37 @@ def require_unused_transfer_id(connection: sqlite3.Connection, transfer_id: UUID
         raise RuntimeHandoffConflict("handoff transfer ID is already recorded for another account")
 
 
-def persist_drain(connection: sqlite3.Connection, request: RuntimeHandoffRequest) -> None:
-    """Create the v2 interlock and first drain in the existing write transaction."""
-    if handoff_schema_version(connection) == 1:
-        # Do not use executescript: it commits the surrounding transaction.
+def _upgrade_registry(connection: sqlite3.Connection, target: Literal[2, 3]) -> None:
+    previous = handoff_schema_version(connection)
+    if previous >= target:
+        return
+    # Each DDL statement remains in the original write transaction.
+    if previous == 1:
         connection.execute(
             "CREATE TABLE runtime_handoff (scope TEXT PRIMARY KEY, transfer_id TEXT NOT NULL UNIQUE,"
             " payload TEXT NOT NULL, payload_sha256 TEXT NOT NULL)"
         )
+    if target == 3:
         connection.execute(
-            "CREATE TABLE registry_meta_v2 ("
-            "schema_version INTEGER NOT NULL CHECK(schema_version=2), registry_id TEXT NOT NULL)"
+            "CREATE TABLE runtime_source_sessions (scope TEXT NOT NULL,run_id TEXT NOT NULL,"
+            " authorization_epoch INTEGER NOT NULL,process_generation INTEGER NOT NULL,"
+            " initial_generation INTEGER,witness TEXT NOT NULL,witness_sha256 TEXT NOT NULL,"
+            " PRIMARY KEY(scope,run_id,process_generation))"
         )
-        connection.execute("INSERT INTO registry_meta_v2 SELECT 2,registry_id FROM registry_meta")
-        connection.execute("DROP TABLE registry_meta")
-        connection.execute("ALTER TABLE registry_meta_v2 RENAME TO registry_meta")
+    connection.execute(
+        f"CREATE TABLE registry_meta_upgrade (schema_version INTEGER NOT NULL "
+        f"CHECK(schema_version={target}), registry_id TEXT NOT NULL)"
+    )
+    connection.execute(
+        "INSERT INTO registry_meta_upgrade SELECT ?,registry_id FROM registry_meta", (target,)
+    )
+    connection.execute("DROP TABLE registry_meta")
+    connection.execute("ALTER TABLE registry_meta_upgrade RENAME TO registry_meta")
+
+
+def persist_drain(connection: sqlite3.Connection, request: RuntimeHandoffRequest) -> None:
+    """Create the drain interlock in the existing write transaction."""
+    _upgrade_registry(connection, 2)
     payload = request.canonical_payload()
     connection.execute(
         "INSERT INTO runtime_handoff VALUES (?,?,?,?)",
@@ -147,3 +163,111 @@ def persist_drain(connection: sqlite3.Connection, request: RuntimeHandoffRequest
             hashlib.sha256(payload.encode()).hexdigest(),
         ),
     )
+
+
+@dataclass(frozen=True)
+class SourceSessionWitness:
+    session_address: str
+    journal_id: UUID
+    checkpoint_revision: int
+    account_snapshot_keccak256: str
+    source_block: int
+    source_timestamp: int
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.session_address) is not str
+            or re.fullmatch(r"0x[0-9a-f]{40}", self.session_address) is None
+            or self.session_address == "0x" + "0" * 40
+            or not isinstance(self.journal_id, UUID)
+            or type(self.account_snapshot_keccak256) is not str
+            or re.fullmatch(r"0x[0-9a-f]{64}", self.account_snapshot_keccak256) is None
+            or not all(
+                type(value) is int and 0 < value < 2**64
+                for value in (self.checkpoint_revision, self.source_block, self.source_timestamp)
+            )
+        ):
+            raise RuntimeAuthorityError("source session witness is invalid")
+
+    def canonical_payload(self) -> str:
+        return json.dumps(asdict(self), default=str, sort_keys=True, separators=(",", ":"))
+
+
+def _source_session_digest(*values: object) -> str:
+    return hashlib.sha256(json.dumps(values, separators=(",", ":")).encode()).hexdigest()
+
+
+def persist_source_session(
+    connection: sqlite3.Connection,
+    fence: RuntimeFence,
+    witness: SourceSessionWitness,
+    *,
+    new_authorization: bool,
+) -> None:
+    _upgrade_registry(connection, 3)
+    owner = (fence.account_scope, str(fence.run_id), fence.authorization_epoch)
+    generation = fence.process_generation
+    earliest = connection.execute(
+        "SELECT initial_generation FROM runtime_source_sessions WHERE scope=? AND run_id=?"
+        " AND authorization_epoch=? ORDER BY process_generation LIMIT 1",
+        owner,
+    ).fetchone()
+    initial_generation = (
+        generation if new_authorization else earliest["initial_generation"] if earliest else None
+    )
+    payload = witness.canonical_payload()
+    values = (*owner, generation, initial_generation, payload)
+    previous = connection.execute(
+        "SELECT * FROM runtime_source_sessions WHERE scope=? AND run_id=? AND process_generation=?",
+        (*owner[:2], generation),
+    ).fetchone()
+    record = (*values, _source_session_digest(*values))
+    if previous is not None:
+        if tuple(previous) != record:
+            raise RuntimeAuthorityError("source session conflicts with this process generation")
+        return
+    connection.execute("INSERT INTO runtime_source_sessions VALUES (?,?,?,?,?,?,?)", record)
+
+
+def read_source_sessions(
+    connection: sqlite3.Connection, request: RuntimeHandoffRequest, registration: sqlite3.Row
+) -> tuple[SourceSessionWitness, ...]:
+    if handoff_schema_version(connection) < 3:
+        raise RuntimeStorageUnavailable("source session history is incomplete")
+    owner = (request.account_scope, str(request.source_run_id), request.source_epoch)
+    rows = connection.execute(
+        "SELECT * FROM runtime_source_sessions WHERE scope=? AND run_id=? AND authorization_epoch=?"
+        " ORDER BY process_generation",
+        owner,
+    ).fetchall()
+    initial = rows[0]["initial_generation"] if rows else None
+    final = registration["process_generation"]
+    if type(initial) is not int or not 0 < initial <= final or len(rows) != final - initial + 1:
+        raise RuntimeStorageUnavailable("source session history is incomplete")
+    witnesses = []
+    try:
+        journal = json.loads(registration["stores"])["journal"]
+        for generation, row in enumerate(rows, initial):
+            payload = row["witness"]
+            if (
+                row["process_generation"] != generation
+                or row["initial_generation"] != initial
+                or type(payload) is not str
+                or not 0 < len(payload) <= 4096
+                or row["witness_sha256"]
+                != _source_session_digest(*owner, generation, initial, payload)
+            ):
+                raise ValueError("source session record differs")
+            fields = json.loads(payload)
+            fields["journal_id"] = UUID(fields["journal_id"])
+            witness = SourceSessionWitness(**fields)
+            if (
+                witness.canonical_payload() != payload
+                or str(witness.journal_id) != journal["store_id"]
+                or witness.checkpoint_revision > journal["sequence"]
+            ):
+                raise ValueError("source session witness differs from its original journal")
+            witnesses.append(witness)
+    except (ValueError, KeyError, TypeError, AttributeError) as error:
+        raise RuntimeStorageUnavailable("source session history is incomplete") from error
+    return tuple(witnesses)

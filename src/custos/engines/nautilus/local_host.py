@@ -27,6 +27,7 @@ from custos.core.local_runtime_state import RuntimeAuthorityRegistry, RuntimeLea
 from custos.core.log import get_logger
 from custos.core.order_reservation_boundary import RunnerReservationBoundary
 from custos.core.runtime_authority import RuntimeAccountIdentity, RuntimeStorageUnavailable
+from custos.core.runtime_handoff import SourceSessionWitness
 from custos.core.toolkit_identity import RuntimeToolkitSnapshot
 from custos.engines.nautilus.account_observation import NativeAccountObservation
 from custos.engines.nautilus.local_papertrade_orders import PapertradeOrderRouting
@@ -317,7 +318,20 @@ async def _drive(
                 except RuntimeStorageUnavailable:
                     await asyncio.sleep(_POLL)
                     continue
-                if not startup.observe(observation):
+
+                def record_session(account: NativeAccountObservation) -> None:
+                    store.runtime_lease.record_source_session(
+                        SourceSessionWitness(
+                            session_address=startup.session_address,
+                            journal_id=account.journal.store_id,
+                            checkpoint_revision=account.checkpoint_revision,
+                            account_snapshot_keccak256=account.account_snapshot_keccak256,
+                            source_block=account.source_block,
+                            source_timestamp=account.source_timestamp,
+                        )
+                    )
+
+                if not startup.observe(observation, before_admission=record_session):
                     await asyncio.sleep(_POLL)
                     continue
             draining = handoff_pending is not None and handoff_pending()

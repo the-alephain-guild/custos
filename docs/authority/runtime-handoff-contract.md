@@ -43,6 +43,22 @@ through the ordinary claim path. The drain grants no target authority.
 The independent flat proof, credential revocation proof and target ownership
 transaction are separate steps.
 
+### Source credential history
+
+Before admitting dispatch in each production process, the Host records the
+public session address selected by the reconciled, held Native journal. The
+record binds the source run, authorization epoch, process generation and
+Native checkpoint. It uses the internal registry schema with the durable
+session table. Changing the vault entry during recovery preserves earlier
+public identities and records the newly selected address in its own
+generation. No private credential bytes enter the witness.
+
+Reading the complete revocation target history requires a retired source and
+contiguous witnesses back to the first process of its authorization. Legacy
+or interrupted histories with missing generations cannot supply that proof.
+This history establishes the addresses to check through the independent
+read-only venue observation.
+
 ### Local operator ingress
 
 `arx-runner local authorize-handoff` signs a local-to-platform drain request
