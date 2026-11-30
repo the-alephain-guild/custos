@@ -122,7 +122,7 @@ def require_unused_transfer_id(connection: sqlite3.Connection, transfer_id: UUID
         raise RuntimeHandoffConflict("handoff transfer ID is already recorded for another account")
 
 
-def _upgrade_registry(connection: sqlite3.Connection, target: Literal[2, 3]) -> None:
+def _upgrade_registry(connection: sqlite3.Connection, target: Literal[2, 3, 4]) -> None:
     previous = handoff_schema_version(connection)
     if previous >= target:
         return
@@ -132,12 +132,17 @@ def _upgrade_registry(connection: sqlite3.Connection, target: Literal[2, 3]) -> 
             "CREATE TABLE runtime_handoff (scope TEXT PRIMARY KEY, transfer_id TEXT NOT NULL UNIQUE,"
             " payload TEXT NOT NULL, payload_sha256 TEXT NOT NULL)"
         )
-    if target == 3:
+    if previous < 3 <= target:
         connection.execute(
             "CREATE TABLE runtime_source_sessions (scope TEXT NOT NULL,run_id TEXT NOT NULL,"
             " authorization_epoch INTEGER NOT NULL,process_generation INTEGER NOT NULL,"
             " initial_generation INTEGER,witness TEXT NOT NULL,witness_sha256 TEXT NOT NULL,"
             " PRIMARY KEY(scope,run_id,process_generation))"
+        )
+    if target == 4:
+        connection.execute(
+            "CREATE TABLE runtime_handoff_stop (scope TEXT PRIMARY KEY,transfer_id TEXT NOT NULL UNIQUE,"
+            " process_generation INTEGER NOT NULL,witness TEXT NOT NULL,witness_sha256 TEXT NOT NULL)"
         )
     connection.execute(
         f"CREATE TABLE registry_meta_upgrade (schema_version INTEGER NOT NULL "
@@ -191,6 +196,17 @@ class SourceSessionWitness:
 
     def canonical_payload(self) -> str:
         return json.dumps(asdict(self), default=str, sort_keys=True, separators=(",", ":"))
+
+
+def _parse_session_witness(payload: str) -> SourceSessionWitness:
+    if type(payload) is not str or not 0 < len(payload) <= 4096:
+        raise ValueError("source session payload is invalid")
+    fields = json.loads(payload)
+    fields["journal_id"] = UUID(fields["journal_id"])
+    witness = SourceSessionWitness(**fields)
+    if witness.canonical_payload() != payload:
+        raise ValueError("source session payload is not canonical")
+    return witness
 
 
 def _source_session_digest(*values: object) -> str:
@@ -258,12 +274,9 @@ def read_source_sessions(
                 != _source_session_digest(*owner, generation, initial, payload)
             ):
                 raise ValueError("source session record differs")
-            fields = json.loads(payload)
-            fields["journal_id"] = UUID(fields["journal_id"])
-            witness = SourceSessionWitness(**fields)
+            witness = _parse_session_witness(payload)
             if (
-                witness.canonical_payload() != payload
-                or str(witness.journal_id) != journal["store_id"]
+                str(witness.journal_id) != journal["store_id"]
                 or witness.checkpoint_revision > journal["sequence"]
             ):
                 raise ValueError("source session witness differs from its original journal")
@@ -271,3 +284,119 @@ def read_source_sessions(
     except (ValueError, KeyError, TypeError, AttributeError) as error:
         raise RuntimeStorageUnavailable("source session history is incomplete") from error
     return tuple(witnesses)
+
+
+@dataclass(frozen=True)
+class SourceStopWitness:
+    checkpoint: SourceSessionWitness
+    trading_covered_block: int
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.checkpoint) is not SourceSessionWitness
+            or type(self.trading_covered_block) is not int
+            or not self.checkpoint.source_block <= self.trading_covered_block < 2**64
+        ):
+            raise RuntimeAuthorityError("source stop lacks complete trading coverage")
+
+    def canonical_payload(self) -> str:
+        return json.dumps(asdict(self), default=str, sort_keys=True, separators=(",", ":"))
+
+
+@dataclass(frozen=True)
+class HandoffSourceEvidence:
+    request: RuntimeHandoffRequest
+    stop: SourceStopWitness
+    sessions: tuple[SourceSessionWitness, ...]
+
+
+def _stop_is_after_session(stop: SourceStopWitness, selected: SourceSessionWitness) -> bool:
+    current = stop.checkpoint
+    return (
+        current.session_address == selected.session_address
+        and current.journal_id == selected.journal_id
+        and current.checkpoint_revision >= selected.checkpoint_revision
+        and current.source_block >= selected.source_block
+        and current.source_timestamp >= selected.source_timestamp
+    )
+
+
+def persist_source_stop(
+    connection: sqlite3.Connection,
+    request: RuntimeHandoffRequest,
+    registration: sqlite3.Row,
+    stop: SourceStopWitness,
+) -> None:
+    # A stop can be retained even when an earlier generation lacks a session witness.
+    scope = request.account_scope
+    generation = registration["process_generation"]
+    owner = (scope, str(request.source_run_id), request.source_epoch, generation)
+    if handoff_schema_version(connection) < 3:
+        raise RuntimeStorageUnavailable("source stop has no selected session evidence")
+    selected = connection.execute(
+        "SELECT * FROM runtime_source_sessions WHERE scope=? AND run_id=?"
+        " AND authorization_epoch=? AND process_generation=?",
+        owner,
+    ).fetchone()
+    if selected is None:
+        raise RuntimeStorageUnavailable("source stop has no selected session evidence")
+    payload = selected["witness"]
+    try:
+        if selected["witness_sha256"] != _source_session_digest(
+            *owner, selected["initial_generation"], payload
+        ):
+            raise ValueError("selected session digest differs")
+        witness = _parse_session_witness(payload)
+    except (ValueError, KeyError, TypeError, AttributeError) as error:
+        raise RuntimeStorageUnavailable("selected session evidence is unavailable") from error
+    if not _stop_is_after_session(stop, witness):
+        raise RuntimeAuthorityError("source stop differs from its selected session")
+    _upgrade_registry(connection, 4)
+    record = (scope, str(request.transfer_id), generation, stop.canonical_payload())
+    connection.execute(
+        "INSERT INTO runtime_handoff_stop VALUES (?,?,?,?,?)",
+        (*record, _source_session_digest(*record)),
+    )
+
+
+def read_source_stop(
+    connection: sqlite3.Connection,
+    request: RuntimeHandoffRequest,
+    registration: sqlite3.Row,
+    sessions: tuple[SourceSessionWitness, ...],
+) -> SourceStopWitness:
+    if handoff_schema_version(connection) < 4:
+        raise RuntimeStorageUnavailable("source stop witness is missing")
+    row = connection.execute(
+        "SELECT * FROM runtime_handoff_stop WHERE scope=?", (request.account_scope,)
+    ).fetchone()
+    if row is None:
+        raise RuntimeStorageUnavailable("source stop witness is missing")
+    try:
+        payload = row["witness"]
+        transfer = str(request.transfer_id)
+        generation = registration["process_generation"]
+        if (
+            row["transfer_id"] != transfer
+            or row["process_generation"] != generation
+            or type(payload) is not str
+            or not 0 < len(payload) <= 4096
+            or row["witness_sha256"]
+            != _source_session_digest(request.account_scope, transfer, generation, payload)
+        ):
+            raise ValueError("source stop record differs")
+        fields = json.loads(payload)
+        checkpoint = fields["checkpoint"]
+        checkpoint["journal_id"] = UUID(checkpoint["journal_id"])
+        fields["checkpoint"] = SourceSessionWitness(**checkpoint)
+        stop = SourceStopWitness(**fields)
+        journal = json.loads(registration["stores"])["journal"]
+        if (
+            stop.canonical_payload() != payload
+            or not _stop_is_after_session(stop, sessions[-1])
+            or stop.checkpoint.checkpoint_revision > journal["sequence"]
+        ):
+            raise ValueError("source stop witness differs")
+    except (ValueError, KeyError, TypeError, AttributeError) as error:
+        raise RuntimeStorageUnavailable("source stop witness is unavailable") from error
+    return stop

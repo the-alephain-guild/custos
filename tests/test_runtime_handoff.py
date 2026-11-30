@@ -197,3 +197,38 @@ def test_session_must_name_the_held_journal_and_observed_floor(running):
         lease.record_source_session(replace(witness, journal_id=uuid4()))
     with pytest.raises(RuntimeAuthorityError, match="journal revision"):
         lease.record_source_session(replace(witness, checkpoint_revision=10))
+
+
+def test_retirement_atomically_binds_the_source_stop_and_session_history(running):
+    from custos.core.runtime_handoff import SourceStopWitness
+
+    registry, lease, request, _ = running
+    selected = session_witness(lease)
+    lease.record_source_session(selected)
+    stopped = SourceStopWitness(
+        checkpoint=replace(selected, source_block=103, source_timestamp=205),
+        trading_covered_block=104,
+    )
+    with pytest.raises(RuntimeAuthorityError, match="pending handoff"):
+        lease.retire(handoff_stop=stopped)
+    lease.begin_handoff_drain(request, freeze=lambda: None)
+    with pytest.raises(RuntimeAuthorityError, match="selected session"):
+        lease.retire(handoff_stop=replace(stopped, checkpoint=session_witness(lease, "2")))
+    lease.assert_control_current()
+    lease.retire(handoff_stop=stopped)
+    with pytest.raises(RuntimeAuthorityError, match="retired"):
+        registry.read_handoff_source(account())
+    lease.close()
+    proof = registry.read_handoff_source(account())
+    assert proof.request == request
+    assert proof.stop == stopped and proof.sessions == (selected,)
+
+
+def test_legacy_retirement_without_stop_witness_cannot_anchor_venue_proof(running):
+    registry, lease, request, _ = running
+    lease.record_source_session(session_witness(lease))
+    lease.begin_handoff_drain(request, freeze=lambda: None)
+    lease.retire()
+    lease.close()
+    with pytest.raises(RuntimeStorageUnavailable, match="stop witness"):
+        registry.read_handoff_source(account())

@@ -259,6 +259,12 @@ The following tables are generated from the actual parser. Defaults are shown wi
 |---|---|---|---|
 | `--run-manifest` | required | — | — |
 
+### local production-handoff-check
+
+| Option | Requirement | Default | Choices / repetition |
+|---|---|---|---|
+| `--run-manifest` | required | — | — |
+
 ### local production-preflight
 
 | Option | Requirement | Default | Choices / repetition |

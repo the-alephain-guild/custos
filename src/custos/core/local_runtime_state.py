@@ -26,13 +26,17 @@ from custos.core.runtime_authority import (
     RuntimeStorageUnavailable,
 )
 from custos.core.runtime_handoff import (
+    HandoffSourceEvidence,
     RuntimeHandoffConflict,
     RuntimeHandoffRequest,
     SourceSessionWitness,
+    SourceStopWitness,
     persist_drain,
     persist_source_session,
+    persist_source_stop,
     read_drain,
     read_source_sessions,
+    read_source_stop,
     require_unused_transfer_id,
 )
 
@@ -248,7 +252,7 @@ class RuntimeAuthorityRegistry:
             row = connection.execute("SELECT * FROM registry_meta").fetchall()
             if (
                 len(row) != 1
-                or row[0]["schema_version"] not in (1, 2, 3)
+                or row[0]["schema_version"] not in (1, 2, 3, 4)
                 or row[0]["registry_id"] != str(self.registry_id)
                 or self._marker.read_text().strip() != str(self.registry_id)
             ):
@@ -258,10 +262,12 @@ class RuntimeAuthorityRegistry:
                 value["name"]
                 for value in connection.execute(
                     "SELECT name FROM sqlite_master WHERE type='table'"
-                    " AND name IN ('runtime_handoff','runtime_source_sessions')"
+                    " AND name IN ('runtime_handoff','runtime_source_sessions','runtime_handoff_stop')"
                 )
             }
-            if tables != set(("runtime_handoff", "runtime_source_sessions")[: schema - 1]):
+            if tables != set(
+                ("runtime_handoff", "runtime_source_sessions", "runtime_handoff_stop")[: schema - 1]
+            ):
                 raise RuntimeStorageUnavailable("authority registry handoff schema differs")
             yield connection
             connection.commit()
@@ -363,20 +369,31 @@ class RuntimeAuthorityRegistry:
     ) -> tuple[SourceSessionWitness, ...]:
         scope = account.scope_digest
         with self._transaction(read_only=True) as connection:
-            row = connection.execute(
-                "SELECT * FROM account_authority WHERE scope=?", (scope,)
-            ).fetchone()
-            request = self._drain_for_registration(connection, scope, row)
-            if (
-                request is None
-                or row is None
-                or row["phase"] != "retired"
-                or row["owner_id"] is not None
-            ):
-                raise RuntimeAuthorityError(
-                    "source must be retired before reading handoff session history"
-                )
+            request, row = self._retired_handoff(connection, scope)
             return read_source_sessions(connection, request, row)
+
+    def _retired_handoff(
+        self, connection: sqlite3.Connection, scope: str
+    ) -> tuple[RuntimeHandoffRequest, sqlite3.Row]:
+        row = connection.execute(
+            "SELECT * FROM account_authority WHERE scope=?", (scope,)
+        ).fetchone()
+        request = self._drain_for_registration(connection, scope, row)
+        if (
+            request is None
+            or row is None
+            or row["phase"] != "retired"
+            or row["owner_id"] is not None
+        ):
+            raise RuntimeAuthorityError("source must be retired before reading handoff evidence")
+        return request, row
+
+    def read_handoff_source(self, account: RuntimeAccountIdentity) -> HandoffSourceEvidence:
+        with self._transaction(read_only=True) as connection:
+            request, row = self._retired_handoff(connection, account.scope_digest)
+            sessions = read_source_sessions(connection, request, row)
+            stop = read_source_stop(connection, request, row, sessions)
+            return HandoffSourceEvidence(request, stop, sessions)
 
     def _require_handoff_claim_allowed(
         self, connection: sqlite3.Connection, scope: str, row: sqlite3.Row | None
@@ -889,12 +906,25 @@ class RuntimeLease:
             raise RuntimeFenceStale("runtime has been retired")
         return row
 
-    def retire(self) -> None:
+    def retire(self, *, handoff_stop: SourceStopWitness | None = None) -> None:
         self._require_open()
         with self._action_guard:
             self.assert_current()
             with self._registry._transaction() as connection:
-                self._registry._current(connection, self.fence)
+                row = self._assert_control(connection)
+                if handoff_stop is not None:
+                    request = self._registry._drain_for_registration(
+                        connection, self.fence.account_scope, row
+                    )
+                    if request is None:
+                        raise RuntimeAuthorityError("source stop requires a pending handoff")
+                    checkpoint = handoff_stop.checkpoint
+                    if (
+                        checkpoint.journal_id != self.journal_store.store_id
+                        or checkpoint.checkpoint_revision > self.observed_journal_sequence
+                    ):
+                        raise RuntimeAuthorityError("source stop differs from the held journal")
+                    persist_source_stop(connection, request, row, handoff_stop)
                 connection.execute(
                     "UPDATE account_authority SET phase='retired' WHERE scope=?",
                     (self.fence.account_scope,),

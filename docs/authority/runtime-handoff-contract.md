@@ -59,6 +59,27 @@ or interrupted histories with missing generations cannot supply that proof.
 This history establishes the addresses to check through the independent
 read-only venue observation.
 
+### Source stop and independent venue observation
+
+The Host retains its actual flat checkpoint from the held Native instance.
+The source has no positions, open orders, unresolved intents, queued
+collateral or debt, and trading coverage includes its account block. After
+the Native task stops, the registry atomically records the witness with the
+source retirement. It verifies the final process generation used the same
+journal and selected session as the witness. A legacy retirement without
+that witness cannot anchor the independent observation.
+
+`arx-runner local production-handoff-check --run-manifest <path>` uses the
+protected service identity and an isolated `-I -B` interpreter. It verifies
+the retired source, free account lock, original witness and complete
+session history. It observes the venue with a disposable Native journal and
+no signer. The fresh public and Native flat account material must agree, both
+sources must reach the stopped source floor, and the original registration
+must remain unchanged. The result records whether any original session is
+still present in the venue index. `revocation_evidence=venue_index_only`
+identifies the scope of that report. The checker leaves ownership and
+handoff phase unchanged.
+
 ### Local operator ingress
 
 `arx-runner local authorize-handoff` signs a local-to-platform drain request

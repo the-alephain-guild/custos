@@ -27,7 +27,7 @@ from custos.core.local_runtime_state import RuntimeAuthorityRegistry, RuntimeLea
 from custos.core.log import get_logger
 from custos.core.order_reservation_boundary import RunnerReservationBoundary
 from custos.core.runtime_authority import RuntimeAccountIdentity, RuntimeStorageUnavailable
-from custos.core.runtime_handoff import SourceSessionWitness
+from custos.core.runtime_handoff import SourceSessionWitness, SourceStopWitness
 from custos.core.toolkit_identity import RuntimeToolkitSnapshot
 from custos.engines.nautilus.account_observation import NativeAccountObservation
 from custos.engines.nautilus.local_papertrade_orders import PapertradeOrderRouting
@@ -173,7 +173,7 @@ async def _flatten(
     submit: Callable[..., bool],
     emit: Callable[[str], None],
     reconcile_recovery: Callable[[NativeAccountObservation, LocalRiskCohort], bool] | None = None,
-) -> bool:
+) -> NativeAccountObservation | None:
     from nautilus_trader.model import ClientId, OrderSide, TimeInForce
 
     manifest = store.authorization.manifest
@@ -207,8 +207,9 @@ async def _flatten(
             and not cohort.orders
             and not cohort.closings
             and account.locked_raw == 0
+            and account.trading_covered_block >= account.source_block
         ):
-            return True
+            return account
         for order in orders:
             key = str(order.client_order_id)
             if not order.is_reduce_only and key not in cancelled:
@@ -245,7 +246,7 @@ async def _flatten(
                 requested.add(key)
                 emit("closing")
         await asyncio.sleep(_POLL)
-    return False
+    return None
 
 
 async def wait_for_native_stop(node_task: asyncio.Task, emit: Callable[[str], None]) -> None:
@@ -288,7 +289,7 @@ async def _drive(
     startup: ProductionStartup | None = None,
     reconcile_recovery: Callable[[NativeAccountObservation, LocalRiskCohort], bool] | None = None,
     handoff_pending: Callable[[], bool] | None = None,
-) -> bool:
+) -> NativeAccountObservation | None:
     handle = node.handle()
     task = asyncio.create_task(node.run_async())
     try:
@@ -366,7 +367,7 @@ async def _drive(
         supervisor.close()
         emit(reason)
         if startup is not None and not startup.admitted:
-            return False
+            return None
         return await _flatten(
             node_task=task,
             storage=storage,
@@ -663,7 +664,7 @@ async def run_local_papertrade(
         supervisor = PapertradeRiskSupervisor(source=source, poll_interval_ms=100)
         port.bind_risk_supervisor(supervisor)
         try:
-            flat = await _drive(
+            terminal = await _drive(
                 node=node,
                 strategy=strategy,
                 cache=cache,
@@ -691,10 +692,31 @@ async def run_local_papertrade(
                 if recovering
                 else None,
             )
+            if terminal is not None:
+                stop_witness = None
+                if startup is not None and lease.pending_handoff() is not None:
+                    if (
+                        terminal.queued_raw
+                        or terminal.queue_node_count
+                        or terminal.consumable_debt_raw
+                        or terminal.session_key_address != startup.session_address
+                    ):
+                        raise RuntimeStorageUnavailable("handoff stop account is not resolved")
+                    stop_witness = SourceStopWitness(
+                        checkpoint=SourceSessionWitness(
+                            session_address=startup.session_address,
+                            journal_id=terminal.journal.store_id,
+                            checkpoint_revision=terminal.checkpoint_revision,
+                            account_snapshot_keccak256=terminal.account_snapshot_keccak256,
+                            source_block=terminal.source_block,
+                            source_timestamp=terminal.source_timestamp,
+                        ),
+                        trading_covered_block=terminal.trading_covered_block,
+                    )
+                lease.retire(handoff_stop=stop_witness)
         except BaseException:
             emit("recovery_required")
             raise
-        if flat:
-            lease.retire()
+        flat = terminal is not None
         emit("stopped" if flat else "recovery_required")
         return flat

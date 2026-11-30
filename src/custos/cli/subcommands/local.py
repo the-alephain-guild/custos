@@ -62,6 +62,11 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     )
     status.add_argument("--run-manifest", type=Path, required=True)
     status.set_defaults(handler=_production_status)
+    handoff_check = actions.add_parser(
+        "production-handoff-check", help="Read the venue after the original handoff source stops."
+    )
+    handoff_check.add_argument("--run-manifest", type=Path, required=True)
+    handoff_check.set_defaults(handler=_production_handoff_check)
     for name, help_text, handler in (
         (
             "production-preflight",
@@ -349,6 +354,20 @@ def _production_status(args: argparse.Namespace) -> int:
             sort_keys=True,
         )
     )
+    return 0
+
+
+async def _production_handoff_check(args: argparse.Namespace) -> int:
+    from custos.engines.nautilus.production_handoff import observe_handoff_venue
+    from custos.local.production_identity import load_production_service_identity, read_system_file
+
+    try:
+        profile = load_production_service_identity()
+        report = await observe_handoff_venue(profile, read_system_file(args.run_manifest))
+    except (OSError, ValueError, RuntimeError, ImportError, KeyError) as error:
+        print(f"local handoff observation refused: {type(error).__name__}", file=sys.stderr)
+        return 1
+    print(json.dumps(report, sort_keys=True))
     return 0
 
 
