@@ -13,6 +13,7 @@ from uuid import UUID
 
 from custos.core.local_runtime_state import (
     RuntimeAuthorityRegistry,
+    RuntimeAuthoritySnapshot,
     RuntimeLease,
     RuntimeStorageBindings,
     RuntimeStoreIdentity,
@@ -22,6 +23,8 @@ from custos.core.runtime_authority import (
     RuntimeAuthorityError,
     RuntimeFenceStale,
 )
+from custos.core.runtime_handoff import HandoffSourceEvidence
+from custos.core.runtime_handoff_flat import HandoffFlatWitness
 
 
 @dataclass(frozen=True)
@@ -145,6 +148,24 @@ class RuntimeAccountGuard:
         )
         if current != checkpoint:
             raise RuntimeFenceStale("runtime registration changed after preparation")
+
+    def record_verified_flat(
+        self,
+        source: HandoffSourceEvidence,
+        registration: RuntimeAuthoritySnapshot,
+        witness: HandoffFlatWitness,
+        *,
+        maximum_age: int,
+    ) -> HandoffFlatWitness:
+        self._require_preparing()
+        return self._registry._record_verified_flat_locked(
+            self._account,
+            source,
+            registration,
+            witness,
+            lock_descriptor=self._descriptor,
+            maximum_age=maximum_age,
+        )
 
     def close(self) -> None:
         self._require_process()

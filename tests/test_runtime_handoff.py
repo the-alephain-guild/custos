@@ -232,3 +232,142 @@ def test_legacy_retirement_without_stop_witness_cannot_anchor_venue_proof(runnin
     lease.close()
     with pytest.raises(RuntimeStorageUnavailable, match="stop witness"):
         registry.read_handoff_source(account())
+
+
+@pytest.fixture
+def retired_handoff(running):
+    from custos.core.runtime_handoff import SourceStopWitness
+
+    registry, lease, request, _ = running
+    selected = session_witness(lease)
+    lease.record_source_session(selected)
+    lease.begin_handoff_drain(request, freeze=lambda: None)
+    lease.retire(
+        handoff_stop=SourceStopWitness(
+            checkpoint=replace(selected, source_block=103, source_timestamp=205),
+            trading_covered_block=104,
+        )
+    )
+    lease.close()
+    return registry
+
+
+def flat_witness():
+    from custos.core.runtime_handoff_flat import HandoffFlatWitness
+
+    return HandoffFlatWitness(
+        account_material_keccak256="0x" + "c" * 64,
+        native_block=107,
+        native_covered_block=107,
+        native_timestamp=208,
+        public_block=108,
+        public_timestamp=209,
+        finalized_block=106,
+        finalized_block_hash="0x" + "d" * 64,
+        finalized_timestamp=207,
+    )
+
+
+def test_verified_flat_records_the_first_witness_without_granting_ownership(
+    retired_handoff, monkeypatch
+):
+    registry = retired_handoff
+    owner = account()
+    source = registry.read_handoff_source(owner)
+    registration = registry.read(owner)
+    witness = flat_witness()
+    monkeypatch.setattr("custos.core.local_runtime_state.time.time", lambda: 210)
+    assert registry.read_handoff_flat(owner) is None
+    with registry.account_guard(owner) as guard:
+        assert guard.record_verified_flat(source, registration, witness, maximum_age=15) == witness
+    later = replace(witness, finalized_block=107, finalized_timestamp=208)
+    with registry.account_guard(owner) as guard:
+        assert guard.record_verified_flat(source, registration, later, maximum_age=15) == witness
+
+    reopened = RuntimeAuthorityRegistry.open(registry.root, identity_probe=probe, read_only=True)
+    assert reopened.read_handoff_flat(owner) == witness
+    assert reopened.read(owner) == registration
+    assert reopened.read_handoff_source(owner) == source
+
+
+@pytest.mark.parametrize(
+    "fault", ["changed_source", "changed_generation", "changed_permit", "stale", "before_stop"]
+)
+def test_flat_confirmation_refuses_changed_or_stale_evidence(retired_handoff, monkeypatch, fault):
+    registry = retired_handoff
+    owner = account()
+    source = registry.read_handoff_source(owner)
+    registration = registry.read(owner)
+    witness = flat_witness()
+    if fault == "changed_source":
+        source = replace(source, request=replace(source.request, target_run_id=uuid4()))
+    elif fault == "changed_permit":
+        source = replace(source, permit_digest="b" * 64)
+    elif fault == "changed_generation":
+        registration = replace(registration, process_generation=registration.process_generation + 1)
+    elif fault == "before_stop":
+        witness = replace(witness, finalized_block=103)
+    monkeypatch.setattr(
+        "custos.core.local_runtime_state.time.time", lambda: 228 if fault == "stale" else 210
+    )
+    with registry.account_guard(owner) as guard:
+        with pytest.raises(RuntimeAuthorityError, match="handoff"):
+            guard.record_verified_flat(source, registration, witness, maximum_age=15)
+    assert registry.read_handoff_flat(owner) is None
+    with sqlite3.connect(registry.path) as connection:
+        assert connection.execute("SELECT schema_version FROM registry_meta").fetchone()[0] == 4
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"native_block": 105},
+        {"public_block": 105},
+        {"native_timestamp": 206},
+        {"public_timestamp": 206},
+    ],
+)
+def test_flat_witness_requires_both_venue_sources_to_cover_finalized_absence(change):
+    with pytest.raises(RuntimeAuthorityError, match="flat witness is invalid"):
+        replace(flat_witness(), **change)
+
+
+def test_stored_flat_witness_must_match_original_record(retired_handoff, monkeypatch):
+    registry = retired_handoff
+    owner = account()
+    source = registry.read_handoff_source(owner)
+    registration = registry.read(owner)
+    monkeypatch.setattr("custos.core.local_runtime_state.time.time", lambda: 210)
+    with registry.account_guard(owner) as guard:
+        guard.record_verified_flat(source, registration, flat_witness(), maximum_age=15)
+    with sqlite3.connect(registry.path) as connection:
+        connection.execute("UPDATE runtime_handoff_flat SET witness_sha256=?", ("c" * 64,))
+    with pytest.raises(RuntimeStorageUnavailable, match="handoff flat"):
+        registry.read_handoff_flat(owner)
+
+
+def test_flat_write_rolls_back_if_the_held_lock_is_replaced(retired_handoff, monkeypatch):
+    from custos.core import local_runtime_state
+
+    registry = retired_handoff
+    owner = account()
+    source = registry.read_handoff_source(owner)
+    registration = registry.read(owner)
+    persist = local_runtime_state.persist_flat_witness
+    lock = registry.root / f"{owner.scope_digest}.lock"
+
+    def replace_lock_after_write(*args):
+        witness = persist(*args)
+        lock.rename(lock.with_suffix(".original"))
+        lock.touch(mode=0o600)
+        return witness
+
+    monkeypatch.setattr(local_runtime_state, "persist_flat_witness", replace_lock_after_write)
+    monkeypatch.setattr("custos.core.local_runtime_state.time.time", lambda: 210)
+    with registry.account_guard(owner) as guard:
+        with pytest.raises(RuntimeStorageUnavailable, match="no longer names the held file"):
+            guard.record_verified_flat(source, registration, flat_witness(), maximum_age=15)
+    assert registry.read_handoff_flat(owner) is None
+    with sqlite3.connect(registry.path) as connection:
+        assert connection.execute("SELECT schema_version FROM registry_meta").fetchone()[0] == 4
+    assert registry.read(owner) == registration

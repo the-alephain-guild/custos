@@ -266,6 +266,13 @@ The following tables are generated from the actual parser. Defaults are shown wi
 | `--run-manifest` | required | — | — |
 | `--chain-check` | optional | `False` | — |
 
+### local production-handoff-verify-flat
+
+| Option | Requirement | Default | Choices / repetition |
+|---|---|---|---|
+| `--run-manifest` | required | — | — |
+| `--permit` | required | — | — |
+
 ### local production-preflight
 
 | Option | Requirement | Default | Choices / repetition |

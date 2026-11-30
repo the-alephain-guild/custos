@@ -3,22 +3,33 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import time
 from typing import cast
 
-from custos.core.runtime_handoff import SourceSessionWitness, SourceStopWitness
+from custos.core.runtime_handoff import (
+    HandoffSourceEvidence,
+    SourceSessionWitness,
+    SourceStopWitness,
+)
+from custos.core.runtime_handoff_flat import HandoffFlatWitness
 from custos.engines.nautilus.account_observation import NativeAccountObservation
 from custos.engines.nautilus.local_host import _account_from_factory, _require_direct_connection
 from custos.engines.nautilus.native_runtime_artifact import measure_native_runtime_archive
-from custos.engines.nautilus.production_handoff_chain import observe_old_sessions_on_chain
+from custos.engines.nautilus.production_handoff_chain import (
+    FinalizedSessionObservation,
+    observe_old_sessions_on_chain,
+)
 from custos.engines.nautilus.production_preflight import (
     _public_funds,
     _public_tip,
     _sessions,
     flat_public_account_digest,
+    measure_installed_python_wheel,
     observe_readonly_account,
 )
-from custos.local.manifest import parse_local_manifest
+from custos.local.authorization import SignedLocalRunPermitV1
+from custos.local.manifest import LocalRunManifestV1, parse_canonical_document, parse_local_manifest
 from custos.local.production_identity import (
     ProductionIdentity,
     open_production_registry,
@@ -78,15 +89,40 @@ def check_handoff_venue_observation(
     }
 
 
+def _require_original_permit(
+    source: HandoffSourceEvidence, manifest: LocalRunManifestV1, raw: bytes
+) -> None:
+    # The source lease already verified the operator signature before registering these bytes.
+    permit = parse_canonical_document(raw, SignedLocalRunPermitV1).permit
+    request = source.request
+    if (
+        hashlib.sha256(raw).hexdigest() != source.permit_digest
+        or manifest.digest != permit.manifest_digest
+        or permit.account_scope != request.account_scope
+        or permit.run_id != request.source_run_id
+        or permit.authorization_epoch != request.source_epoch
+        or permit.control_registry_id != request.control_registry_id
+        or request.source_control != "local"
+    ):
+        raise ValueError("handoff requires the original registered signed permit and manifest")
+
+
 async def observe_handoff_venue(
-    profile: ProductionIdentity, manifest_bytes: bytes, *, chain_check: bool = False
+    profile: ProductionIdentity,
+    manifest_bytes: bytes,
+    *,
+    chain_check: bool = False,
+    source_permit_bytes: bytes | None = None,
 ) -> dict[str, object]:
     from nautilus_trader.adapters.papertrade import PapertradeExecutionClientFactory
 
     _require_direct_connection()
     manifest = parse_local_manifest(manifest_bytes)
     account = _account_from_factory(PapertradeExecutionClientFactory(), manifest.account)
-    registry = open_production_registry(profile, read_only=True)
+    record_flat = source_permit_bytes is not None
+    if record_flat:
+        measure_installed_python_wheel(profile.runner, "custos-runner", "custos")
+    registry = open_production_registry(profile, read_only=not record_flat)
     source = registry.read_handoff_source(account)
     before = registry.observe(account)
     registration = before.registration
@@ -101,28 +137,41 @@ async def observe_handoff_venue(
         or registration.owner_id is not None
     ):
         raise ValueError("handoff requires the selected source to be fully stopped")
+    if source_permit_bytes is not None:
+        _require_original_permit(source, manifest, source_permit_bytes)
     engine = profile.nautilus
     await measure_native_runtime_archive(
         system_path(engine.path), archive_sha256=engine.sha256, distribution_version=engine.version
     )
     maximum_age = manifest.data_policy.max_account_age_seconds
-    native, public = await observe_readonly_account(account, maximum_age)
-    chain = None
-    if chain_check:
-        check_handoff_venue_observation(
-            source.stop, source.sessions, native, public, maximum_age=maximum_age, now=time.time()
-        )
-        chain = await asyncio.to_thread(
+
+    async def observe_chain(
+        minimum_block: int, minimum_timestamp: int
+    ) -> FinalizedSessionObservation:
+        return await asyncio.to_thread(
             observe_old_sessions_on_chain,
             account,
             addresses={witness.session_address for witness in source.sessions},
-            minimum_block=max(
-                native.trading_covered_block, cast(int, public["indexedThroughBlock"])
-            ),
-            minimum_timestamp=max(
-                native.source_timestamp, cast(int, public["indexedThroughTimestamp"])
-            ),
+            minimum_block=minimum_block,
+            minimum_timestamp=minimum_timestamp,
             maximum_age=maximum_age,
+        )
+
+    chain = None
+    if record_flat:
+        chain = await observe_chain(
+            source.stop.trading_covered_block, source.stop.checkpoint.source_timestamp
+        )
+        if not chain.old_sessions_absent:
+            raise ValueError("handoff requires every old session to be absent on chain")
+    native, public = await observe_readonly_account(account, maximum_age)
+    if chain_check and not record_flat:
+        check_handoff_venue_observation(
+            source.stop, source.sessions, native, public, maximum_age=maximum_age, now=time.time()
+        )
+        chain = await observe_chain(
+            max(native.trading_covered_block, cast(int, public["indexedThroughBlock"])),
+            max(native.source_timestamp, cast(int, public["indexedThroughTimestamp"])),
         )
     if registry.observe(account) != before or registry.read_handoff_source(account) != source:
         raise ValueError("handoff source changed during the independent read")
@@ -139,5 +188,26 @@ async def observe_handoff_venue(
             chain_finalized_block=chain.finalized_block,
             chain_finalized_block_hash=chain.finalized_block_hash,
             chain_finalized_timestamp=chain.finalized_timestamp,
+        )
+    if record_flat:
+        if chain is None or report["old_sessions_absent_from_venue"] is not True:
+            raise ValueError("handoff requires every old session to be absent at both sources")
+        witness = HandoffFlatWitness(
+            account_material_keccak256=native.account_material_keccak256,
+            native_block=native.source_block,
+            native_covered_block=native.trading_covered_block,
+            native_timestamp=native.source_timestamp,
+            public_block=cast(int, public["indexedThroughBlock"]),
+            public_timestamp=cast(int, public["indexedThroughTimestamp"]),
+            finalized_block=chain.finalized_block,
+            finalized_block_hash=chain.finalized_block_hash,
+            finalized_timestamp=chain.finalized_timestamp,
+        )
+        with registry.account_guard(account) as guard:
+            recorded = guard.record_verified_flat(
+                source, registration, witness, maximum_age=maximum_age
+            )
+        report.update(
+            status="handoff_flat_verified", recorded_finalized_block=recorded.finalized_block
         )
     return {**report, "transfer_id": str(source.request.transfer_id)}

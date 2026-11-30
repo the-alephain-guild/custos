@@ -69,7 +69,13 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     handoff_check.add_argument(
         "--chain-check", action="store_true", help="Also read old sessions on finalized HyperEVM."
     )
-    handoff_check.set_defaults(handler=_production_handoff_check)
+    handoff_check.set_defaults(handler=_production_handoff_check, source_permit=None)
+    handoff_flat = actions.add_parser(
+        "production-handoff-verify-flat", help="Record the independently verified flat source."
+    )
+    handoff_flat.add_argument("--run-manifest", type=Path, required=True)
+    handoff_flat.add_argument("--permit", dest="source_permit", type=Path, required=True)
+    handoff_flat.set_defaults(handler=_production_handoff_check, chain_check=False)
     for name, help_text, handler in (
         (
             "production-preflight",
@@ -367,7 +373,12 @@ async def _production_handoff_check(args: argparse.Namespace) -> int:
     try:
         profile = load_production_service_identity()
         report = await observe_handoff_venue(
-            profile, read_system_file(args.run_manifest), chain_check=args.chain_check
+            profile,
+            read_system_file(args.run_manifest),
+            chain_check=args.chain_check,
+            source_permit_bytes=read_system_file(args.source_permit)
+            if args.source_permit
+            else None,
         )
     except (OSError, ValueError, RuntimeError, ImportError, KeyError) as error:
         print(f"local handoff observation refused: {type(error).__name__}", file=sys.stderr)

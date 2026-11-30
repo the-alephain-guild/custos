@@ -10,6 +10,7 @@ import re
 import sqlite3
 import stat
 import threading
+import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -38,6 +39,11 @@ from custos.core.runtime_handoff import (
     read_source_sessions,
     read_source_stop,
     require_unused_transfer_id,
+)
+from custos.core.runtime_handoff_flat import (
+    HandoffFlatWitness,
+    persist_flat_witness,
+    read_flat_witness,
 )
 
 if TYPE_CHECKING:
@@ -252,7 +258,7 @@ class RuntimeAuthorityRegistry:
             row = connection.execute("SELECT * FROM registry_meta").fetchall()
             if (
                 len(row) != 1
-                or row[0]["schema_version"] not in (1, 2, 3, 4)
+                or row[0]["schema_version"] not in (1, 2, 3, 4, 5)
                 or row[0]["registry_id"] != str(self.registry_id)
                 or self._marker.read_text().strip() != str(self.registry_id)
             ):
@@ -262,11 +268,17 @@ class RuntimeAuthorityRegistry:
                 value["name"]
                 for value in connection.execute(
                     "SELECT name FROM sqlite_master WHERE type='table'"
-                    " AND name IN ('runtime_handoff','runtime_source_sessions','runtime_handoff_stop')"
+                    " AND name IN ('runtime_handoff','runtime_source_sessions',"
+                    "'runtime_handoff_stop','runtime_handoff_flat')"
                 )
             }
             if tables != set(
-                ("runtime_handoff", "runtime_source_sessions", "runtime_handoff_stop")[: schema - 1]
+                (
+                    "runtime_handoff",
+                    "runtime_source_sessions",
+                    "runtime_handoff_stop",
+                    "runtime_handoff_flat",
+                )[: schema - 1]
             ):
                 raise RuntimeStorageUnavailable("authority registry handoff schema differs")
             yield connection
@@ -390,10 +402,45 @@ class RuntimeAuthorityRegistry:
 
     def read_handoff_source(self, account: RuntimeAccountIdentity) -> HandoffSourceEvidence:
         with self._transaction(read_only=True) as connection:
-            request, row = self._retired_handoff(connection, account.scope_digest)
-            sessions = read_source_sessions(connection, request, row)
-            stop = read_source_stop(connection, request, row, sessions)
-            return HandoffSourceEvidence(request, stop, sessions)
+            source, _ = self._handoff_source_evidence(connection, account.scope_digest)
+            return source
+
+    def _handoff_source_evidence(
+        self, connection: sqlite3.Connection, scope: str
+    ) -> tuple[HandoffSourceEvidence, sqlite3.Row]:
+        request, row = self._retired_handoff(connection, scope)
+        sessions = read_source_sessions(connection, request, row)
+        stop = read_source_stop(connection, request, row, sessions)
+        return HandoffSourceEvidence(request, stop, sessions, row["permit_digest"]), row
+
+    def read_handoff_flat(self, account: RuntimeAccountIdentity) -> HandoffFlatWitness | None:
+        with self._transaction(read_only=True) as connection:
+            source, row = self._handoff_source_evidence(connection, account.scope_digest)
+            return read_flat_witness(connection, source, row["process_generation"])
+
+    def _record_verified_flat_locked(
+        self,
+        account: RuntimeAccountIdentity,
+        source: HandoffSourceEvidence,
+        registration: RuntimeAuthoritySnapshot,
+        witness: HandoffFlatWitness,
+        *,
+        lock_descriptor: int,
+        maximum_age: int,
+    ) -> HandoffFlatWitness:
+        scope = account.scope_digest
+        with self._transaction() as connection:
+            current, row = self._handoff_source_evidence(connection, scope)
+            if current != source or self._snapshot(row) != registration:
+                raise RuntimeFenceStale("handoff source changed before flat confirmation")
+            registered_lock = (row["lock_device"], row["lock_inode"])
+            if self._lock_identity(scope, lock_descriptor) != registered_lock:
+                raise RuntimeStorageUnavailable("handoff account lock was replaced")
+            witness.require_source(source)
+            recorded = persist_flat_witness(connection, source, row["process_generation"], witness)
+            witness.require_fresh(now=time.time(), maximum_age=maximum_age)
+            self._lock_identity(scope, lock_descriptor)
+            return recorded
 
     def _require_handoff_claim_allowed(
         self, connection: sqlite3.Connection, scope: str, row: sqlite3.Row | None

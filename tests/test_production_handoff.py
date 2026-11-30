@@ -71,8 +71,17 @@ def test_independent_flat_observation_checks_source_and_old_session(flat_wallet,
         assert reply["venue_source_block"] == 101
 
 
-@pytest.mark.parametrize("extra", [[], ["--chain-check"]])
-def test_handoff_cli_explicitly_selects_chain_check(monkeypatch, capsys, extra):
+@pytest.mark.parametrize(
+    ("command", "extra", "chain", "record"),
+    [
+        ("production-handoff-check", [], False, False),
+        ("production-handoff-check", ["--chain-check"], True, False),
+        ("production-handoff-verify-flat", ["--permit", "/source-permit"], False, True),
+    ],
+)
+def test_handoff_cli_explicitly_selects_chain_check(
+    monkeypatch, capsys, command, extra, chain, record
+):
     import json
 
     from custos.cli.subcommands import main
@@ -81,14 +90,78 @@ def test_handoff_cli_explicitly_selects_chain_check(monkeypatch, capsys, extra):
 
     profile = object()
     monkeypatch.setattr(production_identity, "load_production_service_identity", lambda: profile)
-    monkeypatch.setattr(production_identity, "read_system_file", lambda path: b"manifest bytes")
+    monkeypatch.setattr(production_identity, "read_system_file", lambda path: path.name.encode())
 
-    async def observe(protected_profile, manifest, *, chain_check):
+    async def observe(protected_profile, manifest, *, chain_check, source_permit_bytes):
         assert protected_profile is profile
-        assert manifest == b"manifest bytes"
-        assert chain_check is bool(extra)
-        return {"venue_flat": True, "chain_checked": chain_check}
+        assert manifest == b"manifest"
+        assert chain_check is chain
+        assert source_permit_bytes == (b"source-permit" if record else None)
+        return {"venue_flat": True, "chain_checked": chain_check, "record_flat": record}
 
     monkeypatch.setattr(production_handoff, "observe_handoff_venue", observe)
-    assert main(["local", "production-handoff-check", "--run-manifest", "/manifest", *extra]) == 0
-    assert json.loads(capsys.readouterr().out) == {"venue_flat": True, "chain_checked": bool(extra)}
+    assert main(["local", command, "--run-manifest", "/manifest", *extra]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "venue_flat": True,
+        "chain_checked": chain,
+        "record_flat": record,
+    }
+
+
+@pytest.mark.asyncio
+async def test_flat_confirmation_requires_the_fixed_runner_before_opening_storage(monkeypatch):
+    import sys
+
+    from custos.engines.nautilus import production_handoff as handoff
+
+    wheel = object()
+    monkeypatch.setitem(
+        sys.modules,
+        "nautilus_trader.adapters.papertrade",
+        SimpleNamespace(PapertradeExecutionClientFactory=object),
+    )
+    monkeypatch.setattr(handoff, "_require_direct_connection", lambda: None)
+    monkeypatch.setattr(handoff, "parse_local_manifest", lambda raw: SimpleNamespace(account=None))
+    monkeypatch.setattr(handoff, "_account_from_factory", lambda *_: None)
+    monkeypatch.setattr(
+        handoff, "open_production_registry", lambda *_, **__: pytest.fail("opened storage")
+    )
+
+    def measure(spec, distribution, package):
+        assert (spec, distribution, package) == (wheel, "custos-runner", "custos")
+        raise ValueError("wheel does not match")
+
+    monkeypatch.setattr(handoff, "measure_installed_python_wheel", measure)
+    with pytest.raises(ValueError, match="wheel does not match"):
+        await handoff.observe_handoff_venue(
+            SimpleNamespace(runner=wheel), b"", source_permit_bytes=b"historical permit"
+        )
+
+
+def test_flat_confirmation_binds_the_exact_historical_permit_to_the_original_manifest(tmp_path):
+    import hashlib
+
+    from custos.engines.nautilus.production_handoff import _require_original_permit
+    from custos.local.authorization import sign_local_permit
+    from tests.test_local_permit import materials
+
+    manifest, permit, key, _, args = materials(tmp_path)
+    raw = args["signed_permit_bytes"]
+    source = SimpleNamespace(
+        permit_digest=hashlib.sha256(raw).hexdigest(),
+        request=SimpleNamespace(
+            account_scope=permit.account_scope,
+            source_run_id=permit.run_id,
+            source_epoch=permit.authorization_epoch,
+            control_registry_id=permit.control_registry_id,
+            source_control="local",
+        ),
+    )
+    _require_original_permit(source, manifest, raw)
+    data_policy = manifest.data_policy.model_copy(update={"max_account_age_seconds": 86400})
+    changed = manifest.model_copy(update={"data_policy": data_policy})
+    reissued = sign_local_permit(permit.model_copy(update={"permit_id": uuid4()}), key)
+    with pytest.raises(ValueError, match="original registered"):
+        _require_original_permit(source, changed, raw)
+    with pytest.raises(ValueError, match="original registered"):
+        _require_original_permit(source, manifest, reissued)

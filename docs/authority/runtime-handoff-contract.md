@@ -97,6 +97,32 @@ This report records state at the sampled block and does not establish the
 identity of a revocation transaction. Like the venue-only check, it does
 not advance handoff or authorize the target.
 
+### Durable flat confirmation
+
+`arx-runner local production-handoff-verify-flat --run-manifest <path> --permit <path>`
+first matches the original signed envelope digest recorded by the source
+lease and binds it to the exact run manifest and epoch. This historical
+check accepts an elapsed execution window and issues no authorization.
+The protected runner wheel must match the installed runner.
+The command first observes absence of every original session at a
+finalized chain block. It then independently reads the Native and public
+venue account. Both venue observations must cover that block and time,
+agree on a flat and resolved account, and the public index must omit
+every original session.
+The service then holds the original account lock and revalidates the
+retired registration, process generation, complete session history and
+stop witness. A single transaction rechecks freshness and saves the
+first qualifying witness, tied to the account, transfer and source.
+The witness records the matched account material and the observation
+coordinates. Fresh successful retries return the original durable
+witness. The command reports the current finalized block separately
+from the one already recorded for this transfer.
+
+The recorded flat stage is historical evidence. Preparing or committing
+target ownership requires another current account and session check
+alongside target authority. Recording flat confirmation leaves the original
+registration retired and preserves its ownership and epoch.
+
 ### Local operator ingress
 
 `arx-runner local authorize-handoff` signs a local-to-platform drain request

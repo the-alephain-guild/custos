@@ -1,0 +1,140 @@
+"""Persist the first combined flat and session-absence observation for a handoff."""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+from dataclasses import asdict, dataclass
+
+from custos.core.runtime_authority import RuntimeAuthorityError, RuntimeStorageUnavailable
+from custos.core.runtime_handoff import (
+    HandoffSourceEvidence,
+    _source_session_digest,
+    _upgrade_registry,
+    handoff_schema_version,
+)
+
+
+@dataclass(frozen=True)
+class HandoffFlatWitness:
+    account_material_keccak256: str
+    native_block: int
+    native_covered_block: int
+    native_timestamp: int
+    public_block: int
+    public_timestamp: int
+    finalized_block: int
+    finalized_block_hash: str
+    finalized_timestamp: int
+
+    def __post_init__(self) -> None:
+        if (
+            not all(
+                type(number) is int and 0 < number < 2**64
+                for number in (
+                    self.native_block,
+                    self.native_covered_block,
+                    self.native_timestamp,
+                    self.public_block,
+                    self.public_timestamp,
+                    self.finalized_block,
+                    self.finalized_timestamp,
+                )
+            )
+            or not self.finalized_block <= self.native_block <= self.native_covered_block
+            or self.public_block < self.finalized_block
+            or min(self.native_timestamp, self.public_timestamp) < self.finalized_timestamp
+            or not all(
+                type(digest) is str and re.fullmatch(r"0x[0-9a-f]{64}", digest)
+                for digest in (self.account_material_keccak256, self.finalized_block_hash)
+            )
+        ):
+            raise RuntimeAuthorityError("handoff flat witness is invalid")
+
+    def canonical_payload(self) -> str:
+        return json.dumps(asdict(self), separators=(",", ":"), sort_keys=True)
+
+    def require_source(self, source: HandoffSourceEvidence) -> None:
+        stop = source.stop
+        if (
+            self.finalized_block < stop.trading_covered_block
+            or self.finalized_timestamp < stop.checkpoint.source_timestamp
+        ):
+            raise RuntimeAuthorityError("handoff flat witness is behind the original stop")
+
+    def require_fresh(self, *, now: float, maximum_age: int) -> None:
+        if (
+            type(maximum_age) is not int
+            or maximum_age <= 0
+            or not all(
+                0 <= now - timestamp <= maximum_age
+                for timestamp in (
+                    self.native_timestamp,
+                    self.public_timestamp,
+                    self.finalized_timestamp,
+                )
+            )
+        ):
+            raise RuntimeAuthorityError("handoff flat witness expired before recording")
+
+
+def _record_identity(source: HandoffSourceEvidence, generation: int) -> tuple[str, str, int, str]:
+    return (
+        source.request.account_scope,
+        str(source.request.transfer_id),
+        generation,
+        _source_session_digest(
+            source.request.canonical_payload(),
+            source.stop.canonical_payload(),
+            source.permit_digest,
+            *(session.canonical_payload() for session in source.sessions),
+        ),
+    )
+
+
+def read_flat_witness(
+    connection: sqlite3.Connection, source: HandoffSourceEvidence, generation: int
+) -> HandoffFlatWitness | None:
+    if handoff_schema_version(connection) < 5:
+        return None
+    identity = _record_identity(source, generation)
+    row = connection.execute(
+        "SELECT * FROM runtime_handoff_flat WHERE scope=?", (source.request.account_scope,)
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        payload = row["witness"]
+        if (
+            tuple(row)[:4] != identity
+            or type(payload) is not str
+            or not 0 < len(payload) <= 4096
+            or row["witness_sha256"] != _source_session_digest(*identity, payload)
+        ):
+            raise ValueError("flat evidence binding differs")
+        witness = HandoffFlatWitness(**json.loads(payload))
+        if witness.canonical_payload() != payload:
+            raise ValueError("flat evidence payload is not canonical")
+        witness.require_source(source)
+    except (ValueError, TypeError, KeyError, AttributeError) as error:
+        raise RuntimeStorageUnavailable("handoff flat witness is unavailable") from error
+    return witness
+
+
+def persist_flat_witness(
+    connection: sqlite3.Connection,
+    source: HandoffSourceEvidence,
+    generation: int,
+    witness: HandoffFlatWitness,
+) -> HandoffFlatWitness:
+    previous = read_flat_witness(connection, source, generation)
+    if previous is not None:
+        return previous
+    _upgrade_registry(connection, 5)
+    record = (*_record_identity(source, generation), witness.canonical_payload())
+    connection.execute(
+        "INSERT INTO runtime_handoff_flat VALUES (?,?,?,?,?,?)",
+        (*record, _source_session_digest(*record)),
+    )
+    return witness

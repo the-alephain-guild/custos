@@ -122,7 +122,7 @@ def require_unused_transfer_id(connection: sqlite3.Connection, transfer_id: UUID
         raise RuntimeHandoffConflict("handoff transfer ID is already recorded for another account")
 
 
-def _upgrade_registry(connection: sqlite3.Connection, target: Literal[2, 3, 4]) -> None:
+def _upgrade_registry(connection: sqlite3.Connection, target: Literal[2, 3, 4, 5]) -> None:
     previous = handoff_schema_version(connection)
     if previous >= target:
         return
@@ -139,10 +139,16 @@ def _upgrade_registry(connection: sqlite3.Connection, target: Literal[2, 3, 4]) 
             " initial_generation INTEGER,witness TEXT NOT NULL,witness_sha256 TEXT NOT NULL,"
             " PRIMARY KEY(scope,run_id,process_generation))"
         )
-    if target == 4:
+    if previous < 4 <= target:
         connection.execute(
             "CREATE TABLE runtime_handoff_stop (scope TEXT PRIMARY KEY,transfer_id TEXT NOT NULL UNIQUE,"
             " process_generation INTEGER NOT NULL,witness TEXT NOT NULL,witness_sha256 TEXT NOT NULL)"
+        )
+    if previous < 5 <= target:
+        connection.execute(
+            "CREATE TABLE runtime_handoff_flat (scope TEXT PRIMARY KEY,transfer_id TEXT NOT NULL UNIQUE,"
+            " process_generation INTEGER NOT NULL,source_sha256 TEXT NOT NULL,"
+            " witness TEXT NOT NULL,witness_sha256 TEXT NOT NULL)"
         )
     connection.execute(
         f"CREATE TABLE registry_meta_upgrade (schema_version INTEGER NOT NULL "
@@ -308,6 +314,7 @@ class HandoffSourceEvidence:
     request: RuntimeHandoffRequest
     stop: SourceStopWitness
     sessions: tuple[SourceSessionWitness, ...]
+    permit_digest: str
 
 
 def _stop_is_after_session(stop: SourceStopWitness, selected: SourceSessionWitness) -> bool:
