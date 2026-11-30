@@ -12,6 +12,7 @@ from pathlib import Path
 from Crypto.Hash import keccak
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from pydantic import SecretStr
 
 from custos.core.log import get_logger
 from custos.core.per_key_vault import sops_json_decrypt_command
@@ -68,10 +69,10 @@ def _age_only_envelope(raw: bytes) -> None:
         raise ValueError("local production vault cannot use network-managed keys")
 
 
-def read_registered_session_address(
+def read_production_session(
     profile: ProductionIdentity, manifest: LocalRunManifestV1
-) -> str:
-    """Verify existing vault scope and return its derived public session address."""
+) -> tuple[SecretStr, str]:
+    """Verify vault scope and keep the trading secret in the local process."""
     alias = manifest.credential_ref
     # LocalRunManifestV1 already validates this alias; reject traversal independently.
     if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", alias) is None:
@@ -109,4 +110,12 @@ def read_registered_session_address(
         raise ValueError("production vault wallet or trading scope differs")
     address = session_address(credential["api_secret"])
     _log.info("local_credential_decrypted", run_id=str(manifest.run_id), credential_id=alias)
+    return SecretStr(credential["api_secret"]), address
+
+
+def read_registered_session_address(
+    profile: ProductionIdentity, manifest: LocalRunManifestV1
+) -> str:
+    """Return only the public address for the read-only startup check."""
+    _, address = read_production_session(profile, manifest)
     return address

@@ -2,6 +2,7 @@
 
 import asyncio
 import threading
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -17,7 +18,92 @@ from nautilus_trader.model import (
     TimeInForce,
 )
 
+from custos.core.runtime_authority import RuntimeAuthorityError, RuntimeRiskPending
 from custos.engines.nautilus.strategy_hooks import install_hook
+
+
+def startup_observation(**changes):
+    values = dict(
+        account_source_healthy=True,
+        reconciliation_complete=True,
+        source_block=100,
+        trading_covered_block=100,
+        source_timestamp=1000,
+        account_material_keccak256="0x" + "a" * 64,
+        session_key_address="0x" + "1" * 40,
+        session_key_expiry_raw=6001,
+        positions=(),
+        pending_client_order_ids=(),
+        venue_operation_intent_ids=(),
+        locked_raw=0,
+        queued_raw=0,
+        consumable_debt_raw=0,
+    )
+    return SimpleNamespace(**(values | changes))
+
+
+def test_production_startup_waits_for_the_held_account_before_dispatch():
+    from custos.engines.nautilus.production_startup import ProductionStartup
+
+    first = startup_observation()
+    gate = ProductionStartup(first.session_key_address, 6000, 100, first.account_material_keccak256)
+    assert not gate.observe(startup_observation(source_block=99))
+    assert not gate.observe(startup_observation(trading_covered_block=99))
+    with pytest.raises(RuntimeRiskPending, match="startup"):
+        gate.require_admitted()
+    assert gate.observe(first)
+    gate.require_admitted()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"session_key_address": "0x" + "2" * 40},
+        {"session_key_expiry_raw": 6000},
+        {"account_material_keccak256": "0x" + "b" * 64},
+        {"pending_client_order_ids": ("foreign",)},
+    ],
+)
+def test_production_startup_refuses_mismatched_session_or_account(change):
+    from custos.engines.nautilus.production_startup import ProductionStartup
+
+    first = startup_observation()
+    gate = ProductionStartup(first.session_key_address, 6000, 100, first.account_material_keccak256)
+    with pytest.raises(RuntimeAuthorityError, match="startup"):
+        gate.observe(startup_observation(**change))
+    with pytest.raises(RuntimeRiskPending, match="startup"):
+        gate.require_admitted()
+
+
+def test_production_recovery_admits_the_original_nonflat_account_for_exit():
+    from custos.engines.nautilus.production_startup import ProductionStartup
+
+    first = startup_observation(positions=(object(),), locked_raw=100)
+    gate = ProductionStartup(first.session_key_address, 6000, 100, None)
+    assert gate.observe(first)
+    gate.require_admitted()
+
+
+def test_production_gate_blocks_cancellation_until_held_startup_admission():
+    from custos.engines.nautilus.production_startup import ProductionStartup
+    from custos.engines.nautilus.runner_safety import RunnerSafetyOrderGate
+
+    first = startup_observation()
+    startup = ProductionStartup(
+        first.session_key_address, 6000, 100, first.account_material_keccak256
+    )
+    boundary = Mock()
+    boundary.dispatch_control.side_effect = nullcontext
+    boundary.assert_control_current = Mock()
+    cancel = Mock()
+    gate = RunnerSafetyOrderGate(
+        boundary=boundary, client_order_id_len_limit=None, startup_check=startup.require_admitted
+    )
+    gate.cancel(cancel, "fixture-order")
+    cancel.assert_not_called()
+    assert startup.observe(first)
+    gate.cancel(cancel, "fixture-order")
+    cancel.assert_called_once_with("fixture-order")
 
 
 def test_host_maps_strategy_market_order_to_the_signed_quote_lot():

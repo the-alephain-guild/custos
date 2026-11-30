@@ -598,6 +598,8 @@ def _serialized_dispatch(method):
         with ExitStack() as stack:
             try:
                 stack.enter_context(self._boundary.dispatch_control())
+                if self._startup_check is not None:
+                    self._startup_check()
                 if method.__name__ != "cancel":
                     self._boundary.assert_opening_released()
             except RunnerOpeningGateClosed as error:
@@ -638,6 +640,7 @@ class RunnerSafetyOrderGate:
         on_refusal: Callable[[OrderRefusal], None] | None = None,
         client_order_id_validator: Callable[[str], bool] | None = None,
         on_recording_failure: Callable[[str], None] | None = None,
+        startup_check: Callable[[], None] | None = None,
     ) -> None:
         self._boundary = boundary
         # Required rather than defaulted: the cap belongs to the venue this deployment
@@ -647,6 +650,7 @@ class RunnerSafetyOrderGate:
         self._on_refusal = on_refusal
         self._client_order_id_validator = client_order_id_validator
         self._on_recording_failure = on_recording_failure
+        self._startup_check = startup_check
 
     def _dispatch_refusal(self, operation: str, args: tuple, reason: str) -> None:
         if operation == SUBMIT_ORDER and len(args) > 1:

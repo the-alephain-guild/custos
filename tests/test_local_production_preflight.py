@@ -1,6 +1,7 @@
 """Refusals at the production identity and read-only venue boundaries."""
 
 import os
+import time
 from copy import deepcopy
 from types import SimpleNamespace
 from uuid import uuid4
@@ -321,3 +322,44 @@ def test_public_pending_operations_cannot_pass_initial_admission(flat_wallet):
 
     flat_wallet["operations"] = [[1]]
     assert flat_public_account_digest(flat_wallet) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["funds", "session", "positions", None])
+async def test_public_startup_rechecks_conditions_before_store_creation(
+    monkeypatch,
+    flat_wallet,
+    failure,
+):
+    from custos.engines.nautilus import production_preflight
+    from custos.engines.nautilus.production_startup import prepare_production_startup
+
+    now = int(time.time())
+    flat_wallet["indexedThroughTimestamp"] = now
+    key = "0x" + "a" * 40
+    flat_wallet["sessionKeys"] = [[key, str(now + 7201)]]
+    if failure == "funds":
+        flat_wallet.update(balance="0")
+        flat_wallet["funds"]["availableBalance"] = "0"
+    elif failure == "session":
+        flat_wallet["sessionKeys"] = [[key, str(now + 7200)]]
+    elif failure == "positions":
+        flat_wallet["openPositions"] = [[1]]
+    monkeypatch.setattr(production_preflight, "_public_wallet", lambda _: flat_wallet)
+    authorization = SimpleNamespace(
+        manifest=SimpleNamespace(
+            account=SimpleNamespace(wallet_address=flat_wallet["address"]),
+            data_policy=SimpleNamespace(max_account_age_seconds=15),
+            limits=SimpleNamespace(max_order_margin_usd="0.000000000000000100"),
+        ),
+        execution_window=SimpleNamespace(exit_until=now + 7200),
+    )
+    if failure is not None:
+        with pytest.raises(ValueError, match="production startup"):
+            await prepare_production_startup(authorization, key, recovering=False)
+        return
+    startup = await prepare_production_startup(authorization, key, recovering=False)
+    assert startup.flat_material_digest == production_preflight.flat_public_account_digest(
+        flat_wallet
+    )
+    assert not startup.admitted

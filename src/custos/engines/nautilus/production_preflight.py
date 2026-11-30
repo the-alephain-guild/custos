@@ -21,12 +21,13 @@ from tempfile import TemporaryDirectory
 from Crypto.Hash import keccak
 
 from custos.artifacts.local_context import (
+    LocalStrategyMaterialV1,
     bind_local_strategy_material,
     prepare_local_strategy_material,
 )
 from custos.artifacts.policy import ArchiveLimitsV1
 from custos.core.runtime_authority import RuntimeAccountIdentity
-from custos.core.toolkit_identity import observe_runtime_toolkit_snapshot
+from custos.core.toolkit_identity import RuntimeToolkitSnapshot, observe_runtime_toolkit_snapshot
 from custos.engines.nautilus.account_observation import (
     NativeAccountObservation,
     account_observation,
@@ -323,6 +324,50 @@ async def observe_readonly_account(
             node.dispose()
 
 
+async def prepare_production_material(
+    *,
+    profile: ProductionIdentity,
+    manifest_bytes: bytes,
+    wheel: Path,
+    artifact_manifest: bytes,
+    bom: bytes,
+    effective_config: bytes,
+    quarantine_parent: Path,
+) -> tuple[LocalStrategyMaterialV1, RuntimeToolkitSnapshot]:
+    """Measure the protected runtime before preparing strategy material."""
+    for spec, distribution, package in (
+        (profile.runner, "custos-runner", "custos"),
+        (profile.toolkit_base, "custos-strategy-toolkit", "custos_toolkit"),
+        (profile.toolkit_nautilus, "custos-strategy-toolkit-nautilus", "custos_toolkit_nautilus"),
+    ):
+        measure_installed_python_wheel(spec, distribution, package)
+    engine = profile.nautilus
+    await measure_native_runtime_archive(
+        system_path(engine.path),
+        archive_sha256=engine.sha256,
+        distribution_version=engine.version,
+    )
+    manifest = parse_local_manifest(manifest_bytes)
+    toolkit = observe_runtime_toolkit_snapshot(system_path(profile.toolkit_identity))
+    if toolkit.identity.nautilus_wheel_sha256 != profile.toolkit_nautilus.sha256:
+        raise ValueError("measured toolkit wheel differs from production trust identity")
+    material = prepare_local_strategy_material(
+        wheel_path=system_path(wheel),
+        manifest_bytes=artifact_manifest,
+        artifact_ref=manifest.artifact,
+        release_bom_bytes=bom,
+        quarantine_parent=quarantine_parent,
+        limits=ArchiveLimitsV1(),
+    )
+    bind_local_strategy_material(
+        material=material,
+        run=manifest,
+        effective_config_bytes=effective_config,
+        toolkit=toolkit,
+    )
+    return material, toolkit
+
+
 async def preflight_production(
     *,
     profile: ProductionIdentity,
@@ -338,18 +383,6 @@ async def preflight_production(
 
     registry = open_production_registry(profile)
     authenticator = profile.authenticator()
-    for spec, distribution, package in (
-        (profile.runner, "custos-runner", "custos"),
-        (profile.toolkit_base, "custos-strategy-toolkit", "custos_toolkit"),
-        (profile.toolkit_nautilus, "custos-strategy-toolkit-nautilus", "custos_toolkit_nautilus"),
-    ):
-        measure_installed_python_wheel(spec, distribution, package)
-    engine = profile.nautilus
-    await measure_native_runtime_archive(
-        system_path(engine.path),
-        archive_sha256=engine.sha256,
-        distribution_version=engine.version,
-    )
     manifest = parse_local_manifest(manifest_bytes)
     identity = _account_from_factory(PapertradeExecutionClientFactory(), manifest.account)
     authenticator.inspect_permit(
@@ -359,23 +392,15 @@ async def preflight_production(
         control_registry_id=registry.registry_id,
         now=datetime.now(UTC),
     )
-    toolkit = observe_runtime_toolkit_snapshot(system_path(profile.toolkit_identity))
-    if toolkit.identity.nautilus_wheel_sha256 != profile.toolkit_nautilus.sha256:
-        raise ValueError("measured toolkit wheel differs from production trust identity")
     with TemporaryDirectory(prefix="custos-production-preflight-") as quarantine:
-        material = prepare_local_strategy_material(
-            wheel_path=system_path(wheel),
-            manifest_bytes=artifact_manifest,
-            artifact_ref=manifest.artifact,
-            release_bom_bytes=bom,
+        await prepare_production_material(
+            profile=profile,
+            manifest_bytes=manifest_bytes,
+            wheel=wheel,
+            artifact_manifest=artifact_manifest,
+            bom=bom,
+            effective_config=effective_config,
             quarantine_parent=Path(quarantine),
-            limits=ArchiveLimitsV1(),
-        )
-        bind_local_strategy_material(
-            material=material,
-            run=manifest,
-            effective_config_bytes=effective_config,
-            toolkit=toolkit,
         )
     with registry.account_guard(identity) as guard:
         prepared, recovering = authenticator.prepare_run(

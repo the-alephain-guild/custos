@@ -9,6 +9,7 @@ import os
 import signal
 import stat
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -37,13 +38,22 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     start.add_argument("--operator-id", required=True)
     start.add_argument("--simulation-origin", required=True)
     start.set_defaults(handler=_start)
-    production = actions.add_parser(
-        "production-preflight",
-        help="Verify protected production inputs and read the venue account.",
-    )
-    _register_material(production, allow_identity_override=False)
-    production.add_argument("--permit", type=Path, required=True)
-    production.set_defaults(handler=_production_preflight)
+    for name, help_text, handler in (
+        (
+            "production-preflight",
+            "Verify protected production inputs and read the venue account.",
+            _production_preflight,
+        ),
+        (
+            "production-start",
+            "Run a signed strategy on Papertrade using the protected production identity.",
+            _production_start,
+        ),
+    ):
+        production = actions.add_parser(name, help=help_text)
+        _register_material(production, allow_identity_override=False)
+        production.add_argument("--permit", type=Path, required=True)
+        production.set_defaults(handler=handler)
 
 
 def _register_material(
@@ -103,6 +113,21 @@ def _simulation_init(args: argparse.Namespace) -> int:
     return 0
 
 
+@contextmanager
+def _stop_on_signal():
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    installed = []
+    try:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, stop.set)
+            installed.append(sig)
+        yield stop
+    finally:
+        for sig in installed:
+            loop.remove_signal_handler(sig)
+
+
 async def _start(args: argparse.Namespace) -> int:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     from pydantic import SecretStr
@@ -111,7 +136,7 @@ async def _start(args: argparse.Namespace) -> int:
     from custos.artifacts.local_context import prepare_local_strategy_material
     from custos.artifacts.policy import ArchiveLimitsV1
     from custos.core.toolkit_identity import observe_runtime_toolkit_snapshot
-    from custos.engines.nautilus.local_host import LoopbackPapertrade, run_simulated_papertrade
+    from custos.engines.nautilus.local_host import LoopbackPapertrade, run_local_papertrade
     from custos.local.authorization import (
         LocalOperatorAuthority,
         LocalPermitAuthenticator,
@@ -119,10 +144,6 @@ async def _start(args: argparse.Namespace) -> int:
     )
     from custos.local.manifest import parse_local_manifest
 
-    stop = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    signals = (signal.SIGINT, signal.SIGTERM)
-    installed = []
     try:
         venue = LoopbackPapertrade(args.simulation_origin)
         venue.check_environment()
@@ -137,7 +158,10 @@ async def _start(args: argparse.Namespace) -> int:
             args.toolkit_identity,
             report=lambda event, _fields: print(event, file=sys.stderr),
         )
-        with TemporaryDirectory(prefix="custos-local-start-") as temporary:
+        with (
+            _stop_on_signal() as stop,
+            TemporaryDirectory(prefix="custos-local-start-") as temporary,
+        ):
             material = prepare_local_strategy_material(
                 wheel_path=args.strategy_wheel,
                 artifact_ref=run.artifact,
@@ -146,10 +170,7 @@ async def _start(args: argparse.Namespace) -> int:
                 quarantine_parent=Path(temporary),
                 limits=ArchiveLimitsV1(),
             )
-            for sig in signals:
-                loop.add_signal_handler(sig, stop.set)
-                installed.append(sig)
-            clean = await run_simulated_papertrade(
+            clean = await run_local_papertrade(
                 state_root=args.state_root,
                 venue=venue,
                 manifest_bytes=manifest,
@@ -169,9 +190,6 @@ async def _start(args: argparse.Namespace) -> int:
         # Some Native and parsing errors contain caller-supplied material.
         print(f"local simulation failed: {type(error).__name__}", file=sys.stderr)
         return 1
-    finally:
-        for sig in installed:
-            loop.remove_signal_handler(sig)
 
 
 def _prepare(args: argparse.Namespace) -> int:
@@ -252,3 +270,46 @@ async def _production_preflight(args: argparse.Namespace) -> int:
         return 1
     print(json.dumps(result, sort_keys=True))
     return 0 if result["account_preconditions_passed"] is True else 1
+
+
+async def _production_start(args: argparse.Namespace) -> int:
+    from custos.artifacts.errors import ArtifactVerificationError
+    from custos.local.production_identity import load_production_identity, read_system_file
+
+    try:
+        profile = load_production_identity()
+        from custos.engines.nautilus.local_host import run_local_papertrade
+        from custos.engines.nautilus.production_preflight import prepare_production_material
+
+        manifest = read_system_file(args.run_manifest)
+        permit = read_system_file(args.permit)
+        config = read_system_file(args.effective_config)
+        with (
+            _stop_on_signal() as stop,
+            TemporaryDirectory(prefix="custos-production-start-") as temporary,
+        ):
+            material, toolkit = await prepare_production_material(
+                profile=profile,
+                manifest_bytes=manifest,
+                wheel=args.strategy_wheel,
+                artifact_manifest=read_system_file(args.strategy_manifest),
+                bom=read_system_file(args.release_bom),
+                effective_config=config,
+                quarantine_parent=Path(temporary),
+            )
+            if stop.is_set():
+                return 1
+            clean = await run_local_papertrade(
+                venue=profile,
+                manifest_bytes=manifest,
+                permit_bytes=permit,
+                material=material,
+                toolkit=toolkit,
+                effective_config=config,
+                stop_requested=stop,
+                emit=lambda status: print(json.dumps({"status": status}), flush=True),
+            )
+        return 0 if clean else 1
+    except (OSError, ValueError, RuntimeError, ImportError, ArtifactVerificationError) as error:
+        print(f"local production startup refused: {type(error).__name__}", file=sys.stderr)
+        return 1

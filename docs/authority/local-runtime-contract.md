@@ -111,6 +111,29 @@ returns an error status when the account preconditions fail. Treat its result
 as point-in-time evidence. A live startup must establish its own fresh
 account evidence and acquire the registered account lease.
 
+`arx-runner local production-start` takes the same protected material inputs.
+It uses the production registry, profile, vault and compiled Papertrade
+endpoints. The account lock covers permit preparation, the public wallet read
+and the final authorization check before store activation. A fresh run or
+replacement needs a flat account, enough unreserved collateral for the signed
+order margin and a registered session that outlasts the exit window.
+
+The exclusive execution lease binds the actual Native journal and SQLite
+state. The foreground Host admits dispatch only after the held journal reports
+fresh, healthy, reconciled account evidence, trading coverage through that
+account block and the expected session address and expiry. A fresh opening
+also requires the public flat account material to match the held Native
+material, including reservations. Strategy submit, close, modify and cancel
+calls are blocked while admission is pending. If startup cannot be confirmed,
+the Host stops and preserves the recovery record.
+
+Recovery retains the registered state and journal. It verifies the current
+session and held reconciliation while keeping the Native increase blocker
+frozen. Close and cancel remain subject to the existing ownership, journal and
+venue checks. SIGINT and SIGTERM request a drain in the foreground Host.
+Production procedures require separate service isolation and bounded real
+venue acceptance before running this command on a funded account.
+
 `arx-runner local prepare` runs this preflight using local manifest, wheel, BOM,
 effective configuration and toolkit identity input files. It verifies material
 in a disposable private directory and reports the exact digests. A successful

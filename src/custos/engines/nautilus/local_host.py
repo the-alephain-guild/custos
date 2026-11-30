@@ -1,4 +1,4 @@
-"""Run the operator-authorized Papertrade kernel against a loopback venue."""
+"""Run the operator-authorized Papertrade kernel with registered local storage."""
 
 from __future__ import annotations
 
@@ -34,6 +34,7 @@ from custos.engines.nautilus.local_reductions import LocalPapertradeReductions
 from custos.engines.nautilus.local_risk_observation import PapertradeRiskSource
 from custos.engines.nautilus.local_risk_supervisor import PapertradeRiskSupervisor
 from custos.engines.nautilus.order_evidence import decode_document
+from custos.engines.nautilus.production_startup import ProductionStartup, prepare_production_startup
 from custos.engines.nautilus.runner_safety import (
     NautilusCachedOrderSemantics,
     RunnerSafetyOrderGate,
@@ -48,7 +49,12 @@ from custos.engines.nautilus.strategy_event_forwarding import StrategyEventForwa
 from custos.engines.nautilus.strategy_hooks import install_hook
 from custos.local.authorization import LocalPermitAuthenticator
 from custos.local.manifest import parse_local_manifest
-from custos.local.production_identity import require_simulation_state_path
+from custos.local.production_identity import (
+    ProductionIdentity,
+    open_production_registry,
+    require_simulation_state_path,
+)
+from custos.local.production_vault import read_production_session
 from custos.local.reservations import LocalReservationStore
 
 _log = get_logger("custos.local_host")
@@ -68,12 +74,15 @@ class LoopbackPapertrade:
             raise ValueError("Papertrade simulation requires a canonical numeric loopback origin")
 
     def check_environment(self) -> None:
-        # A system proxy must never carry a fixture session signature off-host.
-        if any(
-            value and key.lower() in {"http_proxy", "https_proxy", "all_proxy"}
-            for key, value in os.environ.items()
-        ):
-            raise ValueError("Papertrade loopback simulation requires proxy-free execution")
+        _require_direct_connection()
+
+
+def _require_direct_connection() -> None:
+    if any(
+        value and key.lower() in {"http_proxy", "https_proxy", "all_proxy"}
+        for key, value in os.environ.items()
+    ):
+        raise ValueError("local Papertrade requires proxy-free execution")
 
 
 def _private_state_root(path: Path) -> Path:
@@ -277,6 +286,7 @@ async def _drive(
     emit: Callable[[str], None],
     recovering: bool,
     stop_by: int,
+    startup: ProductionStartup | None = None,
 ) -> bool:
     handle = node.handle()
     task = asyncio.create_task(node.run_async())
@@ -294,6 +304,22 @@ async def _drive(
             if time.time() >= stop_by:
                 reason = "permit_exit_window"
                 break
+            if startup is not None and not startup.admitted:
+                if stop_requested.is_set() or fault.is_set():
+                    reason = "production_startup_interrupted"
+                    break
+                try:
+                    with store.runtime_lease.control_action():
+                        observation = _fresh_account(
+                            storage,
+                            store.authorization.manifest.data_policy.max_account_age_seconds,
+                        )
+                except RuntimeStorageUnavailable:
+                    await asyncio.sleep(_POLL)
+                    continue
+                if not startup.observe(observation):
+                    await asyncio.sleep(_POLL)
+                    continue
             if stop_requested.is_set() or fault.is_set() or recovering:
                 reason = (
                     "recovery"
@@ -322,6 +348,8 @@ async def _drive(
             await asyncio.sleep(_POLL)
         supervisor.close()
         emit(reason)
+        if startup is not None and not startup.admitted:
+            return False
         return await _flatten(
             node_task=task,
             storage=storage,
@@ -340,19 +368,19 @@ async def _drive(
             await wait_for_native_stop(task, emit)
 
 
-async def run_simulated_papertrade(
+async def run_local_papertrade(
     *,
-    state_root: Path,
-    venue: LoopbackPapertrade,
+    venue: LoopbackPapertrade | ProductionIdentity,
     manifest_bytes: bytes,
     permit_bytes: bytes,
-    authenticator: LocalPermitAuthenticator,
-    session_key: SecretStr,
     material: LocalStrategyMaterialV1,
     effective_config: bytes,
     toolkit: RuntimeToolkitSnapshot,
     stop_requested: asyncio.Event,
     emit: Callable[[str], None],
+    state_root: Path | None = None,
+    authenticator: LocalPermitAuthenticator | None = None,
+    session_key: SecretStr | None = None,
 ) -> bool:
     """Hold the original stores through authenticated startup, risk control and shutdown."""
     from nautilus_trader.adapters.papertrade import (
@@ -374,8 +402,26 @@ async def run_simulated_papertrade(
         except Exception as error:
             _log.warning("local_host_status_sink_failed", error_type=type(error).__name__)
 
-    venue.check_environment()
-    root = _private_state_root(state_root)
+    _require_direct_connection()
+    if isinstance(venue, ProductionIdentity):
+        if state_root is not None or authenticator is not None or session_key is not None:
+            raise ValueError("production runtime refuses simulation authority overrides")
+        registry = open_production_registry(venue)
+        root = registry.root.parent
+        authenticator = venue.authenticator()
+        execution_endpoints = {}
+        data_endpoints = {}
+        build_id = "custos-local-production"
+    elif isinstance(venue, LoopbackPapertrade):
+        if state_root is None or authenticator is None or session_key is None:
+            raise ValueError("simulation requires explicit state and fixture credentials")
+        root = _private_state_root(state_root)
+        registry = open_simulation_registry(root)
+        execution_endpoints = {"origin": venue.origin, "rpc_url": venue.origin + "rpc"}
+        data_endpoints = {**execution_endpoints, "reference_info_url": venue.origin + "reference"}
+        build_id = "custos-local-simulation"
+    else:
+        raise ValueError("unknown local Papertrade venue")
     manifest = parse_local_manifest(manifest_bytes)
     bind_local_strategy_material(
         material=material,
@@ -385,14 +431,11 @@ async def run_simulated_papertrade(
     )
     factory = PapertradeExecutionClientFactory()
     identity = _account_from_factory(factory, manifest.account)
-    registry = open_simulation_registry(root)
     account_id = AccountId("PAPERTRADE-001")
-    key = session_key.get_secret_value()
-    if re.fullmatch(r"0x[0-9a-fA-F]{64}", key) is None:
-        raise ValueError("invalid simulation session credential")
     blocker = PapertradeRiskBlocker()
     blocker.require_account_observation()
     blocker.set_observation_valid_until_ns(0)
+    startup = None
     with ExitStack() as lifetime:
         with registry.account_guard(identity) as guard:
             authorization, recovering = authenticator.prepare_run(
@@ -415,6 +458,26 @@ async def run_simulated_papertrade(
                 raise ValueError("local permit cannot reserve the Papertrade exit window")
             if recovering:
                 blocker.freeze()
+            if isinstance(venue, ProductionIdentity):
+                session_key, public_session = read_production_session(venue, manifest)
+                startup = await prepare_production_startup(
+                    authorization, public_session, recovering=recovering
+                )
+                guard.require_current(checkpoint)
+                authenticator.verify(
+                    manifest_bytes=manifest_bytes,
+                    signed_permit_bytes=permit_bytes,
+                    account=identity,
+                    control_registry_id=registry.registry_id,
+                    checkpoint=checkpoint,
+                    now=datetime.now(UTC),
+                )
+                if stop_requested.is_set() or (stop_by <= time.time() and not recovering):
+                    raise ValueError("production startup ended before activation")
+            assert session_key is not None
+            key = session_key.get_secret_value()
+            if re.fullmatch(r"0x[0-9a-fA-F]{64}", key) is None:
+                raise ValueError("invalid Papertrade session credential")
             state_path, journal = root / "state.sqlite3", root / "papertrade.redb"
             if checkpoint.state is None and checkpoint.journal is None:
                 if state_path.exists() or journal.exists():
@@ -439,14 +502,13 @@ async def run_simulated_papertrade(
                 account_id,
                 identity.wallet_address,
                 str(journal),
-                "custos-local-simulation",
+                build_id,
                 session_private_key=key,
                 leverage=manifest.limits.leverage,
-                origin=venue.origin,
-                rpc_url=venue.origin + "rpc",
                 risk_increase_until=window.risk_increase_until if recovering else stop_by,
                 exit_until=window.exit_until,
                 risk_blocker=blocker,
+                **execution_endpoints,
                 **journal_args,
             )
             node = (
@@ -461,11 +523,7 @@ async def run_simulated_papertrade(
                 .add_data_client(
                     None,
                     PapertradeDataClientFactory(),
-                    PapertradeDataClientConfig(
-                        origin=venue.origin,
-                        rpc_url=venue.origin + "rpc",
-                        reference_info_url=venue.origin + "reference",
-                    ),
+                    PapertradeDataClientConfig(**data_endpoints),
                 )
                 .add_exec_client(None, factory, cfg)
                 .build()
@@ -565,6 +623,7 @@ async def run_simulated_papertrade(
                 reason_code=refusal.reason_code,
             ),
             on_recording_failure=freeze_on_fault,
+            startup_check=startup.require_admitted if startup is not None else None,
         )
         install_order_gate(strategy, gate)
         submit = strategy.submit_order
@@ -602,6 +661,7 @@ async def run_simulated_papertrade(
                 stop_by=window.exit_until - _NATIVE_SIGNATURE_SECONDS - 1
                 if recovering
                 else stop_by,
+                startup=startup,
             )
         except BaseException:
             emit("recovery_required")

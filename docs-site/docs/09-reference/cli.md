@@ -244,6 +244,17 @@ The following tables are generated from the actual parser. Defaults are shown wi
 | `--effective-config` | required | — | — |
 | `--permit` | required | — | — |
 
+### local production-start
+
+| Option | Requirement | Default | Choices / repetition |
+|---|---|---|---|
+| `--run-manifest` | required | — | — |
+| `--strategy-wheel` | required | — | — |
+| `--strategy-manifest` | required | — | — |
+| `--release-bom` | required | — | — |
+| `--effective-config` | required | — | — |
+| `--permit` | required | — | — |
+
 ### nats
 
 ### nats bootstrap

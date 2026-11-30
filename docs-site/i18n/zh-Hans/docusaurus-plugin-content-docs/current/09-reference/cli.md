@@ -244,6 +244,17 @@ sidebar_position: 1
 | `--effective-config` | 必填 | — | — |
 | `--permit` | 必填 | — | — |
 
+### local production-start
+
+| 参数 | 要求 | 默认值 | 可选值 / 重复 |
+|---|---|---|---|
+| `--run-manifest` | 必填 | — | — |
+| `--strategy-wheel` | 必填 | — | — |
+| `--strategy-manifest` | 必填 | — | — |
+| `--release-bom` | 必填 | — | — |
+| `--effective-config` | 必填 | — | — |
+| `--permit` | 必填 | — | — |
+
 ### nats
 
 ### nats bootstrap
