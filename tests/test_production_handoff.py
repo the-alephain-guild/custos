@@ -485,7 +485,13 @@ async def test_ownership_commit_holds_original_lock_for_both_venue_reads(
     monkeypatch.setattr(handoff, "measure_installed_python_wheel", lambda *_: None)
     monkeypatch.setattr(handoff, "system_path", lambda path: path)
     monkeypatch.setattr(handoff, "_account_from_factory", lambda *_: owner)
-    monkeypatch.setattr(handoff, "open_production_registry", lambda _: registry)
+    monkeypatch.setattr(
+        handoff,
+        "open_production_registry",
+        lambda _, *, read_only=False: RuntimeAuthorityRegistry.open(
+            registry.root, identity_probe=probe, read_only=read_only
+        ),
+    )
 
     def assert_held():
         assert registry.observe(owner).lock_state == "held"
@@ -543,6 +549,16 @@ async def test_ownership_commit_holds_original_lock_for_both_venue_reads(
         with pytest.raises((ValueError, RuntimeError)):
             await handoff.commit_production_handoff(profile, **inputs)
         assert registry.read_handoff_commit(owner) is None
+        monkeypatch.setattr(
+            handoff, "read_production_handoff_principal", lambda _: pytest.fail("opened vault")
+        )
+        with pytest.raises(ValueError, match="has not been committed"):
+            handoff.export_signed_handoff_commit(
+                profile,
+                manifest_bytes=inputs["manifest_bytes"],
+                permit_bytes=inputs["permit_bytes"],
+                trust_bytes=inputs["trust_bytes"],
+            )
     else:
         report = await handoff.commit_production_handoff(profile, **inputs)
         assert report["status"] == "handoff_control_committed"
@@ -554,5 +570,165 @@ async def test_ownership_commit_holds_original_lock_for_both_venue_reads(
             await handoff.commit_production_handoff(
                 profile, **(inputs | {"receipt_bytes": receipt_bytes + b"\n"})
             )
+        _check_signed_commit_export(profile, inputs, registry, owner, trust, now, monkeypatch)
     assert registry.read(owner) == before
     assert registry.observe(owner).lock_state == "free"
+
+
+def _check_signed_commit_export(profile, inputs, registry, owner, trust, now, monkeypatch):
+    from dataclasses import replace
+    from datetime import UTC, datetime
+
+    from cryptography.exceptions import InvalidSignature
+
+    from custos.core.machine_credential_vault import (
+        MachineCredential,
+        MachineCredentialError,
+        generate_machine_identity,
+    )
+    from custos.engines.nautilus import production_handoff as handoff
+
+    key, key_id = generate_machine_identity()
+    machine = MachineCredential(
+        tenant_id=trust.tenant_id,
+        runner_id=trust.runner_id,
+        credential_id=uuid4(),
+        credential_version=3,
+        credential_valid_until=datetime.fromtimestamp(now + 1, UTC),
+        machine_key_id=key_id,
+        machine_credential="rkc1.test-machine-only",
+        private_key_bytes=key.private_bytes_raw(),
+    )
+    args = {name: inputs[name] for name in ("manifest_bytes", "permit_bytes", "trust_bytes")}
+    monkeypatch.setattr(handoff, "read_production_handoff_principal", lambda _: machine)
+    original = registry.read_handoff_commit(owner).canonical_payload().encode()
+    before = registry.path.read_bytes()
+    payload = handoff.export_signed_handoff_commit(profile, **args)
+
+    envelope = json.loads(payload)
+    assert envelope["signature_profile"] == "custos-runtime-handoff-commit-v1-exact-bytes"
+    assert canonical_json_bytes(envelope) == payload
+    encoded = envelope["document_bytes"]
+    document_bytes = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+    assert hashlib.sha256(document_bytes).hexdigest() == envelope["document_sha256"]
+    signature = base64.urlsafe_b64decode(envelope["signature"] + "==")
+    message = (
+        b"CUSTOS-RUNTIME-HANDOFF-COMMIT-V1\x00"
+        + len(document_bytes).to_bytes(8, "big")
+        + document_bytes
+    )
+    key.public_key().verify(signature, message)
+    with pytest.raises(InvalidSignature):
+        key.public_key().verify(signature, message + b"\n")
+    document = json.loads(document_bytes)
+    assert document["schema_version"] == "alephain.custos.runtime-handoff-commit.v1"
+    assert document["runner_id"] == str(trust.runner_id)
+    assert document["tenant_id"] == trust.tenant_id
+    assert document["credential_id"] == str(machine.credential_id)
+    assert document["credential_version"] == 3
+    assert document["machine_key_id"] == key_id
+    assert document["issued_at_unix"] == now
+    assert canonical_json_bytes(document["receipt"]) == original
+    assert document["receipt_sha256"] == hashlib.sha256(original).hexdigest()
+    assert machine.machine_credential.encode() not in payload + document_bytes
+    assert key.private_bytes_raw() not in payload + document_bytes
+    assert registry.path.read_bytes() == before
+
+    for other in (replace(machine, runner_id=uuid4()), replace(machine, tenant_id="wrong-tenant")):
+        monkeypatch.setattr(
+            handoff, "read_production_handoff_principal", lambda _, principal=other: principal
+        )
+        with pytest.raises(ValueError, match="committed tenant and target runner"):
+            handoff.export_signed_handoff_commit(profile, **args)
+    monkeypatch.setattr(handoff, "read_production_handoff_principal", lambda _: machine)
+    monkeypatch.setattr(handoff.time, "time_ns", lambda: (now + 1) * 10**9)
+    with pytest.raises(MachineCredentialError, match="expired"):
+        handoff.export_signed_handoff_commit(profile, **args)
+
+
+def test_production_handoff_vault_decrypts_the_existing_enrollment_layout(tmp_path, monkeypatch):
+    import shutil
+    import subprocess
+    from datetime import UTC, datetime, timedelta
+
+    from custos.core.machine_credential_vault import (
+        MachineCredential,
+        MachineCredentialVault,
+        generate_machine_identity,
+    )
+    from custos.local import production_vault
+
+    age = shutil.which("age-keygen")
+    sops = shutil.which("sops")
+    if age is None or sops is None:
+        pytest.skip("age-keygen and SOPS are required for the encrypted vault fixture")
+    identity = tmp_path / "age-key.txt"
+    subprocess.run([age, "-o", str(identity)], check=True, capture_output=True)
+    recipient = subprocess.run(
+        [age, "-y", str(identity)], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    key, key_id = generate_machine_identity()
+    machine = MachineCredential(
+        tenant_id="test-tenant",
+        runner_id=uuid4(),
+        credential_id=uuid4(),
+        credential_version=1,
+        credential_valid_until=datetime.now(UTC) + timedelta(hours=1),
+        machine_key_id=key_id,
+        machine_credential="rkc1.test-machine-only",
+        private_key_bytes=key.private_bytes_raw(),
+    )
+    vault = tmp_path / "vault"
+    filename = vault / ".handoff-runner.enc"
+    MachineCredentialVault(filename).persist(machine, age_recipient=recipient)
+
+    def read_protected(path):
+        assert path == filename
+        return path.read_bytes()
+
+    monkeypatch.setattr(production_vault, "system_path", lambda path, **_: path)
+    monkeypatch.setattr(production_vault, "read_system_file", read_protected)
+    profile = SimpleNamespace(
+        vault_directory=vault, age_identity=identity, sops_executable=Path(sops)
+    )
+    assert production_vault.read_production_handoff_principal(profile) == machine
+    identity.chmod(0o644)
+    with pytest.raises(ValueError, match="private to the service"):
+        production_vault.read_production_handoff_principal(profile)
+
+
+def test_committed_handoff_export_cli_uses_managed_files(monkeypatch, capsys):
+    from custos.cli.subcommands import main
+    from custos.engines.nautilus import production_handoff
+    from custos.local import production_identity
+
+    profile = SimpleNamespace(management_private_key=Path("/manager.pem"))
+    checks = []
+    monkeypatch.setattr(production_identity, "load_production_service_identity", lambda: profile)
+    monkeypatch.setattr(production_identity, "read_system_file", lambda path: path.name.encode())
+    monkeypatch.setattr(production_identity, "require_inaccessible_signer", checks.append)
+
+    def export(identity, *, manifest_bytes, permit_bytes, trust_bytes):
+        assert identity is profile and checks == [profile.management_private_key]
+        assert (manifest_bytes, permit_bytes, trust_bytes) == (
+            b"manifest",
+            b"permit",
+            b"platform-handoff-trust.json",
+        )
+        return b'{"committed":"signed fixture"}'
+
+    monkeypatch.setattr(production_handoff, "export_signed_handoff_commit", export, raising=False)
+    assert (
+        main(
+            [
+                "local",
+                "production-handoff-export-commit",
+                "--run-manifest",
+                "/manifest",
+                "--permit",
+                "/permit",
+            ]
+        )
+        == 0
+    )
+    assert capsys.readouterr().out == '{"committed":"signed fixture"}'

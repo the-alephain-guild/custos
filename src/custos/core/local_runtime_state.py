@@ -512,11 +512,21 @@ class RuntimeAuthorityRegistry:
             source, self._snapshot(row), registration_digest, flat, boundary, committed
         )
 
-    def read_handoff_commit(self, account: RuntimeAccountIdentity) -> HandoffCommitReceipt | None:
+    def read_handoff_commit(
+        self,
+        account: RuntimeAccountIdentity,
+        *,
+        expected_source: HandoffSourceEvidence | None = None,
+    ) -> HandoffCommitReceipt | None:
         with self._transaction(read_only=True) as connection:
             if read_handoff_commit(connection, account.scope_digest) is None:
                 return None
-            return self._handoff_commit_evidence(connection, account).committed
+            current = self._handoff_commit_evidence(connection, account)
+            if expected_source is not None and expected_source != current.source:
+                raise RuntimeFenceStale(
+                    "handoff source changed before reading its committed receipt"
+                )
+            return current.committed
 
     def _prepare_handoff_commit_locked(
         self, account: RuntimeAccountIdentity, lock_descriptor: int

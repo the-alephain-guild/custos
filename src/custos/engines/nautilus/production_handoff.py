@@ -32,6 +32,7 @@ from custos.engines.nautilus.production_preflight import (
     observe_readonly_account,
 )
 from custos.local.authorization import SignedLocalRunPermitV1
+from custos.local.handoff_commit_signing import sign_handoff_commit
 from custos.local.manifest import LocalRunManifestV1, parse_canonical_document, parse_local_manifest
 from custos.local.prepared_handoff import PlatformHandoffTrustV1, verify_prepared_handoff_receipt
 from custos.local.production_identity import (
@@ -39,6 +40,7 @@ from custos.local.production_identity import (
     open_production_registry,
     system_path,
 )
+from custos.local.production_vault import read_production_handoff_principal
 
 
 def check_handoff_venue_observation(
@@ -149,6 +151,32 @@ def verify_production_prepared_handoff(
         "expires_at_unix": document.expires_at_unix,
         "execution_enabled": False,
     }
+
+
+def export_signed_handoff_commit(
+    profile: ProductionIdentity,
+    *,
+    manifest_bytes: bytes,
+    permit_bytes: bytes,
+    trust_bytes: bytes,
+) -> bytes:
+    measure_installed_python_wheel(profile.runner, "custos-runner", "custos")
+    trust = parse_canonical_document(trust_bytes, PlatformHandoffTrustV1)
+    manifest = parse_local_manifest(manifest_bytes)
+    account = manifest.account_identity
+    registry = open_production_registry(profile, read_only=True)
+    source = registry.read_handoff_source(account)
+    _require_original_permit(source, manifest, permit_bytes)
+    receipt = registry.read_handoff_commit(account, expected_source=source)
+    if receipt is None:
+        raise ValueError("handoff ownership has not been committed")
+    if (
+        receipt.prepared.tenant_id != trust.tenant_id
+        or receipt.prepared.target_runner_id != trust.runner_id
+    ):
+        raise ValueError("handoff ownership does not name the pinned platform runner")
+    machine = read_production_handoff_principal(profile)
+    return sign_handoff_commit(receipt, machine, issued_at_unix=time.time_ns() // 1_000_000_000)
 
 
 async def _observe_chain(

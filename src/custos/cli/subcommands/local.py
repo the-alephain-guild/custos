@@ -97,6 +97,12 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     handoff_commit.add_argument("--permit", type=Path, required=True)
     handoff_commit.add_argument("--prepared-receipt", type=Path, required=True)
     handoff_commit.set_defaults(handler=_production_handoff_commit)
+    commit_export = actions.add_parser(
+        "production-handoff-export-commit", help="Sign and export the durable ownership receipt."
+    )
+    commit_export.add_argument("--run-manifest", type=Path, required=True)
+    commit_export.add_argument("--permit", type=Path, required=True)
+    commit_export.set_defaults(handler=_production_handoff_export_commit)
     for name, help_text, handler in (
         (
             "production-preflight",
@@ -481,6 +487,31 @@ async def _production_handoff_commit(args: argparse.Namespace) -> int:
         print(f"local handoff ownership commit refused: {type(error).__name__}", file=sys.stderr)
         return 1
     print(json.dumps(report, sort_keys=True))
+    return 0
+
+
+def _production_handoff_export_commit(args: argparse.Namespace) -> int:
+    from custos.engines.nautilus.production_handoff import export_signed_handoff_commit
+    from custos.local.prepared_handoff import PRODUCTION_HANDOFF_TRUST
+    from custos.local.production_identity import (
+        load_production_service_identity,
+        read_system_file,
+        require_inaccessible_signer,
+    )
+
+    try:
+        profile = load_production_service_identity()
+        require_inaccessible_signer(profile.management_private_key)
+        envelope = export_signed_handoff_commit(
+            profile,
+            manifest_bytes=read_system_file(args.run_manifest),
+            permit_bytes=read_system_file(args.permit),
+            trust_bytes=read_system_file(PRODUCTION_HANDOFF_TRUST),
+        )
+    except (OSError, ValueError, RuntimeError, ImportError, KeyError) as error:
+        print(f"local handoff commit export refused: {type(error).__name__}", file=sys.stderr)
+        return 1
+    sys.stdout.buffer.write(envelope)
     return 0
 
 

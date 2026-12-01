@@ -205,6 +205,35 @@ command reports `transferred` and the target run and epoch when the original
 account lock is free. Actual target opening, runner authorization and a
 new venue observation are required before execution.
 
+### Sign the committed host receipt with the enrolled Runner
+
+`arx-runner local production-handoff-export-commit --run-manifest <path> --permit <path>`
+uses the unprivileged production service and original operator-signed local
+permit. It opens the original registry read-only and verifies that the
+committed receipt still names the same retired source. The platform trust
+file pins the tenant and target Runner. The administrator installs the
+enrolled Runner's encrypted machine credential document at
+`.handoff-runner.enc` in the configured production vault. It uses the
+existing SOPS age format and must be encrypted to the service's age
+recipient; the machine token and signing key never leave the host.
+
+The host signs the canonical document `alephain.custos.runtime-handoff-commit.v1`.
+It contains `tenant_id`, `runner_id`, `credential_id`, `credential_version`,
+`machine_key_id`, `issued_at_unix`, `receipt` and `receipt_sha256`. The receipt
+and digest are those of the validated SQLite commit. The signature is Ed25519
+over the ASCII domain `CUSTOS-RUNTIME-HANDOFF-COMMIT-V1` followed by a zero
+byte, the unsigned 64-bit big-endian document byte count and the exact
+document bytes. The V1 envelope identifies the signature profile
+`custos-runtime-handoff-commit-v1-exact-bytes` and carries the document bytes
+and signature as unpadded base64url plus the document SHA-256.
+
+The signing time must be at or after local commit and within the machine
+credential's local validity. Re-export may sign the same durable receipt
+with the current local credential after recovery or rotation. The owner
+must validate the current enrolled verification key and credential state
+and bind consumption to the durable receipt digest. Host export grants
+no execution authority.
+
 ### Local operator ingress
 
 `arx-runner local authorize-handoff` signs a local-to-platform drain request

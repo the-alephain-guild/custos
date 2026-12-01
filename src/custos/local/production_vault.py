@@ -15,11 +15,13 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from pydantic import SecretStr
 
 from custos.core.log import get_logger
+from custos.core.machine_credential_vault import MachineCredential
 from custos.core.per_key_vault import sops_json_decrypt_command
 from custos.local.manifest import LocalRunManifestV1
 from custos.local.production_identity import ProductionIdentity, read_system_file, system_path
 
 _log = get_logger("custos.local_production_vault")
+_HANDOFF_MACHINE_VAULT = ".handoff-runner.enc"
 
 
 def session_address(secret: str) -> str:
@@ -69,17 +71,10 @@ def _age_only_envelope(raw: bytes) -> None:
         raise ValueError("local production vault cannot use network-managed keys")
 
 
-def read_production_session(
-    profile: ProductionIdentity, manifest: LocalRunManifestV1
-) -> tuple[SecretStr, str]:
-    """Verify vault scope and keep the trading secret in the local process."""
-    alias = manifest.credential_ref
-    # LocalRunManifestV1 already validates this alias; reject traversal independently.
-    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", alias) is None:
-        raise ValueError("invalid production vault alias")
+def _read_vault_entry(profile: ProductionIdentity, filename: str) -> object:
     system_path(profile.vault_directory, directory=True)
     _private_age_identity(profile.age_identity)
-    entry = profile.vault_directory / f"{alias}.enc"
+    entry = profile.vault_directory / filename
     encrypted = read_system_file(entry)
     _age_only_envelope(encrypted)
     arguments = sops_json_decrypt_command(Path("/dev/stdin"))
@@ -93,9 +88,30 @@ def read_production_session(
             timeout=15,
             env={"SOPS_AGE_KEY_FILE": str(profile.age_identity), "PATH": "/usr/bin:/bin"},
         )
-        entry_data = json.loads(result.stdout)
+        return json.loads(result.stdout)
     except (OSError, subprocess.SubprocessError, ValueError):
         raise ValueError("production vault entry could not be decrypted") from None
+
+
+def read_production_handoff_principal(profile: ProductionIdentity) -> MachineCredential:
+    """Open the reserved, age-encrypted copy of the enrolled Runner credential."""
+    document = _read_vault_entry(profile, _HANDOFF_MACHINE_VAULT)
+    if not isinstance(document, dict):
+        raise ValueError("handoff machine credential must be a vault object")
+    principal = MachineCredential.from_document(document)
+    principal.assert_active()
+    return principal
+
+
+def read_production_session(
+    profile: ProductionIdentity, manifest: LocalRunManifestV1
+) -> tuple[SecretStr, str]:
+    """Verify vault scope and keep the trading secret in the local process."""
+    alias = manifest.credential_ref
+    # LocalRunManifestV1 already validates this alias; reject traversal independently.
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", alias) is None:
+        raise ValueError("invalid production vault alias")
+    entry_data = _read_vault_entry(profile, f"{alias}.enc")
     if not isinstance(entry_data, dict) or set(entry_data) != {alias}:
         raise ValueError("production vault entry has an unexpected credential alias")
     credential = entry_data[alias]

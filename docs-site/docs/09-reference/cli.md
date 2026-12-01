@@ -296,6 +296,13 @@ The following tables are generated from the actual parser. Defaults are shown wi
 | `--permit` | required | — | — |
 | `--prepared-receipt` | required | — | — |
 
+### local production-handoff-export-commit
+
+| Option | Requirement | Default | Choices / repetition |
+|---|---|---|---|
+| `--run-manifest` | required | — | — |
+| `--permit` | required | — | — |
+
 ### local production-preflight
 
 | Option | Requirement | Default | Choices / repetition |
