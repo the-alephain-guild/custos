@@ -82,6 +82,14 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     handoff_export.add_argument("--run-manifest", type=Path, required=True)
     handoff_export.add_argument("--permit", type=Path, required=True)
     handoff_export.set_defaults(handler=_production_handoff_export)
+    handoff_prepared = actions.add_parser(
+        "production-handoff-verify-prepared",
+        help="Verify a prepared target against the recorded source.",
+    )
+    handoff_prepared.add_argument("--run-manifest", type=Path, required=True)
+    handoff_prepared.add_argument("--permit", type=Path, required=True)
+    handoff_prepared.add_argument("--prepared-receipt", type=Path, required=True)
+    handoff_prepared.set_defaults(handler=_production_handoff_verify_prepared)
     for name, help_text, handler in (
         (
             "production-preflight",
@@ -407,6 +415,26 @@ def _production_handoff_export(args: argparse.Namespace) -> int:
         print(f"local handoff export refused: {type(error).__name__}", file=sys.stderr)
         return 1
     sys.stdout.buffer.write(boundary)
+    return 0
+
+
+def _production_handoff_verify_prepared(args: argparse.Namespace) -> int:
+    from custos.engines.nautilus.production_handoff import verify_production_prepared_handoff
+    from custos.local.prepared_handoff import PRODUCTION_HANDOFF_TRUST
+    from custos.local.production_identity import load_production_service_identity, read_system_file
+
+    try:
+        report = verify_production_prepared_handoff(
+            load_production_service_identity(),
+            manifest_bytes=read_system_file(args.run_manifest),
+            permit_bytes=read_system_file(args.permit),
+            trust_bytes=read_system_file(PRODUCTION_HANDOFF_TRUST),
+            receipt_bytes=_read_input(args.prepared_receipt),
+        )
+    except (OSError, ValueError, RuntimeError, ImportError, KeyError) as error:
+        print(f"local prepared handoff refused: {type(error).__name__}", file=sys.stderr)
+        return 1
+    print(json.dumps(report, sort_keys=True))
     return 0
 
 

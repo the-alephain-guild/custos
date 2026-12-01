@@ -1,0 +1,49 @@
+{
+  "receipt": {
+    "document_bytes": "eyJkZXBsb3ltZW50X3NwZWNfaWQiOiI3NGEzZDUzNS1jODJjLTgzMzktODRlYS03NmQ0Y2NkYzU2YjgiLCJkZXBsb3ltZW50X3NwZWNfc2hhMjU2IjoiNmZjMjNmZWU3MTkwMGJlYmQxOTdmMTYwNDA3ODVlM2ZlOWQwNWZhMDE1NTNlNGM3ZDQ2M2JlODRiMTBiYjdjNiIsImV4cGlyZXNfYXRfdW5peCI6MTc5NjEwOTUyMiwiaXNzdWVkX2F0X3VuaXgiOjE3OTYxMDk0MDIsInByb21vdGlvbl9pZCI6IjNkOWRjMDZlLTM2OWItNDgxYS05N2RjLTJhNDRmMDg1OTE4NyIsInJldmlld19zaGEyNTYiOiJmMjg2NTFlMGFmYWRjYzg3ZWU0NTIwZjQ0MzliNzUxYWIzZDIyODZjODk3YmU3OTMyMTRkZDVjYTI5MzgwNDkzIiwic2NoZW1hX3ZlcnNpb24iOiJhbGVwaGFpbi5jcnVjaWJsZS5ydW50aW1lLWhhbmRvZmYtcHJlcGFyZWQudjEiLCJzb3VyY2VfYm91bmRhcnlfc2hhMjU2IjoiMTQxOTBlMTE1ZDIxMjhiMGVkYjczOTUwMGY4MjE1ZGI4MDg2ZjJiYjc3YjEwYWE5MjE3YWY1NmMxZWE0ZmZjMSIsInRhcmdldF9kZXNjcmlwdG9yIjp7ImFjY291bnRfc2NvcGUiOiI4MDYxNzg0NjdjMTIzNTliMjY3Y2Y4NzViMTc5MDk2Y2UwZmY4ODU1ODVjMGE4NWYxMDBjOTdkNzE2M2FmN2IxIiwiY29udHJvbF9yZWdpc3RyeV9pZCI6ImU1MjlhZTk3LTdmNmQtNDIyMi1iOTFlLWQ3NThlNDBkZDg3MSIsImNyZWRlbnRpYWxfYXZhaWxhYmlsaXR5X2RvY3VtZW50X2RpZ2VzdCI6IjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIiLCJjcmVkZW50aWFsX2NhcGFiaWxpdHlfdmVyc2lvbl9pZCI6IjQzY2U3YjY3LTc1MTctNGU2Ny1iY2Y2LTcyZmI2MzQxYjJjMyIsImNyZWRlbnRpYWxfc2NvcGVfZGlnZXN0IjoiZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZiIsImNyZWRlbnRpYWxfc2NvcGVfaWQiOiI0NzA3OTdlMC0zYWY3LTRlYzAtOGY0ZS1kZjYzOWQ5ZTM1MzUiLCJleGVjdXRpb25fY29uZmlnX2RpZ2VzdCI6Ijk4YjcyOWIwOGIyMWE0OGZjNDEzM2U1Njk2ZDQ3MjY5NmJlNGFjMDcwMWYxZTM2ZTljOTAyN2E4YTVmYzM4MzMiLCJsaXZlX2RlcGxveW1lbnRfcHJvZmlsZV9kaWdlc3QiOiJjMGVmNDU5NzM2NDg4ZTM2M2I4OTdmOTBmNzk1YWVkMjhhZDJhNTY5NzVkZmMwNDExZTM0YWMyOWM4ZjBiNTllIiwibGl2ZV9kZXBsb3ltZW50X3Byb2ZpbGVfaWQiOiI3NzQ3MGEzZS00ZjRiLTRmOTktYjA1MS0wYmFjOTRjYjEwZTciLCJsaXZlX2RlcGxveW1lbnRfcHJvZmlsZV92ZXJzaW9uIjoxLCJzY2hlbWFfdmVyc2lvbiI6MSwic291cmNlX2Vwb2NoIjozLCJzb3VyY2VfcnVuX2lkIjoiMGMxNTM4MTktOTJmMi00MWY5LWFjNzMtODhmZmM1OTIwNjkxIiwic3RyYXRlZ3lfcHJvZHVjdF9pZCI6IjU4ZTE1OWQwLTNhNmEtNGUzNy05MGIzLTExNTFjZmRiODI2MyIsInN0cmF0ZWd5X3JlbGVhc2VfaWQiOiI0NWQxM2IwMC05YWJlLTRlNmUtYmYxMi00YTk2ODAwNjE0ZTkiLCJ0YXJnZXRfZGVwbG95bWVudF9pbnN0YW5jZV9pZCI6ImNmZjZhZTVlLTU4YWYtNDNkYy1iODQwLWFjZDAxM2JkODZkNCIsInRhcmdldF9ydW5uZXJfaWQiOiIyOTZiNmU4Mi00YmQ0LTRlMzYtOWI3OC1jZjNkZmNlZWExODIiLCJ0ZW5hbnRfaWQiOiJ0ZW5hbnQtcHJvbW90aW9uLW1hdGVyaWFsaXphdGlvbiIsInRyYW5zZmVyX2lkIjoiZGVkMjUwNjQtMGNkMy00OGUwLTkwYWEtZmZiNTljMmJhYjljIn0sInRhcmdldF9kZXNjcmlwdG9yX3NoYTI1NiI6IjRjNjcwNDIxYWE4YzVlMzQ4YjZkYmNiNWU3YmQxNDAyZmIyZDZmZTU3NWVmZGMzOTk4NTZlODMzNzQ2ZWU1Y2IifQ",
+    "document_encoding": "application/json;base64url",
+    "document_sha256": "910838aba32681d7a3431fec5f2a999c4c4d0d267578d99a9fcee8351daf1ddb",
+    "schema_version": 1,
+    "signature": "12T-IJ1oqAFMpEYs3XqXBoXzL7rlgqxA3Wm4l43ppjf5ffiK3Y4XoLAzqXFAy9Ta29Yibq1B_IIr2cC_vbXyCg",
+    "signature_key_id": "test-prepared-receipt",
+    "signature_profile": "crucible-runtime-handoff-prepared-v1-exact-bytes"
+  },
+  "source_boundary": {
+    "account": {
+      "chain_id": 999,
+      "connector": "papertrade",
+      "exchange": "0x6cd5661646289fb6e65ea5c032310fded797d0a2",
+      "trading_mode": "live",
+      "wallet_address": "0x1111111111111111111111111111111111111111"
+    },
+    "flat": {
+      "account_material_keccak256": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "finalized_block": 106,
+      "finalized_block_hash": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "finalized_timestamp": 207,
+      "native_block": 107,
+      "native_covered_block": 107,
+      "native_timestamp": 208,
+      "public_block": 108,
+      "public_timestamp": 209
+    },
+    "request": {
+      "account_scope": "806178467c12359b267cf875b179096ce0ff885585c0a85f100c97d7163af7b1",
+      "control_registry_id": "e529ae97-7f6d-4222-b91e-d758e40dd871",
+      "schema_version": 1,
+      "source_control": "local",
+      "source_epoch": 3,
+      "source_run_id": "0c153819-92f2-41f9-ac73-88ffc5920691",
+      "target_control": "platform",
+      "target_descriptor_sha256": "4c670421aa8c5e348b6dbcb5e7bd1402fb2d6fe575efdc399856e833746ee5cb",
+      "target_run_id": "cff6ae5e-58af-43dc-b840-acd013bd86d4",
+      "transfer_id": "ded25064-0cd3-48e0-90aa-ffb59c2bab9c"
+    },
+    "schema_version": 1,
+    "source_evidence_sha256": "2a77f9eeb3a5561b15638fb41b3bd9988945be85e374228627e8a897c42ac139",
+    "source_process_generation": 1,
+    "source_stop_covered_block": 104,
+    "source_stop_timestamp": 205
+  },
+  "verification_key_hex": "91a28a0b74381593a4d9469579208926afc8ad82c8839b7644359b9eba9a4b3a"
+}

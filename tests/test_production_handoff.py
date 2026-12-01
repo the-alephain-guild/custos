@@ -1,10 +1,17 @@
 """Independent venue observations must cover the retired source floor."""
 
+import base64
+import hashlib
+import json
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from custos_toolkit.contracts.strategy_execution import canonical_json_bytes
 
+from custos.local.prepared_handoff import PlatformHandoffTrustV1, verify_prepared_handoff_receipt
 from tests.test_local_production_preflight import flat_wallet as flat_wallet
 
 
@@ -196,3 +203,189 @@ def test_handoff_export_cli_outputs_the_exact_bytes(monkeypatch, capsys):
         == 0
     )
     assert capsys.readouterr().out.encode() == boundary
+
+
+def test_prepared_handoff_cli_uses_fixed_host_trust_and_original_material(
+    tmp_path, monkeypatch, capsys
+):
+    import json
+
+    from custos.cli.subcommands import main
+    from custos.engines.nautilus import production_handoff
+    from custos.local import production_identity
+
+    receipt = tmp_path / "received.json"
+    receipt.write_bytes(b"signed receipt")
+    profile = object()
+    monkeypatch.setattr(production_identity, "load_production_service_identity", lambda: profile)
+    monkeypatch.setattr(production_identity, "read_system_file", lambda path: path.name.encode())
+
+    def verify(identity, *, manifest_bytes, permit_bytes, trust_bytes, receipt_bytes):
+        assert identity is profile
+        assert (manifest_bytes, permit_bytes) == (b"manifest", b"permit")
+        assert trust_bytes == b"platform-handoff-trust.json"
+        assert receipt_bytes == b"signed receipt"
+        return {"status": "handoff_prepared_receipt_verified", "execution_enabled": False}
+
+    monkeypatch.setattr(
+        production_handoff, "verify_production_prepared_handoff", verify, raising=False
+    )
+    assert (
+        main(
+            [
+                "local",
+                "production-handoff-verify-prepared",
+                "--run-manifest",
+                "/manifest",
+                "--permit",
+                "/permit",
+                "--prepared-receipt",
+                str(receipt),
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out) == {
+        "status": "handoff_prepared_receipt_verified",
+        "execution_enabled": False,
+    }
+
+
+@pytest.fixture
+def prepared_receipt():
+    fixture = Path(__file__).with_name("fixtures") / "runtime_handoff_prepared_receipt_v1.json"
+    vector = json.loads(fixture.read_bytes())
+    envelope = vector["receipt"]
+    encoded = envelope["document_bytes"]
+    document = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+    trust = PlatformHandoffTrustV1.model_validate(
+        {
+            "schema_version": 1,
+            "public_key_hex": vector["verification_key_hex"],
+            "key_id": envelope["signature_key_id"],
+            "tenant_id": document["target_descriptor"]["tenant_id"],
+            "runner_id": document["target_descriptor"]["target_runner_id"],
+        }
+    )
+    return envelope, document, trust, canonical_json_bytes(vector["source_boundary"])
+
+
+def test_crucible_http_receipt_verifies_against_exact_local_boundary(prepared_receipt):
+    envelope, document, trust, boundary = prepared_receipt
+    assert hashlib.sha256(boundary).hexdigest() == document["source_boundary_sha256"]
+    result = verify_prepared_handoff_receipt(
+        json.dumps(envelope, indent=2).encode(), trust, boundary, now=document["issued_at_unix"]
+    )
+    assert result.model_dump(mode="json") == document
+
+
+@pytest.mark.parametrize(
+    ("fault", "message"),
+    [
+        ("key_id", "trusted signing key"),
+        ("key", "signature is invalid"),
+        ("tenant", "tenant and host runner"),
+        ("runner", "tenant and host runner"),
+        ("future", "validity window"),
+        ("expired", "validity window"),
+        ("source", "stored source boundary"),
+        ("encoding", "noncanonical base64url"),
+        ("document_digest", "document digest differs"),
+        ("extra_field", "extra"),
+    ],
+)
+def test_prepared_receipt_refuses_wrong_authority_or_evidence(prepared_receipt, fault, message):
+    envelope, document, trust, boundary = prepared_receipt
+    now = document["issued_at_unix"]
+    if fault == "key_id":
+        trust = trust.model_copy(update={"key_id": "other-key"})
+    elif fault == "key":
+        trust = trust.model_copy(update={"public_key_hex": "01" * 32})
+    elif fault == "tenant":
+        trust = trust.model_copy(update={"tenant_id": "other-tenant"})
+    elif fault == "runner":
+        trust = trust.model_copy(update={"runner_id": uuid4()})
+    elif fault == "future":
+        now -= 1
+    elif fault == "expired":
+        now = document["expires_at_unix"]
+    elif fault == "source":
+        boundary += b"\n"
+    elif fault == "encoding":
+        envelope["signature"] += "="
+    elif fault == "document_digest":
+        envelope["document_sha256"] = "a" * 64
+    elif fault == "extra_field":
+        envelope["unrecognized"] = True
+    with pytest.raises(ValueError, match=message):
+        verify_prepared_handoff_receipt(canonical_json_bytes(envelope), trust, boundary, now=now)
+
+
+@pytest.mark.parametrize(
+    ("fault", "message"),
+    [
+        ("too_long", "validity window"),
+        ("bad_descriptor_digest", "target description digest"),
+        ("different_transfer", "stored transfer"),
+        ("noncanonical_document", "noncanonical|not exact canonical"),
+    ],
+)
+def test_even_a_valid_signature_cannot_replace_target_or_lifetime(prepared_receipt, fault, message):
+    envelope, document, trust, boundary = prepared_receipt
+    if fault == "too_long":
+        document["expires_at_unix"] = document["issued_at_unix"] + 121
+    elif fault == "bad_descriptor_digest":
+        document["target_descriptor_sha256"] = "b" * 64
+    elif fault == "different_transfer":
+        descriptor = document["target_descriptor"]
+        descriptor["transfer_id"] = str(uuid4())
+        document["target_descriptor_sha256"] = hashlib.sha256(
+            canonical_json_bytes(descriptor)
+        ).hexdigest()
+    raw_document = canonical_json_bytes(document)
+    if fault == "noncanonical_document":
+        raw_document += b"\n"
+    message_bytes = (
+        b"CRUCIBLE-RUNTIME-HANDOFF-PREPARED-V1\x00"
+        + len(raw_document).to_bytes(8, "big")
+        + raw_document
+    )
+    # The deterministic signing seed from the isolated Crucible HTTP fixture.
+    signature = Ed25519PrivateKey.from_private_bytes(bytes([13]) * 32).sign(message_bytes)
+    envelope["signature"] = base64.urlsafe_b64encode(signature).decode().rstrip("=")
+    envelope["document_bytes"] = base64.urlsafe_b64encode(raw_document).decode().rstrip("=")
+    envelope["document_sha256"] = hashlib.sha256(raw_document).hexdigest()
+    with pytest.raises(ValueError, match=message):
+        verify_prepared_handoff_receipt(
+            canonical_json_bytes(envelope), trust, boundary, now=document["issued_at_unix"]
+        )
+
+
+def test_prepared_handoff_service_uses_the_read_only_source_export(prepared_receipt, monkeypatch):
+    from custos.engines.nautilus import production_handoff
+
+    envelope, document, trust, boundary = prepared_receipt
+    profile = object()
+
+    def export(identity, manifest, permit):
+        assert identity is profile and (manifest, permit) == (b"manifest", b"permit")
+        return boundary
+
+    monkeypatch.setattr(production_handoff, "export_handoff_source_boundary", export)
+    monkeypatch.setattr(
+        production_handoff.time, "time_ns", lambda: document["issued_at_unix"] * 10**9
+    )
+    report = production_handoff.verify_production_prepared_handoff(
+        profile,
+        manifest_bytes=b"manifest",
+        permit_bytes=b"permit",
+        trust_bytes=trust.canonical_bytes(),
+        receipt_bytes=canonical_json_bytes(envelope),
+    )
+    assert report["status"] == "handoff_prepared_receipt_verified"
+    assert report["execution_enabled"] is False
+    assert report["source_boundary_sha256"] == document["source_boundary_sha256"]
+    assert (
+        report["target_deployment_instance_id"]
+        == document["target_descriptor"]["target_deployment_instance_id"]
+    )

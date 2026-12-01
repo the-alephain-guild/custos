@@ -30,6 +30,7 @@ from custos.engines.nautilus.production_preflight import (
 )
 from custos.local.authorization import SignedLocalRunPermitV1
 from custos.local.manifest import LocalRunManifestV1, parse_canonical_document, parse_local_manifest
+from custos.local.prepared_handoff import PlatformHandoffTrustV1, verify_prepared_handoff_receipt
 from custos.local.production_identity import (
     ProductionIdentity,
     open_production_registry,
@@ -117,6 +118,34 @@ def export_handoff_source_boundary(
     source = registry.read_handoff_source(account)
     _require_original_permit(source, manifest, permit_bytes)
     return registry.read_handoff_source_boundary(account, source)
+
+
+def verify_production_prepared_handoff(
+    profile: ProductionIdentity,
+    *,
+    manifest_bytes: bytes,
+    permit_bytes: bytes,
+    trust_bytes: bytes,
+    receipt_bytes: bytes,
+) -> dict[str, object]:
+    trust = parse_canonical_document(trust_bytes, PlatformHandoffTrustV1)
+    boundary = export_handoff_source_boundary(profile, manifest_bytes, permit_bytes)
+    document = verify_prepared_handoff_receipt(
+        receipt_bytes, trust, boundary, now=time.time_ns() // 1_000_000_000
+    )
+    return {
+        "status": "handoff_prepared_receipt_verified",
+        "transfer_id": str(document.target_descriptor.transfer_id),
+        "target_deployment_instance_id": str(
+            document.target_descriptor.target_deployment_instance_id
+        ),
+        "source_boundary_sha256": document.source_boundary_sha256,
+        "target_descriptor_sha256": document.target_descriptor_sha256,
+        "review_sha256": document.review_sha256,
+        "deployment_spec_sha256": document.deployment_spec_sha256,
+        "expires_at_unix": document.expires_at_unix,
+        "execution_enabled": False,
+    }
 
 
 async def observe_handoff_venue(

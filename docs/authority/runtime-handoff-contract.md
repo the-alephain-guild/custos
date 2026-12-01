@@ -146,6 +146,32 @@ its future preparation. The boundary is historical input. Its identity
 and current safety still require authenticated owner submission, the
 original host state, a fresh venue check and normal target admission.
 
+### Verify the signed prepared target
+
+`arx-runner local production-handoff-verify-prepared --run-manifest <path> --permit <path> --prepared-receipt <path>`
+uses the production service UID and fixed runner. The administrator pins
+`schema_version` (integer 1), `tenant_id`, `runner_id`, `key_id` and
+`public_key_hex` in canonical JSON at
+`/private/etc/custos/plan43/platform-handoff-trust.json`. Use the enrolled
+platform runner UUID for this host and the platform owner's public Ed25519
+projection key, as 64 lowercase hex characters. The file and its parent
+directories use the existing production trust protections.
+
+The receipt input may be a bounded regular file received from the owner.
+The service verifies the exact signed document under the prepared-target
+domain, the pinned signer, tenant and target runner, and the current time
+within the 120-second maximum lifetime. It reconstructs the original
+stored flat boundary and requires the original permit and manifest. Both
+the boundary SHA-256 and the target descriptor SHA-256 must agree with
+the retained transfer, source registry, source run and epoch, account and
+reserved target instance.
+
+A successful report is `handoff_prepared_receipt_verified` with
+`execution_enabled=false`. The probe opens the source registry read-only.
+The result is evidence at this point in time. The ownership operation still
+requires a valid receipt, a fresh venue and revocation observation under
+the source account lock, and the local transfer transaction.
+
 ### Local operator ingress
 
 `arx-runner local authorize-handoff` signs a local-to-platform drain request

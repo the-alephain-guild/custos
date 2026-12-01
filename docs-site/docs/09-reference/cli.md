@@ -280,6 +280,14 @@ The following tables are generated from the actual parser. Defaults are shown wi
 | `--run-manifest` | required | — | — |
 | `--permit` | required | — | — |
 
+### local production-handoff-verify-prepared
+
+| Option | Requirement | Default | Choices / repetition |
+|---|---|---|---|
+| `--run-manifest` | required | — | — |
+| `--permit` | required | — | — |
+| `--prepared-receipt` | required | — | — |
+
 ### local production-preflight
 
 | Option | Requirement | Default | Choices / repetition |
