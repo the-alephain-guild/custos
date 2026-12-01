@@ -122,7 +122,7 @@ def require_unused_transfer_id(connection: sqlite3.Connection, transfer_id: UUID
         raise RuntimeHandoffConflict("handoff transfer ID is already recorded for another account")
 
 
-def _upgrade_registry(connection: sqlite3.Connection, target: Literal[2, 3, 4, 5]) -> None:
+def _upgrade_registry(connection: sqlite3.Connection, target: Literal[2, 3, 4, 5, 6]) -> None:
     previous = handoff_schema_version(connection)
     if previous >= target:
         return
@@ -149,6 +149,11 @@ def _upgrade_registry(connection: sqlite3.Connection, target: Literal[2, 3, 4, 5
             "CREATE TABLE runtime_handoff_flat (scope TEXT PRIMARY KEY,transfer_id TEXT NOT NULL UNIQUE,"
             " process_generation INTEGER NOT NULL,source_sha256 TEXT NOT NULL,"
             " witness TEXT NOT NULL,witness_sha256 TEXT NOT NULL)"
+        )
+    if previous < 6 <= target:
+        connection.execute(
+            "CREATE TABLE runtime_handoff_commit (scope TEXT PRIMARY KEY, transfer_id TEXT NOT NULL UNIQUE,"
+            " receipt TEXT NOT NULL, receipt_sha256 TEXT NOT NULL)"
         )
     connection.execute(
         f"CREATE TABLE registry_meta_upgrade (schema_version INTEGER NOT NULL "

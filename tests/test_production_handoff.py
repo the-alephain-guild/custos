@@ -389,3 +389,170 @@ def test_prepared_handoff_service_uses_the_read_only_source_export(prepared_rece
         report["target_deployment_instance_id"]
         == document["target_descriptor"]["target_deployment_instance_id"]
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", [None, "chain_session", "venue_session", "position", "expired"])
+async def test_ownership_commit_holds_original_lock_for_both_venue_reads(
+    tmp_path, monkeypatch, prepared_receipt, flat_wallet, fault
+):
+    import sys
+    from dataclasses import replace
+
+    from custos.core.local_runtime_state import RuntimeAuthorityRegistry
+    from custos.core.runtime_handoff import RuntimeHandoffRequest, SourceStopWitness
+    from custos.engines.nautilus import production_handoff as handoff
+    from custos.engines.nautilus.production_handoff_chain import FinalizedSessionObservation
+    from tests.test_local_permit import materials
+    from tests.test_local_runtime_state import probe, stores
+    from tests.test_runtime_handoff import flat_witness, session_witness
+
+    manifest, _, _, _, arguments = materials(tmp_path)
+    signed_permit = arguments["signed_permit_bytes"]
+    owner = manifest.account_identity
+    registry = RuntimeAuthorityRegistry.open(tmp_path / "control", identity_probe=probe)
+    envelope, document, trust, _ = prepared_receipt
+    target = document["target_descriptor"]
+    transfer_id, target_id = uuid4(), uuid4()
+    target.update(
+        transfer_id=str(transfer_id),
+        target_deployment_instance_id=str(target_id),
+        control_registry_id=str(registry.registry_id),
+        source_run_id=str(manifest.run_id),
+        source_epoch=1,
+        account_scope=owner.scope_digest,
+    )
+    target_digest = hashlib.sha256(canonical_json_bytes(target)).hexdigest()
+    request = RuntimeHandoffRequest(
+        transfer_id=transfer_id,
+        control_registry_id=registry.registry_id,
+        account_scope=owner.scope_digest,
+        source_run_id=manifest.run_id,
+        source_control="local",
+        source_epoch=1,
+        target_run_id=target_id,
+        target_control="platform",
+        target_descriptor_sha256=target_digest,
+    )
+    with registry.claim(
+        owner,
+        run_id=manifest.run_id,
+        permit_digest=hashlib.sha256(signed_permit).hexdigest(),
+        expected_authorization_epoch=0,
+        stores=stores(tmp_path / "run"),
+    ) as lease:
+        selected = session_witness(lease)
+        lease.record_source_session(selected)
+        lease.begin_handoff_drain(request, freeze=lambda: None)
+        lease.retire(
+            handoff_stop=SourceStopWitness(
+                checkpoint=replace(selected, source_block=103, source_timestamp=205),
+                trading_covered_block=104,
+            )
+        )
+
+    now = 210
+    monkeypatch.setattr(handoff.time, "time", lambda: now)
+    monkeypatch.setattr(handoff.time, "time_ns", lambda: now * 10**9)
+    source = registry.read_handoff_source(owner)
+    before = registry.read(owner)
+    with registry.account_guard(owner) as guard:
+        guard.record_verified_flat(source, before, flat_witness(), maximum_age=15)
+    boundary = registry.read_handoff_source_boundary(owner, source)
+    document.update(
+        issued_at_unix=208,
+        expires_at_unix=211,
+        target_descriptor_sha256=target_digest,
+        source_boundary_sha256=hashlib.sha256(boundary).hexdigest(),
+    )
+    raw = canonical_json_bytes(document)
+    signing_key = Ed25519PrivateKey.from_private_bytes(bytes([13]) * 32)
+    signature = signing_key.sign(
+        b"CRUCIBLE-RUNTIME-HANDOFF-PREPARED-V1\x00" + len(raw).to_bytes(8, "big") + raw
+    )
+    envelope.update(
+        document_bytes=base64.urlsafe_b64encode(raw).decode().rstrip("="),
+        document_sha256=hashlib.sha256(raw).hexdigest(),
+        signature=base64.urlsafe_b64encode(signature).decode().rstrip("="),
+    )
+    receipt_bytes = canonical_json_bytes(envelope)
+    monkeypatch.setitem(
+        sys.modules,
+        "nautilus_trader.adapters.papertrade",
+        SimpleNamespace(PapertradeExecutionClientFactory=object),
+    )
+    monkeypatch.setattr(handoff, "_require_direct_connection", lambda: None)
+    monkeypatch.setattr(handoff, "measure_installed_python_wheel", lambda *_: None)
+    monkeypatch.setattr(handoff, "system_path", lambda path: path)
+    monkeypatch.setattr(handoff, "_account_from_factory", lambda *_: owner)
+    monkeypatch.setattr(handoff, "open_production_registry", lambda _: registry)
+
+    def assert_held():
+        assert registry.observe(owner).lock_state == "held"
+        assert registry.read_handoff_commit(owner) is None
+
+    async def measure(*_, **__):
+        assert_held()
+
+    async def observe_chain(*args):
+        assert_held()
+        assert args[:4] == (owner, source, 106, 207)
+        return FinalizedSessionObservation(108, "0x" + "e" * 64, 209, fault != "chain_session")
+
+    async def observe_readonly(*_):
+        nonlocal now
+        assert_held()
+        assert fault != "chain_session"
+        flat_wallet.update(indexedThroughBlock=110, indexedThroughTimestamp=210)
+        if fault == "venue_session":
+            flat_wallet["sessionKeys"].append([selected.session_address, "8000"])
+        native = SimpleNamespace(
+            account_source_healthy=True,
+            reconciliation_complete=True,
+            source_block=109,
+            trading_covered_block=109,
+            source_timestamp=210,
+            session_key_address=None,
+            positions=("occupied",) if fault == "position" else (),
+            pending_client_order_ids=(),
+            venue_operation_intent_ids=(),
+            locked_raw=0,
+            queued_raw=0,
+            queue_node_count=0,
+            consumable_debt_raw=0,
+            account_material_keccak256=handoff.flat_public_account_digest(flat_wallet),
+        )
+        if fault == "expired":
+            now = 212
+        return native, flat_wallet
+
+    monkeypatch.setattr(handoff, "measure_native_runtime_archive", measure)
+    monkeypatch.setattr(handoff, "_observe_chain", observe_chain)
+    monkeypatch.setattr(handoff, "observe_readonly_account", observe_readonly)
+    profile = SimpleNamespace(
+        runner=object(),
+        nautilus=SimpleNamespace(path=Path("/engine"), sha256="f" * 64, version="fixture"),
+    )
+    inputs = dict(
+        manifest_bytes=manifest.canonical_bytes(),
+        permit_bytes=signed_permit,
+        trust_bytes=trust.canonical_bytes(),
+        receipt_bytes=receipt_bytes,
+    )
+    if fault is not None:
+        with pytest.raises((ValueError, RuntimeError)):
+            await handoff.commit_production_handoff(profile, **inputs)
+        assert registry.read_handoff_commit(owner) is None
+    else:
+        report = await handoff.commit_production_handoff(profile, **inputs)
+        assert report["status"] == "handoff_control_committed"
+        assert report["execution_enabled"] is False
+        assert registry.read_handoff_commit(owner).flat.finalized_block == 108
+        now = 1000
+        assert await handoff.commit_production_handoff(profile, **inputs) == report
+        with pytest.raises(ValueError, match="another prepared receipt"):
+            await handoff.commit_production_handoff(
+                profile, **(inputs | {"receipt_bytes": receipt_bytes + b"\n"})
+            )
+    assert registry.read(owner) == before
+    assert registry.observe(owner).lock_state == "free"

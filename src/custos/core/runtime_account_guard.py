@@ -12,6 +12,7 @@ from typing import Literal
 from uuid import UUID
 
 from custos.core.local_runtime_state import (
+    PreparedHandoffCommit,
     RuntimeAuthorityRegistry,
     RuntimeAuthoritySnapshot,
     RuntimeLease,
@@ -24,6 +25,7 @@ from custos.core.runtime_authority import (
     RuntimeFenceStale,
 )
 from custos.core.runtime_handoff import HandoffSourceEvidence
+from custos.core.runtime_handoff_commit import HandoffCommitReceipt, HandoffPreparedIdentity
 from custos.core.runtime_handoff_flat import HandoffFlatWitness
 
 
@@ -68,6 +70,7 @@ class RuntimeAccountGuard:
         self._closed = False
         self._transferred = False
         self._checkpoint: PreparedRuntimeClaim | None = None
+        self._handoff: PreparedHandoffCommit | None = None
 
     def _require_process(self) -> None:
         if os.getpid() != self._pid:
@@ -101,7 +104,7 @@ class RuntimeAccountGuard:
         control_source: Literal["local", "platform"] = "local",
     ) -> PreparedRuntimeClaim:
         self._require_preparing()
-        if self._checkpoint is not None:
+        if self._checkpoint is not None or self._handoff is not None:
             raise RuntimeAuthorityError("account guard already has a prepared claim")
         self._checkpoint = self._registry._prepare_claim_locked(
             self._account,
@@ -162,6 +165,35 @@ class RuntimeAccountGuard:
             self._account,
             source,
             registration,
+            witness,
+            lock_descriptor=self._descriptor,
+            maximum_age=maximum_age,
+        )
+
+    def prepare_handoff(self) -> PreparedHandoffCommit:
+        self._require_preparing()
+        if self._checkpoint is not None or self._handoff is not None:
+            raise RuntimeAuthorityError("account guard already has prepared evidence")
+        self._handoff = self._registry._prepare_handoff_commit_locked(
+            self._account, self._descriptor
+        )
+        return self._handoff
+
+    def commit_handoff(
+        self,
+        checkpoint: PreparedHandoffCommit,
+        prepared: HandoffPreparedIdentity,
+        witness: HandoffFlatWitness,
+        *,
+        maximum_age: int,
+    ) -> HandoffCommitReceipt:
+        self._require_preparing()
+        if checkpoint is not self._handoff or checkpoint is None:
+            raise RuntimeFenceStale("prepared handoff belongs to another guard")
+        return self._registry._commit_handoff_locked(
+            self._account,
+            checkpoint,
+            prepared,
             witness,
             lock_descriptor=self._descriptor,
             maximum_age=maximum_age,

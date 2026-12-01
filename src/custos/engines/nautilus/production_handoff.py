@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import time
 from typing import cast
 
+from custos.core.runtime_authority import RuntimeAccountIdentity
 from custos.core.runtime_handoff import (
     HandoffSourceEvidence,
     SourceSessionWitness,
     SourceStopWitness,
 )
+from custos.core.runtime_handoff_commit import HandoffPreparedIdentity
 from custos.core.runtime_handoff_flat import HandoffFlatWitness
 from custos.engines.nautilus.account_observation import NativeAccountObservation
 from custos.engines.nautilus.local_host import _account_from_factory, _require_direct_connection
@@ -148,6 +151,127 @@ def verify_production_prepared_handoff(
     }
 
 
+async def _observe_chain(
+    account: RuntimeAccountIdentity,
+    source: HandoffSourceEvidence,
+    minimum_block: int,
+    minimum_timestamp: int,
+    maximum_age: int,
+) -> FinalizedSessionObservation:
+    return await asyncio.to_thread(
+        observe_old_sessions_on_chain,
+        account,
+        addresses={witness.session_address for witness in source.sessions},
+        minimum_block=minimum_block,
+        minimum_timestamp=minimum_timestamp,
+        maximum_age=maximum_age,
+    )
+
+
+def _flat_witness(
+    native: NativeAccountObservation, public: dict[str, object], chain: FinalizedSessionObservation
+) -> HandoffFlatWitness:
+    return HandoffFlatWitness(
+        account_material_keccak256=native.account_material_keccak256,
+        native_block=native.source_block,
+        native_covered_block=native.trading_covered_block,
+        native_timestamp=native.source_timestamp,
+        public_block=cast(int, public["indexedThroughBlock"]),
+        public_timestamp=cast(int, public["indexedThroughTimestamp"]),
+        finalized_block=chain.finalized_block,
+        finalized_block_hash=chain.finalized_block_hash,
+        finalized_timestamp=chain.finalized_timestamp,
+    )
+
+
+async def commit_production_handoff(
+    profile: ProductionIdentity,
+    *,
+    manifest_bytes: bytes,
+    permit_bytes: bytes,
+    trust_bytes: bytes,
+    receipt_bytes: bytes,
+) -> dict[str, object]:
+    from nautilus_trader.adapters.papertrade import PapertradeExecutionClientFactory
+
+    _require_direct_connection()
+    measure_installed_python_wheel(profile.runner, "custos-runner", "custos")
+    trust = parse_canonical_document(trust_bytes, PlatformHandoffTrustV1)
+    manifest = parse_local_manifest(manifest_bytes)
+    account = _account_from_factory(PapertradeExecutionClientFactory(), manifest.account)
+    registry = open_production_registry(profile)
+    receipt_digest = hashlib.sha256(receipt_bytes).hexdigest()
+    maximum_age = manifest.data_policy.max_account_age_seconds
+
+    # The same original account lock spans historical validation, independent
+    # venue observations, and the final SQLite compare-and-write.
+    with registry.account_guard(account) as guard:
+        checkpoint = guard.prepare_handoff()
+        source = checkpoint.source
+        _require_original_permit(source, manifest, permit_bytes)
+        committed = checkpoint.committed
+        if committed is not None:
+            if (
+                committed.prepared.prepared_receipt_sha256 != receipt_digest
+                or committed.prepared.tenant_id != trust.tenant_id
+                or committed.prepared.target_runner_id != trust.runner_id
+            ):
+                raise ValueError("handoff is committed to another prepared receipt")
+        else:
+            document = verify_prepared_handoff_receipt(
+                receipt_bytes, trust, checkpoint.boundary, now=time.time_ns() // 1_000_000_000
+            )
+            engine = profile.nautilus
+            await measure_native_runtime_archive(
+                system_path(engine.path),
+                archive_sha256=engine.sha256,
+                distribution_version=engine.version,
+            )
+            chain = await _observe_chain(
+                account,
+                source,
+                checkpoint.recorded_flat.finalized_block,
+                checkpoint.recorded_flat.finalized_timestamp,
+                maximum_age,
+            )
+            if not chain.old_sessions_absent:
+                raise ValueError("handoff requires every old session to be absent on chain")
+            native, public = await observe_readonly_account(account, maximum_age)
+            report = check_handoff_venue_observation(
+                source.stop,
+                source.sessions,
+                native,
+                public,
+                maximum_age=maximum_age,
+                now=time.time(),
+            )
+            if report["old_sessions_absent_from_venue"] is not True:
+                raise ValueError("handoff requires every old session to be absent from the venue")
+            witness = _flat_witness(native, public, chain)
+            committed = guard.commit_handoff(
+                checkpoint,
+                HandoffPreparedIdentity(
+                    tenant_id=trust.tenant_id,
+                    target_runner_id=trust.runner_id,
+                    promotion_id=document.promotion_id,
+                    deployment_spec_id=document.deployment_spec_id,
+                    deployment_spec_sha256=document.deployment_spec_sha256,
+                    review_sha256=document.review_sha256,
+                    source_boundary_sha256=document.source_boundary_sha256,
+                    prepared_receipt_sha256=receipt_digest,
+                    issued_at_unix=document.issued_at_unix,
+                    expires_at_unix=document.expires_at_unix,
+                ),
+                witness,
+                maximum_age=maximum_age,
+            )
+    return {
+        "status": "handoff_control_committed",
+        "receipt": json.loads(committed.canonical_payload()),
+        "execution_enabled": False,
+    }
+
+
 async def observe_handoff_venue(
     profile: ProductionIdentity,
     manifest_bytes: bytes,
@@ -186,22 +310,14 @@ async def observe_handoff_venue(
     )
     maximum_age = manifest.data_policy.max_account_age_seconds
 
-    async def observe_chain(
-        minimum_block: int, minimum_timestamp: int
-    ) -> FinalizedSessionObservation:
-        return await asyncio.to_thread(
-            observe_old_sessions_on_chain,
-            account,
-            addresses={witness.session_address for witness in source.sessions},
-            minimum_block=minimum_block,
-            minimum_timestamp=minimum_timestamp,
-            maximum_age=maximum_age,
-        )
-
     chain = None
     if record_flat:
-        chain = await observe_chain(
-            source.stop.trading_covered_block, source.stop.checkpoint.source_timestamp
+        chain = await _observe_chain(
+            account,
+            source,
+            source.stop.trading_covered_block,
+            source.stop.checkpoint.source_timestamp,
+            maximum_age,
         )
         if not chain.old_sessions_absent:
             raise ValueError("handoff requires every old session to be absent on chain")
@@ -210,9 +326,12 @@ async def observe_handoff_venue(
         check_handoff_venue_observation(
             source.stop, source.sessions, native, public, maximum_age=maximum_age, now=time.time()
         )
-        chain = await observe_chain(
+        chain = await _observe_chain(
+            account,
+            source,
             max(native.trading_covered_block, cast(int, public["indexedThroughBlock"])),
             max(native.source_timestamp, cast(int, public["indexedThroughTimestamp"])),
+            maximum_age,
         )
     if registry.observe(account) != before or registry.read_handoff_source(account) != source:
         raise ValueError("handoff source changed during the independent read")
@@ -233,17 +352,7 @@ async def observe_handoff_venue(
     if record_flat:
         if chain is None or report["old_sessions_absent_from_venue"] is not True:
             raise ValueError("handoff requires every old session to be absent at both sources")
-        witness = HandoffFlatWitness(
-            account_material_keccak256=native.account_material_keccak256,
-            native_block=native.source_block,
-            native_covered_block=native.trading_covered_block,
-            native_timestamp=native.source_timestamp,
-            public_block=cast(int, public["indexedThroughBlock"]),
-            public_timestamp=cast(int, public["indexedThroughTimestamp"]),
-            finalized_block=chain.finalized_block,
-            finalized_block_hash=chain.finalized_block_hash,
-            finalized_timestamp=chain.finalized_timestamp,
-        )
+        witness = _flat_witness(native, public, chain)
         with registry.account_guard(account) as guard:
             recorded = guard.record_verified_flat(
                 source, registration, witness, maximum_age=maximum_age

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -39,6 +40,12 @@ from custos.core.runtime_handoff import (
     read_source_sessions,
     read_source_stop,
     require_unused_transfer_id,
+)
+from custos.core.runtime_handoff_commit import (
+    HandoffCommitReceipt,
+    HandoffPreparedIdentity,
+    persist_handoff_commit,
+    read_handoff_commit,
 )
 from custos.core.runtime_handoff_flat import (
     HandoffFlatWitness,
@@ -127,6 +134,16 @@ class RuntimeAuthoritySnapshot:
 class RuntimeAuthorityObservation:
     registration: RuntimeAuthoritySnapshot | None
     lock_state: Literal["held", "free", "absent"]
+
+
+@dataclass(frozen=True)
+class PreparedHandoffCommit:
+    source: HandoffSourceEvidence
+    registration: RuntimeAuthoritySnapshot
+    source_registration_sha256: str
+    recorded_flat: HandoffFlatWitness
+    boundary: bytes
+    committed: HandoffCommitReceipt | None
 
 
 class RuntimeAuthorityRegistry:
@@ -259,7 +276,7 @@ class RuntimeAuthorityRegistry:
             row = connection.execute("SELECT * FROM registry_meta").fetchall()
             if (
                 len(row) != 1
-                or row[0]["schema_version"] not in (1, 2, 3, 4, 5)
+                or row[0]["schema_version"] not in (1, 2, 3, 4, 5, 6)
                 or row[0]["registry_id"] != str(self.registry_id)
                 or self._marker.read_text().strip() != str(self.registry_id)
             ):
@@ -270,7 +287,7 @@ class RuntimeAuthorityRegistry:
                 for value in connection.execute(
                     "SELECT name FROM sqlite_master WHERE type='table'"
                     " AND name IN ('runtime_handoff','runtime_source_sessions',"
-                    "'runtime_handoff_stop','runtime_handoff_flat')"
+                    "'runtime_handoff_stop','runtime_handoff_flat','runtime_handoff_commit')"
                 )
             }
             if tables != set(
@@ -279,6 +296,7 @@ class RuntimeAuthorityRegistry:
                     "runtime_source_sessions",
                     "runtime_handoff_stop",
                     "runtime_handoff_flat",
+                    "runtime_handoff_commit",
                 )[: schema - 1]
             ):
                 raise RuntimeStorageUnavailable("authority registry handoff schema differs")
@@ -462,9 +480,120 @@ class RuntimeAuthorityRegistry:
             self._lock_identity(scope, lock_descriptor)
             return recorded
 
+    def _handoff_commit_evidence(
+        self,
+        connection: sqlite3.Connection,
+        account: RuntimeAccountIdentity,
+        *,
+        lock_descriptor: int | None = None,
+    ) -> PreparedHandoffCommit:
+        scope = account.scope_digest
+        source, row = self._handoff_source_evidence(connection, scope)
+        if lock_descriptor is not None and self._lock_identity(scope, lock_descriptor) != (
+            row["lock_device"],
+            row["lock_inode"],
+        ):
+            raise RuntimeStorageUnavailable("handoff account lock was replaced")
+        generation = row["process_generation"]
+        flat = read_flat_witness(connection, source, generation)
+        if flat is None:
+            raise RuntimeAuthorityError("handoff has no recorded flat witness")
+        boundary = export_source_boundary(account, source, generation, flat)
+        registration_digest = hashlib.sha256(json.dumps(tuple(row)).encode()).hexdigest()
+        committed = read_handoff_commit(connection, scope)
+        if committed is not None and (
+            committed.request != source.request
+            or committed.source_process_generation != generation
+            or committed.source_registration_sha256 != registration_digest
+            or committed.prepared.source_boundary_sha256 != hashlib.sha256(boundary).hexdigest()
+        ):
+            raise RuntimeStorageUnavailable("handoff ownership no longer names its frozen source")
+        return PreparedHandoffCommit(
+            source, self._snapshot(row), registration_digest, flat, boundary, committed
+        )
+
+    def read_handoff_commit(self, account: RuntimeAccountIdentity) -> HandoffCommitReceipt | None:
+        with self._transaction(read_only=True) as connection:
+            if read_handoff_commit(connection, account.scope_digest) is None:
+                return None
+            return self._handoff_commit_evidence(connection, account).committed
+
+    def _prepare_handoff_commit_locked(
+        self, account: RuntimeAccountIdentity, lock_descriptor: int
+    ) -> PreparedHandoffCommit:
+        with self._transaction(read_only=True) as connection:
+            return self._handoff_commit_evidence(
+                connection, account, lock_descriptor=lock_descriptor
+            )
+
+    def _commit_handoff_locked(
+        self,
+        account: RuntimeAccountIdentity,
+        checkpoint: PreparedHandoffCommit,
+        prepared: HandoffPreparedIdentity,
+        witness: HandoffFlatWitness,
+        *,
+        lock_descriptor: int,
+        maximum_age: int,
+    ) -> HandoffCommitReceipt:
+        scope = account.scope_digest
+        with self._transaction() as connection:
+            current = self._handoff_commit_evidence(
+                connection, account, lock_descriptor=lock_descriptor
+            )
+            if current != checkpoint:
+                raise RuntimeFenceStale("handoff source changed before ownership commit")
+            if current.committed is not None:
+                if current.committed.prepared != prepared:
+                    raise RuntimeHandoffConflict("handoff is committed to another prepared receipt")
+                return current.committed
+            if prepared.source_boundary_sha256 != hashlib.sha256(current.boundary).hexdigest():
+                raise RuntimeHandoffConflict("prepared handoff does not bind the original source")
+            witness.require_source(current.source)
+            previous = current.recorded_flat
+            if any(
+                new < old
+                for new, old in (
+                    (witness.finalized_block, previous.finalized_block),
+                    (witness.finalized_timestamp, previous.finalized_timestamp),
+                    (witness.native_block, previous.native_block),
+                    (witness.native_covered_block, previous.native_covered_block),
+                    (witness.native_timestamp, previous.native_timestamp),
+                    (witness.public_block, previous.public_block),
+                    (witness.public_timestamp, previous.public_timestamp),
+                )
+            ) or (
+                witness.finalized_block == previous.finalized_block
+                and witness.finalized_block_hash != previous.finalized_block_hash
+            ):
+                raise RuntimeAuthorityError(
+                    "handoff venue evidence regressed from the recorded boundary"
+                )
+            now = time.time()
+            witness.require_fresh(now=now, maximum_age=maximum_age)
+            prepared.require_current(now)
+            request = current.source.request
+            receipt = HandoffCommitReceipt(
+                request=request,
+                source_process_generation=current.registration.process_generation,
+                source_registration_sha256=current.source_registration_sha256,
+                target_authorization_epoch=request.source_epoch + 1,
+                prepared=prepared,
+                flat=witness,
+                committed_at_unix=int(now),
+            )
+            persist_handoff_commit(connection, receipt)
+            self._lock_identity(scope, lock_descriptor)
+            now = time.time()
+            witness.require_fresh(now=now, maximum_age=maximum_age)
+            prepared.require_current(now)
+            return receipt
+
     def _require_handoff_claim_allowed(
         self, connection: sqlite3.Connection, scope: str, row: sqlite3.Row | None
     ) -> None:
+        if read_handoff_commit(connection, scope) is not None:
+            raise RuntimeAuthorityError("committed platform handoff requires target admission")
         if self._drain_for_registration(connection, scope, row) is not None and (
             row is None or row["phase"] != "recovery_required"
         ):

@@ -442,3 +442,192 @@ def test_boundary_read_requires_a_recorded_witness_and_original_free_lock(
     with pytest.raises(RuntimeFenceStale, match="source changed"):
         readonly.read_handoff_source_boundary(owner, replace(source, permit_digest="c" * 64))
     assert readonly.read(owner) == registration
+
+
+def test_preparing_handoff_under_account_guard_requires_recorded_flat(retired_handoff):
+    with retired_handoff.account_guard(account()) as guard:
+        with pytest.raises(RuntimeAuthorityError, match="recorded flat witness"):
+            guard.prepare_handoff()
+
+
+@pytest.fixture
+def commitment_material(retired_handoff, monkeypatch):
+    import hashlib
+
+    from custos.core.runtime_handoff_commit import HandoffPreparedIdentity
+
+    registry = retired_handoff
+    owner = account()
+    source = registry.read_handoff_source(owner)
+    registration = registry.read(owner)
+    monkeypatch.setattr("custos.core.local_runtime_state.time.time", lambda: 210)
+    with registry.account_guard(owner) as guard:
+        guard.record_verified_flat(source, registration, flat_witness(), maximum_age=15)
+    prepared = HandoffPreparedIdentity(
+        tenant_id="test-platform",
+        target_runner_id=uuid4(),
+        promotion_id=uuid4(),
+        deployment_spec_id=uuid4(),
+        deployment_spec_sha256="1" * 64,
+        review_sha256="2" * 64,
+        source_boundary_sha256=hashlib.sha256(
+            registry.read_handoff_source_boundary(owner, source)
+        ).hexdigest(),
+        prepared_receipt_sha256="3" * 64,
+        issued_at_unix=206,
+        expires_at_unix=215,
+    )
+    return registry, owner, prepared, registration
+
+
+def test_commit_atomically_transfers_control_and_replays_the_original_receipt(
+    commitment_material, monkeypatch
+):
+    registry, owner, prepared, source_registration = commitment_material
+    with registry.account_guard(owner) as guard:
+        checkpoint = guard.prepare_handoff()
+        assert checkpoint.committed is None
+        result = guard.commit_handoff(checkpoint, prepared, flat_witness(), maximum_age=15)
+        assert result.target_authorization_epoch == source_registration.authorization_epoch + 1
+        assert result.request.target_control == "platform"
+        assert result.request.target_run_id == checkpoint.source.request.target_run_id
+
+    reopened = RuntimeAuthorityRegistry.open(registry.root, identity_probe=probe)
+    assert reopened.read(owner) == source_registration
+    assert reopened.read_handoff_commit(owner) == result
+    monkeypatch.setattr("custos.core.local_runtime_state.time.time", lambda: 1000)
+    with reopened.account_guard(owner) as guard:
+        checkpoint = guard.prepare_handoff()
+        assert checkpoint.committed == result
+        assert guard.commit_handoff(checkpoint, prepared, flat_witness(), maximum_age=15) == result
+        with pytest.raises(RuntimeAuthorityError, match="another prepared receipt"):
+            guard.commit_handoff(
+                checkpoint,
+                replace(prepared, prepared_receipt_sha256="a" * 64),
+                flat_witness(),
+                maximum_age=15,
+            )
+
+    with reopened.account_guard(owner) as guard:
+        with pytest.raises(RuntimeAuthorityError, match="requires target admission"):
+            guard.prepare_claim(
+                run_id=result.request.target_run_id,
+                permit_digest="f" * 64,
+                expected_authorization_epoch=result.target_authorization_epoch,
+                control_source="platform",
+            )
+    with reopened.account_guard(owner) as guard:
+        with pytest.raises(RuntimeAuthorityError, match="requires target admission"):
+            guard.prepare_claim(
+                run_id=result.request.source_run_id,
+                permit_digest="a" * 64,
+                expected_authorization_epoch=source_registration.authorization_epoch,
+            )
+
+
+@pytest.mark.parametrize("fault", ["source", "boundary", "floor", "expired", "lock", "rollback"])
+def test_rejected_handoff_commit_never_advances_schema_or_authority(
+    commitment_material, monkeypatch, fault
+):
+    from custos.core import local_runtime_state
+
+    registry, owner, prepared, source_registration = commitment_material
+    witness = flat_witness()
+    if fault == "boundary":
+        prepared = replace(prepared, source_boundary_sha256="e" * 64)
+    if fault == "floor":
+        witness = replace(witness, native_block=106)
+    if fault in ("expired", "rollback"):
+        original = local_runtime_state.persist_handoff_commit
+
+        def write_then_fail(connection, receipt):
+            original(connection, receipt)
+            if fault == "expired":
+                monkeypatch.setattr(local_runtime_state.time, "time", lambda: 216)
+            else:
+                raise RuntimeAuthorityError("ownership commit interrupted")
+
+        monkeypatch.setattr(local_runtime_state, "persist_handoff_commit", write_then_fail)
+    with registry.account_guard(owner) as guard:
+        checkpoint = guard.prepare_handoff()
+        if fault == "source":
+            with sqlite3.connect(registry.path) as connection:
+                connection.execute("UPDATE account_authority SET stores=stores || ' '")
+        if fault == "lock":
+            lock = registry.root / f"{owner.scope_digest}.lock"
+            lock.rename(lock.with_suffix(".old"))
+            lock.touch(mode=0o600)
+        with pytest.raises(RuntimeAuthorityError):
+            guard.commit_handoff(checkpoint, prepared, witness, maximum_age=15)
+    assert registry.read_handoff_commit(owner) is None
+    assert registry.read(owner) == source_registration
+    with sqlite3.connect(registry.path) as connection:
+        assert connection.execute("SELECT schema_version FROM registry_meta").fetchone()[0] == 5
+
+
+@pytest.mark.parametrize("committed_before_kill", [False, True])
+def test_ownership_commit_recovers_across_sigkill(commitment_material, committed_before_kill):
+    import os
+    import signal
+
+    from custos.core import local_runtime_state
+
+    registry, owner, prepared, source_registration = commitment_material
+    child = os.fork()
+    if child == 0:
+        try:
+            if not committed_before_kill:
+                write = local_runtime_state.persist_handoff_commit
+
+                def insert_and_kill(connection, receipt):
+                    write(connection, receipt)
+                    signal.raise_signal(signal.SIGKILL)
+
+                local_runtime_state.persist_handoff_commit = insert_and_kill
+            with registry.account_guard(owner) as guard:
+                checkpoint = guard.prepare_handoff()
+                guard.commit_handoff(checkpoint, prepared, flat_witness(), maximum_age=15)
+            signal.raise_signal(signal.SIGKILL)
+        except BaseException:
+            os._exit(1)
+        os._exit(2)
+
+    _, status = os.waitpid(child, 0)
+    assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGKILL
+    reopened = RuntimeAuthorityRegistry.open(registry.root, identity_probe=probe)
+    assert reopened.read(owner) == source_registration
+    assert reopened.observe(owner).lock_state == "free"
+    record = reopened.read_handoff_commit(owner)
+    assert (record is not None) is committed_before_kill
+    with reopened.account_guard(owner) as guard:
+        checkpoint = guard.prepare_handoff()
+        assert checkpoint.committed == record
+
+
+def test_production_status_shows_the_committed_target(commitment_material, monkeypatch, capsys):
+    import json
+    from types import SimpleNamespace
+
+    from custos.cli.subcommands import main
+    from custos.local import manifest, production_identity
+
+    registry, owner, prepared, original = commitment_material
+    with registry.account_guard(owner) as guard:
+        receipt = guard.commit_handoff(
+            guard.prepare_handoff(), prepared, flat_witness(), maximum_age=15
+        )
+    monkeypatch.setattr(production_identity, "load_production_service_identity", object)
+    monkeypatch.setattr(production_identity, "read_system_file", lambda _: b"fixture")
+    monkeypatch.setattr(production_identity, "open_production_registry", lambda *_, **__: registry)
+    monkeypatch.setattr(
+        manifest,
+        "parse_local_manifest",
+        lambda _: SimpleNamespace(account_identity=owner, run_id=original.run_id),
+    )
+    assert main(["local", "production-status", "--run-manifest", "/fixture"]) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert output["status"] == "transferred"
+    assert output["control_source"] == "platform"
+    assert output["registered_run_id"] == str(receipt.request.target_run_id)
+    assert output["authorization_epoch"] == receipt.target_authorization_epoch
+    assert output["process_generation"] is None

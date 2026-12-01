@@ -26,7 +26,7 @@ No-unresolved-intent is independent of no-open-position. A queued open can recre
 - `target_active`: the target re-verifies current account/intent state and satisfies its normal readiness checks.
 - `blocked`: missing, stale or conflicting evidence; no source may increase risk until explicit recovery resolves it.
 
-This local state machine does not duplicate platform business states. Public platform messages and local transfer records must be distinct contracts. The prepare and commit interfaces do not exist yet and must be implemented and consumed using shared vectors before a real transfer is accepted.
+This local state machine does not duplicate platform business states. Public platform messages and local transfer records are distinct contracts. Local preparation verification and ownership commit require platform consumption and activation before a real transfer is accepted.
 
 The local source can persist `draining` under its current execution lease.
 The trusted caller supplies the immutable source and target request and freezes
@@ -171,6 +171,39 @@ A successful report is `handoff_prepared_receipt_verified` with
 The result is evidence at this point in time. The ownership operation still
 requires a valid receipt, a fresh venue and revocation observation under
 the source account lock, and the local transfer transaction.
+
+### Commit platform ownership on the host
+
+`arx-runner local production-handoff-commit --run-manifest <path> --permit <path> --prepared-receipt <path>`
+uses the production service identity. The service must be unable to read
+the operator management key. The original signed drain and permit name the
+retired local source and the exact platform target. The command checks the
+owner preparation against the original boundary while holding the original
+account lock. It keeps that lock while measuring the engine, independently
+checking finalized chain session absence, and reading the Native and public
+account state. The current venue state must be flat and resolved, both read
+paths must cover the finalized block, and all original sessions must be
+absent at both sources. Observation coverage cannot regress behind the
+stored flat boundary.
+
+The SQLite transaction compares the held lock identity, frozen source row,
+source process generation and stored boundary before changing ownership.
+It verifies that both the prepared receipt and the current venue evidence
+are still usable before inserting the new ownership record and again before
+the transaction completes. Registry schema 6 preserves the original source
+row and appends one platform ownership record in the same transaction.
+The committed target's authorization epoch is the original epoch plus one.
+Older runners refuse the upgraded registry. Both ordinary local and platform
+claims remain fenced until explicit target admission consumes the record.
+
+The CLI returns `handoff_control_committed`, the durable receipt and
+`execution_enabled=false`. Preserve the exact original prepared receipt file.
+After a lost reply, a retry with the same source inputs and receipt bytes
+returns the original local record, even after the prepared receipt expires.
+The operation will refuse a different receipt after the commit. The status
+command reports `transferred` and the target run and epoch when the original
+account lock is free. Actual target opening, runner authorization and a
+new venue observation are required before execution.
 
 ### Local operator ingress
 

@@ -90,6 +90,13 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     handoff_prepared.add_argument("--permit", type=Path, required=True)
     handoff_prepared.add_argument("--prepared-receipt", type=Path, required=True)
     handoff_prepared.set_defaults(handler=_production_handoff_verify_prepared)
+    handoff_commit = actions.add_parser(
+        "production-handoff-commit", help="Recheck the venue and commit platform ownership."
+    )
+    handoff_commit.add_argument("--run-manifest", type=Path, required=True)
+    handoff_commit.add_argument("--permit", type=Path, required=True)
+    handoff_commit.add_argument("--prepared-receipt", type=Path, required=True)
+    handoff_commit.set_defaults(handler=_production_handoff_commit)
     for name, help_text, handler in (
         (
             "production-preflight",
@@ -350,6 +357,7 @@ def _production_status(args: argparse.Namespace) -> int:
         registry = open_production_registry(profile, read_only=True)
         account = manifest.account_identity
         observed = registry.observe(account)
+        committed = registry.read_handoff_commit(account)
     except (OSError, ValueError, RuntimeError, KeyError) as error:
         print(f"local production status unavailable: {type(error).__name__}", file=sys.stderr)
         return 1
@@ -359,6 +367,17 @@ def _production_status(args: argparse.Namespace) -> int:
         if observed.lock_state == "held"
         else (registration.phase if registration else "unregistered")
     )
+    handoff_fields = {}
+    if committed is not None:
+        handoff_fields = {
+            "status": "occupied" if observed.lock_state == "held" else "transferred",
+            "registered_run_id": str(committed.request.target_run_id),
+            "registered_phase": "transferred",
+            "control_source": committed.request.target_control,
+            "authorization_epoch": committed.target_authorization_epoch,
+            "process_generation": None,
+            "handoff_transfer_id": str(committed.request.transfer_id),
+        }
     print(
         json.dumps(
             {
@@ -373,6 +392,7 @@ def _production_status(args: argparse.Namespace) -> int:
                 "control_source": registration.control_source if registration else None,
                 "authorization_epoch": registration.authorization_epoch if registration else None,
                 "process_generation": registration.process_generation if registration else None,
+                **handoff_fields,
             },
             sort_keys=True,
         )
@@ -433,6 +453,32 @@ def _production_handoff_verify_prepared(args: argparse.Namespace) -> int:
         )
     except (OSError, ValueError, RuntimeError, ImportError, KeyError) as error:
         print(f"local prepared handoff refused: {type(error).__name__}", file=sys.stderr)
+        return 1
+    print(json.dumps(report, sort_keys=True))
+    return 0
+
+
+async def _production_handoff_commit(args: argparse.Namespace) -> int:
+    from custos.engines.nautilus.production_handoff import commit_production_handoff
+    from custos.local.prepared_handoff import PRODUCTION_HANDOFF_TRUST
+    from custos.local.production_identity import (
+        load_production_service_identity,
+        read_system_file,
+        require_inaccessible_signer,
+    )
+
+    try:
+        profile = load_production_service_identity()
+        require_inaccessible_signer(profile.management_private_key)
+        report = await commit_production_handoff(
+            profile,
+            manifest_bytes=read_system_file(args.run_manifest),
+            permit_bytes=read_system_file(args.permit),
+            trust_bytes=read_system_file(PRODUCTION_HANDOFF_TRUST),
+            receipt_bytes=_read_input(args.prepared_receipt),
+        )
+    except (OSError, ValueError, RuntimeError, ImportError, KeyError) as error:
+        print(f"local handoff ownership commit refused: {type(error).__name__}", file=sys.stderr)
         return 1
     print(json.dumps(report, sort_keys=True))
     return 0
