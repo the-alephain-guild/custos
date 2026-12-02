@@ -75,13 +75,24 @@ _DailyHandler, DAY_MS = daily_module._DailyHandler, daily_module.DAY_MS
 
 
 class _WarmupExecutionHandler(_ExecutionHandler, _DailyHandler):
-    pass
+    def do_POST(self):
+        if self.path.startswith("/intents/") and self.path.endswith("/cancel"):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            intent = self.path.removeprefix("/intents/").removesuffix("/cancel")
+            scenario = self.server.scenario
+            with scenario.lock:
+                assert intent == scenario.ids["openPosition"]
+                scenario.cancellations.append(intent)
+            self.reply({"intentId": intent, "action": "openPosition", "state": "cancelled"})
+            return
+        super().do_POST()
 
 
 @pytest.fixture
 def execution_source():
     server = _ExecutionServer(("127.0.0.1", 0), _WarmupExecutionHandler)
     server.scenario = _Scenario()
+    server.scenario.cancellations = []
     server.wallet = server.scenario.wallet
     server.trading = server.scenario.trading
     server.history_requests = []
@@ -329,7 +340,8 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
     monkeypatch.setattr(opening.time, "time", real_time)
     origin, scenario = execution_source
     stop_fixture = os.environ.get("PLAN43_NATIVE_STOP_FIXTURE")
-    signed_stop = stop_fixture == "1"
+    signed_stop = stop_fixture in {"1", "cancel"}
+    cancel_pending = stop_fixture == "cancel"
     stop_before_release = stop_fixture == "held"
     target = session_address(papertrade_platform_credential["api_secret"])
     expiry = (
@@ -771,6 +783,7 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                 ClientId,
                 InstrumentId,
                 OrderSide,
+                OrderStatus,
                 Quantity,
                 TimeInForce,
             )
@@ -841,70 +854,153 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
             )
             assert scenario.posts[0]["signed"]["size"] == str(100 * 10**18)
             assert scenario.posts[0]["signed"]["leverage"] == "5"
-            with scenario.lock:
-                scenario.open()
-                scenario.wallet["openPositions"][0][5:7] = [str(100 * 10**18), 5]
-                scenario.wallet["balance"] = str(900 * 10**18)
-                scenario.wallet["locked"] = str(100 * 10**18)
-                scenario.wallet["funds"]["availableBalance"] = scenario.wallet["balance"]
-            await _until(lambda: runtime.cache.positions_open(), runtime.task)
-            assert [str(position.id) for position in runtime.cache.positions_open()] == ["PT-9001"]
-            with boundary.dispatch_control():
-                held.require_fresh_risk_observation(policy_id, False, cache=runtime.cache)
-            with state._outbox._connect() as connection:
-                (risk_lot,) = connection.execute(
-                    "SELECT * FROM runner_position_exposure_lot WHERE position_id='PT-9001'"
-                ).fetchall()
-                connection.execute(
-                    "DELETE FROM runner_position_exposure_lot WHERE position_id='PT-9001'"
-                )
-            try:
-                unowned = buy()
-                assert strategy.submit_order(unowned, client_id=ClientId("PAPERTRADE")) is False
-                assert (
-                    runtime.cache.order(unowned.client_order_id) is None
-                    and len(scenario.posts) == 1
-                )
-            finally:
-                with state._outbox._connect() as connection:
-                    connection.execute(
-                        "INSERT INTO runner_position_exposure_lot VALUES(?,?,?,?,?,?)",
-                        tuple(risk_lot),
-                    )
-            with pytest.raises(RuntimeAuthorityError, match="requires its signed STOP"):
-                await host.stop(instance)
-            assert not runtime.task.done() and len(scenario.posts) == 1
-            supervisor, stop = await receive_stop()
-            stopping = asyncio.create_task(
-                supervisor.apply_non_running(
-                    delivery_id="plan43-signed-stop-fixture",
-                    verified=stop,
-                )
-            )
-            try:
-                await _until(lambda: scenario.ids.get("closePositions"), runtime.task)
-                assert len(scenario.posts) == 2 and scenario.posts[-1]["action"] == "closePositions"
-                assert scenario.posts[-1]["signed"]["positionIds"] == ["9001"]
-                assert handoff.observe(account).lock_state == "held" and not stopping.done()
+            if cancel_pending:
+                pending_intent = scenario.ids["openPosition"]
                 with scenario.lock:
-                    scenario.close()
-                    scenario.history[0]["marginRaw"] = str(100 * 10**18)
-                    scenario.history[0]["leverage"] = 5
-                    scenario.receipt_ready = True
-                await asyncio.wait_for(stopping, timeout=18)
-            finally:
-                if not stopping.done():
-                    stopping.cancel()
-                    await asyncio.gather(stopping, return_exceptions=True)
-            print(
-                "Signed MODE STOP drained the original 500 USD position and retired its account lock",
-                flush=True,
-            )
+                    scenario.advance()
+                    scenario.wallet["operations"] = [
+                        [pending_intent, "openPosition", *([None] * 8)]
+                    ]
+                await _until(
+                    lambda: (
+                        runtime.cache.order(opening_order.client_order_id).status
+                        == OrderStatus.ACCEPTED
+                        and held._read_account().reconciliation_complete
+                        and pending_intent in held._read_account().venue_operation_intent_ids
+                    ),
+                    runtime.task,
+                )
+                assert not runtime.cache.positions_open()
+                with pytest.raises(RuntimeAuthorityError, match="requires its signed STOP"):
+                    await host.stop(instance)
+                assert not scenario.cancellations and handoff.observe(account).lock_state == "held"
+                supervisor, stop = await receive_stop()
+                stopping = asyncio.create_task(
+                    supervisor.apply_non_running(
+                        delivery_id="plan43-cancel-signed-stop-fixture", verified=stop
+                    )
+                )
+                try:
+                    await _until(lambda: scenario.cancellations or stopping.done(), runtime.task)
+                    if stopping.done():
+                        await stopping
+                    assert scenario.cancellations == [pending_intent]
+                    with pytest.raises(
+                        RuntimeAuthorityError, match="could not confirm a flat account"
+                    ):
+                        await asyncio.wait_for(stopping, timeout=9)
+                    assert handoff.observe(account).lock_state == "held" and not runtime.task.done()
+                    reserved = state.load_order_reservation_sync(
+                        authority.deployment_instance_id, str(opening_order.client_order_id)
+                    )
+                    assert reserved.state == "reserved" and reserved.reserved_notional == 500
+                    with scenario.lock:
+                        scenario.advance()
+                        scenario.wallet["operations"] = []
+                        scenario.wallet["intentOutcomes"] = [[pending_intent, "cancelled"]]
+                    # The fixed engine reports the cancel, but its journal has not
+                    # sealed proof of no fill. Neither report is a flat receipt.
+                    with pytest.raises(
+                        RuntimeAuthorityError, match="could not confirm a flat account"
+                    ):
+                        await supervisor.apply_non_running(
+                            delivery_id="plan43-cancel-signed-stop-fixture", verified=stop
+                        )
+                    assert scenario.cancellations == [pending_intent]
+                    assert (
+                        runtime.cache.order(opening_order.client_order_id).status
+                        == OrderStatus.CANCELED
+                    )
+                    assert (
+                        str(opening_order.client_order_id)
+                        in held._read_account().pending_client_order_ids
+                    )
+                    assert handoff.observe(account).lock_state == "held" and not runtime.task.done()
+                    reservation = state.load_order_reservation_sync(
+                        authority.deployment_instance_id, str(opening_order.client_order_id)
+                    )
+                    assert reservation.state == "released" and reservation.reserved_notional == 0
+                finally:
+                    if not stopping.done():
+                        stopping.cancel()
+                        await asyncio.gather(stopping, return_exceptions=True)
+                print(
+                    "Signed STOP canceled the original open and retained the lock without journal proof",
+                    flush=True,
+                )
+                # Tear down the isolated fixture after recording the retained lock.
+                runtime.handle.stop()
+                await asyncio.wait_for(asyncio.shield(runtime.task), timeout=5)
+            else:
+                with scenario.lock:
+                    scenario.open()
+                    scenario.wallet["openPositions"][0][5:7] = [str(100 * 10**18), 5]
+                    scenario.wallet["balance"] = str(900 * 10**18)
+                    scenario.wallet["locked"] = str(100 * 10**18)
+                    scenario.wallet["funds"]["availableBalance"] = scenario.wallet["balance"]
+                await _until(lambda: runtime.cache.positions_open(), runtime.task)
+                assert [str(position.id) for position in runtime.cache.positions_open()] == [
+                    "PT-9001"
+                ]
+                with boundary.dispatch_control():
+                    held.require_fresh_risk_observation(policy_id, False, cache=runtime.cache)
+                with state._outbox._connect() as connection:
+                    (risk_lot,) = connection.execute(
+                        "SELECT * FROM runner_position_exposure_lot WHERE position_id='PT-9001'"
+                    ).fetchall()
+                    connection.execute(
+                        "DELETE FROM runner_position_exposure_lot WHERE position_id='PT-9001'"
+                    )
+                try:
+                    unowned = buy()
+                    assert strategy.submit_order(unowned, client_id=ClientId("PAPERTRADE")) is False
+                    assert (
+                        runtime.cache.order(unowned.client_order_id) is None
+                        and len(scenario.posts) == 1
+                    )
+                finally:
+                    with state._outbox._connect() as connection:
+                        connection.execute(
+                            "INSERT INTO runner_position_exposure_lot VALUES(?,?,?,?,?,?)",
+                            tuple(risk_lot),
+                        )
+                with pytest.raises(RuntimeAuthorityError, match="requires its signed STOP"):
+                    await host.stop(instance)
+                assert not runtime.task.done() and len(scenario.posts) == 1
+                supervisor, stop = await receive_stop()
+                stopping = asyncio.create_task(
+                    supervisor.apply_non_running(
+                        delivery_id="plan43-signed-stop-fixture",
+                        verified=stop,
+                    )
+                )
+                try:
+                    await _until(lambda: scenario.ids.get("closePositions"), runtime.task)
+                    assert (
+                        len(scenario.posts) == 2
+                        and scenario.posts[-1]["action"] == "closePositions"
+                    )
+                    assert scenario.posts[-1]["signed"]["positionIds"] == ["9001"]
+                    assert handoff.observe(account).lock_state == "held" and not stopping.done()
+                    with scenario.lock:
+                        scenario.close()
+                        scenario.history[0]["marginRaw"] = str(100 * 10**18)
+                        scenario.history[0]["leverage"] = 5
+                        scenario.receipt_ready = True
+                    await asyncio.wait_for(stopping, timeout=18)
+                finally:
+                    if not stopping.done():
+                        stopping.cancel()
+                        await asyncio.gather(stopping, return_exceptions=True)
+                print(
+                    "Signed MODE STOP drained the original 500 USD position and retired its account lock",
+                    flush=True,
+                )
         elif not stop_before_release:
             await host.stop(instance)
         assert host.node_holder() is None and runtime.task.done()
         assert handoff.observe(account).lock_state == "free"
-        assert len(scenario.posts) == (2 if signed_stop else 0)
+        assert len(scenario.posts) == (1 if cancel_pending else 2 if signed_stop else 0)
         assert (
             await state.record_opening_release(
                 auth, subject=subject, signed_envelope=confirmation_wire

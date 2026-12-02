@@ -564,6 +564,9 @@ class PapertradeClosedOpening:
                 source.pending_client_order_ids,
                 source.venue_operation_intent_ids,
                 source.locked_raw,
+                source.queued_raw,
+                source.queue_node_count,
+                source.consumable_debt_raw,
             )
         )
 
@@ -580,7 +583,7 @@ class PapertradeClosedOpening:
         if not self._stop_is_flat(
             source,
             cache.positions_open(account_id=account_id),
-            cache.orders_open(account_id=account_id),
+            self._stop_orders(cache, account_id),
         ):
             raise RuntimeAuthorityError("a nonflat Papertrade node requires its signed STOP")
 
@@ -615,16 +618,25 @@ class PapertradeClosedOpening:
                 ):
                     break
                 positions = list(cache.positions_open(account_id=account_id))
-                orders = list(cache.orders_open(account_id=account_id))
+                orders = self._stop_orders(cache, account_id)
                 if self._stop_is_flat(source, positions, orders):
                     return
                 if (source.positions or positions) and not flatten:
                     raise RuntimeAuthorityError("signed Papertrade STOP lacks a flatten policy")
                 for order in orders:
                     key = str(order.client_order_id)
-                    if key not in self._stop_cancellations:
+                    if (
+                        order.is_reduce_only is False
+                        and key in source.pending_client_order_ids
+                        and key not in self._stop_cancellations
+                    ):
+                        # Single-order cancel is bound to ordinary running control.
+                        # Send only this journal-owned opening through the typed batch
+                        # port under the current signed STOP and original lease.
+                        Strategy.cancel_orders(
+                            self._strategy, [order.client_order_id], client_id=client_id
+                        )
                         self._stop_cancellations.add(key)
-                        Strategy.cancel_order(self._strategy, order, client_id=client_id)
                 if (
                     not orders
                     and not source.pending_client_order_ids
@@ -633,6 +645,18 @@ class PapertradeClosedOpening:
                     self._close_reconciled_positions(source, positions, cache, client_id)
             await asyncio.sleep(0.2)
         raise RuntimeAuthorityError("signed Papertrade STOP could not confirm a flat account")
+
+    @staticmethod
+    def _stop_orders(cache, account_id):
+        return tuple(
+            {
+                order.client_order_id: order
+                for order in (
+                    *cache.orders_open(account_id=account_id),
+                    *cache.orders_inflight(account_id=account_id),
+                )
+            }.values()
+        )
 
     def _close_reconciled_positions(self, source, positions, cache, client_id) -> None:
         from nautilus_trader.model import OrderSide, TimeInForce
