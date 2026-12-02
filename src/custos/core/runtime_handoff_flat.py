@@ -82,6 +82,26 @@ class HandoffFlatWitness:
         ):
             raise RuntimeAuthorityError("handoff flat witness expired before recording")
 
+    def require_not_behind(self, previous: HandoffFlatWitness) -> None:
+        if any(
+            new < old
+            for new, old in (
+                (self.finalized_block, previous.finalized_block),
+                (self.finalized_timestamp, previous.finalized_timestamp),
+                (self.native_block, previous.native_block),
+                (self.native_covered_block, previous.native_covered_block),
+                (self.native_timestamp, previous.native_timestamp),
+                (self.public_block, previous.public_block),
+                (self.public_timestamp, previous.public_timestamp),
+            )
+        ) or (
+            self.finalized_block == previous.finalized_block
+            and self.finalized_block_hash != previous.finalized_block_hash
+        ):
+            raise RuntimeAuthorityError(
+                "handoff venue evidence regressed from the recorded boundary"
+            )
+
 
 def _record_identity(source: HandoffSourceEvidence, generation: int) -> tuple[str, str, int, str]:
     return (

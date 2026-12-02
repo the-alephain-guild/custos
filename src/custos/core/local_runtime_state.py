@@ -560,25 +560,7 @@ class RuntimeAuthorityRegistry:
             if prepared.source_boundary_sha256 != hashlib.sha256(current.boundary).hexdigest():
                 raise RuntimeHandoffConflict("prepared handoff does not bind the original source")
             witness.require_source(current.source)
-            previous = current.recorded_flat
-            if any(
-                new < old
-                for new, old in (
-                    (witness.finalized_block, previous.finalized_block),
-                    (witness.finalized_timestamp, previous.finalized_timestamp),
-                    (witness.native_block, previous.native_block),
-                    (witness.native_covered_block, previous.native_covered_block),
-                    (witness.native_timestamp, previous.native_timestamp),
-                    (witness.public_block, previous.public_block),
-                    (witness.public_timestamp, previous.public_timestamp),
-                )
-            ) or (
-                witness.finalized_block == previous.finalized_block
-                and witness.finalized_block_hash != previous.finalized_block_hash
-            ):
-                raise RuntimeAuthorityError(
-                    "handoff venue evidence regressed from the recorded boundary"
-                )
+            witness.require_not_behind(current.recorded_flat)
             now = time.time()
             witness.require_fresh(now=now, maximum_age=maximum_age)
             prepared.require_current(now)

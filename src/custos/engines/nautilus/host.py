@@ -1266,6 +1266,11 @@ class NtTradingNodeHost:
             raise EngineDependencyUnavailable(
                 "Papertrade opening requires the registered platform fence"
             )
+        if self._venue_proxy is not None:
+            raise EngineDeploymentRefused(
+                "papertrade_opening_proxy_unsupported",
+                "Papertrade opening observation does not support a venue proxy",
+            )
         authority = EngineLifecycleAuthority.from_spec(spec)
         async with self._platform_start_lock:
             instance = str(authority.deployment_instance_id)
@@ -1275,6 +1280,19 @@ class NtTradingNodeHost:
                 self._papertrade_opening = (instance, opening)
                 try:
                     opening.prepare()
+                    try:
+                        witness = await opening.observe()
+                    except (ValueError, OSError) as error:
+                        raise EngineDependencyUnavailable(
+                            "Papertrade opening venue evidence could not be verified"
+                        ) from error
+                    _log.info(
+                        "papertrade_opening_observed",
+                        deployment_instance_id=instance,
+                        native_block=witness.native_block,
+                        public_block=witness.public_block,
+                        finalized_block=witness.finalized_block,
+                    )
                 finally:
                     self._close_papertrade_opening()
             except PlatformFenceError as error:
@@ -2108,7 +2126,14 @@ class NtTradingNodeHost:
             self._papertrade_opening is not None
             and self._papertrade_opening[0] == deployment_instance_id
         ):
-            self._close_papertrade_opening()
+            pending_opening = self._papertrade_opening
+            pending_opening[1].request_stop()
+            async with self._platform_start_lock:
+                if self._papertrade_opening is pending_opening:
+                    try:
+                        await pending_opening[1].wait_for_stop()
+                    finally:
+                        self._close_papertrade_opening()
         pending = self._pending_reaps.get(deployment_instance_id)
         if pending is not None:
             return EngineStopBoundary(

@@ -231,8 +231,18 @@ sole execution client's journal probe must match the expected chain,
 Exchange, wallet, account ID and journal path. The platform process uses
 the same already-held account lock. A mismatch discards the node before
 releasing the lock. A failed disposal keeps the preparation owned so a
-stop can retry cleanup. The node remains unstarted while the signed opening
-observation capability is unavailable.
+stop can retry cleanup.
+
+The host runs that same node for an opening observation without a signer
+or strategy. While the original account lock is held, the host checks the
+old sessions at a current finalized block, then compares the Native and
+public account views against the committed handoff boundary. Both views must
+still be fresh and flat, with no pending operations and with coverage
+beyond the original stop. A replaced block at the same finalized height,
+regressing coverage or a reappearing old session refuses the observation.
+The host joins the Native run before disposal and lock release, including
+after cancellation or a stop request. The platform opening gate remains
+closed pending support for the signed observation.
 
 ### Sign the committed host receipt with the enrolled Runner
 

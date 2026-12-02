@@ -18,6 +18,7 @@ from custos.core.runtime_authority import (
     RuntimeFenceStale,
     RuntimeStorageUnavailable,
 )
+from tests.test_local_production_preflight import flat_wallet as flat_wallet
 from tests.test_local_runtime_state import probe, stores
 from tests.test_runtime_authority import account
 
@@ -826,6 +827,9 @@ async def test_fixed_papertrade_node_is_checked_by_the_host_before_start(
 
     real_build = opening._build_native_node
 
+    async def observation(_opening):
+        return flat_witness()
+
     def build(account, journal):
         if not same_wallet:
             account = replace(account, wallet_address="0x" + "9" * 40)
@@ -833,6 +837,7 @@ async def test_fixed_papertrade_node_is_checked_by_the_host_before_start(
 
     monkeypatch.setattr(fence, "open_papertrade_preparation", open_preparation)
     monkeypatch.setattr(opening, "_build_native_node", build)
+    monkeypatch.setattr(opening.PapertradeClosedOpening, "observe", observation)
     host = NtTradingNodeHost(platform_process_fence=fence)
     command = verified.command.to_runtime_spec().model_dump(mode="python")
     if same_wallet:
@@ -848,6 +853,159 @@ async def test_fixed_papertrade_node_is_checked_by_the_host_before_start(
     assert store.load_opening_gate_state_sync(authority) == "awaiting_release"
     assert handoff.observe(owner).lock_state == "free"
     platform.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["success", "mismatch", "regression", "revived", "cancel", "stop"])
+async def test_held_papertrade_observation_drains_before_releasing_lock(
+    signed_handoff_target, flat_wallet, tmp_path, monkeypatch, case
+):
+    import json
+
+    from custos.core.platform_process_fence import PlatformProcessRegistry
+    from custos.engines.nautilus import papertrade_platform_opening as opening
+    from custos.engines.nautilus import production_preflight
+    from custos.engines.nautilus.host import NtTradingNodeHost
+    from custos.engines.nautilus.platform_account_identity import PlatformExecutionProcessFence
+    from custos.engines.nautilus.production_handoff_chain import FinalizedSessionObservation
+
+    handoff, owner, committed, store, verified = signed_handoff_target
+    source = handoff.read_handoff_source(owner)
+    authority = EngineLifecycleAuthority.from_verified_command(verified)
+    registry = PlatformProcessRegistry.initialize(tmp_path / "platform", host_scope_id=uuid4())
+    registry.register_store(store)
+    fence = PlatformExecutionProcessFence(registry, store)
+    began, read_started, stopping, allow_exit = (
+        asyncio.Event(),
+        asyncio.Event(),
+        asyncio.Event(),
+        asyncio.Event(),
+    )
+    events = []
+    public = dict(
+        flat_wallet,
+        address=owner.wallet_address,
+        indexedThroughBlock=111,
+        indexedThroughTimestamp=210,
+    )
+    old = source.sessions[0].session_address
+    if case == "revived":
+        public["sessionKeys"] = [[old, "9000"]]
+    native = SimpleNamespace(
+        account_source_healthy=True,
+        reconciliation_complete=True,
+        trading_covered_block=110,
+        account_material_keccak256=production_preflight.flat_public_account_digest(public),
+        source_block=110,
+        source_timestamp=210,
+        session_key_address=None,
+        positions=(),
+        pending_client_order_ids=(),
+        venue_operation_intent_ids=(),
+        locked_raw=0,
+        queued_raw=0,
+        queue_node_count=0,
+        consumable_debt_raw=0,
+    )
+    if case == "mismatch":
+        native.account_material_keccak256 = "0x" + "c" * 64
+
+    async def observe_chain(account, actual_source, block, timestamp, maximum_age):
+        assert (account, actual_source) == (owner, source)
+        assert (block, timestamp, maximum_age) == (
+            committed.flat.finalized_block,
+            committed.flat.finalized_timestamp,
+            15,
+        )
+        assert handoff.observe(owner).lock_state == "held"
+        if case == "regression":
+            return FinalizedSessionObservation(block, "0x" + "e" * 64, timestamp, True)
+        return FinalizedSessionObservation(109, "0x" + "e" * 64, 209, True)
+
+    def build(account, journal):
+        assert account == owner
+        assert handoff.observe(owner).lock_state == "held"
+
+        async def run():
+            began.set()
+            await stopping.wait()
+            await allow_exit.wait()
+            assert handoff.observe(owner).lock_state == "held"
+            events.append("exited")
+
+        def dispose():
+            assert events == ["exited"]
+            assert handoff.observe(owner).lock_state == "held"
+            events.append("disposed")
+
+        snapshot = {
+            "schema_version": 1,
+            "journal_id": str(uuid4()),
+            "revision": 1,
+            "owner": f"{owner.chain_id}:{owner.exchange}:{owner.wallet_address}:PAPERTRADE-001",
+            "canonical_path": str(journal),
+        }
+        probe = SimpleNamespace(snapshot_json=lambda: json.dumps(snapshot))
+        return SimpleNamespace(
+            run_async=run,
+            handle=lambda: SimpleNamespace(stop=stopping.set),
+            dispose=dispose,
+            test_probe=probe,
+        )
+
+    async def read(probe, running, account, journal, age):
+        await began.wait()
+        assert not running.done()
+        assert handoff.observe(owner).lock_state == "held"
+        assert store.load_opening_gate_state_sync(authority) == "awaiting_release"
+        read_started.set()
+        if case == "cancel":
+            await asyncio.Future()
+        if case == "stop":
+            await running
+        return native, public
+
+    async def open_preparation(value):
+        assert value == authority
+        return opening.PapertradeClosedOpening(registry, store, handoff, authority)
+
+    monkeypatch.setattr(opening, "_require_direct_connection", lambda: None)
+    monkeypatch.setattr(opening, "_observe_chain", observe_chain)
+    monkeypatch.setattr(opening, "_build_native_node", build)
+    monkeypatch.setattr(opening, "_native_journal_probe", lambda node: node.test_probe)
+    monkeypatch.setattr(opening, "read_papertrade_observation", read)
+    monkeypatch.setattr(fence, "open_papertrade_preparation", open_preparation)
+    host = NtTradingNodeHost(platform_process_fence=fence)
+    command = verified.command.to_runtime_spec().model_dump(mode="python")
+    deployment = asyncio.create_task(host.deploy(command, {}, object()))
+    stopped = None
+    try:
+        await asyncio.wait_for(read_started.wait(), 5)
+        if case == "cancel":
+            deployment.cancel()
+        elif case == "stop":
+            stopped = asyncio.create_task(host.stop(str(authority.deployment_instance_id)))
+        await asyncio.wait_for(stopping.wait(), 5)
+        assert not deployment.done()
+        assert not events
+        assert handoff.observe(owner).lock_state == "held"
+    finally:
+        allow_exit.set()
+    from custos.core.engine_protocol import EngineDependencyUnavailable
+
+    if case == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await deployment
+    else:
+        expected = "signed opening observation" if case == "success" else "venue evidence"
+        with pytest.raises(EngineDependencyUnavailable, match=expected):
+            await deployment
+    if stopped is not None:
+        await stopped
+    assert events == ["exited", "disposed"]
+    assert handoff.observe(owner).lock_state == "free"
+    assert store.load_opening_gate_state_sync(authority) == "awaiting_release"
+    registry.close()
 
 
 @pytest.mark.asyncio
