@@ -225,35 +225,45 @@ lease retires. The binding to the actual Native client configuration and
 fresh account observation remain prerequisites for a Papertrade start.
 
 For the Papertrade opening preparation, the host builds the fixed Native
-client in read-only mode with a private temporary journal. The original
-account lock is held throughout. Before a platform owner is recorded, the
+client with the target session from the scoped vault and a private
+temporary preparation journal. The original account lock is held
+throughout. Before a platform owner is recorded, the
 sole execution client's journal probe must match the expected chain,
 Exchange, wallet, account ID and journal path. The platform process uses
 the same already-held account lock. A mismatch discards the node before
 releasing the lock. A failed disposal keeps the preparation owned so a
 stop can retry cleanup.
 
-The host runs that same node for an opening observation without a signer
-or strategy. While the original account lock is held, the host checks the
-old sessions at a current finalized block, then compares the Native and
-public account views against the committed handoff boundary. Both views must
+The signed desired state supplies integer Unix seconds in
+`nautilus_config.venue.execution_window`, with exactly
+`risk_increase_until` and `exit_until`. The host shortens the first
+deadline when necessary to reserve the Native signing lifetime and the
+signed shutdown confirmation time. An absent, invalid or elapsed window
+refuses preparation with `papertrade_execution_window_invalid`.
+Before starting the node, the current finalized
+block must prove the original sessions are absent and the target session
+expires strictly after the signed exit deadline.
+
+The host runs that same signer-bearing node for an opening observation.
+The native risk blocker requires account evidence and starts with zero
+validity. The node only hosts account and market clients during this phase.
+With the original lock held, the Native journal must name the exact
+signer and agree with the public index and finalized block on its
+registration expiry. Both venue views must
 still be fresh and flat, with no pending operations and with coverage
 beyond the original stop. A replaced block at the same finalized height,
 regressing coverage or a reappearing old session refuses the observation.
 The host joins the Native run before disposal and lock release, including
 after cancellation or a stop request. The platform opening gate remains
-closed throughout preparation and observation.
+closed throughout preparation and observation. The local operator's
+read-only commands use a separate signerless Native configuration.
 
-The platform Host also verifies the resolved vault credential against the
-signed scope and exact Papertrade wallet under that lock. It derives only
-the public session address and rejects reuse of a session from any source
-process generation. The same finalized block must show the new session
-registered and unexpired. The fresh venue index must agree on the exact
-expiry, which is checked again after the observation node stops. These are
-opening prerequisites. Trading still requires the actual Native signer,
-its separate exit window and the signed opening release. The operator's
-read-only export attests source-session and flat-account facts under the
-original local permit.
+The platform Host verifies the resolved vault credential against the
+signed scope and exact Papertrade wallet under that lock. It derives the
+public session address and rejects reuse from any source process
+generation. After the node stops, the host rechecks the effective
+execution window and observation freshness. Trading requires a signed
+opening release and the active strategy and execution gates.
 
 ### Sign the committed host receipt with the enrolled Runner
 

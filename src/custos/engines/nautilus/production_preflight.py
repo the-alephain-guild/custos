@@ -246,14 +246,9 @@ def build_readonly_papertrade_node(
     account: RuntimeAccountIdentity, journal: Path, *, build_id: str, quiet_stdout: bool = False
 ):
     from nautilus_trader.adapters.papertrade import (
-        PapertradeDataClientConfig,
-        PapertradeDataClientFactory,
         PapertradeExecutionClientConfig,
-        PapertradeExecutionClientFactory,
     )
-    from nautilus_trader.common import Environment, LoggerConfig, LogLevel
-    from nautilus_trader.live import LiveExecutionEngineConfig, LiveNode
-    from nautilus_trader.model import AccountId, TraderId
+    from nautilus_trader.model import AccountId
 
     config = PapertradeExecutionClientConfig(
         AccountId(_ACCOUNT_ID),
@@ -263,7 +258,20 @@ def build_readonly_papertrade_node(
         read_only=True,
         journal_mode="initialize_new",
     )
-    builder = LiveNode.builder("CUSTOS-READONLY", TraderId("CUSTOS-001"), Environment.LIVE)
+    return _build_papertrade_account_node(config, "CUSTOS-READONLY", quiet_stdout=quiet_stdout)
+
+
+def _build_papertrade_account_node(config, name: str, *, quiet_stdout: bool = False):
+    from nautilus_trader.adapters.papertrade import (
+        PapertradeDataClientConfig,
+        PapertradeDataClientFactory,
+        PapertradeExecutionClientFactory,
+    )
+    from nautilus_trader.common import Environment, LoggerConfig, LogLevel
+    from nautilus_trader.live import LiveExecutionEngineConfig, LiveNode
+    from nautilus_trader.model import TraderId
+
+    builder = LiveNode.builder(name, TraderId("CUSTOS-001"), Environment.LIVE)
     if quiet_stdout:
         builder = builder.with_logging(LoggerConfig(stdout_level=LogLevel.OFF))
     return (
@@ -285,6 +293,8 @@ async def read_papertrade_observation(
     account: RuntimeAccountIdentity,
     journal: Path,
     max_age_seconds: int,
+    *,
+    expected_session: str | None = None,
 ) -> tuple[NativeAccountObservation, dict[str, object]]:
     owner = f"{account.chain_id}:{account.exchange}:{account.wallet_address}:{_ACCOUNT_ID}"
     async with asyncio.timeout(35):
@@ -308,11 +318,11 @@ async def read_papertrade_observation(
                 age = time.time() - observation.source_timestamp
                 if 0 <= age <= max_age_seconds:
                     _public_tip(public, maximum_age=max_age_seconds, now=time.time())
-                    if observation.session_key_address is not None:
-                        raise ValueError("readonly Native probe unexpectedly has a signer")
+                    if observation.session_key_address != expected_session:
+                        raise ValueError("Native account observation selected an unexpected signer")
                     return observation, public
             await asyncio.sleep(0.2)
-    raise ValueError("Native readonly node stopped before account reconciliation")
+    raise ValueError("Native node stopped before account reconciliation")
 
 
 async def observe_readonly_account(

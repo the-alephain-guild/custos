@@ -59,12 +59,13 @@ def check_handoff_venue_observation(
     *,
     maximum_age: int,
     now: float,
+    expected_session: str | None = None,
 ) -> dict[str, object]:
     public_block = _public_tip(public, maximum_age=maximum_age, now=now)
     if (
         not native.account_source_healthy
         or not native.reconciliation_complete
-        or native.session_key_address is not None
+        or native.session_key_address != expected_session
         or not 0 <= now - native.source_timestamp <= maximum_age
         or native.trading_covered_block < native.source_block
         or native.source_block < stop.trading_covered_block
@@ -292,9 +293,16 @@ def check_opening_observation(
     chain: FinalizedSessionObservation,
     *,
     maximum_age: int,
+    expected_session: str | None = None,
 ) -> PapertradeOpeningObservation:
     report = check_handoff_venue_observation(
-        source.stop, source.sessions, native, public, maximum_age=maximum_age, now=time.time()
+        source.stop,
+        source.sessions,
+        native,
+        public,
+        maximum_age=maximum_age,
+        now=time.time(),
+        expected_session=expected_session,
     )
     if report["old_sessions_absent_from_venue"] is not True or not chain.old_sessions_absent:
         raise ValueError("Papertrade opening found a previous session")

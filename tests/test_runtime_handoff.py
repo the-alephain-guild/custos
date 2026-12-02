@@ -635,11 +635,19 @@ async def test_production_opening_rechecks_command_while_holding_the_account(
 
 
 @pytest.fixture
-async def signed_handoff_target(commitment_material, tmp_path):
+async def signed_handoff_target(commitment_material, tmp_path, request):
     from tests.integration.platform_process_fence_worker import signed_process_store
 
     registry, owner, prepared, _ = commitment_material
-    request = registry.read_handoff(owner)
+    handoff = registry.read_handoff(owner)
+    venue = {
+        "chain_id": owner.chain_id,
+        "exchange": owner.exchange,
+        "wallet_address": owner.wallet_address,
+    }
+    window = getattr(request, "param", {"risk_increase_until": 212, "exit_until": 8000})
+    if window is not None:
+        venue["execution_window"] = window
     store, verified = await signed_process_store(
         tmp_path / "signed-runner.sqlite3",
         {
@@ -647,14 +655,10 @@ async def signed_handoff_target(commitment_material, tmp_path):
             "trading_mode": "live",
             "tenant_id": prepared.tenant_id,
             "runner_id": str(prepared.target_runner_id),
-            "instance_id": str(request.target_run_id),
+            "instance_id": str(handoff.target_run_id),
             "promotion_id": str(prepared.promotion_id),
             "generation": 1,
-            "venue": {
-                "chain_id": owner.chain_id,
-                "exchange": owner.exchange,
-                "wallet_address": owner.wallet_address,
-            },
+            "venue": venue,
         },
     )
     prepared = replace(
@@ -781,9 +785,12 @@ async def test_papertrade_native_probe_precedes_platform_binding(
     events = []
     native_wallet = owner.wallet_address if same_wallet else "0x" + "9" * 40
 
-    def build(account, journal):
+    def build(account, journal, secret, leverage, window):
         assert account == owner
         assert handoff.observe(owner).lock_state == "held"
+        assert secret == papertrade_platform_credential["api_secret"]
+        assert leverage == verified.command.to_runtime_spec().leverage
+        assert (window.risk_increase_until, window.exit_until) == (212, 8000)
         events.append("build")
 
         def probe():
@@ -864,10 +871,10 @@ async def test_fixed_papertrade_node_is_checked_by_the_host_before_start(
     async def observation(_opening):
         return SimpleNamespace(flat=flat_witness())
 
-    def build(account, journal):
+    def build(account, journal, secret, leverage, window):
         if not same_wallet:
             account = replace(account, wallet_address="0x" + "9" * 40)
-        return real_build(account, journal)
+        return real_build(account, journal, secret, leverage, window)
 
     monkeypatch.setattr(fence, "open_papertrade_preparation", open_preparation)
     monkeypatch.setattr(opening, "_build_native_node", build)
@@ -891,6 +898,98 @@ async def test_fixed_papertrade_node_is_checked_by_the_host_before_start(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "signed_handoff_target",
+    [
+        None,
+        {"risk_increase_until": True, "exit_until": 8000},
+        {"risk_increase_until": 210, "exit_until": 8000},
+        {"risk_increase_until": 300, "exit_until": 3841},
+        {"risk_increase_until": 5000, "exit_until": 4999},
+    ],
+    indirect=True,
+)
+async def test_signed_platform_window_fails_before_native_build(
+    signed_handoff_target, papertrade_platform_credential, tmp_path, monkeypatch
+):
+    from custos.core.engine_protocol import EngineDeploymentRefused
+    from custos.core.platform_process_fence import PlatformProcessRegistry
+    from custos.engines.nautilus import papertrade_platform_opening as opening
+
+    handoff, owner, _, store, verified = signed_handoff_target
+    authority = EngineLifecycleAuthority.from_verified_command(verified)
+    registry = PlatformProcessRegistry.initialize(tmp_path / "platform", host_scope_id=uuid4())
+    registry.register_store(store)
+    prepared = opening.PapertradeClosedOpening(registry, store, handoff, authority)
+
+    def refuse_build(*_args):
+        pytest.fail("invalid signed execution window reached Native")
+
+    monkeypatch.setattr(opening, "_build_native_node", refuse_build)
+    try:
+        with pytest.raises(EngineDeploymentRefused, match="execution window") as refusal:
+            prepared.prepare(papertrade_platform_credential)
+        assert refusal.value.reason_code == "papertrade_execution_window_invalid"
+        assert handoff.observe(owner).lock_state == "free"
+        assert store.platform_process_snapshot(authority).current_owner_id is None
+    finally:
+        prepared.close()
+        registry.close()
+
+
+@pytest.mark.asyncio
+async def test_platform_native_never_starts_if_session_does_not_cover_exit(
+    signed_handoff_target, papertrade_platform_credential, tmp_path, monkeypatch
+):
+    import json
+
+    from custos.core.platform_process_fence import PlatformProcessRegistry
+    from custos.engines.nautilus import papertrade_platform_opening as opening
+    from custos.engines.nautilus.production_handoff_chain import FinalizedSessionObservation
+
+    handoff, owner, _, store, verified = signed_handoff_target
+    authority = EngineLifecycleAuthority.from_verified_command(verified)
+    registry = PlatformProcessRegistry.initialize(tmp_path / "platform", host_scope_id=uuid4())
+    registry.register_store(store)
+    prepared = opening.PapertradeClosedOpening(registry, store, handoff, authority)
+
+    async def chain(*_args, **_kwargs):
+        assert handoff.observe(owner).lock_state == "held"
+        return FinalizedSessionObservation(110, "0x" + "a" * 64, 210, True, 8000)
+
+    def build(account, journal, *_args):
+        snapshot = {
+            "schema_version": 1,
+            "journal_id": str(uuid4()),
+            "revision": 1,
+            "owner": f"{account.chain_id}:{account.exchange}:{account.wallet_address}:PAPERTRADE-001",
+            "canonical_path": str(journal),
+        }
+        return SimpleNamespace(
+            dispose=lambda: None,
+            probe=SimpleNamespace(snapshot_json=lambda: json.dumps(snapshot)),
+            handle=lambda: pytest.fail(
+                "session ending at the exit deadline reached Native startup"
+            ),
+        )
+
+    monkeypatch.setattr(opening, "_require_direct_connection", lambda: None)
+    monkeypatch.setattr(opening, "_observe_chain", chain)
+    monkeypatch.setattr(opening, "_build_native_node", build)
+    monkeypatch.setattr(opening, "_native_journal_probe", lambda node: node.probe)
+    try:
+        prepared.prepare(papertrade_platform_credential)
+        with pytest.raises(RuntimeAuthorityError, match="cover the signed exit deadline"):
+            await prepared.observe()
+        assert handoff.observe(owner).lock_state == "held"
+        assert store.load_opening_gate_state_sync(authority) == "awaiting_release"
+    finally:
+        prepared.close()
+        registry.close()
+    assert handoff.observe(owner).lock_state == "free"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "case",
     [
         "success",
@@ -901,7 +1000,9 @@ async def test_fixed_papertrade_node_is_checked_by_the_host_before_start(
         "stop",
         "target_missing",
         "target_expiry_mismatch",
-        "target_expires_during_stop",
+        "window_expires_during_stop",
+        "native_session_mismatch",
+        "native_expiry_mismatch",
         "cash_mismatch",
         "reward_unknown",
     ],
@@ -933,7 +1034,7 @@ async def test_held_papertrade_observation_drains_before_releasing_lock(
     )
     events = []
     target = session_address(papertrade_platform_credential["api_secret"])
-    expiry = 211 if case == "target_expires_during_stop" else 9000
+    expiry = 9000
     public = dict(
         flat_wallet,
         address=owner.wallet_address,
@@ -958,7 +1059,8 @@ async def test_held_papertrade_observation_drains_before_releasing_lock(
         account_material_keccak256=production_preflight.flat_public_account_digest(public),
         source_block=110,
         source_timestamp=210,
-        session_key_address=None,
+        session_key_address="0x" + "e" * 40 if case == "native_session_mismatch" else target,
+        session_key_expiry_raw=expiry - 1 if case == "native_expiry_mismatch" else expiry,
         positions=(),
         pending_client_order_ids=(),
         venue_operation_intent_ids=(),
@@ -989,16 +1091,18 @@ async def test_held_papertrade_observation_drains_before_releasing_lock(
             return FinalizedSessionObservation(block, "0x" + "e" * 64, timestamp, True, expiry)
         return FinalizedSessionObservation(109, "0x" + "e" * 64, 209, True, expiry)
 
-    def build(account, journal):
+    def build(account, journal, secret, leverage, window):
         assert account == owner
         assert handoff.observe(owner).lock_state == "held"
+        assert secret == papertrade_platform_credential["api_secret"]
+        assert (window.risk_increase_until, window.exit_until) == (212, 8000)
 
         async def run():
             began.set()
             await stopping.wait()
             await allow_exit.wait()
-            if case == "target_expires_during_stop":
-                monkeypatch.setattr(opening.time, "time", lambda: expiry)
+            if case == "window_expires_during_stop":
+                monkeypatch.setattr(opening.time, "time", lambda: window.risk_increase_until)
             assert handoff.observe(owner).lock_state == "held"
             events.append("exited")
 
@@ -1022,11 +1126,12 @@ async def test_held_papertrade_observation_drains_before_releasing_lock(
             test_probe=probe,
         )
 
-    async def read(probe, running, account, journal, age):
+    async def read(probe, running, account, journal, age, *, expected_session):
         await began.wait()
         assert not running.done()
         assert handoff.observe(owner).lock_state == "held"
         assert store.load_opening_gate_state_sync(authority) == "awaiting_release"
+        assert expected_session == target
         read_started.set()
         if case == "cancel":
             await asyncio.Future()
@@ -1060,11 +1165,15 @@ async def test_held_papertrade_observation_drains_before_releasing_lock(
         assert handoff.observe(owner).lock_state == "held"
     finally:
         allow_exit.set()
-    from custos.core.engine_protocol import EngineDependencyUnavailable
+    from custos.core.engine_protocol import EngineDependencyUnavailable, EngineDeploymentRefused
 
     if case == "cancel":
         with pytest.raises(asyncio.CancelledError):
             await deployment
+    elif case == "window_expires_during_stop":
+        with pytest.raises(EngineDeploymentRefused, match="execution window") as refusal:
+            await deployment
+        assert refusal.value.reason_code == "papertrade_execution_window_invalid"
     else:
         expected = "signed opening observation" if case == "success" else "venue evidence"
         with pytest.raises(EngineDependencyUnavailable, match=expected) as error:

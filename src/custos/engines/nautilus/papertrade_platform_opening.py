@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import time
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, cast
 
-from custos.core.engine_protocol import EngineLifecycleAuthority
+from custos.core.engine_protocol import EngineDeploymentRefused, EngineLifecycleAuthority
 from custos.core.local_runtime_state import RuntimeAuthorityRegistry
 from custos.core.platform_process_fence import PlatformProcessLease, PlatformProcessRegistry
 from custos.core.platform_process_identity import (
@@ -31,12 +31,16 @@ from custos.core.runtime_handoff_flat import (
     OPENING_OBSERVATION_MAX_AGE_SECONDS,
     PapertradeOpeningObservation,
 )
-from custos.engines.nautilus.local_host import _require_direct_connection, wait_for_native_stop
+from custos.engines.nautilus.local_host import (
+    _require_direct_connection,
+    papertrade_stop_cutoff,
+    wait_for_native_stop,
+)
 from custos.engines.nautilus.order_evidence import decode_document, journal_identity
 from custos.engines.nautilus.production_handoff import _observe_chain, check_opening_observation
 from custos.engines.nautilus.production_preflight import (
+    _build_papertrade_account_node,
     _sessions,
-    build_readonly_papertrade_node,
     read_papertrade_observation,
 )
 from custos.engines.nautilus.runtime_storage import NativeJournalProbe
@@ -46,12 +50,80 @@ _ACCOUNT_ID = "PAPERTRADE-001"
 _CLIENT_ID = "PAPERTRADE"
 # Match the accepted Plan 43 production run's account freshness window.
 _MAXIMUM_ACCOUNT_AGE = OPENING_OBSERVATION_MAX_AGE_SECONDS
+_MAX_NATIVE_DEADLINE = (2**64 - 1) // 10**9
 
 
-def _build_native_node(account: RuntimeAccountIdentity, journal: Path):
-    return build_readonly_papertrade_node(
-        account, journal, build_id="custos-platform-papertrade-opening"
+@dataclass(frozen=True)
+class _ExecutionWindow:
+    risk_increase_until: int
+    exit_until: int
+
+    @classmethod
+    def from_context(cls, context: PlatformProcessContext) -> _ExecutionWindow:
+        spec = context.spec
+        configuration = spec["nautilus_config"]["venue"].get("execution_window")
+        if not isinstance(configuration, dict) or set(configuration) != {
+            "risk_increase_until",
+            "exit_until",
+        }:
+            raise EngineDeploymentRefused(
+                "papertrade_execution_window_invalid",
+                "signed Papertrade execution window is missing or invalid",
+            )
+        risk = configuration["risk_increase_until"]
+        exit_until = configuration["exit_until"]
+        if (
+            type(risk) is not int
+            or type(exit_until) is not int
+            or not 0 < risk <= exit_until <= _MAX_NATIVE_DEADLINE
+        ):
+            raise EngineDeploymentRefused(
+                "papertrade_execution_window_invalid",
+                "signed Papertrade execution window has invalid bounds",
+            )
+        policy = spec.get("shutdown_policy")
+        confirmation = 30 if policy is None else policy["confirmation_timeout_secs"]
+        result = cls(papertrade_stop_cutoff(risk, exit_until, confirmation), exit_until)
+        result.require_time()
+        return result
+
+    def require_time(self) -> None:
+        if time.time() >= self.risk_increase_until:
+            raise EngineDeploymentRefused(
+                "papertrade_execution_window_invalid",
+                "signed Papertrade execution window cannot preserve its exit reserve",
+            )
+
+
+def _build_native_node(
+    account: RuntimeAccountIdentity,
+    journal: Path,
+    secret: str,
+    leverage: int,
+    window: _ExecutionWindow,
+):
+    from nautilus_trader.adapters.papertrade import (
+        PapertradeExecutionClientConfig,
+        PapertradeRiskBlocker,
     )
+    from nautilus_trader.model import AccountId
+
+    blocker = PapertradeRiskBlocker()
+    blocker.require_account_observation()
+    blocker.set_observation_valid_until_ns(0)
+    config = PapertradeExecutionClientConfig(
+        AccountId(_ACCOUNT_ID),
+        account.wallet_address,
+        str(journal),
+        "custos-platform-papertrade-opening",
+        session_private_key=secret,
+        leverage=leverage,
+        journal_mode="initialize_new",
+        risk_increase_until=window.risk_increase_until,
+        exit_until=window.exit_until,
+        risk_blocker=blocker,
+    )
+    return _build_papertrade_account_node(config, "CUSTOS-PAPERTRADE-OPENING")
 
 
 def _native_journal_probe(node):
@@ -105,7 +177,9 @@ class PapertradeClosedOpening:
         self._lease: PlatformProcessLease | None = None
         self._scratch: TemporaryDirectory | None = None
         self._node: Any = None
-        self._prepared: tuple[RuntimeAccountIdentity, Path, NativeJournalProbe, str] | None = None
+        self._prepared: (
+            tuple[RuntimeAccountIdentity, Path, NativeJournalProbe, str, _ExecutionWindow] | None
+        ) = None
         self._handle: Any = None
         self._running: asyncio.Task | None = None
         self._stop_requested = False
@@ -132,11 +206,18 @@ class PapertradeClosedOpening:
                 raise PapertradeTargetCredentialInvalid(
                     "Papertrade target session was used by the source"
                 )
+            window = _ExecutionWindow.from_context(context)
             self._scratch = TemporaryDirectory(
                 prefix=".papertrade-opening-", dir=self._handoff.root
             )
-            journal = (Path(self._scratch.name) / "readonly.redb").resolve()
-            self._node = _build_native_node(account, journal)
+            journal = (Path(self._scratch.name) / "opening.redb").resolve()
+            self._node = _build_native_node(
+                account,
+                journal,
+                cast(str, credential["api_secret"]),
+                context.spec["leverage"],
+                window,
+            )
             try:
                 probe = _native_journal_probe(self._node)
                 owner = (
@@ -155,7 +236,7 @@ class PapertradeClosedOpening:
             self._lease = self._platform.claim_closed(
                 self._store, native_account, held_handoff=self._account_lock
             )
-            self._prepared = account, journal, probe, target_session
+            self._prepared = account, journal, probe, target_session, window
         except BaseException:
             self.close()
             raise
@@ -175,7 +256,7 @@ class PapertradeClosedOpening:
         if lease is None or prepared is None or self._running is not None:
             raise RuntimeAuthorityError("Papertrade opening observation requires a prepared node")
         _require_direct_connection()
-        account, journal, probe, target_session = prepared
+        account, journal, probe, target_session, window = prepared
         lease.assert_current()
         source = self._handoff.read_handoff_source(account)
         committed = self._handoff.read_handoff_commit(account, expected_source=source)
@@ -191,15 +272,26 @@ class PapertradeClosedOpening:
         )
         if not chain.old_sessions_absent:
             raise RuntimeAuthorityError("Papertrade opening found a previous session on chain")
+        session_expiry = chain.target_session_expiry
+        if session_expiry is None or session_expiry <= window.exit_until:
+            raise RuntimeAuthorityError(
+                "Papertrade target session does not cover the signed exit deadline"
+            )
         lease.assert_current()
         if self._stop_requested:
             raise RuntimeAuthorityError("Papertrade opening was stopped before observation")
+        window.require_time()
 
         self._handle = self._node.handle()
         running = self._running = asyncio.create_task(self._node.run_async())
         try:
             native, public = await read_papertrade_observation(
-                probe, running, account, journal, _MAXIMUM_ACCOUNT_AGE
+                probe,
+                running,
+                account,
+                journal,
+                _MAXIMUM_ACCOUNT_AGE,
+                expected_session=target_session,
             )
             observation = check_opening_observation(
                 source,
@@ -208,9 +300,12 @@ class PapertradeClosedOpening:
                 public,
                 chain,
                 maximum_age=_MAXIMUM_ACCOUNT_AGE,
+                expected_session=target_session,
             )
-            session_expiry = chain.target_session_expiry
-            if session_expiry is None or _sessions(public).get(target_session) != session_expiry:
+            if (
+                native.session_key_expiry_raw != session_expiry
+                or _sessions(public).get(target_session) != session_expiry
+            ):
                 raise RuntimeAuthorityError(
                     "Papertrade target session registration differs from chain"
                 )
@@ -223,8 +318,7 @@ class PapertradeClosedOpening:
         lease.assert_current()
         now = time.time()
         observation.flat.require_fresh(now=now, maximum_age=_MAXIMUM_ACCOUNT_AGE)
-        if session_expiry <= now:
-            raise RuntimeAuthorityError("Papertrade target session expired during observation")
+        window.require_time()
         return observation
 
     def close(self) -> None:
