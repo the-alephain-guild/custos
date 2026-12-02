@@ -1019,6 +1019,25 @@ class PlatformProcessLease:
             with self._registry._transaction(write=False) as connection:
                 self._assert_snapshot(connection, snapshot)
 
+    @contextmanager
+    def papertrade_stop_action(self, verified):
+        # Keep the desired writer locked while a bounded exit command is queued
+        # on the original physical owner. The running order gate stays revoked.
+        self._require_open()
+        with (
+            self._store._platform_control_writer(self.authority) as outbox_connection,
+            self._state_lock,
+        ):
+            self._require_open()
+            self._registry._require_current()
+            snapshot = self._store.papertrade_stop_snapshot_on(
+                outbox_connection, self._account.context, verified
+            )
+            self._require_snapshot_identity(snapshot)
+            with self._registry._transaction(write=False) as connection:
+                self._assert_snapshot(connection, snapshot)
+            yield
+
     def _remember(self, snapshot) -> None:
         with self._state_lock:
             self._require_open()

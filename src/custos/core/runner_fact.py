@@ -6223,6 +6223,24 @@ class RunnerStateStore:
             self._opening_gate_state(control.connection, authority)
             yield control.connection
             return
+        with self._platform_control_writer(
+            authority, commit_risk_breach=observation_owner is None
+        ) as connection:
+            self._opening_gate_state(connection, authority)
+            with (
+                observation_owner.hold(authority)
+                if observation_owner is not None
+                else nullcontext()
+            ):
+                yield connection
+                if observation_owner is not None:
+                    observation_owner.assert_current()
+
+    @contextmanager
+    def _platform_control_writer(self, authority, *, commit_risk_breach=True):
+        control = self._outbox._opening_control
+        if control.connection is not None:
+            raise RunnerStateAuthorityError("platform control requires its own outer writer")
         connection = self._outbox._connect()
         control.connection = connection
         control.scope = (
@@ -6237,18 +6255,10 @@ class RunnerStateStore:
         control.after_release = []
         try:
             connection.execute("BEGIN IMMEDIATE")
-            self._opening_gate_state(connection, authority)
-            with (
-                observation_owner.hold(authority)
-                if observation_owner is not None
-                else nullcontext()
-            ):
-                yield connection
-                if observation_owner is not None:
-                    observation_owner.assert_current()
-                connection.commit()
+            yield connection
+            connection.commit()
         except RunnerPostTradeRiskBreach:
-            if observation_owner is None:
+            if commit_risk_breach:
                 connection.commit()
             else:
                 connection.rollback()
@@ -9650,6 +9660,11 @@ class RunnerStateStore:
         authority: EngineLifecycleAuthority,
     ) -> PlatformProcessSnapshot:
         context = self._platform_context(connection, authority)
+        return self._platform_snapshot_for_context(connection, storage, context)
+
+    @staticmethod
+    def _platform_snapshot_for_context(connection, storage, context) -> PlatformProcessSnapshot:
+        authority = context.authority
         mirrors = tuple(
             PlatformProcessBinding(
                 UUID(row["owner_id"]),
@@ -9670,30 +9685,34 @@ class RunnerStateStore:
     def platform_storage_snapshot(self) -> PlatformStorageSnapshot:
         return self._outbox.platform_storage_snapshot()
 
-    def _platform_context(self, connection, authority):
+    def _platform_verified_desired(self, connection, instance_id):
         from custos.contracts.crucible_runner_command import CrucibleRunnerDeploymentCommandV1
         from custos.core.runner_command_intake import compute_command_fingerprint
 
         row = connection.execute(
             "SELECT * FROM desired_deployments WHERE deployment_instance_id=?",
-            (str(authority.deployment_instance_id),),
+            (str(instance_id),),
         ).fetchone()
-        try:
-            desired = self._decode_durable_desired_command(row, authority.deployment_instance_id)
-            exact = desired.command.exact_signed_event_bytes
-            observed = CrucibleRunnerDeploymentCommandV1.model_validate(
-                json.loads(exact)["payload"]
+        desired = self._decode_durable_desired_command(row, instance_id)
+        exact = desired.command.exact_signed_event_bytes
+        observed = CrucibleRunnerDeploymentCommandV1.model_validate(json.loads(exact)["payload"])
+        expected_subject = (
+            f"crucible.runner.command.v1.{observed.tenant_id}.{observed.runner_id}.{observed.mode}"
+        )
+        if (
+            observed.model_dump(mode="json") != desired.command.model_dump(mode="json")
+            or desired.exact_subject != expected_subject
+            or compute_command_fingerprint(
+                subject=desired.exact_subject, verified_exact_event_bytes=exact
             )
-            expected_subject = f"crucible.runner.command.v1.{observed.tenant_id}.{observed.runner_id}.{observed.mode}"
-            if (
-                observed.model_dump(mode="json") != desired.command.model_dump(mode="json")
-                or desired.exact_subject != expected_subject
-                or compute_command_fingerprint(
-                    subject=desired.exact_subject, verified_exact_event_bytes=exact
-                )
-                != desired.command_fingerprint
-            ):
-                raise PlatformFenceError("platform_desired_invalid")
+            != desired.command_fingerprint
+        ):
+            raise PlatformFenceError("platform_desired_invalid")
+        return desired
+
+    def _platform_context(self, connection, authority):
+        try:
+            desired = self._platform_verified_desired(connection, authority.deployment_instance_id)
             context = PlatformProcessContext.from_durable_desired(desired)
             if context.authority != authority:
                 raise PlatformFenceError("platform_desired_stale")
@@ -9707,6 +9726,37 @@ class RunnerStateStore:
             TypeError,
         ) as error:
             raise PlatformFenceError("platform_desired_invalid") from error
+
+    def papertrade_stop_snapshot_on(
+        self, connection, original, verified
+    ) -> PlatformProcessSnapshot:
+        """Preserve the old physical context while proving the current signed STOP."""
+        authority = original.authority
+        instance = authority.deployment_instance_id
+        desired = self._platform_verified_desired(connection, instance)
+        command = desired.command
+        event = json.loads(command.exact_signed_event_bytes)
+        if (
+            original.spec["connector"] != "papertrade"
+            or authority.trading_mode != "live"
+            or command.lifecycle_state != "stopped"
+            or command.tenant_id != original.tenant_id
+            or command.runner_id != original.runner_id
+            or command.trading_mode != authority.trading_mode
+            or command.deployment_spec_id != authority.deployment_spec_id
+            or command.deployment_spec_digest != authority.deployment_spec_digest
+            or command.generation <= authority.generation
+            or event["event_type"]
+            != f"DeploymentInstanceDesiredStateChanged.{command.runner_id}.{instance}"
+            or desired.command_fingerprint != verified.command_fingerprint
+            or command.exact_signed_event_bytes != verified.command.exact_signed_event_bytes
+        ):
+            raise PlatformFenceError("platform_desired_stale")
+        terminal = EngineLifecycleAuthority.from_verified_command(verified)
+        if self._opening_gate_state(connection, terminal) != "revoked":
+            raise PlatformFenceError("platform_desired_stale")
+        storage = self._outbox._platform_storage_snapshot_on(connection, self._outbox.path.lstat())
+        return self._platform_snapshot_for_context(connection, storage, original)
 
     def _record_platform_process_binding(self, account, registry_id, owner_id, epoch) -> None:
         with self._outbox._platform_storage_read(write=True) as (connection, _):

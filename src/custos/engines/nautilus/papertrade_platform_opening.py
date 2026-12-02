@@ -40,11 +40,13 @@ from custos.core.runtime_handoff_flat import (
     HandoffFlatWitness,
     PapertradeOpeningObservation,
 )
+from custos.engines.nautilus.account_observation import account_observation
 from custos.engines.nautilus.local_host import (
     _require_direct_connection,
     papertrade_stop_cutoff,
     wait_for_native_stop,
 )
+from custos.engines.nautilus.local_reductions import papertrade_position_size_matches
 from custos.engines.nautilus.order_evidence import decode_document, journal_identity
 from custos.engines.nautilus.production_handoff import _observe_chain, check_opening_observation
 from custos.engines.nautilus.production_preflight import (
@@ -123,6 +125,18 @@ def _new_native_execution_hold() -> _NativeExecutionHold:
     return PapertradeExecutionHold()
 
 
+class _NativeRiskBlocker(Protocol):
+    def require_account_observation(self) -> None: ...
+    def set_observation_valid_until_ns(self, until_ns: int) -> None: ...
+    def freeze(self) -> None: ...
+
+
+def _new_native_risk_blocker() -> _NativeRiskBlocker:
+    from nautilus_trader.adapters.papertrade import PapertradeRiskBlocker
+
+    return PapertradeRiskBlocker()
+
+
 def _build_native_node(
     account: RuntimeAccountIdentity,
     journal: PlatformPapertradeJournal,
@@ -130,13 +144,11 @@ def _build_native_node(
     leverage: int,
     window: _ExecutionWindow,
     *,
-    execution_hold: object | None = None,
+    execution_hold: _NativeExecutionHold | None = None,
+    risk_blocker: _NativeRiskBlocker | None = None,
 ):
     from custos_toolkit.contracts.engine_profile import ENGINE_PROFILE_ID
-    from nautilus_trader.adapters.papertrade import (
-        PapertradeExecutionClientConfig,
-        PapertradeRiskBlocker,
-    )
+    from nautilus_trader.adapters.papertrade import PapertradeExecutionClientConfig
     from nautilus_trader.model import AccountId
 
     hold_options = {}
@@ -144,7 +156,7 @@ def _build_native_node(
         hold_options["execution_hold"] = (
             _new_native_execution_hold() if execution_hold is None else execution_hold
         )
-    blocker = PapertradeRiskBlocker()
+    blocker = _new_native_risk_blocker() if risk_blocker is None else risk_blocker
     blocker.require_account_observation()
     blocker.set_observation_valid_until_ns(0)
     config = PapertradeExecutionClientConfig(
@@ -278,6 +290,10 @@ class PapertradeClosedOpening:
         self._node: Any = None
         self._execution_hold: _NativeExecutionHold | None = None
         self._execution_released = False
+        self._risk_blocker: _NativeRiskBlocker | None = None
+        self._strategy: Any = None
+        self._stop_cancellations: set[str] = set()
+        self._stop_closes: set[str] = set()
         self._prepared: _PreparedOpening | None = None
         self._handle: Any = None
         self._running: asyncio.Task | None = None
@@ -323,6 +339,8 @@ class PapertradeClosedOpening:
             if retain_execution_hold:
                 self._execution_hold = _new_native_execution_hold()
                 hold_options["execution_hold"] = self._execution_hold
+                self._risk_blocker = _new_native_risk_blocker()
+                hold_options["risk_blocker"] = self._risk_blocker
             journal = self._platform.prepare_papertrade_journal(
                 self._store, context, self._account_lock, target_session
             )
@@ -397,6 +415,144 @@ class PapertradeClosedOpening:
             raise RuntimeAuthorityError("Papertrade strategy mount requires its current held node")
         self._lease.assert_current()
         self._node.add_strategy(strategy)
+        self._strategy = strategy
+
+    def _stop_observation(self):
+        account, journal, probe, target_session, window = self._prepared
+        source = account_observation(
+            probe.account_observation_json(),
+            owner=f"{account.chain_id}:{account.exchange}:{account.wallet_address}:{_ACCOUNT_ID}",
+            path=journal,
+            account_id=_ACCOUNT_ID,
+            client_id=_CLIENT_ID,
+        )
+        if (
+            not source.account_source_healthy
+            or not source.reconciliation_complete
+            or source.trading_covered_block < source.source_block
+            or not 0 <= time.time() - source.source_timestamp <= _MAXIMUM_ACCOUNT_AGE
+            or source.session_key_address != target_session
+            or source.session_key_expiry_raw is None
+            or source.session_key_expiry_raw <= window.exit_until
+        ):
+            raise RuntimeAuthorityError("Papertrade STOP awaits a fresh reconciled account")
+        self._lease.checkpoint_papertrade_journal(source.journal)
+        return source
+
+    @staticmethod
+    def _stop_is_flat(source, positions, orders) -> bool:
+        return not any(
+            (
+                source.positions,
+                positions,
+                orders,
+                source.pending_client_order_ids,
+                source.venue_operation_intent_ids,
+                source.locked_raw,
+            )
+        )
+
+    def require_flat_stop(self, *, cache) -> None:
+        """Without a signed STOP, the released process can only retire when flat."""
+        from nautilus_trader.model import AccountId
+
+        self._lease.assert_current()
+        if self._risk_blocker is None:
+            raise RuntimeAuthorityError("Papertrade STOP lacks its original Native risk blocker")
+        self._risk_blocker.freeze()
+        account_id = AccountId(_ACCOUNT_ID)
+        source = self._stop_observation()
+        if not self._stop_is_flat(
+            source,
+            cache.positions_open(account_id=account_id),
+            cache.orders_open(account_id=account_id),
+        ):
+            raise RuntimeAuthorityError("a nonflat Papertrade node requires its signed STOP")
+
+    async def drain_signed_stop(
+        self, verified, *, cache, timeout_secs: float, flatten: bool
+    ) -> None:
+        """Drain only the original account. Preserve its lease on an unproved exit."""
+        from nautilus_trader.model import AccountId, ClientId
+        from nautilus_trader.trading import Strategy
+
+        if not self._execution_released or self._strategy is None or self._risk_blocker is None:
+            raise RuntimeAuthorityError("Papertrade STOP has no released original Native node")
+        with self._lease.papertrade_stop_action(verified):
+            self._risk_blocker.freeze()
+        task = self.running_task
+        account_id = AccountId(_ACCOUNT_ID)
+        client_id = ClientId(_CLIENT_ID)
+        window = self._prepared[-1]
+        deadline = time.monotonic() + min(timeout_secs, window.exit_until - time.time())
+        while not task.done() and time.monotonic() < deadline:
+            try:
+                source = self._stop_observation()
+            except (ValueError, RuntimeError):
+                await asyncio.sleep(0.2)
+                continue
+            with self._lease.papertrade_stop_action(verified):
+                if (
+                    task.done()
+                    or time.monotonic() >= deadline
+                    or time.time() >= window.exit_until
+                    or not 0 <= time.time() - source.source_timestamp <= _MAXIMUM_ACCOUNT_AGE
+                ):
+                    break
+                positions = list(cache.positions_open(account_id=account_id))
+                orders = list(cache.orders_open(account_id=account_id))
+                if self._stop_is_flat(source, positions, orders):
+                    return
+                if (source.positions or positions) and not flatten:
+                    raise RuntimeAuthorityError("signed Papertrade STOP lacks a flatten policy")
+                for order in orders:
+                    key = str(order.client_order_id)
+                    if key not in self._stop_cancellations:
+                        self._stop_cancellations.add(key)
+                        Strategy.cancel_order(self._strategy, order, client_id=client_id)
+                if (
+                    not orders
+                    and not source.pending_client_order_ids
+                    and not source.venue_operation_intent_ids
+                ):
+                    self._close_reconciled_positions(source, positions, cache, client_id)
+            await asyncio.sleep(0.2)
+        raise RuntimeAuthorityError("signed Papertrade STOP could not confirm a flat account")
+
+    def _close_reconciled_positions(self, source, positions, cache, client_id) -> None:
+        from nautilus_trader.model import OrderSide, TimeInForce
+        from nautilus_trader.trading import Strategy
+
+        truth = {position.position_id: position for position in source.positions}
+        cached = {str(position.id): position for position in positions}
+        if set(truth) != set(cached) or len(cached) != len(positions):
+            return
+        for key, position in cached.items():
+            observed = truth[key]
+            if (
+                key in self._stop_closes
+                or observed.is_long != position.is_long
+                or observed.instrument_id != str(position.instrument_id)
+                or not papertrade_position_size_matches(
+                    observed,
+                    position.quantity.as_decimal(),
+                    cache.instrument(position.instrument_id),
+                )
+            ):
+                continue
+            close = self._strategy.order_factory.market(
+                instrument_id=position.instrument_id,
+                order_side=OrderSide.SELL if position.is_long else OrderSide.BUY,
+                quantity=position.quantity,
+                time_in_force=TimeInForce.GTC,
+                reduce_only=True,
+            )
+            if not close.is_reduce_only:
+                raise RuntimeAuthorityError("Papertrade STOP requires a Native reduce-only order")
+            self._stop_closes.add(key)
+            Strategy.submit_order(
+                self._strategy, close, position_id=position.id, client_id=client_id
+            )
 
     async def observe(self, *, keep_running: bool = False) -> PapertradeOpeningObservation:
         """Read current flat and old-session evidence on the same held Native node."""

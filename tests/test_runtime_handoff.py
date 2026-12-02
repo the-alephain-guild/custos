@@ -1350,9 +1350,7 @@ async def test_signed_papertrade_reopens_only_the_registered_journal(
             assert len(calls) == 2
             assert calls[1].path == path
             assert store.load_opening_gate_state_sync(authority) == "awaiting_release"
-            _assert_forked_checkpoint_refuses(
-                second._lease, RuntimeStoreIdentity(journal_id, revision)
-            )
+            _assert_forked_lease_refuses(second._lease, RuntimeStoreIdentity(journal_id, revision))
             context = store.platform_process_snapshot(authority).context
             await signed_process_store(
                 tmp_path / "signed-runner.sqlite3",
@@ -1391,7 +1389,7 @@ async def test_signed_papertrade_reopens_only_the_registered_journal(
             ).fetchone() == (7,)
 
 
-def _assert_forked_checkpoint_refuses(lease, observed):
+def _assert_forked_lease_refuses(lease, observed):
     import os
     import select
     import signal
@@ -1404,7 +1402,18 @@ def _assert_forked_checkpoint_refuses(lease, observed):
             ready.set()
             release.wait()
 
-    for lock in (lease._registry._mutex, lease._state_lock):
+    def checkpoint():
+        lease.checkpoint_papertrade_journal(observed)
+
+    def signed_stop():
+        with lease.papertrade_stop_action(None):
+            raise AssertionError("forked lease admitted signed STOP")
+
+    for lock, operation in (
+        (lease._registry._mutex, checkpoint),
+        (lease._state_lock, checkpoint),
+        (lease._state_lock, signed_stop),
+    ):
         ready, release = threading.Event(), threading.Event()
         worker = threading.Thread(target=hold, args=(lock, ready, release))
         worker.start()
@@ -1418,14 +1427,14 @@ def _assert_forked_checkpoint_refuses(lease, observed):
                 pid = os.fork()
             if pid == 0:
                 try:
-                    lease.checkpoint_papertrade_journal(observed)
+                    operation()
                 except PlatformFenceError as error:
                     if error.reason_code == "platform_owner_stale":
                         os.write(write_end, b"refused")
                         os._exit(0)
                 os._exit(1)
             assert select.select([read_end], [], [], 2)[0], (
-                "forked checkpoint waited on an inherited lock"
+                f"forked {operation.__name__} waited on an inherited lock"
             )
             assert os.read(read_end, 7) == b"refused"
             completed = True
@@ -1567,13 +1576,16 @@ async def test_held_papertrade_observation_drains_before_releasing_lock(
     mounted = []
     permit_dispose = asyncio.Event()
 
-    def build(account, journal, secret, leverage, window, *, execution_hold=None):
+    def build(
+        account, journal, secret, leverage, window, *, execution_hold=None, risk_blocker=None
+    ):
         assert account == owner
         assert handoff.observe(owner).lock_state == "held"
         assert secret == papertrade_platform_credential["api_secret"]
         assert (window.risk_increase_until, window.exit_until) == (212, 8000)
         if case.startswith("platform_"):
             assert execution_hold is hold
+            assert risk_blocker is blocker
         journal.path.touch(mode=0o600)
 
         async def run():
@@ -1651,7 +1663,9 @@ async def test_held_papertrade_observation_drains_before_releasing_lock(
 
         monkeypatch.setattr(engine_profile, "ENGINE_PROFILE_ID", opening.PAPERTRADE_HOLD_PROFILE_ID)
         hold = object()
+        blocker = object()
         monkeypatch.setattr(opening, "_new_native_execution_hold", lambda: hold, raising=False)
+        monkeypatch.setattr(opening, "_new_native_risk_blocker", lambda: blocker)
         strategy = papertrade_platform_artifact.create_strategy()
         strategy.is_ready = lambda: True
         papertrade_platform_artifact.create_strategy = lambda: strategy

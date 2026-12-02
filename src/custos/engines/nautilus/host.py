@@ -2151,7 +2151,14 @@ class NtTradingNodeHost:
             # they always have; only the signed stop command acts before the reap.
             await boundary.reap
 
-    async def stop_at_boundary(self, deployment_instance_id: str) -> EngineStopBoundary:
+    async def stop_at_signed_boundary(self, verified) -> EngineStopBoundary:
+        return await self.stop_at_boundary(
+            str(verified.command.deployment_instance_id), verified_stop=verified
+        )
+
+    async def stop_at_boundary(
+        self, deployment_instance_id: str, *, verified_stop=None
+    ) -> EngineStopBoundary:
         """Stop the node and report how the stop ended, valuing it at the boundary.
 
         The shutdown policy runs first, while the strategy still receives events.
@@ -2176,7 +2183,14 @@ class NtTradingNodeHost:
         if in_flight is None:
             if deployment_instance_id in self._active_nodes:
                 self._retire_opening_observation(deployment_instance_id)
-            in_flight = asyncio.ensure_future(self._stop_at_boundary_once(deployment_instance_id))
+            stop = (
+                self._stop_at_boundary_once(deployment_instance_id)
+                if verified_stop is None
+                else self._stop_at_boundary_once(
+                    deployment_instance_id, verified_stop=verified_stop
+                )
+            )
+            in_flight = asyncio.ensure_future(stop)
             self._stops_in_flight[deployment_instance_id] = in_flight
             in_flight.add_done_callback(
                 functools.partial(self._forget_stop_in_flight, deployment_instance_id)
@@ -2196,7 +2210,9 @@ class NtTradingNodeHost:
                 **_sanitize_exception(task.exception()),
             )
 
-    async def _stop_at_boundary_once(self, deployment_instance_id: str) -> EngineStopBoundary:
+    async def _stop_at_boundary_once(
+        self, deployment_instance_id: str, *, verified_stop=None
+    ) -> EngineStopBoundary:
         requested_at = datetime.now(UTC)
         if (
             self._papertrade_opening is not None
@@ -2251,8 +2267,18 @@ class NtTradingNodeHost:
         try:
             # Before the node is asked to stop, while the strategy is still Running
             # and therefore still receiving the events these bridges depend on.
-            if held_papertrade is None or held_papertrade.execution_released:
+            if held_papertrade is None:
                 await self._apply_shutdown_policy(deployment_instance_id, runtime, policy)
+            elif held_papertrade.execution_released:
+                if verified_stop is None:
+                    held_papertrade.require_flat_stop(cache=runtime.cache)
+                else:
+                    await held_papertrade.drain_signed_stop(
+                        verified_stop,
+                        cache=runtime.cache,
+                        timeout_secs=policy.confirmation_timeout_secs,
+                        flatten=policy.position_policy == "flatten",
+                    )
         except BaseException:
             self._stopping.discard(deployment_instance_id)
             raise

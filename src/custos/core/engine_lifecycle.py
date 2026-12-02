@@ -318,7 +318,7 @@ class EngineLifecycleSupervisor:
         if remembered is not None:
             boundary, causes = remembered
         else:
-            boundary = await self._stop_at_boundary(instance_id)
+            boundary = await self._stop_at_boundary(instance_id, verified)
             causes = boundary.stop_causes()
             if not boundary.node_was_running and (
                 state.in_progress_before
@@ -359,7 +359,10 @@ class EngineLifecycleSupervisor:
             raise
         self._uncommitted_stops.pop(key, None)
 
-    async def _stop_at_boundary(self, instance_id: str) -> EngineStopBoundary:
+    async def _stop_at_boundary(self, instance_id: str, verified=None) -> EngineStopBoundary:
+        stop_signed = getattr(self._engine, "stop_at_signed_boundary", None)
+        if verified is not None and callable(stop_signed):
+            return await stop_signed(verified)
         stop_at_boundary = getattr(self._engine, "stop_at_boundary", None)
         if callable(stop_at_boundary):
             return await stop_at_boundary(instance_id)

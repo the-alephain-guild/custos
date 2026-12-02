@@ -42,6 +42,7 @@ from custos.artifacts.local_context import prepare_local_strategy_material
 from custos.artifacts.policy import ArchiveLimitsV1
 from custos.core.engine_protocol import EngineLifecycleAuthority
 from custos.core.platform_process_fence import PlatformProcessRegistry
+from custos.core.platform_process_identity import PlatformFenceError
 from custos.engines.nautilus import papertrade_platform_opening as opening
 from custos.engines.nautilus import production_preflight
 from custos.engines.nautilus.host import NtTradingNodeHost
@@ -308,6 +309,7 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
     )
     monkeypatch.setattr(opening.time, "time", real_time)
     origin, scenario = execution_source
+    signed_stop = os.environ.get("PLAN43_NATIVE_STOP_FIXTURE") == "1"
     target = session_address(papertrade_platform_credential["api_secret"])
     expiry = (
         verified.command.deployment_spec["execution_config"]["nautilus_config"]["venue"][
@@ -319,15 +321,19 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
         scenario.wallet["address"] = account.wallet_address
         scenario.wallet["indexedThroughTimestamp"] = int(real_time())
         scenario.wallet["sessionKeys"] = [[target, str(expiry)]]
+        if signed_stop:
+            scenario.trading["minimumOpenNotionalRaw"] = str(500 * 10**18)
 
     execution_config = adapter.PapertradeExecutionClientConfig
     data_config = adapter.PapertradeDataClientConfig
     native_holds = []
+    native_blockers = []
 
     def captured_configuration(*args, **kwargs):
         hold = kwargs["execution_hold"]
         assert type(hold) is adapter.PapertradeExecutionHold
         native_holds.append(hold)
+        native_blockers.append(kwargs["risk_blocker"])
         return execution_config(*args, origin=origin, rpc_url=origin + "rpc", **kwargs)
 
     monkeypatch.setattr(adapter, "PapertradeExecutionClientConfig", captured_configuration)
@@ -641,10 +647,104 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
             assert gate == "released" and not inventory["inventory_complete"]
             assert instance not in host._opening_fact_reads
             print("MODE-confirmed fresh cash released the original Native hold once", flush=True)
-        await host.stop(instance)
+        if signed_stop:
+            from nautilus_trader.model import (
+                ClientId,
+                InstrumentId,
+                OrderSide,
+                Quantity,
+                TimeInForce,
+            )
+            from nautilus_trader.trading import Strategy
+
+            from custos.core.engine_lifecycle import EngineLifecycleSupervisor
+            from custos.core.runtime_authority import RuntimeAuthorityError
+
+            assert release_native and endpoint.hostname in {"127.0.0.1", "localhost"}
+            # Seed one actual fill on the loopback relayer. This override is
+            # confined to the fixture; production risk refresh is separate.
+            blocker = native_blockers[0]
+            blocker.set_account_observation_valid_until_ns(
+                fresh.inventory["native_capture"]["native_account_snapshot_keccak256"],
+                time.time_ns() + 10**10,
+            )
+            opening_order = strategy.order_factory.market(
+                InstrumentId.from_str("BTC-USD-PERP.PAPERTRADE"),
+                OrderSide.BUY,
+                Quantity.from_str("500"),
+                quote_quantity=True,
+                time_in_force=TimeInForce.GTC,
+            )
+            Strategy.submit_order(strategy, opening_order, client_id=ClientId("PAPERTRADE"))
+            await _until(lambda: scenario.ids.get("openPosition"), runtime.task)
+            assert scenario.posts[0]["signed"]["size"] == str(100 * 10**18)
+            assert scenario.posts[0]["signed"]["leverage"] == "5"
+            with scenario.lock:
+                scenario.open()
+                scenario.wallet["openPositions"][0][5:7] = [str(100 * 10**18), 5]
+                scenario.wallet["balance"] = str(900 * 10**18)
+                scenario.wallet["locked"] = str(100 * 10**18)
+                scenario.wallet["funds"]["availableBalance"] = scenario.wallet["balance"]
+            await _until(lambda: runtime.cache.positions_open(), runtime.task)
+            assert [str(position.id) for position in runtime.cache.positions_open()] == ["PT-9001"]
+            with pytest.raises(RuntimeAuthorityError, match="requires its signed STOP"):
+                await host.stop(instance)
+            assert not runtime.task.done() and len(scenario.posts) == 1
+            await nc.publish(f"plan43.fixture.stop-ready.{instance}", b"ready")
+            await nc.flush()
+
+            async with asyncio.timeout(18):
+                while True:
+                    stop_wire = await receive(cfg["startup_subject"])
+                    stop = auth.verify(
+                        subject=cfg["startup_subject"], signed_envelope_bytes=stop_wire
+                    )
+                    if stop.command.lifecycle_state == "stopped":
+                        break
+                    await asyncio.sleep(0.1)
+            assert stop.command.generation == authority.generation + 1
+            await state.record_desired_command(
+                command=stop.command,
+                command_fingerprint=stop.command_fingerprint,
+                verification_receipt=stop.verification_receipt,
+            )
+            with pytest.raises(PlatformFenceError, match="platform_desired_not_running"):
+                lease.assert_current()
+            supervisor = EngineLifecycleSupervisor(
+                engine=host,
+                state_store=state,
+                artifact_capability=SimpleNamespace(ready=True),
+            )
+            stopping = asyncio.create_task(
+                supervisor.apply_non_running(
+                    delivery_id="plan43-signed-stop-fixture",
+                    verified=stop,
+                )
+            )
+            try:
+                await _until(lambda: scenario.ids.get("closePositions"), runtime.task)
+                assert len(scenario.posts) == 2 and scenario.posts[-1]["action"] == "closePositions"
+                assert scenario.posts[-1]["signed"]["positionIds"] == ["9001"]
+                assert handoff.observe(account).lock_state == "held" and not stopping.done()
+                with scenario.lock:
+                    scenario.close()
+                    scenario.history[0]["marginRaw"] = str(100 * 10**18)
+                    scenario.history[0]["leverage"] = 5
+                    scenario.receipt_ready = True
+                await asyncio.wait_for(stopping, timeout=18)
+            finally:
+                if not stopping.done():
+                    stopping.cancel()
+                    await asyncio.gather(stopping, return_exceptions=True)
+            print(
+                "Signed MODE STOP drained the original 500 USD position and retired its account lock",
+                flush=True,
+            )
+        else:
+            await host.stop(instance)
         assert host.node_holder() is None and runtime.task.done()
         assert handoff.observe(account).lock_state == "free"
-        assert scenario.posts == []
+        assert len(scenario.posts) == (2 if signed_stop else 0)
         assert (
             await state.record_opening_release(
                 auth, subject=subject, signed_envelope=confirmation_wire
