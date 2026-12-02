@@ -22,7 +22,7 @@ from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlsplit
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 from uuid import UUID, uuid4
 
 import nats
@@ -81,6 +81,28 @@ _DailyHandler, DAY_MS = daily_module._DailyHandler, daily_module.DAY_MS
 class _WarmupExecutionHandler(_ExecutionHandler, _DailyHandler):
     def do_POST(self):
         scenario = self.server.scenario
+        if self.path == "/plan43-fixture-control":
+            token = getattr(self.server, "opening_control_token", None)
+            if token is None or self.headers.get("X-Plan43-Fixture") != token:
+                self.send_error(404)
+                return
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            with scenario.lock:
+                if body["action"] == "configure":
+                    _configure_opening_scenario(scenario, **body["account"])
+                elif body["action"] == "advance":
+                    scenario.advance()
+                else:
+                    assert body["action"] == "snapshot"
+                self.reply(
+                    {
+                        "wallet": scenario.wallet,
+                        "history_requests": scenario.history_requests,
+                        "posts": scenario.posts,
+                        "ids": scenario.ids,
+                    }
+                )
+            return
         if self.path.startswith("/intents/") and self.path.endswith("/cancel"):
             self.rfile.read(int(self.headers["Content-Length"]))
             intent = self.path.removeprefix("/intents/").removesuffix("/cancel")
@@ -117,8 +139,62 @@ class _WarmupExecutionHandler(_ExecutionHandler, _DailyHandler):
         super().do_POST()
 
 
+def _configure_opening_scenario(scenario, *, wallet, session, expiry, signed_stop):
+    with scenario.lock:
+        scenario.wallet["address"] = wallet
+        scenario.wallet["indexedThroughTimestamp"] = int(time.time())
+        scenario.wallet["sessionKeys"] = [[session, str(expiry)]]
+        if signed_stop:
+            scenario.trading["minimumOpenNotionalRaw"] = str(500 * 10**18)
+
+
+class _RemoteOpeningScenario:
+    """Read the supervisor's fixture and advance its account during opening."""
+
+    def __init__(self, origin, token):
+        assert urlsplit(origin).hostname == "127.0.0.1" and origin.startswith("http://")
+        self._origin = origin
+        self._token = token
+
+    def _call(self, action, **kwargs):
+        request = Request(
+            self._origin + "plan43-fixture-control",
+            data=json.dumps({"action": action, **kwargs}).encode(),
+            headers={"X-Plan43-Fixture": self._token},
+            method="POST",
+        )
+        with urlopen(request, timeout=4) as response:
+            return json.load(response)
+
+    def configure(self, **account):
+        self._call("configure", account=account)
+
+    def advance(self):
+        return self._call("advance")["wallet"]["indexedThroughBlock"]
+
+    @property
+    def wallet(self):
+        return self._call("snapshot")["wallet"]
+
+    @property
+    def history_requests(self):
+        return self._call("snapshot")["history_requests"]
+
+    @property
+    def posts(self):
+        return self._call("snapshot")["posts"]
+
+    @property
+    def ids(self):
+        return self._call("snapshot")["ids"]
+
+
 @pytest.fixture
 def execution_source():
+    if os.environ.get("PLAN43_NATIVE_OPEN_CRASH_ROLE") == "opening":
+        origin = os.environ["PLAN43_NATIVE_OPEN_CRASH_ORIGIN"]
+        yield origin, _RemoteOpeningScenario(origin, os.environ["PLAN43_NATIVE_OPEN_CRASH_TOKEN"])
+        return
     server = _ExecutionServer(("127.0.0.1", 0), _WarmupExecutionHandler)
     server.scenario = _Scenario()
     server.scenario.cancellations = []
@@ -130,6 +206,9 @@ def execution_source():
     server.damage = None
     server.closed = threading.Event()
     server.scenario.history_requests = server.history_requests
+    if os.environ.get("PLAN43_NATIVE_OPEN_CRASH") == "1":
+        server.opening_control_token = uuid4().hex
+        server.scenario.opening_control_token = server.opening_control_token
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -230,6 +309,16 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
     assert ENGINE_PROFILE_ID == expected_profile
     for package in ("custos-strategy-toolkit", "custos-strategy-toolkit-nautilus"):
         assert version(package) == recipe["versions"][package]
+    opening_crash = os.environ.get("PLAN43_NATIVE_OPEN_CRASH") == "1"
+    if opening_crash and os.environ.get("PLAN43_NATIVE_OPEN_CRASH_ROLE") != "opening":
+        from tests.integration.plan43_papertrade_open_crash_fixture import (
+            recover_opening_after_sigkill,
+        )
+
+        await recover_opening_after_sigkill(
+            execution_source, tmp_path, monkeypatch, native_archive_sha
+        )
+        return
     cfg = json.loads(os.environ["PLAN43_MODE_NATIVE_FIXTURE"])
     endpoint = urlsplit(cfg["url"])
     assert endpoint.scheme == "nats"
@@ -457,12 +546,13 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
         ]["exit_until"]
         + 3600
     )
-    with scenario.lock:
-        scenario.wallet["address"] = account.wallet_address
-        scenario.wallet["indexedThroughTimestamp"] = int(real_time())
-        scenario.wallet["sessionKeys"] = [[target, str(expiry)]]
-        if signed_stop:
-            scenario.trading["minimumOpenNotionalRaw"] = str(500 * 10**18)
+    account_settings = dict(
+        wallet=account.wallet_address, session=target, expiry=expiry, signed_stop=signed_stop
+    )
+    if opening_crash:
+        scenario.configure(**account_settings)
+    else:
+        _configure_opening_scenario(scenario, **account_settings)
 
     execution_config = adapter.PapertradeExecutionClientConfig
     data_config = adapter.PapertradeDataClientConfig
@@ -668,9 +758,12 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
         )
 
         async def advance_account():
-            with scenario.lock:
-                scenario.advance()
-                next_block = scenario.wallet["indexedThroughBlock"]
+            if opening_crash:
+                next_block = scenario.advance()
+            else:
+                with scenario.lock:
+                    scenario.advance()
+                    next_block = scenario.wallet["indexedThroughBlock"]
             held = host._papertrade_runtimes[instance]
             probe = held._prepared[2]
 
@@ -1016,6 +1109,37 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
             )
             assert scenario.posts[0]["signed"]["size"] == str(100 * 10**18)
             assert scenario.posts[0]["signed"]["leverage"] == "5"
+            if opening_crash:
+                reservation = state.load_order_reservation_sync(
+                    authority.deployment_instance_id, original_order_id
+                )
+                assert reservation.reserved_notional == 500 and reservation.filled_quantity == 0
+                assert not runtime.cache.positions_open()
+                journal = lease._papertrade_journal
+                evidence = json.loads(held._prepared[2].order_evidence_json(original_order_id))
+                assert evidence["kind"] == "unproven"
+                assert evidence["binding"]["intent_id"] == scenario.ids["openPosition"]
+                ready = Path(os.environ["PLAN43_NATIVE_OPEN_CRASH_READY"])
+                temporary = ready.with_suffix(".tmp")
+                temporary.write_text(
+                    json.dumps(
+                        {
+                            "root": str(tmp_path),
+                            "registry_id": str(registry.binding.registry_id),
+                            "host_scope_id": str(registry.binding.host_scope_id),
+                            "owner_id": str(lease.owner_id),
+                            "owner_epoch": lease.process_epoch,
+                            "journal_id": str(journal.journal_id),
+                            "strategy_id": lease.papertrade_native_strategy_id,
+                            "order_id": original_order_id,
+                            "intent_id": evidence["binding"]["intent_id"],
+                            "instance_id": instance,
+                            "wallet": account.wallet_address,
+                        }
+                    )
+                )
+                temporary.replace(ready)
+                await asyncio.Event().wait()
             if cancel_pending:
                 pending_intent = scenario.ids["openPosition"]
                 with scenario.lock:

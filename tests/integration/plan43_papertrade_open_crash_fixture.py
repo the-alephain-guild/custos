@@ -1,0 +1,415 @@
+"""Keep the loopback venue alive while replacing its original execution process."""
+
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import json
+import os
+import signal
+import sys
+import time
+from functools import partial
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import urlsplit
+from uuid import UUID
+
+import nats
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from nats.js.errors import NotFoundError
+from nautilus_trader.adapters import papertrade
+from tests.unit.adapters.papertrade.test_execution_recovery import _until
+
+from custos.cli._daemon import (
+    _build_runner_safety_boundary_factory,
+    _recover_durable_commands,
+    _runner_fact_authority,
+)
+from custos.core.credential_resolver import VaultRunnerCredentialResolverV1
+from custos.core.engine_lifecycle import EngineLifecycleSupervisor
+from custos.core.engine_protocol import EngineLifecycleAuthority
+from custos.core.local_runtime_state import RuntimeAuthorityRegistry
+from custos.core.order_reservation_boundary import RunnerReservationBoundary
+from custos.core.platform_process_fence import PlatformProcessRegistry
+from custos.core.platform_process_identity import (
+    PlatformAuthorityBinding,
+    papertrade_opening_account,
+)
+from custos.core.runner_command_intake import (
+    CommandDeliveryPolicy,
+    CommandIntakeCoordinator,
+    CrucibleRunnerCommandAuthenticator,
+)
+from custos.core.runner_command_runtime import RunnerCommandRuntimeCoordinator
+from custos.core.runner_fact import (
+    RunnerCapabilityReceipt,
+    RunnerFactEmitter,
+    RunnerFactIdentity,
+    RunnerFactOutbox,
+    RunnerStateStore,
+)
+from custos.core.runner_safety_policy import DurableRunnerSafetyPolicyResolver
+from custos.engines.nautilus import papertrade_platform_opening as opening
+from custos.engines.nautilus.host import NtTradingNodeHost
+from custos.engines.nautilus.native_opening_inventory import NativeRuntimeArtifactIdentity
+from custos.engines.nautilus.papertrade_platform_opening import PapertradeClosedOpening
+from custos.engines.nautilus.platform_account_identity import PlatformExecutionProcessFence
+from tests.test_local_runtime_state import probe
+from tests.test_runtime_authority import account as fixture_account
+
+
+async def _kill_opening_process(origin, scenario, directory):
+    temp_root = directory / "opening-process"
+    ready = directory / "opening-in-flight.json"
+    output_path = directory / "opening-process.log"
+    fixture = Path(__file__).with_name("plan43_native_mode_fixture.py")
+    with output_path.open("wb") as output:
+        child = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "pytest",
+            "-qs",
+            "--basetemp",
+            str(temp_root),
+            f"{fixture}::test_same_mode_broker_and_native_hold",
+            env={
+                **os.environ,
+                "PLAN43_NATIVE_OPEN_CRASH_ROLE": "opening",
+                "PLAN43_NATIVE_OPEN_CRASH_ORIGIN": origin,
+                "PLAN43_NATIVE_OPEN_CRASH_TOKEN": scenario.opening_control_token,
+                "PLAN43_NATIVE_OPEN_CRASH_READY": str(ready),
+            },
+            stdout=output,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+    exited = asyncio.create_task(child.wait())
+    try:
+        async with asyncio.timeout(42):
+            while not ready.is_file():
+                assert not exited.done(), "original Custos exited before the in-flight checkpoint"
+                await asyncio.sleep(0.05)
+        checkpoint = json.loads(ready.read_text())
+        root = Path(checkpoint["root"])
+        assert root.resolve().is_relative_to(temp_root.resolve())
+        account = fixture_account(wallet_address=checkpoint["wallet"])
+        handoff = RuntimeAuthorityRegistry.open(root / "handoff", identity_probe=probe)
+        assert not exited.done() and handoff.observe(account).lock_state == "held"
+        with scenario.lock:
+            assert [item["action"] for item in scenario.posts] == ["openPosition"]
+            assert scenario.ids["openPosition"] == checkpoint["intent_id"]
+            assert not scenario.wallet["openPositions"]
+    except (AssertionError, TimeoutError) as error:
+        raise AssertionError(output_path.read_text(errors="replace")[-8000:]) from error
+    finally:
+        if child.returncode is None:
+            child.kill()
+        await asyncio.wait_for(exited, timeout=5)
+    assert child.returncode == -signal.SIGKILL
+    assert handoff.observe(account).lock_state == "free"
+    print("Killed the original Custos opening process with its venue intent unproved", flush=True)
+    return checkpoint, handoff
+
+
+async def _complete_no_fill(scenario, recovered, runtime, stopped, state, checkpoint, monkeypatch):
+    intent = checkpoint["intent_id"]
+    order_id = checkpoint["order_id"]
+    instance = UUID(checkpoint["instance_id"])
+    account = papertrade_opening_account(recovered._lease._account.context)
+    await _until(lambda: scenario.cancellations, runtime.task)
+    assert scenario.cancellations == [intent]
+    assert state.load_order_reservation_sync(instance, order_id).reserved_notional == 500
+    assert recovered._handoff.observe(account).lock_state == "held" and not stopped.done()
+    with scenario.lock:
+        scenario.advance()
+        scenario.wallet["operations"] = []
+        scenario.wallet["intentOutcomes"] = [[intent, "cancelled"]]
+        early_block = scenario.wallet["indexedThroughBlock"]
+    await _until(lambda: recovered._read_account().source_block >= early_block, runtime.task)
+    assert state.load_order_reservation_sync(instance, order_id).reserved_notional == 500
+    assert not stopped.done()
+
+    signed_deadline = int(scenario.posts[0]["signed"]["deadline"])
+    covered_at = signed_deadline + 1
+    with scenario.lock:
+        scenario.advance()
+        block = scenario.wallet["indexedThroughBlock"]
+        scenario.wallet["indexedThroughTimestamp"] = covered_at
+        scenario.cancel_coverage_block = block, covered_at
+    probe = recovered._prepared[2]
+
+    def terminal_proof():
+        observed = json.loads(probe.order_evidence_json(order_id))
+        return observed["proof"]["source"] if observed["kind"] == "proven_no_fill" else None
+
+    proof = await _until(terminal_proof, runtime.task)
+    assert proof["kind"] == "canceled_with_coverage"
+    assert proof["coverage"]["deadline"] == signed_deadline
+    assert proof["coverage"]["account_block"] == block
+    assert proof["coverage"]["block_timestamp"] == covered_at
+    assert any(
+        start <= block <= end and intent in intents for start, end, intents in scenario.cancel_scans
+    )
+    with monkeypatch.context() as clock:
+        # Keep Native's real deadline check. Advance only the Host's observation
+        # clock after the loopback index has sealed the real journal proof.
+        clock.setattr(
+            opening,
+            "time",
+            SimpleNamespace(time=lambda: covered_at + 0.1, monotonic=time.monotonic),
+        )
+        await asyncio.wait_for(stopped, timeout=9)
+    with state._outbox._connect() as connection:
+        (event_id,) = connection.execute(
+            "SELECT event_id FROM runner_order_reservation_event WHERE client_order_id=? AND event_kind='release'",
+            (order_id,),
+        ).fetchone()
+    assert event_id.startswith(f"papertrade-stop-no-fill:{instance}:{checkpoint['journal_id']}:")
+    assert [item["action"] for item in scenario.posts] == ["openPosition"]
+    assert scenario.cancellations == [intent]
+    print(
+        "Cold STOP recovered terminal no-fill coverage and released the original reservation",
+        flush=True,
+    )
+
+
+async def recover_opening_after_sigkill(execution_source, directory, monkeypatch, native_sha):
+    origin, scenario = execution_source
+    checkpoint, handoff = await _kill_opening_process(origin, scenario, directory)
+    root = Path(checkpoint["root"])
+    instance = UUID(checkpoint["instance_id"])
+    registry = PlatformProcessRegistry.open_registered(
+        PlatformAuthorityBinding(
+            root / "platform", UUID(checkpoint["registry_id"]), UUID(checkpoint["host_scope_id"])
+        )
+    )
+    capability = RunnerCapabilityReceipt.load(root / "verified-receipt.json")
+    identity = RunnerFactIdentity.from_private_bytes(bytes([93]) * 32, capability.key_id)
+    outbox = RunnerFactOutbox(root / "runner.sqlite3")
+    state = RunnerStateStore(
+        outbox=outbox,
+        identity=identity,
+        tenant_id=capability.tenant_id,
+        runner_id=capability.runner_id,
+        authority_resolver=partial(_runner_fact_authority, capability),
+    )
+    original = await state.load_durable_desired_command(instance)
+    assert original.command.lifecycle_state == "running"
+    authority = EngineLifecycleAuthority.from_verified_command(original)
+    context = state.platform_process_snapshot(authority).context
+    account = papertrade_opening_account(context)
+    assert account.wallet_address == checkpoint["wallet"]
+    order_id = checkpoint["order_id"]
+    outcome = os.environ.get("PLAN43_NATIVE_OPEN_CRASH_OUTCOME", "fill")
+    assert outcome in {"fill", "cancel"}
+    cancel = outcome == "cancel"
+    reserved = state.load_order_reservation_sync(instance, order_id)
+    assert reserved.reserved_notional == 500 and reserved.filled_quantity == 0
+    with registry._transaction(write=False) as connection:
+        (phase,) = connection.execute(
+            "SELECT phase FROM platform_process_claims WHERE owner_id=?", (checkpoint["owner_id"],)
+        ).fetchone()
+        assert phase == "claimed_closed"
+    if cancel:
+        record_event = RunnerReservationBoundary.on_order_event
+
+        def miss_cancel_callback(boundary, event):
+            if type(event).__name__ == "OrderCanceled" and str(event.client_order_id) == order_id:
+                return
+            record_event(boundary, event)
+
+        # Exercise journal-backed settlement even if the callback is missed.
+        monkeypatch.setattr(RunnerReservationBoundary, "on_order_event", miss_cancel_callback)
+
+    execution_config = papertrade.PapertradeExecutionClientConfig
+    data_config = papertrade.PapertradeDataClientConfig
+    monkeypatch.setattr(
+        papertrade,
+        "PapertradeExecutionClientConfig",
+        lambda *args, **kwargs: execution_config(
+            *args, origin=origin, rpc_url=origin + "rpc", **kwargs
+        ),
+    )
+    monkeypatch.setattr(
+        papertrade,
+        "PapertradeDataClientConfig",
+        lambda: data_config(
+            origin=origin, rpc_url=origin + "rpc", reference_info_url=origin + "reference"
+        ),
+    )
+    fence = PlatformExecutionProcessFence(registry, state)
+
+    async def open_preparation(actual_authority):
+        assert actual_authority == authority
+        return PapertradeClosedOpening(registry, state, handoff, authority)
+
+    monkeypatch.setattr(fence, "open_papertrade_preparation", open_preparation)
+
+    class FixtureVault:
+        def decrypt(self, scope_id):
+            assert scope_id == str(original.command.to_runtime_spec().credential_scope.scope_id)
+            return {
+                "api_key": account.wallet_address,
+                "api_secret": "0x" + "6" * 64,
+                "scope_digest": context.spec["credential_scope"]["scope_digest"],
+                "permission_scope": "trade_no_withdraw",
+            }
+
+    credentials = VaultRunnerCredentialResolverV1(FixtureVault())
+    host = NtTradingNodeHost(
+        tenant_id=capability.tenant_id,
+        runner_id=str(capability.runner_id),
+        runner_fact_emitter=RunnerFactEmitter(outbox, identity, lambda: None),
+        capability_receipt=capability,
+        runner_safety_boundary_factory=_build_runner_safety_boundary_factory(
+            state_store=state, safety_policy_resolver=DurableRunnerSafetyPolicyResolver(state)
+        ),
+        platform_process_fence=fence,
+        native_runtime_artifact_identity=NativeRuntimeArtifactIdentity(native_sha, "0.64.0"),
+        state_store=state,
+        papertrade_stop_credential_resolver=credentials,
+    )
+    cfg = json.loads(os.environ["PLAN43_MODE_NATIVE_FIXTURE"])
+    endpoint = urlsplit(cfg["url"])
+    broker_host = "127.0.0.1" if endpoint.hostname == "localhost" else endpoint.hostname
+    assert endpoint.scheme == "nats" and ipaddress.ip_address(broker_host).is_loopback
+    nc = await nats.connect(
+        f"nats://{broker_host}:{endpoint.port}", connect_timeout=2, max_reconnect_attempts=0
+    )
+    js = nc.jetstream()
+    auth = CrucibleRunnerCommandAuthenticator(
+        capability.tenant_id,
+        capability.runner_id,
+        frozenset({"live"}),
+        {
+            "plan43-live-opening-fixture": Ed25519PublicKey.from_public_bytes(
+                bytes.fromhex(cfg["control_key"])
+            )
+        },
+    )
+    policy = CommandDeliveryPolicy()
+    lifecycle = EngineLifecycleSupervisor(
+        engine=host, state_store=state, artifact_capability=SimpleNamespace(ready=True)
+    )
+    coordinator = RunnerCommandRuntimeCoordinator(
+        intake=CommandIntakeCoordinator(authenticator=auth, durability=state, policy=policy),
+        durability=state,
+        release_resolver=None,
+        artifact_runtime=None,
+        entry_point_loader=None,
+        credential_resolver=credentials,
+        engine_lifecycle=lifecycle,
+        delivery_policy=policy,
+        node_capacity=host,
+        capability_binding=lambda _: None,
+    )
+    stopped = None
+    try:
+        await nc.publish(f"plan43.fixture.stop-ready.{instance}", b"ready")
+        await nc.flush()
+        async with asyncio.timeout(18):
+            while True:
+                try:
+                    message = await js.get_last_msg(
+                        "PLAN43_LIVE_OPENING_FIXTURE", cfg["startup_subject"]
+                    )
+                except NotFoundError:
+                    await asyncio.sleep(0.05)
+                    continue
+                stop = auth.verify(subject=message.subject, signed_envelope_bytes=message.data)
+                if stop.command.lifecycle_state == "stopped":
+                    break
+                await asyncio.sleep(0.05)
+        assert stop.command.generation == authority.generation + 1
+        await state.record_desired_command(
+            command=stop.command,
+            command_fingerprint=stop.command_fingerprint,
+            verification_receipt=stop.verification_receipt,
+        )
+        with scenario.lock:
+            if cancel:
+                scenario.advance()
+                scenario.wallet["operations"] = [
+                    [checkpoint["intent_id"], "openPosition", *([None] * 8)]
+                ]
+            else:
+                scenario.open()
+                scenario.wallet["openPositions"][0][5:7] = [str(100 * 10**18), 5]
+                scenario.wallet["balance"] = str(900 * 10**18)
+                scenario.wallet["locked"] = str(100 * 10**18)
+                scenario.wallet["funds"]["availableBalance"] = scenario.wallet["balance"]
+
+        await _recover_durable_commands(
+            state_store=state, command_runtime=coordinator, capability=capability
+        )
+        stopped = asyncio.create_task(coordinator.recoveries_settled())
+        runtime = await _until(lambda: host._active_nodes.get(str(instance)), stopped)
+        recovered = host._papertrade_runtimes[str(instance)]
+        assert recovered._lease.process_epoch > checkpoint["owner_epoch"]
+        assert str(recovered._lease.owner_id) != checkpoint["owner_id"]
+        assert str(recovered._lease._papertrade_journal.journal_id) == checkpoint["journal_id"]
+        assert recovered._lease.papertrade_native_strategy_id == checkpoint["strategy_id"]
+        assert recovered._risk_blocker.is_frozen()
+        if cancel:
+            await _complete_no_fill(
+                scenario, recovered, runtime, stopped, state, checkpoint, monkeypatch
+            )
+        else:
+            await _until(lambda: scenario.ids.get("closePositions"), runtime.task)
+            booked = state.load_order_reservation_sync(instance, order_id)
+            assert booked.policy_id == reserved.policy_id and booked.filled_exposure == 500
+            assert booked.reserved_notional == 0
+            with scenario.lock:
+                assert [item["action"] for item in scenario.posts] == [
+                    "openPosition",
+                    "closePositions",
+                ]
+                assert scenario.posts[-1]["signed"]["positionIds"] == ["9001"]
+                assert handoff.observe(account).lock_state == "held" and not stopped.done()
+                scenario.close()
+                scenario.history[0]["marginRaw"] = str(100 * 10**18)
+                scenario.history[0]["leverage"] = 5
+                scenario.receipt_ready = True
+            await asyncio.wait_for(stopped, timeout=18)
+        assert (await state.load_engine_lifecycle_state(stop)).desired_status == "applied"
+        assert handoff.observe(account).lock_state == "free" and host.node_holder() is None
+        final = state.load_order_reservation_sync(instance, order_id)
+        assert final.reserved_notional == final.filled_exposure == 0
+        assert final.policy_id == reserved.policy_id
+        if not cancel:
+            with scenario.lock:
+                assert [item["action"] for item in scenario.posts] == [
+                    "openPosition",
+                    "closePositions",
+                ]
+        packets = await outbox.pending(limit=256)
+        fills = [
+            fact
+            for packet in packets
+            for fact in json.loads(packet.payload)["facts"]
+            if fact.get("client_order_id") == order_id and fact["kind"] == "execution_fill"
+        ]
+        if cancel:
+            assert fills == []
+        else:
+            assert len(fills) == 1 and fills[0]["venue_order_id"] == checkpoint["intent_id"]
+        for packet in packets:
+            ack = await js.publish(
+                packet.subject, packet.payload, headers={"Nats-Msg-Id": str(packet.batch_id)}
+            )
+            await outbox.commit_puback(
+                packet.batch_id,
+                broker_stream=ack.stream,
+                broker_sequence=ack.seq,
+                broker_domain=ack.domain or None,
+                duplicate=bool(ack.duplicate),
+            )
+        assert await outbox.pending() == []
+        print("Original opening SIGKILL recovered without sending a second opening", flush=True)
+    finally:
+        await coordinator.close_recoveries()
+        if stopped is not None:
+            await asyncio.gather(stopped, return_exceptions=True)
+        await host.close()
+        registry.close()
+        await nc.close()
