@@ -13,7 +13,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _candidate_tree(tmp_path):
+def _candidate_tree(tmp_path, profile_id="native-capture-darwin7-v1"):
     from scripts.native_candidate_profile import render_engine_definitions
 
     for relative in (
@@ -23,12 +23,21 @@ def _candidate_tree(tmp_path):
         shutil.copytree(
             ROOT / relative, tmp_path / relative, ignore=shutil.ignore_patterns("__pycache__")
         )
-    for relative, content in render_engine_definitions("native-capture-darwin7-v1").items():
+    for relative, content in render_engine_definitions(profile_id).items():
         (tmp_path / relative).write_bytes(content)
 
 
-def test_rendered_candidate_uses_existing_v1_models_without_accepting_released_engine(tmp_path):
-    _candidate_tree(tmp_path)
+@pytest.mark.parametrize(
+    "profile_id, engine_version",
+    [
+        ("native-capture-darwin7-v1", "2.0.0rc5+papertrade.7"),
+        ("native-papertrade-darwin8-v1", "2.0.0rc5+papertrade.8"),
+    ],
+)
+def test_rendered_candidate_uses_existing_v1_models_without_accepting_released_engine(
+    tmp_path, profile_id, engine_version
+):
+    _candidate_tree(tmp_path, profile_id)
     program = """
 import json,sys
 from pathlib import Path
@@ -37,11 +46,14 @@ sys.path[:0]=[str(root/'packages/custos-strategy-toolkit/src'),str(root/'package
 from pydantic import ValidationError
 from custos_toolkit.contracts.strategy_execution import StrategyManifestV1,StrategyArtifactRefV1
 from custos_strategy_publisher.model import ENGINE_VERSION
-manifest={'execution_abi':'alephain.strategy_runtime.v1','entry_point_group':'alephain.strategy_runtime.v1','entry_point':'fixture:Runtime','engine':'nautilus','engine_version':'2.0.0rc5+papertrade.7','requires_python':'>=3.12,<3.13','base_contracts_version':'1.0.0rc1','engine_toolkit_version':'1.0.0rc1','config_schema_sha256':'a'*64,'trading_scope':{'connector':'binance','pairs':['BTC/USDT'],'leverage':1}}
+from custos_toolkit.contracts.engine_profile import ENGINE_PROFILE_ID
+profile_id, engine_version = sys.argv[2:4]
+manifest={'execution_abi':'alephain.strategy_runtime.v1','entry_point_group':'alephain.strategy_runtime.v1','entry_point':'fixture:Runtime','engine':'nautilus','engine_version':engine_version,'requires_python':'>=3.12,<3.13','base_contracts_version':'1.0.0rc1','engine_toolkit_version':'1.0.0rc1','config_schema_sha256':'a'*64,'trading_scope':{'connector':'binance','pairs':['BTC/USDT'],'leverage':1}}
 accepted=StrategyManifestV1.model_validate(manifest)
-assert accepted.engine_version==ENGINE_VERSION=='2.0.0rc5+papertrade.7'
+assert accepted.engine_version==ENGINE_VERSION==engine_version
+assert ENGINE_PROFILE_ID==profile_id
 assert accepted.base_contracts_version==accepted.engine_toolkit_version=='1.0.0rc1'
-for version in ['2.0.0rc5+sodex.3','arbitrary','2.0.0rc5+papertrade.6']:
+for version in {'2.0.0rc5+sodex.3','arbitrary','2.0.0rc5+papertrade.7','2.0.0rc5+papertrade.8'} - {engine_version}:
     try: StrategyManifestV1.model_validate({**manifest,'engine_version':version})
     except ValidationError as error: assert any(e['loc']==('engine_version',) for e in error.errors())
     else: raise AssertionError(version)
@@ -50,13 +62,13 @@ for model in [StrategyManifestV1,StrategyArtifactRefV1]:
 print(json.dumps({'engine_version':ENGINE_VERSION,'base_contracts_version':accepted.base_contracts_version}))
 """
     result = subprocess.run(
-        [sys.executable, "-I", "-B", "-c", program, str(tmp_path)],
+        [sys.executable, "-I", "-B", "-c", program, str(tmp_path), profile_id, engine_version],
         capture_output=True,
         text=True,
         check=True,
     )
     assert json.loads(result.stdout) == {
-        "engine_version": "2.0.0rc5+papertrade.7",
+        "engine_version": engine_version,
         "base_contracts_version": "1.0.0rc1",
     }
     from custos_toolkit.contracts.strategy_execution import StrategyManifestV1

@@ -7,7 +7,7 @@
       "const": "alephain.custos.native-candidate-source-profile.v1"
     },
     "profile_id": {
-      "const": "native-capture-darwin7-v1"
+      "type": "string"
     },
     "source_repository": {
       "const": "https://github.com/the-alephain-guild/custos"
@@ -171,6 +171,30 @@
     "acceptance"
   ],
   "additionalProperties": false,
+  "oneOf": [
+    {
+      "properties": {
+        "profile_id": {"const": "native-capture-darwin7-v1"},
+        "engine": {
+          "properties": {
+            "version": {"const": "2.0.0rc5+papertrade.7"},
+            "native_build": {"properties": {"profile": {"const": "dev"}}}
+          }
+        }
+      }
+    },
+    {
+      "properties": {
+        "profile_id": {"const": "native-papertrade-darwin8-v1"},
+        "engine": {
+          "properties": {
+            "version": {"const": "2.0.0rc5+papertrade.8"},
+            "native_build": {"properties": {"profile": {"const": "release"}}}
+          }
+        }
+      }
+    }
+  ],
   "$defs": {
     "native_build": {
       "type": "object",
@@ -186,7 +210,7 @@
           "type": "string",
           "pattern": "^(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)$"
         },
-        "profile": {"const": "dev"},
+        "profile": {"type": "string"},
         "features": {
           "type": "array",
           "minItems": 1,

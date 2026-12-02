@@ -10,12 +10,19 @@ import stat
 from copy import deepcopy
 from importlib.resources import files
 from pathlib import Path, PurePosixPath
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from custos.engines.nautilus.native_opening_inventory import NativeRuntimeArtifactIdentity
 
 PROFILE_ID = "native-capture-darwin7-v1"
+NATIVE_CANDIDATE_PROFILES = MappingProxyType(
+    {
+        PROFILE_ID: ("2.0.0rc5+papertrade.7", "dev"),
+        "native-papertrade-darwin8-v1": ("2.0.0rc5+papertrade.8", "release"),
+    }
+)
 DESCRIPTOR_RESOURCE = "_native_build_descriptor_v1.json"
 
 
@@ -23,8 +30,11 @@ class NativeRuntimeBundleError(ValueError):
     """A candidate bundle does not match the build-selected native identity."""
 
 
-def validate_native_engine(value: object) -> dict:
+def validate_native_engine(value: object, *, profile_id: str = PROFILE_ID) -> dict:
     """Validate explicit build features, not the transitive Cargo feature closure."""
+    if not isinstance(profile_id, str) or profile_id not in NATIVE_CANDIDATE_PROFILES:
+        raise NativeRuntimeBundleError("unknown candidate build profile")
+    engine_version, build_profile = NATIVE_CANDIDATE_PROFILES[profile_id]
     if not isinstance(value, dict) or set(value) != {
         "distribution",
         "version",
@@ -37,7 +47,7 @@ def validate_native_engine(value: object) -> dict:
     build = value["native_build"]
     if (
         value["distribution"] != "nautilus-trader"
-        or value["version"] != "2.0.0rc5+papertrade.7"
+        or value["version"] != engine_version
         or value["abi"] != "cp312"
         or value["platform"] != "macosx_11_0_arm64"
         or not isinstance(value["artifact_sha256"], str)
@@ -55,7 +65,7 @@ def validate_native_engine(value: object) -> dict:
             r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", build["crate_version"]
         )
         is None
-        or build["profile"] != "dev"
+        or build["profile"] != build_profile
         or not isinstance(build["features"], list)
         or not build["features"]
         or any(
@@ -78,11 +88,12 @@ def native_build_descriptor(recipe: dict, source_commit: str) -> dict:
         or set(source_commit) == {"0"}
     ):
         raise NativeRuntimeBundleError("candidate source commit is invalid")
+    profile_id = recipe.get("profile_id")
     return {
         "schema_version": 1,
-        "profile_id": PROFILE_ID,
+        "profile_id": profile_id,
         "source_commit": source_commit,
-        "engine": validate_native_engine(recipe["engine"]),
+        "engine": validate_native_engine(recipe["engine"], profile_id=profile_id),
     }
 
 
@@ -171,7 +182,6 @@ def _installed_descriptor() -> dict | None:
         set(value) != {"schema_version", "profile_id", "source_commit", "engine"}
         or type(value["schema_version"]) is not int
         or value["schema_version"] != 1
-        or value["profile_id"] != PROFILE_ID
     ):
         raise NativeRuntimeBundleError("installed native build descriptor is invalid")
     expected = native_build_descriptor(value, value["source_commit"])

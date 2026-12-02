@@ -24,24 +24,38 @@ BUILD = {
 }
 
 
+@pytest.mark.parametrize(
+    "profile_id, version_suffix, cargo_profile",
+    [
+        ("native-capture-darwin7-v1", "papertrade.7", "dev"),
+        ("native-papertrade-darwin8-v1", "papertrade.8", "release"),
+    ],
+)
 def test_fixed_candidate_export_embeds_its_approved_native_build(
-    source_repository, tmp_path, monkeypatch
+    source_repository, tmp_path, monkeypatch, profile_id, version_suffix, cargo_profile
 ):
     from scripts import build_native_candidate as builder
 
     recipe = json.loads(
         (ROOT / "packaging/runtime-profiles/native-capture-darwin7-v1.json").read_text()
     )
-    recipe["engine"]["native_build"] = BUILD
+    expected_build = {**BUILD, "profile": cargo_profile}
+    recipe["profile_id"] = profile_id
+    recipe["engine"]["version"] = f"2.0.0rc5+{version_suffix}"
+    recipe["engine"]["native_build"] = expected_build
+    recipe["versions"] = {
+        name: version.replace("papertrade.7", version_suffix)
+        for name, version in recipe["versions"].items()
+    }
     recipe_root = tmp_path / "recipe"
-    destination = recipe_root / "packaging/runtime-profiles/native-capture-darwin7-v1.json"
+    destination = recipe_root / "packaging/runtime-profiles" / f"{profile_id}.json"
     destination.parent.mkdir(parents=True)
     destination.write_text(json.dumps(recipe))
     monkeypatch.setattr(builder, "ROOT", recipe_root)
     exported = builder.export_candidate_source(
         repository_root=source_repository,
         source_commit=builder._run(["git", "rev-parse", "HEAD"], cwd=source_repository).strip(),
-        profile_id="native-capture-darwin7-v1",
+        profile_id=profile_id,
         output_root=tmp_path / "candidate",
     )
     embedded = json.loads(
@@ -53,7 +67,7 @@ def test_fixed_candidate_export_embeds_its_approved_native_build(
         "source_commit": exported.source_commit,
         "engine": recipe["engine"],
     }
-    assert embedded["engine"]["native_build"] == BUILD
+    assert embedded["engine"]["native_build"] == expected_build
 
 
 @pytest.fixture
@@ -324,6 +338,62 @@ def test_a_local_resource_cannot_override_the_installed_released_toolkit(tmp_pat
     monkeypatch.setattr(subject, "files", lambda _package: tmp_path)
     with pytest.raises(subject.NativeRuntimeBundleError, match="static engine profile"):
         subject._installed_descriptor()
+
+
+def test_candidate_build_identity_cannot_cross_the_independent_and_platform_profiles():
+    from custos.core import native_runtime_bundle as subject
+
+    original = json.loads(
+        (ROOT / "packaging/runtime-profiles/native-capture-darwin7-v1.json").read_text()
+    )
+    platform_profile = "native-papertrade-darwin8-v1"
+    platform = {
+        "profile_id": platform_profile,
+        "engine": {
+            **original["engine"],
+            "version": "2.0.0rc5+papertrade.8",
+            "native_build": {**original["engine"]["native_build"], "profile": "release"},
+        },
+    }
+
+    descriptor = subject.native_build_descriptor(platform, "a" * 40)
+    assert descriptor["profile_id"] == platform_profile
+    assert descriptor["engine"] == platform["engine"]
+    for wrong_profile in (subject.PROFILE_ID, "unregistered-profile"):
+        with pytest.raises(subject.NativeRuntimeBundleError):
+            subject.native_build_descriptor({**platform, "profile_id": wrong_profile}, "a" * 40)
+    for field, wrong_value in (("version", original["engine"]["version"]), ("profile", "dev")):
+        invalid_engine = json.loads(json.dumps(platform["engine"]))
+        if field == "version":
+            invalid_engine[field] = wrong_value
+        else:
+            invalid_engine["native_build"][field] = wrong_value
+        with pytest.raises(subject.NativeRuntimeBundleError):
+            subject.native_build_descriptor({**platform, "engine": invalid_engine}, "a" * 40)
+    assert subject.native_build_descriptor(original, "a" * 40)["engine"] == original["engine"]
+
+
+def test_candidate_profile_schema_rejects_swapped_profile_engine_pairs(bundle):
+    from jsonschema import Draft202012Validator
+
+    _, independent, _, _ = bundle
+    validator = Draft202012Validator(
+        json.loads(
+            (
+                ROOT / "packaging/runtime-profiles/candidate-source-profile-v1.schema.json"
+            ).read_bytes()
+        )
+    )
+    validator.validate(independent)
+    platform = json.loads(json.dumps(independent))
+    platform["profile_id"] = "native-papertrade-darwin8-v1"
+    assert not validator.is_valid(platform)
+    platform["engine"]["version"] = "2.0.0rc5+papertrade.8"
+    assert not validator.is_valid(platform)
+    platform["engine"]["native_build"]["profile"] = "release"
+    validator.validate(platform)
+    platform["profile_id"] = independent["profile_id"]
+    assert not validator.is_valid(platform)
 
 
 @pytest.mark.parametrize("resource_kind", ["missing", "directory"])

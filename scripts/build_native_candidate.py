@@ -26,7 +26,6 @@ from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
 ROOT = Path(__file__).resolve().parents[1]
-PROFILE_ID = "native-capture-darwin7-v1"
 PROJECTS = {
     "custos-runner": Path("."),
     "custos-strategy-toolkit": Path("packages/custos-strategy-toolkit"),
@@ -81,9 +80,9 @@ def _unique_object(pairs: list[tuple[str, object]]) -> dict:
 
 
 def _recipe(profile_id: str) -> dict:
-    from custos.core.native_runtime_bundle import validate_native_engine
+    from custos.core.native_runtime_bundle import NATIVE_CANDIDATE_PROFILES, validate_native_engine
 
-    if profile_id != PROFILE_ID:
+    if not isinstance(profile_id, str) or profile_id not in NATIVE_CANDIDATE_PROFILES:
         raise ValueError("unknown candidate build profile")
     path = ROOT / "packaging/runtime-profiles" / f"{profile_id}.json"
     value = json.loads(path.read_bytes(), object_pairs_hook=_unique_object)
@@ -108,7 +107,8 @@ def _recipe(profile_id: str) -> dict:
         or re.fullmatch(r"[0-9a-f]{64}", value["engine"]["artifact_sha256"]) is None
     ):
         raise ValueError("candidate recipe has unknown fields or incompatible values")
-    validate_native_engine(value["engine"])
+    validate_native_engine(value["engine"], profile_id=profile_id)
+    local_tag = f"nt.{Version(value['engine']['version']).local}"
     try:
         versions = [Version(v) for v in value["versions"].values()]
         if any(
@@ -116,7 +116,7 @@ def _recipe(profile_id: str) -> dict:
             for parsed, raw in zip(versions, value["versions"].values(), strict=True)
         ):
             raise ValueError("candidate distribution version must use its canonical spelling")
-        if any(not v.is_devrelease or v.local != "nt.papertrade.7" for v in versions):
+        if any(not v.is_devrelease or v.local != local_tag for v in versions):
             raise ValueError("candidate distribution version must be an explicit local dev build")
     except (InvalidVersion, TypeError):
         raise ValueError("invalid candidate distribution version") from None
@@ -559,6 +559,12 @@ assert descriptor['engine']['artifact_sha256']==descriptors['nautilus-trader']['
 assert descriptor['profile_id']==sys.argv[2]
 assert ENGINE_VERSION==PUBLISHER_ENGINE_VERSION==descriptors['nautilus-trader']['version']
 assert ENGINE_PROFILE_ID==PUBLISHER_PROFILE_ID==sys.argv[2]
+if ENGINE_PROFILE_ID == 'native-papertrade-darwin8-v1':
+    from nautilus_trader.adapters.papertrade import PapertradeExecutionHold
+    try: PapertradeExecutionHold().release()
+    except ValueError as error:
+        assert 'must be bound and unreleased' in str(error)
+    else: raise AssertionError('unbound Papertrade execution hold accepted release')
 for model in [StrategyManifestV1,StrategyArtifactRefV1]:
     assert model.model_json_schema()['properties']['engine_version']['const']==ENGINE_VERSION
 assert TypeAdapter(EngineVersion).validate_python(ENGINE_VERSION)==ENGINE_VERSION
