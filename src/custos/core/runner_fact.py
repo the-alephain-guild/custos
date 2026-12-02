@@ -9795,16 +9795,15 @@ class RunnerStateStore:
         ) as error:
             raise PlatformFenceError("platform_desired_invalid") from error
 
-    def papertrade_stop_requires_recovery(self, verified) -> bool:
-        """A previously confirmed opening can leave live intent after process exit."""
+    def papertrade_stop_recovery_snapshot(self, verified) -> PlatformProcessSnapshot | None:
+        """Resolve original confirmed Papertrade ownership under the current signed STOP."""
+        from custos.core.opening_release_state import _verified_ack
+        from custos.core.platform_process_identity import canonical_platform_bytes
+
         command = verified.command
         instance = command.deployment_instance_id
-        if (
-            command.trading_mode != "live"
-            or command.lifecycle_state != "stopped"
-            or command.to_runtime_spec().connector != "papertrade"
-        ):
-            return False
+        if command.trading_mode != "live" or command.lifecycle_state != "stopped":
+            return None
         with self._outbox._connect() as connection:
             connection.execute("BEGIN")
             desired = self._platform_verified_desired(connection, instance)
@@ -9818,26 +9817,46 @@ class RunnerStateStore:
                 (str(instance),),
             ).fetchone()
             if status["desired_status"] == "applied":
-                return False
+                return None
             confirmed = connection.execute(
                 """
-                SELECT a.signed_fact_batch
+                SELECT a.*, b.context AS confirmed_context
                 FROM runner_opening_acknowledgements AS a
                 JOIN runner_opening_confirmations AS c USING(release_id)
+                LEFT JOIN platform_process_bindings AS b
+                  ON b.owner_id=c.owner_id AND b.process_epoch=c.process_epoch
+                 AND b.instance_id=a.instance_id
                 WHERE a.instance_id=? AND a.generation<?
+                ORDER BY a.generation DESC, a.release_id
                 """,
                 (str(instance), command.generation),
             )
             for row in confirmed:
-                batch = json.loads(row["signed_fact_batch"])
+                _, payload = _verified_ack(self._identity, row)
+                batch = json.loads(payload)
                 if (
-                    batch["tenant_id"] == command.tenant_id
-                    and batch["runner_id"] == str(command.runner_id)
-                    and batch["deployment_spec_id"] == str(command.deployment_spec_id)
-                    and batch["deployment_spec_digest"] == command.deployment_spec_digest
+                    batch["tenant_id"] != command.tenant_id
+                    or batch["runner_id"] != str(command.runner_id)
+                    or batch["deployment_spec_id"] != str(command.deployment_spec_id)
+                    or batch["deployment_spec_digest"] != command.deployment_spec_digest
                 ):
-                    return True
-        return False
+                    raise PlatformFenceError("platform_storage_binding_differs")
+                spec = command.to_runtime_spec().model_dump(mode="json")
+                spec["lifecycle_state"] = "running"
+                spec["generation"] = row["generation"]
+                original = PlatformProcessContext(
+                    command.tenant_id,
+                    command.runner_id,
+                    EngineLifecycleAuthority.from_spec(spec),
+                    row["command_fingerprint"],
+                    canonical_platform_bytes(spec),
+                )
+                if row["confirmed_context"] is None or (
+                    bytes(row["confirmed_context"]) != original.binding_bytes
+                ):
+                    raise PlatformFenceError("platform_storage_binding_differs")
+                return self.papertrade_stop_snapshot_on(connection, original, verified)
+        return None
 
     def papertrade_stop_snapshot_on(
         self, connection, original, verified

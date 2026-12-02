@@ -2249,8 +2249,9 @@ class NtTradingNodeHost:
                 verified_stop is not None
                 and self._state_store is not None
                 and await asyncio.to_thread(
-                    self._state_store.papertrade_stop_requires_recovery, verified_stop
+                    self._state_store.papertrade_stop_recovery_snapshot, verified_stop
                 )
+                is not None
             ):
                 raise EngineDependencyUnavailable(
                     "Papertrade STOP requires original journal recovery"
