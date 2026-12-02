@@ -37,6 +37,7 @@ from custos.core.runtime_authority import (
 )
 from custos.core.runtime_handoff_flat import (
     OPENING_OBSERVATION_MAX_AGE_SECONDS,
+    HandoffFlatWitness,
     PapertradeOpeningObservation,
 )
 from custos.engines.nautilus.local_host import (
@@ -102,6 +103,9 @@ class _ExecutionWindow:
                 "papertrade_execution_window_invalid",
                 "signed Papertrade execution window cannot preserve its exit reserve",
             )
+
+
+_PreparedOpening = tuple[RuntimeAccountIdentity, Path, NativeJournalProbe, str, _ExecutionWindow]
 
 
 def _build_native_node(
@@ -259,12 +263,12 @@ class PapertradeClosedOpening:
         self._account_lock: HandoffAccountLease | None = None
         self._lease: PlatformProcessLease | None = None
         self._node: Any = None
-        self._prepared: (
-            tuple[RuntimeAccountIdentity, Path, NativeJournalProbe, str, _ExecutionWindow] | None
-        ) = None
+        self._prepared: _PreparedOpening | None = None
         self._handle: Any = None
         self._running: asyncio.Task | None = None
         self._stop_requested = False
+        self._observation_lock = asyncio.Lock()
+        self._last_opening_flat: HandoffFlatWitness | None = None
 
     def prepare(
         self, credential: dict[str, object], *, artifact: ActivatedEngineArtifactV1
@@ -325,11 +329,46 @@ class PapertradeClosedOpening:
         if self._running is not None:
             await wait_for_native_stop(self._running, lambda _: None)
 
-    async def observe(self) -> PapertradeOpeningObservation:
+    async def observe(self, *, keep_running: bool = False) -> PapertradeOpeningObservation:
         """Read current flat and old-session evidence on the same held Native node."""
-        lease, prepared = self._lease, self._prepared
-        if lease is None or prepared is None or self._running is not None:
-            raise RuntimeAuthorityError("Papertrade opening observation requires a prepared node")
+        from custos_toolkit.contracts.engine_profile import ENGINE_PROFILE_ID
+
+        if keep_running and ENGINE_PROFILE_ID != PAPERTRADE_HOLD_PROFILE_ID:
+            raise RuntimeAuthorityError(
+                "continuing Papertrade observation requires the Native hold"
+            )
+        async with self._observation_lock:
+            lease, prepared, running = self._lease, self._prepared, self._running
+            if (
+                lease is None
+                or prepared is None
+                or (running is not None and (not keep_running or running.done()))
+            ):
+                raise RuntimeAuthorityError(
+                    "Papertrade opening observation requires a prepared node"
+                )
+            succeeded = False
+            try:
+                observation, journal = await self._capture_opening(lease, prepared)
+                if keep_running:
+                    if self._running is None or self._running.done():
+                        raise RuntimeAuthorityError(
+                            "Papertrade opening node stopped during capture"
+                        )
+                    self._record_opening_snapshot(lease, prepared[-1], observation, journal)
+                succeeded = True
+            finally:
+                if not keep_running or not succeeded:
+                    if self._running is not None and not self._running.done():
+                        self._handle.stop()
+                    await self.wait_for_stop()
+            if not keep_running:
+                self._record_opening_snapshot(lease, prepared[-1], observation, journal)
+            return observation
+
+    async def _capture_opening(
+        self, lease: PlatformProcessLease, prepared: _PreparedOpening
+    ) -> tuple[PapertradeOpeningObservation, RuntimeStoreIdentity]:
         _require_direct_connection()
         account, journal, probe, target_session, window = prepared
         lease.assert_current()
@@ -357,45 +396,52 @@ class PapertradeClosedOpening:
             raise RuntimeAuthorityError("Papertrade opening was stopped before observation")
         window.require_time()
 
-        self._handle = self._node.handle()
-        running = self._running = asyncio.create_task(self._node.run_async())
-        try:
-            native, public = await read_papertrade_observation(
-                probe,
-                running,
-                account,
-                journal,
-                _MAXIMUM_ACCOUNT_AGE,
-                expected_session=target_session,
-            )
-            observation = check_opening_observation(
-                source,
-                committed.flat,
-                native,
-                public,
-                chain,
-                maximum_age=_MAXIMUM_ACCOUNT_AGE,
-                expected_session=target_session,
-            )
-            if (
-                native.session_key_expiry_raw != session_expiry
-                or _sessions(public).get(target_session) != session_expiry
-            ):
-                raise RuntimeAuthorityError(
-                    "Papertrade target session registration differs from chain"
-                )
-        finally:
-            if not running.done():
-                self._handle.stop()
-            await self.wait_for_stop()
+        if self._running is None:
+            self._handle = self._node.handle()
+            self._running = asyncio.create_task(self._node.run_async())
+        native, public = await read_papertrade_observation(
+            probe,
+            self._running,
+            account,
+            journal,
+            _MAXIMUM_ACCOUNT_AGE,
+            expected_session=target_session,
+        )
+        observation = check_opening_observation(
+            source,
+            committed.flat,
+            native,
+            public,
+            chain,
+            maximum_age=_MAXIMUM_ACCOUNT_AGE,
+            expected_session=target_session,
+        )
+        if (
+            native.session_key_expiry_raw != session_expiry
+            or _sessions(public).get(target_session) != session_expiry
+        ):
+            raise RuntimeAuthorityError("Papertrade target session registration differs from chain")
+        return observation, native.journal
+
+    def _record_opening_snapshot(
+        self,
+        lease: PlatformProcessLease,
+        window: _ExecutionWindow,
+        observation: PapertradeOpeningObservation,
+        journal: RuntimeStoreIdentity,
+    ) -> None:
         if self._stop_requested:
             raise RuntimeAuthorityError("Papertrade opening was stopped during observation")
+        if self._last_opening_flat is not None:
+            observation.flat.require_not_behind(self._last_opening_flat)
+        lease.checkpoint_papertrade_journal(journal)
         lease.assert_current()
-        lease.checkpoint_papertrade_journal(native.journal)
+        if self._stop_requested:
+            raise RuntimeAuthorityError("Papertrade opening was stopped during observation")
         now = time.time()
         observation.flat.require_fresh(now=now, maximum_age=_MAXIMUM_ACCOUNT_AGE)
         window.require_time()
-        return observation
+        self._last_opening_flat = observation.flat
 
     def close(self) -> None:
         if self._running is not None and not self._running.done():
@@ -411,6 +457,7 @@ class PapertradeClosedOpening:
         self._handle = None
         self._prepared = None
         self._running = None
+        self._last_opening_flat = None
         if self._lease is not None:
             self._lease.close()
             self._lease = None

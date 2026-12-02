@@ -1373,6 +1373,11 @@ def _assert_forked_checkpoint_refuses(lease, observed):
         "native_expiry_mismatch",
         "cash_mismatch",
         "reward_unknown",
+        "same_running_node",
+        "same_running_node_regression",
+        "same_running_node_stale_at_checkpoint",
+        "same_running_node_expired_at_checkpoint",
+        "legacy_keep_running",
     ],
 )
 async def test_held_papertrade_observation_drains_before_releasing_lock(
@@ -1408,6 +1413,8 @@ async def test_held_papertrade_observation_drains_before_releasing_lock(
         asyncio.Event(),
     )
     events = []
+    read_tasks = []
+    proof_reads = []
     target = session_address(papertrade_platform_credential["api_secret"])
     expiry = 9000
     public = dict(
@@ -1454,6 +1461,7 @@ async def test_held_papertrade_observation_drains_before_releasing_lock(
     async def observe_chain(
         account, actual_source, block, timestamp, maximum_age, *, target_session
     ):
+        proof_reads.append(block)
         assert target_session == target and target_session != old
         assert (account, actual_source) == (owner, source)
         assert (block, timestamp, maximum_age) == (
@@ -1464,7 +1472,8 @@ async def test_held_papertrade_observation_drains_before_releasing_lock(
         assert handoff.observe(owner).lock_state == "held"
         if case == "regression":
             return FinalizedSessionObservation(block, "0x" + "e" * 64, timestamp, True, expiry)
-        return FinalizedSessionObservation(109, "0x" + "e" * 64, 209, True, expiry)
+        chain_time = 208 if case == "same_running_node_regression" and read_tasks else 209
+        return FinalizedSessionObservation(109, "0x" + "e" * 64, chain_time, True, expiry)
 
     def build(account, journal, secret, leverage, window):
         assert account == owner
@@ -1483,7 +1492,7 @@ async def test_held_papertrade_observation_drains_before_releasing_lock(
             events.append("exited")
 
         def dispose():
-            assert events == ["exited"]
+            assert events == (["exited"] if began.is_set() else [])
             assert handoff.observe(owner).lock_state == "held"
             events.append("disposed")
 
@@ -1508,6 +1517,7 @@ async def test_held_papertrade_observation_drains_before_releasing_lock(
         assert handoff.observe(owner).lock_state == "held"
         assert store.load_opening_gate_state_sync(authority) == "awaiting_release"
         assert expected_session == target
+        read_tasks.append(running)
         read_started.set()
         if case == "cancel":
             await asyncio.Future()
@@ -1525,6 +1535,71 @@ async def test_held_papertrade_observation_drains_before_releasing_lock(
     monkeypatch.setattr(opening, "_native_journal_probe", lambda node: node.test_probe)
     monkeypatch.setattr(opening, "read_papertrade_observation", read)
     monkeypatch.setattr(fence, "open_papertrade_preparation", open_preparation)
+    if case.startswith("same_running_node") or case == "legacy_keep_running":
+        from custos_toolkit.contracts import engine_profile
+
+        monkeypatch.setattr(
+            engine_profile,
+            "ENGINE_PROFILE_ID",
+            (
+                "native-capture-darwin7-v1"
+                if case == "legacy_keep_running"
+                else opening.PAPERTRADE_HOLD_PROFILE_ID
+            ),
+        )
+        pending = await open_preparation(authority)
+        pending.prepare(papertrade_platform_credential, artifact=papertrade_platform_artifact)
+        try:
+            if case == "legacy_keep_running":
+                with pytest.raises(RuntimeAuthorityError, match="requires the Native hold"):
+                    await pending.observe(keep_running=True)
+                assert not read_tasks and not proof_reads
+                return
+            if case.endswith("_at_checkpoint"):
+                checkpoint = opening.PlatformProcessLease.checkpoint_papertrade_journal
+                stale = case == "same_running_node_stale_at_checkpoint"
+
+                def delayed_checkpoint(lease, observed):
+                    checkpoint(lease, observed)
+                    monkeypatch.setattr(opening.time, "time", lambda: 226 if stale else 212)
+
+                monkeypatch.setattr(
+                    opening.PlatformProcessLease,
+                    "checkpoint_papertrade_journal",
+                    delayed_checkpoint,
+                )
+                allow_exit.set()
+                with pytest.raises(
+                    RuntimeAuthorityError if stale else opening.EngineDeploymentRefused,
+                    match="witness expired" if stale else "execution window",
+                ):
+                    await pending.observe(keep_running=True)
+                assert len(read_tasks) == len(proof_reads) == 1
+                assert stopping.is_set()
+                assert handoff.observe(owner).lock_state == "held"
+                assert store.load_opening_gate_state_sync(authority) == "awaiting_release"
+                return
+            first = await pending.observe(keep_running=True)
+            if case == "same_running_node_regression":
+                allow_exit.set()
+                with pytest.raises(RuntimeAuthorityError, match="evidence regressed"):
+                    await pending.observe(keep_running=True)
+            else:
+                assert first == await pending.observe(keep_running=True)
+                assert not stopping.is_set()
+            assert len(read_tasks) == 2 and read_tasks[0] is read_tasks[1]
+            assert len(proof_reads) == 2
+            assert handoff.observe(owner).lock_state == "held"
+            assert store.load_opening_gate_state_sync(authority) == "awaiting_release"
+        finally:
+            pending.request_stop()
+            allow_exit.set()
+            await pending.wait_for_stop()
+            pending.close()
+            registry.close()
+        assert events == ["exited", "disposed"]
+        assert handoff.observe(owner).lock_state == "free"
+        return
     host = NtTradingNodeHost(platform_process_fence=fence)
     command = verified.command.to_runtime_spec().model_dump(mode="python")
     deployment = asyncio.create_task(

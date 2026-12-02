@@ -283,6 +283,12 @@ Native hold refuses construction. No opening observation releases the hold.
 The native hold blocks new signed execution intents and retained submissions,
 including closes and cancellations, independently of risk increase checks.
 
+When that build keeps a node alive for another opening observation, the
+host refreshes the finalized chain and venue evidence under the original
+lease. Later observations cannot regress from the prior accepted boundary.
+If a continuing observation fails, the host stops and joins that Native
+task before it can dispose the node or release the account.
+
 The platform Host verifies the resolved vault credential against the
 signed scope and exact Papertrade wallet under that lock. It derives the
 public session address and rejects reuse from any source process
