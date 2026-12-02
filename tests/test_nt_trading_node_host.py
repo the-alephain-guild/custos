@@ -1522,6 +1522,7 @@ async def test_a_deployments_facts_name_the_venue_it_actually_trades_on(monkeypa
         spec, _credential(), identity, runtime_strategy=_StrategyDouble(spec)
     )
     assert deployment.venue == "SODEX_PERPS"
+    assert deployment.authority.strategy_id == UUID(spec["strategy_id"])
 
 
 @pytest.mark.asyncio

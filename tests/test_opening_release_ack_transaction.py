@@ -208,13 +208,29 @@ async def test_a_process_retired_during_signing_cannot_commit_an_ack(opening, mo
 
 
 async def test_the_existing_observation_loop_commits_a_matching_release(opening):
+    import asyncio
     from types import SimpleNamespace
 
-    from custos.core.runner_fact_producer import observe_pending_opening_release
+    from custos.core.runner_fact_producer import (
+        RunnerFactProductionLoop,
+        observe_pending_opening_release,
+    )
+    from tests.test_runner_fact_production_loop import _CapturingEmitter
 
     store, _, lease, gate, auth, _, manifest, bundle = opening
+    deployment = SimpleNamespace(
+        authority=bundle.authority,
+        deployment_instance_id=str(bundle.authority.deployment_instance_id),
+        currency="USDT",
+        connector=bundle.inventory["scope"]["connector"],
+    )
 
     class Host:
+        reads = 0
+
+        def runner_fact_deployments(self):
+            return (deployment,)
+
         async def deployment_ready(self, instance):
             return True
 
@@ -222,6 +238,7 @@ async def test_the_existing_observation_loop_commits_a_matching_release(opening)
             return bundle.token
 
         async def runner_fact_opening_bundle(self, instance, currency):
+            self.reads += 1
             return bundle
 
         async def runner_fact_opening_process_lease(self, authority, token):
@@ -231,18 +248,30 @@ async def test_the_existing_observation_loop_commits_a_matching_release(opening)
         async def runner_fact_opening_observation_owner(self, authority, token):
             return store._test_observation_owner
 
-    await observe_pending_opening_release(
-        SimpleNamespace(
-            authority=bundle.authority,
-            deployment_instance_id=str(bundle.authority.deployment_instance_id),
-            currency="USDT",
-            connector=bundle.inventory["scope"]["connector"],
-        ),
-        host=Host(),
-        state_store=store,
-        authenticator=auth,
-        manifest=manifest,
+    host, emitter, stop = Host(), _CapturingEmitter(), asyncio.Event()
+
+    async def observe(deployment, observation=None):
+        await observe_pending_opening_release(
+            deployment,
+            observation,
+            host=host,
+            state_store=store,
+            authenticator=auth,
+            manifest=manifest,
+        )
+        stop.set()
+
+    loop = RunnerFactProductionLoop(
+        host=host,
+        emitter=emitter,
+        snapshot_interval_secs=1,
+        period_secs=60,
+        period_retry_secs=1,
+        opening_release_observer=observe,
     )
+    await asyncio.wait_for(loop.run_observability(stop), timeout=5)
+    assert host.reads == 1
+    assert emitter.emissions[0][1][0]["account_inventory"] == bundle.inventory
     with gate.control_action():
         gate.assert_released()
 

@@ -963,6 +963,7 @@ class RunnerFactEventBridge:
 
 async def observe_pending_opening_release(
     deployment: RunnerFactDeployment,
+    observation: OpeningObservationBundle | None = None,
     *,
     host: RunnerFactHost,
     state_store: RunnerStateStore,
@@ -1003,7 +1004,7 @@ async def observe_pending_opening_release(
                 == "released"
             ):
                 return
-        bundle = await host.runner_fact_opening_bundle(instance, deployment.currency)
+        bundle = observation or await host.runner_fact_opening_bundle(instance, deployment.currency)
         inventory = bundle.inventory
         if (
             bundle.authority != authority
@@ -1012,6 +1013,9 @@ async def observe_pending_opening_release(
             or inventory["scope"]["connector"] != deployment.connector
             or await host.runner_fact_observation_token(authority) != token
         ):
+            return
+        # An in-flight Papertrade census is not evidence to refuse a signed release.
+        if deployment.connector == "papertrade" and bundle.native is None:
             return
         if pending is None:
             lease = await host.runner_fact_opening_process_lease(authority, token)
@@ -1028,6 +1032,9 @@ async def observe_pending_opening_release(
         sample = bundle.native or bundle.independent
         if isinstance(sample, RiskSampleUnavailable) or sample.equity < 0:
             return
+        owner = None
+        if deployment.connector == "papertrade":
+            owner = await host.runner_fact_opening_observation_owner(authority, token)
         try:
             await state_store.commit_refused_opening_release(
                 authenticator,
@@ -1037,10 +1044,12 @@ async def observe_pending_opening_release(
                 currency=sample.currency,
                 observed_at=sample.observed_at,
                 inventory=inventory,
+                observation_owner=owner,
             )
         except RunnerOpeningReleaseAwaitingAcknowledgement:
             lease = await host.runner_fact_opening_process_lease(authority, token)
-            owner = await host.runner_fact_opening_observation_owner(authority, token)
+            if owner is None:
+                owner = await host.runner_fact_opening_observation_owner(authority, token)
             if await host.runner_fact_observation_token(authority) != token:
                 return
             await state_store.commit_acknowledged_opening_release(
@@ -1070,7 +1079,10 @@ class RunnerFactProductionLoop:
         snapshot_interval_secs: float,
         period_secs: int,
         period_retry_secs: float,
-        opening_release_observer: Callable[[RunnerFactDeployment], Awaitable[None]] | None = None,
+        opening_release_observer: Callable[
+            [RunnerFactDeployment, OpeningObservationBundle], Awaitable[None]
+        ]
+        | None = None,
     ) -> None:
         if snapshot_interval_secs <= 0 or period_retry_secs <= 0 or period_secs < 60:
             raise ValueError("RunnerFact intervals must be positive and period_secs >= 60")
@@ -1091,12 +1103,18 @@ class RunnerFactProductionLoop:
     async def run_observability(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
             for deployment in tuple(self._host.runner_fact_deployments()):
-                await self._emit_observability(deployment)
-                if not stop.is_set() and self._opening_release_observer is not None:
-                    await self._opening_release_observer(deployment)
+                observation = await self._emit_observability(deployment)
+                if (
+                    observation is not None
+                    and not stop.is_set()
+                    and self._opening_release_observer is not None
+                ):
+                    await self._opening_release_observer(deployment, observation)
             await self._wait(stop, self._snapshot_interval_secs)
 
-    async def _emit_observability(self, deployment: RunnerFactDeployment) -> None:
+    async def _emit_observability(
+        self, deployment: RunnerFactDeployment
+    ) -> OpeningObservationBundle | None:
         observed_at = datetime.now(UTC)
         authority = deployment.authority
         observation_token = None
@@ -1219,8 +1237,9 @@ class RunnerFactProductionLoop:
                 ),
             )
         except RunnerFactObservationRetired:
-            return
+            return None
         except Exception as exc:
+            bundle = None
             _log.error(
                 "runner_fact_risk_snapshot_failed",
                 deployment_instance_id=deployment.deployment_instance_id,
@@ -1238,7 +1257,7 @@ class RunnerFactProductionLoop:
         try:
             current_token = await self._host.runner_fact_observation_token(authority)
             if observation_token is None or current_token != observation_token:
-                return
+                return None
             if observation_token.source_kind == "platform":
                 if bundle is not None and bundle.trading_gate == "released":
                     owner = await self._host.runner_fact_opening_observation_owner(
@@ -1269,9 +1288,11 @@ class RunnerFactProductionLoop:
                     )
                 await self._emitter.emit(authority, plan.primary)
         except RunnerFactObservationRetired:
-            return
+            return None
         except Exception as exc:
             _log.error("runner_fact_observability_enqueue_failed", error=str(exc))
+            return None
+        return bundle
 
     async def run_periods(self, stop: asyncio.Event) -> None:
         while not stop.is_set():

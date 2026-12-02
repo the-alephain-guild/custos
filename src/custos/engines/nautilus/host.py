@@ -1926,7 +1926,7 @@ class NtTradingNodeHost:
             deployment_spec_id=UUID(identity.spec_id),
             deployment_spec_digest=deployment_spec_digest,
             generation=int(spec["generation"]),
-            strategy_id=strategy_id,
+            strategy_id=UUID(str(strategy_id)),
             capability_version_id=self._capability_receipt.capability_version_id,
             capability_version=self._capability_receipt.capability_version,
             capability_manifest_digest=self._capability_receipt.manifest_digest,

@@ -690,6 +690,56 @@ async def test_signed_papertrade_command_matches_committed_host_after_registry_r
     assert reopened.observe(owner).lock_state == "free"
 
 
+async def test_papertrade_cannot_refuse_an_opening_release_without_held_cash(signed_handoff_target):
+    from hashlib import sha256
+    from uuid import UUID
+
+    from custos.core.opening_inventory_contract import unavailable_opening_inventory
+    from custos.core.runner_fact import (
+        RunnerStateAuthorityError,
+        _canonical_json_bytes,
+        runner_fact_capability_shape,
+    )
+    from tests.test_runner_fact_store import _runner_authority
+    from tests.test_runner_opening_release_command import local_release, signed
+
+    _, account, _, store, desired = signed_handoff_target
+    projectors, contracts = runner_fact_capability_shape(opening_release=True)
+    manifest = {"fact_kind_projectors": projectors, "runner_fact_contracts": contracts}
+    digest = sha256(_canonical_json_bytes(manifest)).hexdigest()
+    store._authority_resolver = lambda command: replace(
+        _runner_authority(command), capability_manifest_digest=digest
+    )
+    authority = store._authority_resolver(desired)
+    authenticator, subject, event = local_release(desired)
+    event["payload"].update(
+        account_identity={
+            "kind": "papertrade_account",
+            "account": {
+                "chain_id": account.chain_id,
+                "exchange": account.exchange,
+                "wallet_address": account.wallet_address,
+            },
+        },
+        currency="USDC",
+    )
+    await store.record_opening_release(
+        authenticator, subject=subject, signed_envelope=signed(subject, event)
+    )
+    with pytest.raises(RunnerStateAuthorityError, match="lacks its held cash proof"):
+        await store.commit_refused_opening_release(
+            authenticator,
+            release_id=UUID(event["payload"]["release_id"]),
+            capability_manifest=manifest,
+            amount="0",
+            currency="USDC",
+            observed_at=event["occurred_at"],
+            inventory=unavailable_opening_inventory(authority, "papertrade"),
+        )
+    assert store.load_pending_opening_release(authority.deployment_instance_id, authenticator)
+    assert not await store._outbox.pending()
+
+
 @pytest.fixture
 def papertrade_process_account(signed_handoff_target):
     from custos.core.platform_process_identity import PlatformAccountAliases, signed_account_aliases

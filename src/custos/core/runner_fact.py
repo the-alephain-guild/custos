@@ -5978,6 +5978,7 @@ class RunnerStateStore:
         currency: str,
         observed_at: str,
         inventory: Mapping[str, Any],
+        observation_owner=None,
     ) -> tuple[UUID, bytes]:
         """Commit the refusal and its exact RunnerFact batch in one SQLite writer."""
         return await asyncio.to_thread(
@@ -5989,6 +5990,7 @@ class RunnerStateStore:
             currency,
             observed_at,
             inventory,
+            observation_owner,
         )
 
     def _commit_refused_opening_release(
@@ -6000,12 +6002,30 @@ class RunnerStateStore:
         currency: str,
         observed_at: str,
         inventory: Mapping[str, Any],
+        observation_owner=None,
     ) -> tuple[UUID, bytes]:
-        from custos.core.opening_inventory_contract import normalize_opening_inventory
+        from custos.core.opening_inventory_contract import (
+            PapertradeCashCapture,
+            PapertradeIdentity,
+            normalize_opening_inventory,
+            require_opening_inventory_support,
+        )
+        from custos.core.platform_opening_observation import PlatformOpeningObservation
 
-        connection = self._outbox._connect()
-        try:
-            connection.execute("BEGIN IMMEDIATE")
+        lease = None
+        with ExitStack() as guards:
+            if observation_owner is None:
+                connection = guards.enter_context(self._outbox.scoped_connection(write=True))
+            else:
+                if not isinstance(observation_owner, PlatformOpeningObservation):
+                    raise RunnerStateAuthorityError("opening refusal has no current host owner")
+                lease = observation_owner.process_lease
+                connection = guards.enter_context(
+                    self.opening_control_action(
+                        lease.authority, observation_owner=observation_owner
+                    )
+                )
+                guards.enter_context(lease.dispatch_control(connection))
             row = connection.execute(
                 "SELECT * FROM runner_opening_release_inbox WHERE release_id = ?",
                 (str(release_id),),
@@ -6023,9 +6043,7 @@ class RunnerStateStore:
                     "opening release receipt differs from its signed envelope"
                 )
             if row["state"] == "refused":
-                result = UUID(row["fact_batch_id"]), bytes(row["signed_fact_batch"])
-                connection.commit()
-                return result
+                return UUID(row["fact_batch_id"]), bytes(row["signed_fact_batch"])
             desired = self._require_opening_release_desired(connection, verified)
             if row["desired_fingerprint"] != desired.command_fingerprint:
                 raise RunnerStateDurabilityError(
@@ -6067,6 +6085,23 @@ class RunnerStateStore:
                 authority=authority,
                 observed_at=observed_at,
             )
+            if isinstance(command.account_identity, PapertradeIdentity):
+                capture = checked["native_capture"]
+                if (
+                    lease is None
+                    or observation_owner.authority != authority
+                    or observation_owner.token.command_fingerprint != desired.command_fingerprint
+                    or not isinstance(capture, dict)
+                    or capture.get("kind") != "papertrade_flat"
+                    or checked["equity_binding"]["status"] != "coherent"
+                ):
+                    raise RunnerStateAuthorityError(
+                        "Papertrade opening refusal lacks its held cash proof"
+                    )
+                require_opening_inventory_support(checked, capability_manifest)
+                observation_owner.require_inventory(checked)
+                lease.require_observed_account(checked)
+                PapertradeCashCapture.model_validate(capture).require_fresh(now=time.time())
             observations = checked["observations"]
             if (
                 not checked["inventory_complete"]
@@ -6121,13 +6156,7 @@ class RunnerStateStore:
                 "WHERE release_id = ? AND state = 'awaiting_observation'",
                 (str(batch_id), payload, command.release_id),
             )
-            connection.commit()
             return batch_id, payload
-        except Exception:
-            connection.rollback()
-            raise
-        finally:
-            connection.close()
 
     def _require_opening_release_desired(
         self, connection: sqlite3.Connection, verified: VerifiedOpeningRelease
