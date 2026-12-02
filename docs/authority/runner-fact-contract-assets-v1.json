@@ -3,7 +3,7 @@
   "authority_coordinate": "custos.runner-fact.v1",
   "status": "CANONICAL_V1_PENDING_CONSUMER_AND_RUNTIME_RECEIPTS",
   "contract_id": "alephain.custos.runner_fact_batch.v1",
-  "contract_revision": 9,
+  "contract_revision": 10,
   "consumer_ready": false,
   "open_blockers": [
     "current_revision_strict_consumer_acceptance",
@@ -92,8 +92,8 @@
     {
       "role": "runner_fact_batch_schema",
       "path": "docs/gateway-contract/v1/runner_fact_batch_v1.schema.json",
-      "sha256": "091868378a5f21bc9ed96316442f7c6a07efd22bb9d2ecd9d3c137bc62627802",
-      "size_bytes": 187574
+      "sha256": "7f3052bd178f18eefd448504a0cb59c4192b0e72a949b239b1f195ee7c3c97db",
+      "size_bytes": 190724
     },
     {
       "role": "runner_fact_batch_golden",

@@ -28,7 +28,7 @@ from custos.core.platform_process_identity import (
     papertrade_opening_account,
     signed_account_aliases,
 )
-from custos.core.runner_fact import RunnerStateStore
+from custos.core.runner_fact import RunnerFactAuthority, RunnerStateStore
 from custos.core.runtime_account_guard import HandoffAccountLease
 from custos.core.runtime_authority import (
     RuntimeAccountIdentity,
@@ -407,6 +407,26 @@ class PapertradeClosedOpening:
             if not keep_running:
                 self._record_opening_snapshot(lease, prepared[-1], observation, journal)
             return observation
+
+    async def cash_inventory(
+        self, authority: RunnerFactAuthority, runtime_artifact_digest: str
+    ) -> dict[str, Any]:
+        from custos.core.opening_inventory_contract import papertrade_cash_inventory
+
+        prepared = self._prepared
+        running = self.running_task
+        if prepared is None:
+            raise RuntimeAuthorityError("Papertrade cash inventory requires its held running node")
+        proof = await self.observe(keep_running=True)
+        if self.running_task is not running or self._prepared is not prepared:
+            raise RuntimeAuthorityError("Papertrade cash inventory lost its original node")
+        return papertrade_cash_inventory(authority, prepared[0], proof, runtime_artifact_digest)
+
+    @property
+    def risk_increase_until(self) -> int:
+        if self._prepared is None or self._execution_hold is None:
+            raise RuntimeAuthorityError("Papertrade lacks a retained signed execution window")
+        return self._prepared[-1].risk_increase_until
 
     async def _capture_opening(
         self, lease: PlatformProcessLease, prepared: _PreparedOpening

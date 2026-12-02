@@ -111,6 +111,7 @@ def _verified_ack(identity, row):
 
 def _require_observation(store, desired, observation, manifest, *, initial=True):
     from custos.core.opening_inventory_contract import (
+        PapertradeCashCapture,
         normalize_opening_inventory,
         require_opening_inventory_support,
     )
@@ -174,6 +175,9 @@ def _require_observation(store, desired, observation, manifest, *, initial=True)
         observed_at=sample.observed_at,
     )
     require_opening_inventory_support(inventory, manifest)
+    capture = inventory["native_capture"]
+    if isinstance(capture, dict) and capture.get("kind") == "papertrade_flat":
+        PapertradeCashCapture.model_validate(capture).require_fresh(now=time.time())
     return authority, sample, inventory
 
 
@@ -188,6 +192,7 @@ def _require_owner(owner, lease, observation):
         or owner.authority != observation.authority
     ):
         raise RunnerStateAuthorityError("opening observation lacks its synchronous host owner")
+    owner.require_inventory(observation.inventory)
 
 
 def commit_acknowledged(store, authenticator, release_id, lease, manifest, observation, owner=None):
@@ -303,12 +308,19 @@ def commit_acknowledged(store, authenticator, release_id, lease, manifest, obser
 
 
 def inventory_identity(inventory):
-    from custos.core.opening_inventory_contract import NativeIdentity, ReportedIdentity
+    from custos.core.opening_inventory_contract import (
+        NativeIdentity,
+        PapertradeIdentity,
+        ReportedIdentity,
+    )
 
     (identity,) = inventory["observations"]["identity"]["rows"]
-    return (
-        NativeIdentity if identity["kind"] == "sandbox_account" else ReportedIdentity
-    ).model_validate(identity)
+    kind = identity["kind"]
+    if kind == "sandbox_account":
+        return NativeIdentity.model_validate(identity)
+    if kind == "papertrade_account":
+        return PapertradeIdentity.model_validate(identity)
+    return ReportedIdentity.model_validate(identity)
 
 
 def _insert_permission(connection, lease, desired, release_id, inventory):
@@ -433,6 +445,10 @@ def rebind(store, lease, manifest, observation, owner=None):
             )
         ]
         capture = inventory["native_capture"]
+        if isinstance(capture, dict) and capture.get("kind") == "papertrade_flat":
+            raise RunnerStateAuthorityError(
+                "Papertrade release continuity requires its own recovery proof"
+            )
         if (
             inventory["status"] != "observed"
             or inventory["native_capture"] is None

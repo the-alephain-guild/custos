@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "custos://gateway-contract/v1/runner_fact_batch_v1.schema.json",
   "x-contract-id": "alephain.custos.runner_fact_batch.v1",
-  "x-contract-revision": 9,
+  "x-contract-revision": 10,
   "title": "Custos RunnerFactBatchV1",
   "type": "object",
   "additionalProperties": false,
@@ -6195,6 +6195,107 @@
       "title": "Order",
       "type": "object"
     },
+    "PapertradeCashCapture": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "papertrade_flat",
+          "title": "Kind",
+          "type": "string"
+        },
+        "account_material_keccak256": {
+          "pattern": "^0x[0-9a-f]{64}$",
+          "title": "Account Material Keccak256",
+          "type": "string"
+        },
+        "native_block": {
+          "maximum": 18446744073709551615,
+          "minimum": 1,
+          "title": "Native Block",
+          "type": "integer"
+        },
+        "native_covered_block": {
+          "maximum": 18446744073709551615,
+          "minimum": 1,
+          "title": "Native Covered Block",
+          "type": "integer"
+        },
+        "native_timestamp": {
+          "maximum": 18446744073,
+          "minimum": 1,
+          "title": "Native Timestamp",
+          "type": "integer"
+        },
+        "public_block": {
+          "maximum": 18446744073709551615,
+          "minimum": 1,
+          "title": "Public Block",
+          "type": "integer"
+        },
+        "public_timestamp": {
+          "maximum": 18446744073,
+          "minimum": 1,
+          "title": "Public Timestamp",
+          "type": "integer"
+        },
+        "finalized_block": {
+          "maximum": 18446744073709551615,
+          "minimum": 1,
+          "title": "Finalized Block",
+          "type": "integer"
+        },
+        "finalized_block_hash": {
+          "pattern": "^0x[0-9a-f]{64}$",
+          "title": "Finalized Block Hash",
+          "type": "string"
+        },
+        "finalized_timestamp": {
+          "maximum": 18446744073,
+          "minimum": 1,
+          "title": "Finalized Timestamp",
+          "type": "integer"
+        },
+        "native_journal_id": {
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+          "title": "Native Journal Id",
+          "type": "string"
+        },
+        "native_checkpoint_revision": {
+          "exclusiveMaximum": 9223372036854775808,
+          "minimum": 1,
+          "title": "Native Checkpoint Revision",
+          "type": "integer"
+        },
+        "native_account_snapshot_keccak256": {
+          "pattern": "^0x[0-9a-f]{64}$",
+          "title": "Native Account Snapshot Keccak256",
+          "type": "string"
+        },
+        "settlement_amount": {
+          "pattern": "^(?:0|(?:[1-9][0-9]*(?:\\.[0-9]*[1-9])?|0\\.[0-9]*[1-9]))$",
+          "title": "Settlement Amount",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "account_material_keccak256",
+        "native_block",
+        "native_covered_block",
+        "native_timestamp",
+        "public_block",
+        "public_timestamp",
+        "finalized_block",
+        "finalized_block_hash",
+        "finalized_timestamp",
+        "native_journal_id",
+        "native_checkpoint_revision",
+        "native_account_snapshot_keccak256",
+        "settlement_amount"
+      ],
+      "title": "PapertradeCashCapture",
+      "type": "object"
+    },
     "PapertradeIdentity": {
       "additionalProperties": false,
       "properties": {
@@ -6523,9 +6624,13 @@
               "$ref": "#/$defs/NativeCapture"
             },
             {
+              "$ref": "#/$defs/PapertradeCashCapture"
+            },
+            {
               "type": "null"
             }
-          ]
+          ],
+          "title": "Native Capture"
         },
         "observations": {
           "$ref": "#/$defs/Observations"

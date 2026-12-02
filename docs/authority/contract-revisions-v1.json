@@ -157,18 +157,18 @@
       ]
     },
     "alephain.custos.runner_fact_batch.v1": {
-      "revision": 9,
+      "revision": 10,
       "revision_carrier": "schema",
       "schema_path": "docs/gateway-contract/v1/runner_fact_batch_v1.schema.json",
-      "wire_sha256": "adc7b956453b178960375e47b4d89652bf6aa4c4c5e26d27c339152ca0daddaf",
-      "vectors_sha256": "bb49e1353fe2f535cbe75554738cf2ec8241b8343fdef6bd4abd9d8c85b5b2dd",
-      "sequences_sha256": "1760e1d3b9090fba2e377fa70ee79d325deff62bfda3e45396259da1f125c65b",
+      "wire_sha256": "f73ea1ceace41ae7f855ef073ac3044fce80c0edb7930071f7ea03e2f3493855",
+      "vectors_sha256": "be2d01548991a0a465f0501fcc6e930ed25df14581ce77c5b8d6679273d309ec",
+      "sequences_sha256": "1895f5cd732d965f5152ad2539f2e8669f9454ec888da5bb5e5af5e350bd6a38",
       "vectors_path": "docs/authority/conformance/runner-fact-batch-v1.vectors.json",
       "assets": [
         {
           "path": "docs/gateway-contract/v1/runner_fact_batch_v1.schema.json",
-          "sha256": "091868378a5f21bc9ed96316442f7c6a07efd22bb9d2ecd9d3c137bc62627802",
-          "size_bytes": 187574
+          "sha256": "7f3052bd178f18eefd448504a0cb59c4192b0e72a949b239b1f195ee7c3c97db",
+          "size_bytes": 190724
         },
         {
           "path": "docs/authority/runner-fact-golden-v1.json",
@@ -212,27 +212,27 @@
         },
         {
           "path": "docs/authority/runner-fact-contract-assets-v1.json",
-          "sha256": "e756b9afae380ac78addfb087fd5592ff48d1400368ce92653740ef1c763cbc0",
-          "size_bytes": 5219
+          "sha256": "d0fdb94ab5d2858cc8e443cb239f420cc8a2512bab4498c6ee9ec43238150643",
+          "size_bytes": 5220
         },
         {
           "path": "docs/authority/conformance/runner-fact-batch-v1.vectors.json",
-          "sha256": "bb49e1353fe2f535cbe75554738cf2ec8241b8343fdef6bd4abd9d8c85b5b2dd",
-          "size_bytes": 2089294
+          "sha256": "be2d01548991a0a465f0501fcc6e930ed25df14581ce77c5b8d6679273d309ec",
+          "size_bytes": 2119788
         },
         {
           "path": "docs/authority/conformance/runner-fact-batch-v1.vectors.json.sha256",
-          "sha256": "5f673f01c9b4de0f22a3254c1c743e9908880158c328d525e4f08ff4f129f4a9",
+          "sha256": "c26a04b526487327d2106e2bce27f463cbf15e39fc7dff45529c5386dbcd46c4",
           "size_bytes": 100
         },
         {
           "path": "docs/authority/conformance/runner-fact-batch-v1.sequences.json",
-          "sha256": "1760e1d3b9090fba2e377fa70ee79d325deff62bfda3e45396259da1f125c65b",
-          "size_bytes": 183009
+          "sha256": "1895f5cd732d965f5152ad2539f2e8669f9454ec888da5bb5e5af5e350bd6a38",
+          "size_bytes": 183010
         },
         {
           "path": "docs/authority/conformance/runner-fact-batch-v1.sequences.json.sha256",
-          "sha256": "4664e00e0183a338fda459031aad518efba3f1d2830aa29cb2df89e02b6e93bb",
+          "sha256": "4c0d5d07f9538a28278c92af59af4f0d5b04bef84c5100b3177d0f9bda2e65cf",
           "size_bytes": 102
         }
       ],
@@ -294,6 +294,13 @@
           "wire_sha256": "adc7b956453b178960375e47b4d89652bf6aa4c4c5e26d27c339152ca0daddaf",
           "vectors_sha256": "bb49e1353fe2f535cbe75554738cf2ec8241b8343fdef6bd4abd9d8c85b5b2dd",
           "sequences_sha256": "1760e1d3b9090fba2e377fa70ee79d325deff62bfda3e45396259da1f125c65b",
+          "note": "raised"
+        },
+        {
+          "revision": 10,
+          "wire_sha256": "f73ea1ceace41ae7f855ef073ac3044fce80c0edb7930071f7ea03e2f3493855",
+          "vectors_sha256": "be2d01548991a0a465f0501fcc6e930ed25df14581ce77c5b8d6679273d309ec",
+          "sequences_sha256": "1895f5cd732d965f5152ad2539f2e8669f9454ec888da5bb5e5af5e350bd6a38",
           "note": "raised"
         }
       ]

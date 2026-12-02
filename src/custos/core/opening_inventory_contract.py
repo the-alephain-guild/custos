@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from dataclasses import asdict
 from decimal import Decimal
 from hashlib import sha256
-from typing import Annotated, Any, Generic, Literal, TypeVar
+from typing import TYPE_CHECKING, Annotated, Any, Generic, Literal, TypeVar
 from uuid import UUID
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -20,6 +21,10 @@ from custos.core.runner_fact import (
 )
 from custos.core.runtime_authority import PAPERTRADE_CHAIN_ID, PAPERTRADE_EXCHANGE
 
+if TYPE_CHECKING:
+    from custos.core.runtime_authority import RuntimeAccountIdentity
+    from custos.core.runtime_handoff_flat import PapertradeOpeningObservation
+
 INVENTORY_SCHEMA_REVISION = 1
 MAX_INVENTORY_ROWS = 192
 MAX_INVENTORY_REASON_COUNT = 16
@@ -27,6 +32,7 @@ NATIVE_CAPTURE_API = "execution-account-capture-v1"
 NATIVE_CAPTURE_MODEL = "sandbox-account-state-v1"
 PAPERTRADE_CAPTURE_API = "papertrade-account-observation-v1"
 PAPERTRADE_CAPTURE_MODEL = "papertrade-account-state-v1"
+PAPERTRADE_CASH_MAPPING = "papertrade_usdc_raw18_v1"
 NATIVE_CAPTURE_CHANNELS = (
     "time_events",
     "system_events",
@@ -300,6 +306,56 @@ class NativeCapture(_Closed):
         return self
 
 
+PapertradeHash = Annotated[str, Field(pattern=r"^0x[0-9a-f]{64}$")]
+PositiveUnixSeconds = Annotated[int, Field(ge=1, le=(2**64 - 1) // 10**9)]
+
+
+class PapertradeCashCapture(_Closed):
+    model_config = ConfigDict(frozen=True)
+
+    kind: Literal["papertrade_flat"]
+    account_material_keccak256: PapertradeHash
+    native_block: PositiveU64
+    native_covered_block: PositiveU64
+    native_timestamp: PositiveUnixSeconds
+    public_block: PositiveU64
+    public_timestamp: PositiveUnixSeconds
+    finalized_block: PositiveU64
+    finalized_block_hash: PapertradeHash
+    finalized_timestamp: PositiveUnixSeconds
+    native_journal_id: UuidText
+    native_checkpoint_revision: Annotated[int, Field(ge=1, lt=2**63)]
+    native_account_snapshot_keccak256: PapertradeHash
+    settlement_amount: UnsignedMoney
+
+    @model_validator(mode="after")
+    def covered_boundary(self):
+        if (
+            not self.finalized_block <= self.native_block <= self.native_covered_block
+            or self.public_block < self.finalized_block
+            or min(self.native_timestamp, self.public_timestamp) < self.finalized_timestamp
+            or UUID(self.native_journal_id).int == 0
+        ):
+            raise ValueError("Papertrade cash proof is behind its finalized boundary")
+        return self
+
+    @property
+    def observed_at(self) -> str:
+        from custos.core.utc_time import render_utc_nanos
+
+        # The finalized time is the conservative lower bound of the proof.
+        return render_utc_nanos(self.finalized_timestamp * 10**9)
+
+    def require_fresh(self, *, now: float) -> None:
+        from custos.core.runtime_handoff_flat import OPENING_OBSERVATION_MAX_AGE_SECONDS
+
+        if not all(
+            0 <= now - stamp <= OPENING_OBSERVATION_MAX_AGE_SECONDS
+            for stamp in (self.finalized_timestamp, self.native_timestamp, self.public_timestamp)
+        ):
+            raise RunnerFactContractError("Papertrade opening cash evidence is stale")
+
+
 AccountIdentity = Annotated[
     ReportedIdentity | NativeIdentity | PapertradeIdentity, Field(discriminator="kind")
 ]
@@ -451,7 +507,7 @@ class OpeningInventory(_Closed):
     status: Literal["observed", "unavailable"]
     scope: InventoryScope
     capability_binding: CapabilityBinding
-    native_capture: NativeCapture | None
+    native_capture: NativeCapture | PapertradeCashCapture | None
     observations: Observations
     completeness: Completeness
     equity_binding: EquityBinding
@@ -510,6 +566,9 @@ class OpeningInventory(_Closed):
                 raise ValueError(
                     f"inapplicable {name} dimension lacks its native cash model guarantee"
                 )
+        if isinstance(self.native_capture, PapertradeCashCapture):
+            self._require_papertrade_cash_capture(observed)
+            return self
         self._require_native_capture(observed)
         coherent = self.equity_binding.status == "coherent"
         complete = all(getattr(self.completeness, name) is True for name in COMPLETENESS_FIELDS)
@@ -520,6 +579,46 @@ class OpeningInventory(_Closed):
         if self.inventory_complete != (complete and coherent and self.status == "observed"):
             raise ValueError("opening inventory completeness differs from its evidence")
         return self
+
+    def _require_papertrade_cash_capture(self, observed) -> None:
+        capture, source = self.native_capture, self.scope.source
+        capability, binding = self.capability_binding, self.equity_binding
+        if (
+            not isinstance(source, PapertradeSource)
+            or self.status != "observed"
+            or capability.mapping_revision != PAPERTRADE_CASH_MAPPING
+            or capability.runtime_artifact_digest is None
+            or not self.inventory_complete
+            or self.reasons
+            or not all(getattr(self.completeness, name) is True for name in COMPLETENESS_FIELDS)
+        ):
+            raise ValueError("Papertrade cash requires its complete registered flat model")
+        at = capture.observed_at
+        token = native_capture_token(
+            source.model_dump(mode="json"), capture.model_dump(mode="json")
+        )
+        if any(
+            read.status != "observed"
+            or read.capture_token != token
+            or read.source_time != at
+            or read.block_height is not None
+            or read.pagination != "owner_full"
+            for read in observed
+        ):
+            raise ValueError("Papertrade dimensions differ from the verified flat capture")
+        if (
+            binding.status != "coherent"
+            or binding.capture_token != token
+            or binding.observed_at != at
+            or binding.currency != "USDC"
+            or binding.amount != capture.settlement_amount
+            or self.observations.liabilities.rows != []
+            or self.observations.positions.rows != []
+            or self.observations.ordinary_orders.rows != []
+            or [row.model_dump(mode="json") for row in self.observations.balances.rows]
+            != [_papertrade_cash_balance(capture.settlement_amount)]
+        ):
+            raise ValueError("Papertrade opening equity differs from verified flat settlement cash")
 
     def _require_native_capture(self, observed):
         source = self.scope.source
@@ -718,6 +817,93 @@ def native_capture_token(source: Mapping[str, Any], capture: Mapping[str, Any]) 
     return sha256(_canonical_json_bytes({"source": source, "native_capture": capture})).hexdigest()
 
 
+def _papertrade_cash_balance(amount: str) -> dict[str, Any]:
+    return {
+        "raw_asset_id": None,
+        "raw_asset_code": "USDC",
+        "native_currency": None,
+        "namespace": "papertrade.settlement",
+        "denomination": "USDC",
+        "mapping_revision": PAPERTRADE_CASH_MAPPING,
+        "total": amount,
+        "locked": "0",
+        "collateral": "0",
+        "available": amount,
+    }
+
+
+def _papertrade_capture_binding(runtime_artifact_digest: str) -> dict[str, str]:
+    return {
+        "capture_api_revision": PAPERTRADE_CAPTURE_API,
+        "model_revision": PAPERTRADE_CAPTURE_MODEL,
+        "mapping_revision": PAPERTRADE_CASH_MAPPING,
+        "runtime_artifact_digest": runtime_artifact_digest,
+    }
+
+
+def papertrade_cash_inventory(
+    authority: RunnerFactAuthority,
+    account: RuntimeAccountIdentity,
+    proof: PapertradeOpeningObservation,
+    runtime_artifact_digest: str,
+) -> dict[str, Any]:
+    """Project a held host's verified flat observation into exact settlement cash."""
+    cash = proof.settlement_cash
+    physical = {
+        "chain_id": account.chain_id,
+        "exchange": account.exchange,
+        "wallet_address": account.wallet_address,
+    }
+    source = {"kind": "papertrade_venue_account", "account": physical}
+    capture = PapertradeCashCapture(
+        kind="papertrade_flat",
+        **asdict(proof.flat),
+        native_journal_id=cash.native_journal_id,
+        native_checkpoint_revision=cash.native_checkpoint_revision,
+        native_account_snapshot_keccak256=cash.native_account_snapshot_keccak256,
+        settlement_amount=cash.amount,
+    )
+    fields = capture.model_dump(mode="json")
+    at = capture.observed_at
+    token = native_capture_token(source, fields)
+    inventory = unavailable_opening_inventory(authority, "papertrade")
+    inventory["status"] = "observed"
+    inventory["scope"]["source"] = source
+    inventory["capability_binding"].update(_papertrade_capture_binding(runtime_artifact_digest))
+    inventory["native_capture"] = fields
+    rows = {
+        "identity": [{"kind": "papertrade_account", "account": physical}],
+        "balances": [_papertrade_cash_balance(cash.amount)],
+        "liabilities": [],
+        "positions": [],
+        "ordinary_orders": [],
+    }
+    for dimension, dimension_rows in rows.items():
+        inventory["observations"][dimension].update(
+            status="observed",
+            rows=dimension_rows,
+            source_time=at,
+            capture_token=token,
+            pagination="owner_full",
+            reason=None,
+        )
+    inventory["completeness"] = dict.fromkeys(COMPLETENESS_FIELDS, True)
+    inventory["equity_binding"] = {
+        "status": "coherent",
+        "capture_token": token,
+        "currency": cash.currency,
+        "amount": cash.amount,
+        "observed_at": at,
+        "valuation_rule": "settlement_cash_total_v1",
+        "reason": None,
+    }
+    inventory["inventory_complete"] = True
+    inventory["reasons"] = []
+    return normalize_opening_inventory(
+        inventory, amount=cash.amount, currency=cash.currency, authority=authority, observed_at=at
+    )
+
+
 def normalize_opening_inventory(
     value: Mapping[str, Any],
     *,
@@ -829,10 +1015,7 @@ def unavailable_opening_inventory(
     }
 
 
-def require_opening_inventory_support(
-    inventory: Mapping[str, Any], manifest: Mapping[str, Any]
-) -> None:
-    """Admission needs the registered manifest, beyond the closed wire parser."""
+def _opening_inventory_support(manifest: Mapping[str, Any]) -> Mapping[str, Any]:
     contracts = manifest.get("runner_fact_contracts")
     risk = contracts.get("risk") if isinstance(contracts, Mapping) else None
     support = risk.get("opening_inventory") if isinstance(risk, Mapping) else None
@@ -863,13 +1046,44 @@ def require_opening_inventory_support(
             raise RunnerFactContractError(
                 "registered opening support must contain unique string sets"
             )
+    return support
+
+
+def require_opening_inventory_support(
+    inventory: Mapping[str, Any], manifest: Mapping[str, Any]
+) -> None:
+    """Admission needs the registered manifest, beyond the closed wire parser."""
+    support = _opening_inventory_support(manifest)
     if inventory["status"] == "unavailable":
         if "unavailable" not in support.get("source_models", ()):
             raise RunnerFactContractError(
                 "unavailable inventory is not registered by the capability"
             )
         return
-    binding = inventory["capability_binding"]
+    _require_opening_model_support(
+        support,
+        inventory["capability_binding"],
+        complete=(
+            inventory["equity_binding"]["status"] == "coherent"
+            or inventory["inventory_complete"]
+            or any(value is True for value in inventory["completeness"].values())
+        ),
+    )
+
+
+def require_papertrade_cash_support(
+    runtime_artifact_digest: str, manifest: Mapping[str, Any]
+) -> None:
+    _require_opening_model_support(
+        _opening_inventory_support(manifest),
+        _papertrade_capture_binding(runtime_artifact_digest),
+        complete=True,
+    )
+
+
+def _require_opening_model_support(
+    support: Mapping[str, Any], binding: Mapping[str, Any], *, complete: bool
+) -> None:
     for field, supported in (
         ("capture_api_revision", "capture_apis"),
         ("model_revision", "source_models"),
@@ -878,11 +1092,7 @@ def require_opening_inventory_support(
             raise RunnerFactContractError(
                 "opening inventory source is not registered by the capability"
             )
-    if (
-        inventory["equity_binding"]["status"] == "coherent"
-        or inventory["inventory_complete"]
-        or any(value is True for value in inventory["completeness"].values())
-    ):
+    if complete:
         for field, supported in (
             ("model_revision", "complete_models"),
             ("mapping_revision", "mapping_revisions"),

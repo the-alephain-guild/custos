@@ -12,6 +12,7 @@ import pytest
 from custos.core.opening_inventory_contract import (
     PAPERTRADE_CAPTURE_API,
     PAPERTRADE_CAPTURE_MODEL,
+    PAPERTRADE_CASH_MAPPING,
     normalize_opening_inventory,
     unavailable_opening_inventory,
 )
@@ -97,6 +98,103 @@ def test_papertrade_inventory_binds_one_live_account_without_proving_completenes
         )
         assert normalized == inventory
         assert not normalized["inventory_complete"]
+
+
+@pytest.mark.parametrize("fault", [None, "cash", "liabilities", "token", "mapping", "watermark"])
+def test_complete_papertrade_cash_requires_one_recomputable_flat_capture(authority, fault):
+    from custos.core.opening_inventory_contract import papertrade_cash_inventory
+    from custos.core.runtime_authority import RuntimeAccountIdentity
+    from custos.core.runtime_handoff_flat import (
+        HandoffFlatWitness,
+        PapertradeOpeningObservation,
+        PapertradeRewardState,
+        PapertradeSettlementCash,
+    )
+
+    authority = replace(authority, trading_mode="live")
+    account = RuntimeAccountIdentity(
+        connector="papertrade",
+        chain_id=PAPERTRADE_CHAIN_ID,
+        exchange=PAPERTRADE_EXCHANGE,
+        wallet_address="0x" + "a" * 40,
+        trading_mode="live",
+    )
+    proof = PapertradeOpeningObservation(
+        HandoffFlatWitness(
+            account_material_keccak256="0x" + "a" * 64,
+            native_block=111,
+            native_covered_block=112,
+            native_timestamp=int(AT.timestamp()) + 2,
+            public_block=113,
+            public_timestamp=int(AT.timestamp()) + 3,
+            finalized_block=110,
+            finalized_block_hash="0x" + "b" * 64,
+            finalized_timestamp=int(AT.timestamp()),
+        ),
+        PapertradeSettlementCash(
+            "1000.000000000000000001",
+            str(UUID(int=8)),
+            9,
+            "0x" + "c" * 64,
+            PapertradeRewardState("7", "8", "9", "10"),
+        ),
+    )
+    inventory = papertrade_cash_inventory(authority, account, proof, "d" * 64)
+    if fault == "cash":
+        inventory["observations"]["balances"]["rows"][0]["total"] = "1000"
+    elif fault == "liabilities":
+        inventory["observations"]["liabilities"]["rows"].append(
+            {
+                "raw_asset_id": None,
+                "raw_asset_code": "USDC",
+                "namespace": "papertrade.settlement",
+                "amount": "1",
+            }
+        )
+    elif fault == "token":
+        inventory["observations"]["positions"]["capture_token"] = "e" * 64
+    elif fault == "mapping":
+        inventory["capability_binding"]["mapping_revision"] = "native_currency_codes_v1"
+    elif fault == "watermark":
+        inventory["native_capture"]["finalized_block"] = 112
+    if fault is not None:
+        with pytest.raises(RunnerFactContractError):
+            normalize_opening_inventory(
+                inventory, authority=authority, amount=proof.settlement_cash.amount, currency="USDC"
+            )
+    else:
+        normalized = normalize_opening_inventory(
+            inventory, authority=authority, amount=proof.settlement_cash.amount, currency="USDC"
+        )
+        assert normalized == inventory and normalized["inventory_complete"]
+        assert normalized["observations"]["liabilities"]["rows"] == []
+        assert normalized["equity_binding"]["observed_at"] == "2026-11-04T00:00:00Z"
+        assert [
+            row["raw_asset_code"] for row in normalized["observations"]["balances"]["rows"]
+        ] == ["USDC"]
+        from custos.core.opening_inventory_contract import PapertradeCashCapture
+        from custos.core.opening_observation import AdmittedNativeCashSample
+        from custos.core.opening_release_state import inventory_identity
+
+        support = {
+            "schema_revision": 1,
+            "source_models": [PAPERTRADE_CAPTURE_MODEL],
+            "capture_apis": [PAPERTRADE_CAPTURE_API],
+            "mapping_revisions": [PAPERTRADE_CASH_MAPPING],
+            "runtime_artifact_digests": ["d" * 64],
+            "complete_models": [],
+        }
+        manifest = {"runner_fact_contracts": {"risk": {"opening_inventory": support}}}
+        with pytest.raises(RunnerFactContractError, match="not registered"):
+            AdmittedNativeCashSample.from_inventory(inventory, authority, "USDC", manifest)
+        support["complete_models"] = [PAPERTRADE_CAPTURE_MODEL]
+        sample = AdmittedNativeCashSample.from_inventory(inventory, authority, "USDC", manifest)
+        assert str(sample.equity) == proof.settlement_cash.amount
+        assert inventory_identity(inventory).account.wallet_address == account.wallet_address
+        capture = PapertradeCashCapture.model_validate(inventory["native_capture"])
+        capture.require_fresh(now=AT.timestamp() + 15)
+        with pytest.raises(RunnerFactContractError, match="stale"):
+            capture.require_fresh(now=AT.timestamp() + 15.001)
 
 
 @pytest.mark.parametrize(

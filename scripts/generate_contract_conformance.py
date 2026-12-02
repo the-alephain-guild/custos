@@ -35,6 +35,7 @@ from custos.core.opening_inventory_contract import (
     PAPERTRADE_CAPTURE_API,
     PAPERTRADE_CAPTURE_MODEL,
     native_capture_token,
+    papertrade_cash_inventory,
     unavailable_opening_inventory,
 )
 from custos.core.runner_deployment_lifecycle_fact import RunnerDeploymentLifecycleFact
@@ -68,7 +69,7 @@ RUNNER_FACT_VECTORS_PATH = Path("docs/authority/conformance/runner-fact-batch-v1
 RUNNER_FACT_SEQUENCES_PATH = Path("docs/authority/conformance/runner-fact-batch-v1.sequences.json")
 LINEAGE_GOLDEN_PATH = Path("docs/authority/runner-fact-lineage-golden-v1.json")
 STRATEGY_VECTORS_PATH = Path("docs/authority/conformance/strategy-canonical-json-v1.vectors.json")
-RUNNER_FACT_CONTRACT = ("alephain.custos.runner_fact_batch.v1", 9)
+RUNNER_FACT_CONTRACT = ("alephain.custos.runner_fact_batch.v1", 10)
 STRATEGY_CANONICAL_CONTRACT = ("alephain.custos.strategy_canonical_json.v1", 1)
 CAPABILITY_MANIFEST_PATH = Path("docs/authority/runner-fact-capability-manifest-v1.json")
 
@@ -1008,6 +1009,51 @@ def _opening_inventory_vectors() -> list[dict[str, Any]]:
     false_complete["completeness"]["identity"] = True
     vector(
         "opening-papertrade-unproven-completeness", false_complete, "reject", coarse=True, auth=live
+    )
+    from custos.core.runtime_authority import RuntimeAccountIdentity
+    from custos.core.runtime_handoff_flat import (
+        HandoffFlatWitness,
+        PapertradeOpeningObservation,
+        PapertradeRewardState,
+        PapertradeSettlementCash,
+    )
+
+    flat_cash = papertrade_cash_inventory(
+        live,
+        RuntimeAccountIdentity(connector="papertrade", trading_mode="live", **account),
+        PapertradeOpeningObservation(
+            HandoffFlatWitness(
+                account_material_keccak256="0x" + "a" * 64,
+                native_block=121,
+                native_covered_block=122,
+                native_timestamp=1793750401,
+                public_block=123,
+                public_timestamp=1793750401,
+                finalized_block=120,
+                finalized_block_hash="0x" + "b" * 64,
+                finalized_timestamp=1793750400,
+            ),
+            PapertradeSettlementCash(
+                "1234.5",
+                "90000000-0000-4000-8000-000000000002",
+                37,
+                "0x" + "c" * 64,
+                PapertradeRewardState("1", "0", "0", "0"),
+            ),
+        ),
+        "d" * 64,
+    )
+    vector("opening-papertrade-flat-cash", flat_cash, "accept", auth=live)
+    wrong_cash = copy.deepcopy(flat_cash)
+    wrong_cash["observations"]["balances"]["rows"][0]["total"] = "1234"
+    vector("opening-papertrade-cash-balance-mismatch", wrong_cash, "reject", coarse=True, auth=live)
+    wrong_token = copy.deepcopy(flat_cash)
+    wrong_token["observations"]["liabilities"]["capture_token"] = "e" * 64
+    vector("opening-papertrade-cash-token-mismatch", wrong_token, "reject", coarse=True, auth=live)
+    wrong_boundary = copy.deepcopy(flat_cash)
+    wrong_boundary["native_capture"]["finalized_block"] = 122
+    vector(
+        "opening-papertrade-cash-behind-finality", wrong_boundary, "reject", coarse=True, auth=live
     )
     partial = unavailable_opening_inventory(authority(), "binance")
     partial["scope"]["source"] = {

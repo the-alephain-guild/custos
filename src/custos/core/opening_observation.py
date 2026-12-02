@@ -92,6 +92,7 @@ class AdmittedNativeCashSample:
     ) -> AdmittedNativeCashSample:
         from custos.core.opening_inventory_contract import (
             OpeningInventory,
+            PapertradeCashCapture,
             normalize_opening_inventory,
             require_opening_inventory_support,
         )
@@ -102,7 +103,10 @@ class AdmittedNativeCashSample:
         if (
             not parsed.inventory_complete
             or binding.status != "coherent"
-            or parsed.scope.source.kind != "sandbox_engine"
+            or (
+                parsed.scope.source.kind != "sandbox_engine"
+                and not isinstance(parsed.native_capture, PapertradeCashCapture)
+            )
             or parsed.observations.ordinary_orders.rows
         ):
             raise RunnerFactContractError("native cash sample has no complete coherent capture")

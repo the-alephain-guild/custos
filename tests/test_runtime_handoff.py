@@ -1627,6 +1627,97 @@ async def test_held_papertrade_observation_drains_before_releasing_lock(
                 verified.command.to_runtime_spec().strategy_id
             )
             assert store.load_opening_gate_state_sync(authority) == "awaiting_release"
+            if case == "platform_deploy_mounted":
+                from copy import deepcopy
+
+                from custos.core.opening_inventory_contract import (
+                    PAPERTRADE_CAPTURE_API,
+                    PAPERTRADE_CAPTURE_MODEL,
+                    PAPERTRADE_CASH_MAPPING,
+                    native_capture_token,
+                    normalize_opening_inventory,
+                )
+                from custos.core.platform_process_identity import PlatformFenceError
+                from custos.core.runner_fact import (
+                    RunnerFactContractError,
+                    RunnerStateAuthorityError,
+                )
+                from custos.core.runner_fact_producer import RunnerFactObservationRetired
+
+                _, rejected = await host.runner_fact_opening_snapshot(instance)
+                assert rejected["reasons"] == ["provider_unsupported"]
+                assert instance not in host._opening_fact_reads
+                capability.capability_manifest = {
+                    "runner_fact_contracts": {
+                        "risk": {
+                            "opening_inventory": {
+                                "schema_revision": 1,
+                                "source_models": [PAPERTRADE_CAPTURE_MODEL],
+                                "capture_apis": [PAPERTRADE_CAPTURE_API],
+                                "mapping_revisions": [PAPERTRADE_CASH_MAPPING],
+                                "runtime_artifact_digests": ["a" * 64],
+                                "complete_models": [PAPERTRADE_CAPTURE_MODEL],
+                            }
+                        }
+                    }
+                }
+                _, pending_inventory = await host.runner_fact_opening_snapshot(instance)
+                assert pending_inventory["reasons"] == ["observation_pending"]
+                await host._opening_fact_reads[instance][1]
+                gate, inventory = await host.runner_fact_opening_snapshot(instance)
+                assert gate == "awaiting_release" and inventory["inventory_complete"]
+                assert inventory["native_capture"]["kind"] == "papertrade_flat"
+                assert read_tasks == [runtime.task, runtime.task]
+                lease = host._platform_process_leases[instance]
+                lease.require_observed_account(inventory)
+                fact_authority = host.runner_fact_deployments()[0].authority
+                token = await host.runner_fact_observation_token(fact_authority)
+                owner_proof = await host.runner_fact_opening_observation_owner(
+                    fact_authority, token
+                )
+                owner_proof.require_inventory(inventory)
+                tampered = deepcopy(inventory)
+                tampered["native_capture"]["settlement_amount"] = "9999"
+                digest = native_capture_token(
+                    tampered["scope"]["source"], tampered["native_capture"]
+                )
+                for read in tampered["observations"].values():
+                    read["capture_token"] = digest
+                tampered["observations"]["balances"]["rows"][0].update(
+                    total="9999", available="9999"
+                )
+                tampered["equity_binding"].update(amount="9999", capture_token=digest)
+                assert (
+                    normalize_opening_inventory(
+                        tampered, authority=fact_authority, amount="9999", currency="USDC"
+                    )
+                    == tampered
+                )
+                with pytest.raises(RunnerStateAuthorityError, match="differs from the host read"):
+                    owner_proof.require_inventory(tampered)
+                for late_now, error in (
+                    (212, RunnerFactObservationRetired),
+                    (226, RunnerFactContractError),
+                ):
+                    with monkeypatch.context() as clock:
+                        with pytest.raises(error):
+                            with store.opening_control_action(
+                                authority, observation_owner=owner_proof
+                            ) as db:
+                                db.execute(
+                                    "CREATE TABLE fixture_late_papertrade_permission (value INTEGER)"
+                                )
+                                clock.setattr(opening.time, "time", lambda fixed=late_now: fixed)
+                    with store._outbox._connect() as db:
+                        assert (
+                            db.execute(
+                                "SELECT name FROM sqlite_master WHERE name='fixture_late_papertrade_permission'"
+                            ).fetchone()
+                            is None
+                        )
+                inventory["native_capture"]["native_journal_id"] = str(uuid4())
+                with pytest.raises(PlatformFenceError, match="platform_storage_binding_differs"):
+                    lease.require_observed_account(inventory)
             if case == "platform_mount_dispose_failure":
                 allow_exit.set()
                 with pytest.raises(RuntimeError, match="fixture disposal failed"):

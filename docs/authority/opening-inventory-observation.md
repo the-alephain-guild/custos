@@ -96,6 +96,24 @@ The account observation consumer also checks the exact projected spec.
 The Papertrade release is denominated in USDC. The identity alone proves
 none of the other inventory dimensions or an opening valuation.
 
+The held Papertrade host can project its checked flat observation into a
+complete cash inventory. The closed `papertrade_flat` capture preserves the
+separate Native, public index and finalized chain watermarks, the Native
+journal identity and checkpoint, and the exact USDC settlement amount reported
+by the matched account snapshots. The common token binds the physical source
+and capture fields. Balances carry one USDC settlement row and liabilities,
+positions and ordinary orders have observed empty lists from the flat proof.
+The finalized timestamp is the conservative observation time. The qualifier
+`papertrade_usdc_raw18_v1` preserves the venue collateral scale.
+
+The host starts this collection only when its registered capability binds the
+complete model, API, money mapping and measured Native archive. The opening
+acknowledgement compares the submitted inventory with the digest retained by
+the host for the same active observation and process lease, then rechecks
+freshness and the signed execution window immediately before the transaction
+commits. The current platform hold remains in place. The strict downstream
+consumer and a recovery-specific continuity proof are separate prerequisites.
+
 `account_identity_matches` checks the reported main-wallet/account echo and a
 positive observed height. It does not prove signer-key registration or complete
 account identity. Wrong echoes are false; missing or zero-height evidence stays

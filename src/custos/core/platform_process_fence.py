@@ -981,6 +981,15 @@ class PlatformProcessLease:
             }
             if source != {"kind": "papertrade_venue_account", "account": account}:
                 raise PlatformFenceError("platform_adapter_identity_differs")
+            capture = inventory.get("native_capture")
+            if isinstance(capture, dict) and capture.get("kind") == "papertrade_flat":
+                journal = self._papertrade_journal
+                if (
+                    journal is None
+                    or capture["native_journal_id"] != str(journal.journal_id)
+                    or capture["native_checkpoint_revision"] > journal.minimum_revision
+                ):
+                    raise PlatformFenceError("platform_storage_binding_differs")
         elif (
             source["kind"] != "sodex_venue_account"
             or source["main_wallet"].lower() != binding["wallet_address"].lower()

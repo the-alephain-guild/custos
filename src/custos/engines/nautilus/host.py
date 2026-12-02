@@ -22,6 +22,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
+from hashlib import sha256
 from inspect import isawaitable
 from pathlib import Path
 from typing import Any
@@ -53,6 +54,7 @@ from custos.core.okx_ledger_binding import (
     ResolvedOkxLedgerOwner,
 )
 from custos.core.order_reservation_boundary import RunnerReservationBoundary
+from custos.core.platform_opening_observation import PapertradeOpeningRead
 from custos.core.platform_process_fence import PlatformProcessLease
 from custos.core.platform_process_identity import PlatformFenceError
 from custos.core.runner_fact import (
@@ -62,6 +64,7 @@ from custos.core.runner_fact import (
     RunnerFactContractError,
     RunnerFactEmitter,
     RunnerStateStore,
+    _canonical_json_bytes,
     runner_fact_event_id,
 )
 from custos.core.runner_fact_producer import (
@@ -675,6 +678,7 @@ class NtTradingNodeHost:
         self._opening_observation_thread_id = threading.get_ident()
         self._opening_observation_fences = {}
         self._opening_fact_reads: dict[str, tuple[RunnerFactObservationToken, asyncio.Task]] = {}
+        self._papertrade_opening_reads: dict[str, PapertradeOpeningRead] = {}
         self._runner_safety_boundaries: dict[str, RunnerReservationBoundary] = {}
         # A real venue credential scope represents one account-level order/position
         # stream. Two active deployment nodes on the same scope would both observe and
@@ -2989,6 +2993,7 @@ class NtTradingNodeHost:
 
     def _retire_opening_observation(self, instance):
         with self._opening_observation_lock:
+            self._papertrade_opening_reads.pop(instance, None)
             self._opening_observation_epochs[instance] = (
                 self._opening_observation_epochs.get(instance, 0) + 1
             )
@@ -3040,7 +3045,9 @@ class NtTradingNodeHost:
 
     async def runner_fact_opening_snapshot(self, deployment_instance_id: str) -> tuple[str, dict]:
         from custos.core.opening_inventory_contract import (
+            PapertradeCashCapture,
             require_opening_inventory_support,
+            require_papertrade_cash_support,
             unavailable_opening_inventory,
         )
         from custos.engines.nautilus.opening_inventory_fact import opening_inventory_observation
@@ -3062,6 +3069,17 @@ class NtTradingNodeHost:
 
         if desired.command.lifecycle_state != "running":
             return unavailable("source_unavailable")
+        papertrade = self._papertrade_runtimes.get(deployment_instance_id)
+        native_artifact = self._native_runtime_artifact_identity
+        if papertrade is not None:
+            if native_artifact is None:
+                return unavailable("provider_unsupported")
+            try:
+                require_papertrade_cash_support(
+                    native_artifact.artifact_digest, self._capability_receipt.capability_manifest
+                )
+            except RunnerFactContractError:
+                return unavailable("provider_unsupported")
         provider = self._opening_inventory_providers.get(deployment_instance_id)
         if isinstance(provider, InventoryUnavailable):
             return unavailable("provider_unsupported")
@@ -3071,7 +3089,13 @@ class NtTradingNodeHost:
             # Never cancel to_thread work and free its slot before the worker ends.
             if any(not task.done() for _, task in self._opening_fact_reads.values()):
                 return unavailable("collector_busy")
-            task = asyncio.create_task(self.read_opening_account_inventory(lifecycle))
+            if papertrade is not None:
+                read = papertrade.cash_inventory(
+                    deployment.authority, native_artifact.artifact_digest
+                )
+            else:
+                read = self.read_opening_account_inventory(lifecycle)
+            task = asyncio.create_task(read)
             self._opening_fact_reads[deployment_instance_id] = (token, task)
             task.add_done_callback(
                 lambda done: self._opening_fact_read_finished(deployment_instance_id, done)
@@ -3088,18 +3112,47 @@ class NtTradingNodeHost:
         if task.cancelled():
             return unavailable("source_unavailable")
         observation = task.result()
-        inventory = (
-            dict(observation.inventory)
-            if isinstance(observation, NativeOpeningAccountInventory)
-            else opening_inventory_observation(deployment.authority, connector, observation)
-        )
+        if papertrade is not None:
+            inventory = observation
+            try:
+                PapertradeCashCapture.model_validate(inventory["native_capture"]).require_fresh(
+                    now=time.time()
+                )
+            except RunnerFactContractError:
+                return unavailable("observation_retired")
+        else:
+            inventory = (
+                dict(observation.inventory)
+                if isinstance(observation, NativeOpeningAccountInventory)
+                else opening_inventory_observation(deployment.authority, connector, observation)
+            )
         try:
             require_opening_inventory_support(
                 inventory, self._capability_receipt.capability_manifest
             )
         except RunnerFactContractError:
             return unavailable("provider_unsupported")
-        return await asyncio.to_thread(gate.current_trading_gate), inventory
+        trading_gate = await asyncio.to_thread(gate.current_trading_gate)
+        if papertrade is not None:
+            if await self.runner_fact_observation_token(deployment.authority) != token:
+                return unavailable("observation_retired")
+            capture = PapertradeCashCapture.model_validate(inventory["native_capture"])
+            with self._opening_observation_lock:
+                if (
+                    self._papertrade_runtimes.get(deployment_instance_id) is not papertrade
+                    or deployment_instance_id in self._stopping
+                    or self._opening_observation_epochs.get(deployment_instance_id, 0)
+                    != token.observation_epoch
+                ):
+                    return unavailable("observation_retired")
+                capture.require_fresh(now=time.time())
+                self._papertrade_opening_reads[deployment_instance_id] = PapertradeOpeningRead(
+                    token,
+                    sha256(_canonical_json_bytes(inventory)).hexdigest(),
+                    capture,
+                    papertrade.risk_increase_until,
+                )
+        return trading_gate, inventory
 
     async def runner_fact_risk_snapshot(
         self, deployment_instance_id: str, currency: str
