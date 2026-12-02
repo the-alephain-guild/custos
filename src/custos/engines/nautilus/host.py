@@ -3212,27 +3212,28 @@ class NtTradingNodeHost:
             )
         except RunnerFactContractError:
             return unavailable("provider_unsupported")
-        trading_gate = await asyncio.to_thread(gate.current_trading_gate)
-        if papertrade is not None:
-            if await self.runner_fact_observation_token(deployment.authority) != token:
+        if papertrade is None:
+            return await asyncio.to_thread(gate.current_trading_gate), inventory
+        if await self.runner_fact_observation_token(deployment.authority) != token:
+            return unavailable("observation_retired")
+        capture = PapertradeCashCapture.model_validate(inventory["native_capture"])
+        with self._opening_observation_lock:
+            if (
+                self._papertrade_runtimes.get(deployment_instance_id) is not papertrade
+                or deployment_instance_id in self._stopping
+                or self._opening_observation_epochs.get(deployment_instance_id, 0)
+                != token.observation_epoch
+            ):
                 return unavailable("observation_retired")
-            capture = PapertradeCashCapture.model_validate(inventory["native_capture"])
-            with self._opening_observation_lock:
-                if (
-                    self._papertrade_runtimes.get(deployment_instance_id) is not papertrade
-                    or deployment_instance_id in self._stopping
-                    or self._opening_observation_epochs.get(deployment_instance_id, 0)
-                    != token.observation_epoch
-                ):
-                    return unavailable("observation_retired")
-                capture.require_fresh(now=time.time())
-                self._papertrade_opening_reads[deployment_instance_id] = PapertradeOpeningRead(
-                    token,
-                    sha256(_canonical_json_bytes(inventory)).hexdigest(),
-                    capture,
-                    papertrade.risk_increase_until,
-                )
-        return trading_gate, inventory
+            capture.require_fresh(now=time.time())
+            self._papertrade_opening_reads[deployment_instance_id] = PapertradeOpeningRead(
+                token,
+                sha256(_canonical_json_bytes(inventory)).hexdigest(),
+                capture,
+                papertrade.risk_increase_until,
+            )
+        # The local ACK can grant permission before the Native hold is released.
+        return "awaiting_release", inventory
 
     async def runner_fact_risk_snapshot(
         self, deployment_instance_id: str, currency: str

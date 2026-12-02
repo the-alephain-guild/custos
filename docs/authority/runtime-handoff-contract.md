@@ -384,16 +384,19 @@ ACK. The retained receipt records the original process owner and epoch, and
 its expiry must match the signed Papertrade execution window. Identical
 replay preserves the original owner.
 
-The Host release operation verifies the retained MODE signature again and
-requires current held cash observed after that confirmation. Cash and journal
-must match the original ACK. The Host serializes the one-shot Native release
-with the signed desired command and the original process lease. A released
-node uses ordinary risk observations and retires its flat-only opening read.
-The separate Native account freshness control remains closed until its
-running risk supervisor supplies a valid observation.
-The daemon's automatic invocation depends on signed STOP reduction and
-restart continuity acceptance. The isolated acceptance fixture invokes the
-operation on its original Native node.
+The daemon's observation loop applies the retained confirmation to the
+original held node when it obtains a complete, current cash observation.
+While the Native hold remains closed, the node reports `awaiting_release`
+even after the local ACK has granted durable permission. The Host verifies
+the retained signature again and requires cash observed after confirmation
+with the same amount and journal as the original ACK. The Host serializes
+the one-shot release with the current signed desired command and original
+process lease. A newer STOP retires the previous opening authority.
+
+The released node uses ordinary risk observations and retires its flat-only
+opening read. A replacement process requires its own recovery proof. The
+separate Native account freshness control remains closed until the running
+risk supervisor supplies a valid observation.
 
 ### Local operator ingress
 

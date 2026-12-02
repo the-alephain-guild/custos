@@ -309,7 +309,9 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
     )
     monkeypatch.setattr(opening.time, "time", real_time)
     origin, scenario = execution_source
-    signed_stop = os.environ.get("PLAN43_NATIVE_STOP_FIXTURE") == "1"
+    stop_fixture = os.environ.get("PLAN43_NATIVE_STOP_FIXTURE")
+    signed_stop = stop_fixture == "1"
+    stop_before_release = stop_fixture == "held"
     target = session_address(papertrade_platform_credential["api_secret"])
     expiry = (
         verified.command.deployment_spec["execution_config"]["nautilus_config"]["venue"][
@@ -474,9 +476,16 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
         loop = RunnerFactProductionLoop(
             host=host,
             emitter=emitter,
-            snapshot_interval_secs=1,
+            snapshot_interval_secs=10,
             period_secs=60,
             period_retry_secs=1,
+            opening_release_observer=partial(
+                observe_pending_opening_release,
+                host=host,
+                state_store=state,
+                authenticator=auth,
+                manifest=manifest,
+            ),
         )
 
         async def collect():
@@ -570,7 +579,15 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
         assert scenario.posts == [] and len(native_holds) == 1 and not runtime.task.done()
         release_native = os.environ.get("PLAN43_NATIVE_RELEASE_FIXTURE") == "1"
         if release_native:
-            assert not await host.release_confirmed_papertrade(observation, auth)
+            await collect()
+            awaiting_confirmation = await host.runner_fact_opening_bundle(
+                instance, deployment.currency
+            )
+            assert awaiting_confirmation.native is not None
+            assert awaiting_confirmation.trading_gate == "awaiting_release"
+            await loop._opening_release_observer(deployment, awaiting_confirmation)
+            assert not await host.release_confirmed_papertrade(awaiting_confirmation, auth)
+            assert not host._papertrade_runtimes[instance].execution_released
         await publish_one(2)
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -600,12 +617,35 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
         )
         with pytest.raises(RunnerStateAuthorityError, match="exact local ACK"):
             await state.record_opening_release(auth, subject=subject, signed_envelope=changed_wire)
-        assert (
-            await state.record_opening_release(
-                auth, subject=subject, signed_envelope=confirmation_wire
-            )
-            == "recorded"
+        from custos.core.nats_client import CrucibleNatsClient
+        from custos.core.runner_control_consumer import RunnerControlConsumerV1
+
+        mode_binding = dict(tenant_id=cfg["tenant_id"], runner_id=UUID(cfg["runner_id"]))
+        client = CrucibleNatsClient(
+            connection_profile=SimpleNamespace(
+                **mode_binding,
+                trading_mode="live",
+                durable_config={"filter_subjects": [cfg["startup_subject"], "unused", subject]},
+                assert_active=lambda: None,
+            ),
+            tenant_id=cfg["tenant_id"],
+            runner_id=cfg["runner_id"],
+            machine_credential=SimpleNamespace(**mode_binding, assert_active=lambda: None),
         )
+        consumer = RunnerControlConsumerV1(
+            command_runtime=None,
+            policy_authenticator=None,
+            state_store=state,
+            opening_release_authenticator=auth,
+        )
+        subscriber = await js.pull_subscribe(subject, stream="PLAN43_LIVE_OPENING_FIXTURE")
+        try:
+            commands = await subscriber.fetch(2, timeout=4)
+            assert [message.data for message in commands] == [release_wire, confirmation_wire]
+            for message in commands:
+                await consumer._process_opening_release(client, message)
+        finally:
+            await subscriber.unsubscribe()
         assert (
             await state.record_opening_release(
                 auth, subject=subject, signed_envelope=confirmation_wire
@@ -626,9 +666,60 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
             "Same Native node and journal committed its signed MODE ACK and obtained NATS PubAck",
             flush=True,
         )
-        if release_native:
+
+        async def receive_stop():
+            from custos.core.engine_lifecycle import EngineLifecycleSupervisor
+
+            await nc.publish(f"plan43.fixture.stop-ready.{instance}", b"ready")
+            await nc.flush()
+            async with asyncio.timeout(18):
+                while True:
+                    stop = auth.verify(
+                        subject=cfg["startup_subject"],
+                        signed_envelope_bytes=await receive(cfg["startup_subject"]),
+                    )
+                    if stop.command.lifecycle_state == "stopped":
+                        break
+                    await asyncio.sleep(0.1)
+            assert stop.command.generation == authority.generation + 1
+            await state.record_desired_command(
+                command=stop.command,
+                command_fingerprint=stop.command_fingerprint,
+                verification_receipt=stop.verification_receipt,
+            )
+            with pytest.raises(PlatformFenceError, match="platform_desired_not_running"):
+                lease.assert_current()
+            return EngineLifecycleSupervisor(
+                engine=host,
+                state_store=state,
+                artifact_capability=SimpleNamespace(ready=True),
+            ), stop
+
+        if stop_before_release:
+            assert release_native
+            fresh = await refresh_after(accepted.confirmation.confirmed_at)
+            assert fresh.native is not None and fresh.trading_gate == "awaiting_release"
+            supervisor, stop = await receive_stop()
+            assert (
+                await state.record_opening_release(
+                    auth, subject=subject, signed_envelope=confirmation_wire
+                )
+                == "replayed"
+            )
+            await loop._opening_release_observer(deployment, fresh)
+            assert not host._papertrade_runtimes[instance].execution_released
+            assert scenario.posts == [] and handoff.observe(account).lock_state == "held"
+            await supervisor.apply_non_running(
+                delivery_id="plan43-held-signed-stop-fixture",
+                verified=stop,
+            )
+            print(
+                "A signed STOP rejected the retained confirmation and released the held lock",
+                flush=True,
+            )
+        elif release_native:
             with pytest.raises(RunnerStateAuthorityError, match="fresh matching held cash"):
-                await host.release_confirmed_papertrade(observation, auth)
+                await host.release_confirmed_papertrade(awaiting_confirmation, auth)
             fresh = await refresh_after(accepted.confirmation.confirmed_at)
             from custos.core.runner_fact_producer import RunnerFactObservationRetired
 
@@ -636,7 +727,13 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                 foreign_store.setattr(host, "_state_store", object())
                 with pytest.raises(RunnerFactObservationRetired, match="release source changed"):
                     await host.release_confirmed_papertrade(fresh, auth)
-            assert await host.release_confirmed_papertrade(fresh, auth)
+            daemon_stop = asyncio.Event()
+            watch = asyncio.create_task(loop.run_observability(daemon_stop))
+            try:
+                await _until(lambda: host._papertrade_runtimes[instance].execution_released, watch)
+            finally:
+                daemon_stop.set()
+                await asyncio.wait_for(watch, timeout=3)
             assert not await host.release_confirmed_papertrade(fresh, auth)
             assert host._active_nodes[instance] is runtime and not runtime.task.done()
             assert host._platform_process_leases[instance] is lease
@@ -646,7 +743,10 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
             gate, inventory = await host.runner_fact_opening_snapshot(instance)
             assert gate == "released" and not inventory["inventory_complete"]
             assert instance not in host._opening_fact_reads
-            print("MODE-confirmed fresh cash released the original Native hold once", flush=True)
+            print(
+                "Daemon observability released the original MODE-confirmed Native hold once",
+                flush=True,
+            )
         if signed_stop:
             from nautilus_trader.model import (
                 ClientId,
@@ -657,7 +757,6 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
             )
             from nautilus_trader.trading import Strategy
 
-            from custos.core.engine_lifecycle import EngineLifecycleSupervisor
             from custos.core.runtime_authority import RuntimeAuthorityError
 
             assert release_native and endpoint.hostname in {"127.0.0.1", "localhost"}
@@ -690,31 +789,7 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
             with pytest.raises(RuntimeAuthorityError, match="requires its signed STOP"):
                 await host.stop(instance)
             assert not runtime.task.done() and len(scenario.posts) == 1
-            await nc.publish(f"plan43.fixture.stop-ready.{instance}", b"ready")
-            await nc.flush()
-
-            async with asyncio.timeout(18):
-                while True:
-                    stop_wire = await receive(cfg["startup_subject"])
-                    stop = auth.verify(
-                        subject=cfg["startup_subject"], signed_envelope_bytes=stop_wire
-                    )
-                    if stop.command.lifecycle_state == "stopped":
-                        break
-                    await asyncio.sleep(0.1)
-            assert stop.command.generation == authority.generation + 1
-            await state.record_desired_command(
-                command=stop.command,
-                command_fingerprint=stop.command_fingerprint,
-                verification_receipt=stop.verification_receipt,
-            )
-            with pytest.raises(PlatformFenceError, match="platform_desired_not_running"):
-                lease.assert_current()
-            supervisor = EngineLifecycleSupervisor(
-                engine=host,
-                state_store=state,
-                artifact_capability=SimpleNamespace(ready=True),
-            )
+            supervisor, stop = await receive_stop()
             stopping = asyncio.create_task(
                 supervisor.apply_non_running(
                     delivery_id="plan43-signed-stop-fixture",
@@ -740,7 +815,7 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                 "Signed MODE STOP drained the original 500 USD position and retired its account lock",
                 flush=True,
             )
-        else:
+        elif not stop_before_release:
             await host.stop(instance)
         assert host.node_holder() is None and runtime.task.done()
         assert handoff.observe(account).lock_state == "free"

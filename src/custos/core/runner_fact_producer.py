@@ -970,7 +970,7 @@ async def observe_pending_opening_release(
     authenticator: CrucibleRunnerCommandAuthenticator,
     manifest: Mapping[str, Any],
 ) -> None:
-    """Resolve a current release, or rebind proven account continuity after restart."""
+    """Resolve a current release, apply a Native confirmation, or restore continuity."""
     authority = deployment.authority
     instance = deployment.deployment_instance_id
     try:
@@ -991,6 +991,7 @@ async def observe_pending_opening_release(
         desired = await state_store.load_durable_desired_command(authority.deployment_instance_id)
         if desired.command_fingerprint != token.command_fingerprint:
             return
+        apply_native_confirmation = False
         if pending is None:
             from custos.core.engine_protocol import EngineLifecycleAuthority
 
@@ -1003,7 +1004,9 @@ async def observe_pending_opening_release(
                 )
                 == "released"
             ):
-                return
+                if not desired.command.is_papertrade_opening_start:
+                    return
+                apply_native_confirmation = True
         bundle = observation or await host.runner_fact_opening_bundle(instance, deployment.currency)
         inventory = bundle.inventory
         if (
@@ -1016,6 +1019,12 @@ async def observe_pending_opening_release(
             return
         # An in-flight Papertrade census is not evidence to refuse a signed release.
         if deployment.connector == "papertrade" and bundle.native is None:
+            return
+        if apply_native_confirmation:
+            release = getattr(host, "release_confirmed_papertrade", None)
+            if not callable(release):
+                raise RunnerFactObservationRetired("Papertrade confirmation host is unavailable")
+            await release(bundle, authenticator)
             return
         if pending is None:
             lease = await host.runner_fact_opening_process_lease(authority, token)
