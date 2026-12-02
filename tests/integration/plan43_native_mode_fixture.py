@@ -1,0 +1,574 @@
+"""Opt-in fixed Native Host fixture for Crucible's isolated MODE/NATS test."""
+
+import asyncio
+import hashlib
+import ipaddress
+import json
+import math
+import os
+import threading
+import time
+from dataclasses import replace
+from datetime import datetime
+from functools import partial
+from importlib import import_module
+from importlib.metadata import version
+from importlib.util import module_from_spec, spec_from_file_location
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import urlsplit
+from urllib.request import urlopen
+from uuid import UUID, uuid4
+
+import nats
+import nautilus_trader
+import nautilus_trader.adapters.papertrade as adapter
+import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from custos_toolkit.contracts.engine_profile import ENGINE_PROFILE_ID
+from custos_toolkit.contracts.strategy_execution import (
+    StrategyArtifactRefV1,
+    StrategyExecutionContextV1,
+    parse_and_freeze_json_object,
+)
+from nats.js.errors import NotFoundError
+from nautilus_trader.model import (
+    OmsType,
+)
+
+import tests
+from custos.artifacts.activation import ActivatedStrategyProviderV1
+from custos.artifacts.local_context import prepare_local_strategy_material
+from custos.artifacts.policy import ArchiveLimitsV1
+from custos.core.engine_protocol import EngineLifecycleAuthority
+from custos.core.platform_process_fence import PlatformProcessRegistry
+from custos.engines.nautilus import papertrade_platform_opening as opening
+from custos.engines.nautilus import production_preflight
+from custos.engines.nautilus.host import NtTradingNodeHost
+from custos.engines.nautilus.platform_account_identity import PlatformExecutionProcessFence
+from custos.engines.nautilus.production_handoff_chain import FinalizedSessionObservation
+from custos.engines.nautilus.runtime_loader import NautilusRuntimeEntryPointLoaderV1
+from custos.local.production_vault import session_address
+from tests.test_runtime_handoff import (
+    flat_witness,
+    session_witness,
+)
+
+tests.__path__.append(str(Path(os.environ["PLAN43_NT_TEST_ROOT"]) / "tests"))
+_execution = import_module("tests.unit.adapters.papertrade.test_execution_recovery")
+_ExecutionHandler = _execution._ExecutionHandler
+_ExecutionServer = _execution._ExecutionServer
+_Scenario = _execution._Scenario
+_until = _execution._until
+
+daily_fixture_path = (
+    Path(os.environ["PLAN43_NT_DAILY_TEST_ROOT"])
+    / "tests/unit/adapters/papertrade/test_candidate_daily_node.py"
+)
+daily_spec = spec_from_file_location("plan43_daily_fixture", daily_fixture_path)
+assert daily_spec is not None and daily_spec.loader is not None
+daily_module = module_from_spec(daily_spec)
+daily_spec.loader.exec_module(daily_module)
+_DailyHandler, DAY_MS = daily_module._DailyHandler, daily_module.DAY_MS
+
+
+class _WarmupExecutionHandler(_ExecutionHandler, _DailyHandler):
+    pass
+
+
+@pytest.fixture
+def execution_source():
+    server = _ExecutionServer(("127.0.0.1", 0), _WarmupExecutionHandler)
+    server.scenario = _Scenario()
+    server.wallet = server.scenario.wallet
+    server.trading = server.scenario.trading
+    server.history_requests = []
+    server.damage = None
+    server.closed = threading.Event()
+    server.scenario.history_requests = server.history_requests
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}/", server.scenario
+    finally:
+        server.closed.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+real_time = time.time
+now = int(real_time())
+
+
+@pytest.mark.asyncio
+async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monkeypatch):
+    from custos.cli._daemon import _runner_fact_authority
+    from custos.core.local_runtime_state import RuntimeAuthorityRegistry
+    from custos.core.runner_command_intake import CrucibleRunnerCommandAuthenticator
+    from custos.core.runner_fact import (
+        RunnerCapabilityReceipt,
+        RunnerFactIdentity,
+        RunnerFactOutbox,
+        RunnerStateStore,
+        capability_scope_binding_values,
+        normalize_capability_scope_bindings,
+    )
+    from custos.core.runtime_handoff import RuntimeHandoffRequest, SourceStopWitness
+    from custos.core.runtime_handoff_commit import HandoffPreparedIdentity
+    from tests.test_local_runtime_state import probe, stores
+    from tests.test_runtime_authority import account as fixture_account
+
+    assert nautilus_trader.__version__ == "2.0.0rc5+papertrade.8"
+    native_archive = Path(os.environ["PLAN43_NATIVE_WHEEL"])
+    native_archive_sha = hashlib.sha256(native_archive.read_bytes()).hexdigest()
+    assert native_archive_sha == "f1faba6cc7936757485e59f498f1dcd97617f2fdbb864797583a529083b7cc67"
+    assert ENGINE_PROFILE_ID == "native-papertrade-darwin8-v1"
+    for package in ("custos-strategy-toolkit", "custos-strategy-toolkit-nautilus"):
+        assert version(package) == "0.1.0.dev20261202+nt.papertrade.8"
+    cfg = json.loads(os.environ["PLAN43_MODE_NATIVE_FIXTURE"])
+    endpoint = urlsplit(cfg["url"])
+    assert endpoint.scheme == "nats"
+    broker_host = "127.0.0.1" if endpoint.hostname == "localhost" else endpoint.hostname
+    assert ipaddress.ip_address(broker_host).is_loopback
+    nc = await nats.connect(
+        f"nats://{broker_host}:{endpoint.port}", connect_timeout=2, max_reconnect_attempts=0
+    )
+    js = nc.jetstream()
+
+    async def receive(subject):
+        async with asyncio.timeout(22):
+            while True:
+                try:
+                    item = await js.get_last_msg("PLAN43_LIVE_OPENING_FIXTURE", subject)
+                    assert item.subject == subject
+                    return item.data
+                except NotFoundError:
+                    await asyncio.sleep(0.1)
+
+    auth = CrucibleRunnerCommandAuthenticator(
+        cfg["tenant_id"],
+        UUID(cfg["runner_id"]),
+        frozenset({"live"}),
+        {
+            "plan43-live-opening-fixture": Ed25519PublicKey.from_public_bytes(
+                bytes.fromhex(cfg["control_key"])
+            )
+        },
+    )
+    startup = await receive(cfg["startup_subject"])
+    verified = auth.verify(subject=cfg["startup_subject"], signed_envelope_bytes=startup)
+    assert verified.command.is_papertrade_opening_start
+    cmd = verified.command
+    venue = cmd.deployment_spec["execution_config"]["nautilus_config"]["venue"]
+    account = fixture_account(wallet_address=venue["wallet_address"])
+    assert (account.chain_id, account.exchange) == (venue["chain_id"], venue["exchange"])
+
+    manifest = cfg["capability_manifest"]
+    bindings = normalize_capability_scope_bindings(manifest)
+    receipt = {
+        "tenant_id": cfg["tenant_id"],
+        "runner_id": cfg["runner_id"],
+        "schema_version": 1,
+        "capability_version_id": cfg["capability_version_id"],
+        "capability_version": cfg["capability_version"],
+        "manifest_digest": cfg["manifest_digest"],
+        "key_id": cfg["runner_key_id"],
+        "key_version": 1,
+        "algorithm": "ed25519",
+        "public_key_digest": cfg["runner_key_sha256"],
+        "binding_status": "validated",
+        "binding_evidence_digest": cfg["binding_evidence_digest"],
+        "capability_manifest": manifest,
+        "scope_bindings": capability_scope_binding_values(bindings),
+    }
+    path = tmp_path / "verified-receipt.json"
+    path.write_text(json.dumps(receipt))
+    capability = RunnerCapabilityReceipt.load(path)
+    identity = RunnerFactIdentity.from_private_bytes(bytes([93]) * 32, capability.key_id)
+    assert hashlib.sha256(identity.public_key_bytes).hexdigest() == capability.public_key_digest
+    state = RunnerStateStore(
+        outbox=RunnerFactOutbox(tmp_path / "runner.sqlite3"),
+        identity=identity,
+        tenant_id=capability.tenant_id,
+        runner_id=capability.runner_id,
+        authority_resolver=partial(_runner_fact_authority, capability),
+    )
+    await state.record_desired_command(
+        command=cmd,
+        command_fingerprint=verified.command_fingerprint,
+        verification_receipt=verified.verification_receipt,
+    )
+    print("Custos authenticated actual NATS startup and retained the MODE fingerprint", flush=True)
+
+    # The earlier physical handoff and target session are isolated venue fixtures.
+    # The committed target identity comes only from the consumed MODE command.
+    registry = RuntimeAuthorityRegistry.initialize(tmp_path / "handoff", identity_probe=probe)
+    with registry.claim(
+        account,
+        run_id=uuid4(),
+        permit_digest="a" * 64,
+        expected_authorization_epoch=0,
+        stores=stores(tmp_path / "source"),
+    ) as lease:
+        request = RuntimeHandoffRequest(
+            transfer_id=uuid4(),
+            control_registry_id=registry.registry_id,
+            account_scope=account.scope_digest,
+            source_run_id=lease.fence.run_id,
+            source_control="local",
+            source_epoch=1,
+            target_run_id=cmd.deployment_instance_id,
+            target_control="platform",
+            target_descriptor_sha256="b" * 64,
+        )
+        selected = session_witness(lease)
+        lease.record_source_session(selected)
+        lease.begin_handoff_drain(request, freeze=lambda: None)
+        lease.retire(
+            handoff_stop=SourceStopWitness(
+                checkpoint=replace(selected, source_block=103, source_timestamp=205),
+                trading_covered_block=104,
+            )
+        )
+    source = registry.read_handoff_source(account)
+    with monkeypatch.context() as journal_clock:
+        journal_clock.setattr("custos.core.local_runtime_state.time.time", lambda: 210)
+        with registry.account_guard(account) as guard:
+            guard.record_verified_flat(
+                source, registry.read(account), flat_witness(), maximum_age=15
+            )
+        prepared = HandoffPreparedIdentity(
+            tenant_id=cmd.tenant_id,
+            target_runner_id=cmd.runner_id,
+            promotion_id=UUID(cmd.deployment_spec["promotion_id"]),
+            deployment_spec_id=cmd.deployment_spec_id,
+            deployment_spec_sha256=cmd.deployment_spec_digest,
+            review_sha256="2" * 64,
+            source_boundary_sha256=hashlib.sha256(
+                registry.read_handoff_source_boundary(account, source)
+            ).hexdigest(),
+            prepared_receipt_sha256="3" * 64,
+            issued_at_unix=206,
+            expires_at_unix=215,
+        )
+        with registry.account_guard(account) as guard:
+            guard.commit_handoff(guard.prepare_handoff(), prepared, flat_witness(), maximum_age=15)
+    handoff = RuntimeAuthorityRegistry.open(registry.root, identity_probe=probe)
+    papertrade_platform_credential = {
+        "api_key": account.wallet_address,
+        "api_secret": "0x" + "6" * 64,
+        "scope_digest": cmd.deployment_spec["credential_scope"]["scope_digest"],
+        "permission_scope": "trade_no_withdraw",
+    }
+    authority = EngineLifecycleAuthority.from_verified_command(verified)
+    registry = PlatformProcessRegistry.initialize(tmp_path / "platform", host_scope_id=uuid4())
+    registry.register_store(state)
+    fence = PlatformExecutionProcessFence(registry, state)
+    from decimal import Decimal
+
+    from custos.core.execution_reservation_store import (
+        PlatformOpeningGate,
+        PlatformReservationStore,
+    )
+    from custos.core.fallback_breaker import FallbackBreaker, FallbackBreakerConfig
+    from custos.core.order_reservation_boundary import RunnerReservationBoundary
+    from custos.core.runner_fact import RunnerFactEmitter
+    from custos.core.runner_fact_producer import (
+        RunnerFactProductionLoop,
+        observe_pending_opening_release,
+    )
+    from custos.engines.nautilus.native_opening_inventory import NativeRuntimeArtifactIdentity
+
+    emitter = RunnerFactEmitter(state._outbox, state._identity, lambda: None)
+    policy_id = uuid4()
+    boundary = RunnerReservationBoundary(
+        store=PlatformReservationStore(
+            state, deployment_instance_id=authority.deployment_instance_id
+        ),
+        runtime_id=authority.deployment_instance_id,
+        policy_id=policy_id,
+        fallback_breaker=FallbackBreaker(
+            FallbackBreakerConfig(Decimal("2000"), Decimal("3"), policy_id=policy_id)
+        ),
+        trading_mode="live",
+        platform_opening_gate=PlatformOpeningGate(state, authority),
+    )
+    host = NtTradingNodeHost(
+        tenant_id=verified.command.tenant_id,
+        runner_id=str(verified.command.runner_id),
+        runner_fact_emitter=emitter,
+        capability_receipt=capability,
+        runner_safety_boundary_factory=lambda spec: boundary,
+        platform_process_fence=fence,
+        native_runtime_artifact_identity=NativeRuntimeArtifactIdentity(
+            native_archive_sha, "0.64.0"
+        ),
+    )
+    monkeypatch.setattr(opening.time, "time", real_time)
+    origin, scenario = execution_source
+    target = session_address(papertrade_platform_credential["api_secret"])
+    expiry = (
+        verified.command.deployment_spec["execution_config"]["nautilus_config"]["venue"][
+            "execution_window"
+        ]["exit_until"]
+        + 3600
+    )
+    with scenario.lock:
+        scenario.wallet["address"] = account.wallet_address
+        scenario.wallet["indexedThroughTimestamp"] = int(real_time())
+        scenario.wallet["sessionKeys"] = [[target, str(expiry)]]
+
+    execution_config = adapter.PapertradeExecutionClientConfig
+    data_config = adapter.PapertradeDataClientConfig
+    native_holds = []
+
+    def captured_configuration(*args, **kwargs):
+        hold = kwargs["execution_hold"]
+        assert type(hold) is adapter.PapertradeExecutionHold
+        native_holds.append(hold)
+        return execution_config(*args, origin=origin, rpc_url=origin + "rpc", **kwargs)
+
+    monkeypatch.setattr(adapter, "PapertradeExecutionClientConfig", captured_configuration)
+    monkeypatch.setattr(
+        adapter,
+        "PapertradeDataClientConfig",
+        lambda: data_config(
+            origin=origin, rpc_url=origin + "rpc", reference_info_url=origin + "reference"
+        ),
+    )
+
+    def public_wallet(address):
+        with urlopen(origin + "state/user/live?wallet=" + address, timeout=3) as stream:
+            assert stream.readline().startswith(b"event: wallet")
+            return json.loads(stream.readline().removeprefix(b"data: "))
+
+    async def chain(actual, source, block, stamp, age, *, target_session):
+        assert actual == account and target_session == target
+        assert handoff.observe(account).lock_state == "held"
+        return FinalizedSessionObservation(
+            scenario.wallet["indexedThroughBlock"] - 1,
+            "0x" + "f" * 64,
+            scenario.wallet["indexedThroughTimestamp"] - 1,
+            True,
+            expiry,
+        )
+
+    async def open_preparation(actual_authority):
+        assert actual_authority == authority
+        return opening.PapertradeClosedOpening(registry, state, handoff, authority)
+
+    flow = []
+    observe = opening.PapertradeClosedOpening.observe
+
+    async def record_observation(prepared, **kwargs):
+        assert flow and flow[0] == "strategy"
+        assert kwargs == {"keep_running": True}
+        try:
+            result = await observe(prepared, **kwargs)
+        except (ValueError, OSError) as error:
+            print("held opening observation failure:", type(error).__name__, str(error))
+            raise
+        assert result.settlement_cash.amount == "1000"
+        flow.append("native_reconciled")
+        return result
+
+    monkeypatch.setattr(production_preflight, "_public_wallet", public_wallet)
+    monkeypatch.setattr(opening, "_observe_chain", chain)
+    monkeypatch.setattr(fence, "open_papertrade_preparation", open_preparation)
+    monkeypatch.setattr(opening.PapertradeClosedOpening, "observe", record_observation)
+
+    materials = Path(os.environ["PLAN43_FIXED_STRATEGY_MATERIALS"])
+    wheel = materials / "strategy.whl"
+    ref = StrategyArtifactRefV1.model_validate_json(
+        (materials / "strategy-artifact-ref-v1.json").read_bytes()
+    )
+    assert hashlib.sha256(wheel.read_bytes()).hexdigest() == ref.artifact_sha256
+    assert cmd.strategy_artifact_digest == ref.artifact_sha256
+    manifest_sha = hashlib.sha256(
+        (materials / "strategy-manifest-v1.json").read_bytes()
+    ).hexdigest()
+    assert ref.manifest_sha256 == manifest_sha
+    effective = Path(os.environ["PLAN43_FIXED_EFFECTIVE_CONFIG"]).read_bytes()
+    effective_digest = hashlib.sha256(effective).hexdigest()
+    assert effective_digest == os.environ["PLAN43_FIXED_EFFECTIVE_CONFIG_SHA256"]
+    material = prepare_local_strategy_material(
+        wheel_path=wheel,
+        manifest_bytes=(materials / "strategy-manifest-v1.json").read_bytes(),
+        artifact_ref=ref,
+        release_bom_bytes=(materials / "strategy-release-bom-v1.json").read_bytes(),
+        quarantine_parent=tmp_path,
+        limits=ArchiveLimitsV1(),
+    )
+    assert material.manifest.catalog_alias == "supertrend_decay"
+    assert material.manifest.trading_scope.pairs == ("BTC-USD-PERP",)
+    assert material.manifest.trading_scope.leverage == 5
+    signed_spec = verified.command.to_runtime_spec().model_dump(mode="python")
+
+    def load_strategy():
+        result = NautilusRuntimeEntryPointLoaderV1().load(
+            activation_root=material.quarantine.root,
+            entry_point=material.quarantine.verified_entry_point,
+            effective_config=parse_and_freeze_json_object(effective),
+            execution_context=StrategyExecutionContextV1(
+                engine="nautilus",
+                trading_mode="live",
+                deployment_instance_id=authority.deployment_instance_id,
+                deployment_spec_id=authority.deployment_spec_id,
+                deployment_spec_digest=authority.deployment_spec_digest,
+                generation=authority.generation,
+                effective_config_digest=effective_digest,
+            ),
+        )
+        assert type(result.config.oms_type) is OmsType and result.config.oms_type == OmsType.HEDGING
+        assert tuple(result.config.trading.pairs) == ("BTC-USD-PERP",)
+        assert result.config.trading.leverage == 5
+        assert tuple(map(str, result.config.external_order_instrument_ids)) == (
+            "BTC-USD-PERP.PAPERTRADE",
+        )
+        return result
+
+    ready_file = tmp_path / "strategy-ready"
+    monkeypatch.setenv("STRATEGY_READY_FILE", str(ready_file))
+    selected_strategies = []
+
+    def create_strategy():
+        assert handoff.observe(account).lock_state == "held"
+        assert state.load_opening_gate_state_sync(authority) == "awaiting_release"
+        actual = provider.create_strategy()
+        selected_strategies.append(actual)
+        flow.append("strategy")
+        return actual
+
+    try:
+        provider = ActivatedStrategyProviderV1(load_strategy(), load_strategy)
+        artifact = SimpleNamespace(
+            activation_id="fixed-isolated-verified-wheel", create_strategy=create_strategy
+        )
+        assert host.supports_venue("papertrade", "live")
+        instance = await host.deploy(signed_spec, papertrade_platform_credential, artifact)
+        ready = await host.wait_ready(authority, timeout_secs=20)
+        assert ready.checks.ready
+        runtime = host._active_nodes[instance]
+        assert not runtime.task.done() and flow == ["strategy", "native_reconciled"]
+        assert handoff.observe(account).lock_state == "held"
+        assert state.load_opening_gate_state_sync(authority) == "awaiting_release"
+        assert (
+            boundary.platform_opening_gate._process_lease is host._platform_process_leases[instance]
+        )
+        strategy = selected_strategies[0]
+        assert runtime.strategies == (strategy,) and strategy.is_ready()
+        assert strategy._indicators["BTC-USD-PERP"].initialized and ready_file.exists()
+        assert strategy.config.parameters.decay_enabled is False
+        assert len(scenario.history_requests) == 1
+        request = scenario.history_requests[0]
+        assert request["endTime"] + 1 - request["startTime"] == 2000 * DAY_MS
+        (deployment,) = host.runner_fact_deployments()
+        loop = RunnerFactProductionLoop(
+            host=host,
+            emitter=emitter,
+            snapshot_interval_secs=1,
+            period_secs=60,
+            period_retry_secs=1,
+        )
+
+        async def collect():
+            _, pending = await host.runner_fact_opening_snapshot(instance)
+            assert pending["reasons"] == ["observation_pending"]
+            await host._opening_fact_reads[instance][1]
+
+        async def publish_one(seq):
+            (packet,) = await state._outbox.pending()
+            assert packet.subject == cfg["facts_subject"]
+            ack = await js.publish(
+                packet.subject, packet.payload, headers={"Nats-Msg-Id": str(packet.batch_id)}
+            )
+            assert ack.seq == seq
+            await state._outbox.commit_puback(
+                packet.batch_id,
+                broker_stream=ack.stream,
+                broker_sequence=ack.seq,
+                broker_domain=ack.domain or None,
+                duplicate=bool(ack.duplicate),
+            )
+
+        await collect()
+        initial = await loop._emit_observability(deployment)
+        assert initial is not None and initial.native is not None
+        assert initial.currency == "USDC" and initial.native.equity == Decimal("1000")
+        first_capture = initial.inventory["native_capture"]
+        token = initial.token
+        await publish_one(1)
+        print("Held fixed Native node sent complete cash observation via NATS", flush=True)
+
+        release_wire = await receive(cfg["release_subject"])
+        release = auth.verify_opening_release(
+            subject=cfg["release_subject"], signed_envelope_bytes=release_wire
+        )
+        assert (
+            await state.record_opening_release(
+                auth, subject=cfg["release_subject"], signed_envelope=release_wire
+            )
+            == "recorded"
+        )
+        issued = datetime.fromisoformat(release.command.issued_at).timestamp()
+        delay = math.ceil(issued) + 1 - real_time()
+        if delay > 0:
+            await asyncio.sleep(delay)
+        with scenario.lock:
+            scenario.advance()
+            next_block = scenario.wallet["indexedThroughBlock"]
+        held = host._papertrade_runtimes[instance]
+        probe = held._prepared[2]
+
+        def advanced():
+            try:
+                return json.loads(probe.account_observation_json())["source_block"] >= next_block
+            except ValueError:
+                return False
+
+        await _until(advanced, runtime.task)
+        await collect()
+        observation = await host.runner_fact_opening_bundle(instance, deployment.currency)
+        assert observation.native is not None
+        assert observation.token == token and host._active_nodes[instance] is runtime
+        renewed = observation.inventory["native_capture"]
+        assert (
+            renewed["native_block"] >= next_block
+            and renewed["native_block"] > first_capture["native_block"]
+        )
+        assert renewed["native_journal_id"] == first_capture["native_journal_id"]
+        await observe_pending_opening_release(
+            deployment,
+            observation,
+            host=host,
+            state_store=state,
+            authenticator=auth,
+            manifest=manifest,
+        )
+        lease = host._platform_process_leases[instance]
+        assert state.load_opening_gate_state_sync(authority, lease) == "released"
+        with state._outbox._connect() as connection:
+            row = connection.execute(
+                "SELECT owner_id,process_epoch,released_from.release_id FROM runner_opening_permissions AS released_from"
+            ).fetchone()
+            assert tuple(row) == (
+                str(lease.owner_id),
+                lease.process_epoch,
+                release.command.release_id,
+            )
+        assert scenario.posts == [] and len(native_holds) == 1 and not runtime.task.done()
+        await publish_one(2)
+        print(
+            "Same Native node and journal committed its signed MODE ACK and obtained NATS PubAck",
+            flush=True,
+        )
+        await host.stop(instance)
+        assert host.node_holder() is None and runtime.task.done()
+        assert handoff.observe(account).lock_state == "free"
+        assert scenario.posts == []
+    finally:
+        await host.close()
+        material.quarantine.destroy()
+        registry.close()
+        await nc.close()
