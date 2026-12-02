@@ -8,7 +8,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 from uuid import UUID
 
 from custos.core.local_runtime_state import (
@@ -19,6 +19,7 @@ from custos.core.local_runtime_state import (
     RuntimeStorageBindings,
     RuntimeStoreIdentity,
 )
+from custos.core.platform_process_identity import PlatformProcessContext, papertrade_opening_account
 from custos.core.runtime_authority import (
     RuntimeAccountIdentity,
     RuntimeAuthorityError,
@@ -27,24 +28,6 @@ from custos.core.runtime_authority import (
 from custos.core.runtime_handoff import HandoffSourceEvidence
 from custos.core.runtime_handoff_commit import HandoffCommitReceipt, HandoffPreparedIdentity
 from custos.core.runtime_handoff_flat import HandoffFlatWitness
-
-if TYPE_CHECKING:
-    from custos.core.platform_process_identity import PlatformProcessContext
-
-
-def papertrade_opening_account(context: PlatformProcessContext) -> RuntimeAccountIdentity:
-    spec = context.spec
-    try:
-        venue = spec["nautilus_config"]["venue"]
-        return RuntimeAccountIdentity(
-            connector=spec["connector"],
-            trading_mode=context.authority.trading_mode,
-            chain_id=venue["chain_id"],
-            exchange=venue["exchange"],
-            wallet_address=venue["wallet_address"],
-        )
-    except (KeyError, TypeError, RuntimeAuthorityError) as error:
-        raise RuntimeAuthorityError("platform opening account is invalid") from error
 
 
 @dataclass(frozen=True)
@@ -66,6 +49,49 @@ class PreparedRuntimeClaim:
     expected_authorization_epoch: int
     control_source: Literal["local", "platform"]
     registration: tuple | None
+
+
+class HandoffAccountLease:
+    """Own the original account lock after the preparation guard exits."""
+
+    def __init__(
+        self,
+        registry: RuntimeAuthorityRegistry,
+        account: RuntimeAccountIdentity,
+        descriptor: int,
+        release: Callable[[int], None],
+        receipt: HandoffCommitReceipt,
+    ) -> None:
+        self._registry = registry
+        self._account = account
+        self._descriptor = descriptor
+        self._release = release
+        self._receipt = receipt
+        self._pid = os.getpid()
+        self._closed = False
+        self._lock = threading.RLock()
+
+    def _require_process(self) -> None:
+        if self._pid != os.getpid():
+            raise RuntimeFenceStale("handoff account lease belongs to another process")
+
+    def assert_current(self) -> None:
+        self._require_process()
+        with self._lock:
+            if self._closed:
+                raise RuntimeFenceStale("handoff account lease is closed")
+            checkpoint = self._registry._prepare_handoff_commit_locked(
+                self._account, self._descriptor
+            )
+            if checkpoint.committed != self._receipt:
+                raise RuntimeFenceStale("committed handoff changed while the account was held")
+
+    def close(self) -> None:
+        self._require_process()
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                self._release(self._descriptor)
 
 
 class RuntimeAccountGuard:
@@ -224,6 +250,19 @@ class RuntimeAccountGuard:
         ):
             raise RuntimeAuthorityError("platform opening differs from the committed target")
         return receipt
+
+    def claim_platform_handoff_opening(
+        self, context: PlatformProcessContext
+    ) -> HandoffAccountLease:
+        self._require_preparing()
+        if self._checkpoint is not None or self._handoff is not None:
+            raise RuntimeAuthorityError("account guard already has prepared evidence")
+        receipt = self.verify_platform_handoff_opening(context)
+        lease = HandoffAccountLease(
+            self._registry, self._account, self._descriptor, self._release, receipt
+        )
+        self._transferred = True
+        return lease
 
     def commit_handoff(
         self,

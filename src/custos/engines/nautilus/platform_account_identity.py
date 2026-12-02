@@ -13,10 +13,10 @@ from custos.core.platform_process_identity import (
     PlatformFenceError,
     PlatformProcessContext,
     canonical_platform_bytes,
+    papertrade_opening_account,
     signed_account_aliases,
 )
 from custos.core.runner_fact import RunnerStateStore
-from custos.core.runtime_account_guard import papertrade_opening_account
 from custos.core.runtime_authority import RuntimeAuthorityError
 from custos.engines.nautilus.venues import venue_for_connector
 from custos.local.production_identity import (
@@ -62,6 +62,8 @@ def resolve_platform_account_identity(
     """Resolve the entire alias set; a credential scope alone is not a physical identity."""
     spec = context.spec
     connector = spec["connector"]
+    if connector == "papertrade":
+        raise PlatformFenceError("unsupported_account_identity")
     aliases = signed_account_aliases(context)
     if context.authority.trading_mode == "sandbox":
         from nautilus_trader.adapters.sandbox import SandboxExecutionClientConfig

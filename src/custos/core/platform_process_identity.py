@@ -5,12 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal, get_args
 from uuid import UUID
 
 from custos.core.engine_protocol import EngineLifecycleAuthority
+from custos.core.runtime_authority import RuntimeAccountIdentity, RuntimeAuthorityError
 
 PLATFORM_STATE_TABLES = frozenset(
     """runner_fact_stream runner_fact_atomic_group runner_fact_seen_event runner_fact_outbox
@@ -82,6 +83,7 @@ PlatformFenceReason = Literal[
     "platform_desired_stale",
     "platform_desired_not_running",
     "platform_epoch_exhausted",
+    "platform_handoff_account_unavailable",
     "platform_owner_stale",
     "platform_owner_still_held",
     "platform_registry_already_exists",
@@ -221,15 +223,42 @@ class PlatformAccountAlias:
         ).hexdigest()
 
 
+def papertrade_opening_account(context: PlatformProcessContext) -> RuntimeAccountIdentity:
+    spec = context.spec
+    try:
+        venue = spec["nautilus_config"]["venue"]
+        return RuntimeAccountIdentity(
+            connector=spec["connector"],
+            trading_mode=context.authority.trading_mode,
+            chain_id=venue["chain_id"],
+            exchange=venue["exchange"],
+            wallet_address=venue["wallet_address"],
+        )
+    except (KeyError, TypeError, RuntimeAuthorityError) as error:
+        raise RuntimeAuthorityError("platform opening account is invalid") from error
+
+
 def signed_account_aliases(context: PlatformProcessContext) -> tuple[PlatformAccountAlias, ...]:
     mode = context.authority.trading_mode
+    spec = context.spec
+    if spec["connector"] == "papertrade":
+        try:
+            account = papertrade_opening_account(context)
+            scope = UUID(str(spec["credential_scope"]["scope_id"]))
+            if scope.int == 0:
+                raise ValueError("credential scope must not be nil")
+        except (KeyError, TypeError, ValueError) as error:
+            raise PlatformFenceError("platform_account_identity_invalid") from error
+        return (
+            PlatformAccountAlias(mode, "credential_scope", str(scope)),
+            PlatformAccountAlias(mode, "venue_papertrade_account", account.scope_digest),
+        )
     if mode == "sandbox":
         return (
             PlatformAccountAlias(
                 mode, "platform_instance", str(context.authority.deployment_instance_id)
             ),
         )
-    spec = context.spec
     if spec["connector"] not in {"sodex", "sodex_perpetual"}:
         raise PlatformFenceError("unsupported_account_identity")
     options = spec.get("nautilus_config", {}).get("venue", {})
@@ -300,7 +329,14 @@ class PlatformAccountAliases:
         connector = self.context.spec["connector"]
         if value.get("connector") != connector:
             raise PlatformFenceError("platform_adapter_identity_differs")
-        if self.context.authority.trading_mode == "sandbox":
+        if connector == "papertrade":
+            try:
+                physical_binding = asdict(papertrade_opening_account(self.context))
+            except RuntimeAuthorityError as error:
+                raise PlatformFenceError("platform_adapter_identity_differs") from error
+            if self.adapter_binding != canonical_platform_bytes(physical_binding):
+                raise PlatformFenceError("platform_adapter_identity_differs")
+        elif self.context.authority.trading_mode == "sandbox":
             if (
                 set(value) != {"connector", "venue", "account_id", "account_type"}
                 or not isinstance(value["venue"], str)

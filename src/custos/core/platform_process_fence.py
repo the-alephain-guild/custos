@@ -11,8 +11,10 @@ import stat
 import sys
 import threading
 import tomllib
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from functools import partial
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
 try:
@@ -25,7 +27,13 @@ from custos.core.platform_process_identity import (
     PlatformAuthorityBinding,
     PlatformFenceError,
     canonical_platform_bytes,
+    papertrade_opening_account,
 )
+from custos.core.runtime_authority import RuntimeAccountOccupied, RuntimeAuthorityError
+
+if TYPE_CHECKING:
+    from custos.core.local_runtime_state import RuntimeAuthorityRegistry
+    from custos.core.runtime_account_guard import HandoffAccountLease
 
 _DESCRIPTORS: set[int] = set()
 _DESCRIPTOR_GUARD = threading.RLock()
@@ -566,12 +574,36 @@ class PlatformProcessRegistry:
                 raise PlatformFenceError("platform_alias_lock_unavailable") from error
             raise
 
-    def claim_closed(self, store, account: PlatformAccountAliases):
+    def claim_closed(
+        self,
+        store,
+        account: PlatformAccountAliases,
+        *,
+        handoff_registry: RuntimeAuthorityRegistry | None = None,
+    ):
         self._require_current()
         self._require_store(store)
         if type(account) is not PlatformAccountAliases:
             raise PlatformFenceError("platform_account_identity_invalid")
-        with self._mutex:
+        with self._mutex, ExitStack() as acquisition:
+            handoff = None
+            if account.context.spec["connector"] == "papertrade":
+                from custos.core.local_runtime_state import RuntimeAuthorityRegistry
+
+                if not isinstance(handoff_registry, RuntimeAuthorityRegistry):
+                    raise PlatformFenceError("platform_handoff_account_unavailable")
+                try:
+                    with handoff_registry.account_guard(
+                        papertrade_opening_account(account.context), require_registered=True
+                    ) as guard:
+                        handoff = guard.claim_platform_handoff_opening(account.context)
+                except RuntimeAccountOccupied as error:
+                    raise PlatformFenceError("platform_account_occupied") from error
+                except (OSError, sqlite3.Error, RuntimeAuthorityError) as error:
+                    raise PlatformFenceError("platform_handoff_account_unavailable") from error
+                acquisition.callback(handoff.close)
+            elif handoff_registry is not None:
+                raise PlatformFenceError("platform_account_identity_invalid")
             locks = self._lock_aliases(account)
             try:
                 snapshot = store.platform_process_snapshot(account.context.authority)
@@ -651,19 +683,36 @@ class PlatformProcessRegistry:
                         (snapshot.storage.mutation_seq, str(snapshot.storage.store_id)),
                     )
                 lease = PlatformProcessLease(
-                    self, store, account, owner, epoch, locks, snapshot.storage.mutation_seq
+                    self,
+                    store,
+                    account,
+                    owner,
+                    epoch,
+                    locks,
+                    snapshot.storage.mutation_seq,
+                    handoff=handoff,
                 )
                 lease.assert_current()
                 self._leases[owner] = lease
+                acquisition.pop_all()
                 return lease
             except BaseException:
                 for _, descriptor in reversed(locks):
                     _close(descriptor)
                 raise
 
-    async def claim_closed_async(self, store, account: PlatformAccountAliases):
+    async def claim_closed_async(
+        self,
+        store,
+        account: PlatformAccountAliases,
+        *,
+        handoff_registry: RuntimeAuthorityRegistry | None = None,
+    ):
         """Wait for claim cleanup before propagating cancellation to the caller."""
-        task = asyncio.create_task(asyncio.to_thread(self.claim_closed, store, account))
+        claim = self.claim_closed
+        if handoff_registry is not None:
+            claim = partial(claim, handoff_registry=handoff_registry)
+        task = asyncio.create_task(asyncio.to_thread(claim, store, account))
         try:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
@@ -710,12 +759,24 @@ class PlatformProcessLease:
     def process_epoch(self) -> int:
         return self._process_epoch
 
-    def __init__(self, registry, store, account, owner, epoch, locks, sequence):
+    def __init__(
+        self,
+        registry,
+        store,
+        account,
+        owner,
+        epoch,
+        locks,
+        sequence,
+        *,
+        handoff: HandoffAccountLease | None = None,
+    ):
         self._registry, self._store, self._account = registry, store, account
         self._owner_id, self._process_epoch = owner, epoch
         self._locks, self._sequence = locks, sequence
         self._pid, self._closed = os.getpid(), False
         self._state_lock = threading.RLock()
+        self._handoff = handoff
 
     def __enter__(self):
         self.assert_current()
@@ -807,6 +868,11 @@ class PlatformProcessLease:
             self._assert_registry_snapshot(connection, snapshot)
 
     def _assert_registry_snapshot(self, connection, snapshot) -> None:
+        if self._handoff is not None:
+            try:
+                self._handoff.assert_current()
+            except (OSError, sqlite3.Error, RuntimeAuthorityError) as error:
+                raise PlatformFenceError("platform_handoff_account_unavailable") from error
         self._registry._check_snapshot(connection, snapshot)
         claim = connection.execute(
             "SELECT * FROM platform_process_claims WHERE owner_id=?", (str(self.owner_id),)
@@ -875,5 +941,7 @@ class PlatformProcessLease:
                 self.retire_closed()
                 for _, descriptor in reversed(self._locks):
                     _close(descriptor)
+                if self._handoff is not None:
+                    self._handoff.close()
                 self._closed = True
             self._registry._leases.pop(self.owner_id, None)

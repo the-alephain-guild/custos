@@ -1,6 +1,8 @@
 """Durable drain ownership and retry behavior for a dedicated venue account."""
 
+import asyncio
 import sqlite3
+import threading
 from dataclasses import asdict, replace
 from types import SimpleNamespace
 from uuid import uuid4
@@ -631,11 +633,8 @@ async def test_production_opening_rechecks_command_while_holding_the_account(
     assert registry.observe(owner).lock_state == "free"
 
 
-@pytest.mark.asyncio
-async def test_signed_papertrade_command_matches_committed_host_after_registry_reopen(
-    commitment_material, monkeypatch, tmp_path
-):
-    from custos.engines.nautilus import platform_account_identity
+@pytest.fixture
+async def signed_handoff_target(commitment_material, tmp_path):
     from tests.integration.platform_process_fence_worker import signed_process_store
 
     registry, owner, prepared, _ = commitment_material
@@ -667,11 +666,193 @@ async def test_signed_papertrade_command_matches_committed_host_after_registry_r
             guard.prepare_handoff(), prepared, flat_witness(), maximum_age=15
         )
     reopened = RuntimeAuthorityRegistry.open(registry.root, identity_probe=probe)
+    return reopened, owner, committed, store, verified
+
+
+@pytest.mark.asyncio
+async def test_signed_papertrade_command_matches_committed_host_after_registry_reopen(
+    signed_handoff_target, monkeypatch
+):
+    from custos.engines.nautilus import platform_account_identity
+
+    reopened, owner, committed, store, verified = signed_handoff_target
     monkeypatch.setattr(platform_account_identity, "load_production_service_identity", object)
     monkeypatch.setattr(platform_account_identity, "open_production_registry", lambda _: reopened)
     await platform_account_identity.verify_production_papertrade_opening(store, verified)
     assert reopened.read_handoff_commit(owner) == committed
     assert reopened.observe(owner).lock_state == "free"
+
+
+@pytest.fixture
+def papertrade_process_account(signed_handoff_target):
+    from custos.core.platform_process_identity import PlatformAccountAliases, signed_account_aliases
+
+    _, owner, _, store, verified = signed_handoff_target
+    context = store.platform_process_snapshot(
+        EngineLifecycleAuthority.from_verified_command(verified)
+    ).context
+    return PlatformAccountAliases._from_native_resolution(
+        context,
+        signed_account_aliases(context),
+        canonical_platform_bytes(asdict(owner)),
+    )
+
+
+@pytest.mark.asyncio
+async def test_platform_process_owns_the_original_lock_until_it_closes(
+    signed_handoff_target, papertrade_process_account, tmp_path
+):
+    from custos.core.platform_process_fence import PlatformProcessRegistry
+    from custos.core.platform_process_identity import PlatformFenceError
+
+    handoff, owner, receipt, store, _ = signed_handoff_target
+    registry = PlatformProcessRegistry.initialize(tmp_path / "platform", host_scope_id=uuid4())
+    registry.register_store(store)
+    with pytest.raises(PlatformFenceError, match="platform_handoff_account_unavailable"):
+        registry.claim_closed(store, papertrade_process_account)
+    with registry.claim_closed(
+        store, papertrade_process_account, handoff_registry=handoff
+    ) as lease:
+        lease.assert_current()
+        assert store.load_opening_gate_state_sync(lease.authority, lease) == "awaiting_release"
+        assert handoff.observe(owner).lock_state == "held"
+        with pytest.raises(RuntimeAccountOccupied):
+            with handoff.account_guard(owner):
+                pytest.fail("platform process has not released the account")
+        with pytest.raises(PlatformFenceError, match="platform_account_occupied"):
+            registry.claim_closed(store, papertrade_process_account, handoff_registry=handoff)
+    assert handoff.observe(owner).lock_state == "free"
+    assert handoff.read_handoff_commit(owner) == receipt
+    registry.close()
+
+
+@pytest.mark.asyncio
+async def test_platform_claim_failure_leaves_original_account_reclaimable(
+    signed_handoff_target, papertrade_process_account, tmp_path, monkeypatch
+):
+    from custos.core.platform_process_fence import PlatformProcessRegistry
+
+    handoff, owner, receipt, store, _ = signed_handoff_target
+    registry = PlatformProcessRegistry.initialize(tmp_path / "platform", host_scope_id=uuid4())
+    registry.register_store(store)
+
+    def fail_binding(*_args):
+        assert handoff.observe(owner).lock_state == "held"
+        raise RuntimeError("injected binding failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_record_platform_process_binding", fail_binding)
+        with pytest.raises(RuntimeError, match="injected binding failure"):
+            registry.claim_closed(store, papertrade_process_account, handoff_registry=handoff)
+    assert handoff.observe(owner).lock_state == "free"
+    with registry.claim_closed(
+        store, papertrade_process_account, handoff_registry=handoff
+    ) as lease:
+        assert lease.process_epoch == 2
+        assert handoff.read_handoff_commit(owner) == receipt
+    registry.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelling_platform_claim_closes_original_account_after_worker_cleanup(
+    signed_handoff_target, papertrade_process_account, tmp_path, monkeypatch
+):
+    from custos.core.platform_process_fence import PlatformProcessRegistry
+
+    handoff, owner, _, store, _ = signed_handoff_target
+    registry = PlatformProcessRegistry.initialize(tmp_path / "platform", host_scope_id=uuid4())
+    registry.register_store(store)
+    record = store._record_platform_process_binding
+    entered, resume = threading.Event(), threading.Event()
+
+    def wait_to_record(*args):
+        entered.set()
+        assert resume.wait(5)
+        return record(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_record_platform_process_binding", wait_to_record)
+        task = asyncio.create_task(
+            registry.claim_closed_async(store, papertrade_process_account, handoff_registry=handoff)
+        )
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            assert handoff.observe(owner).lock_state == "held"
+        finally:
+            resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert handoff.observe(owner).lock_state == "free"
+    with registry.claim_closed(store, papertrade_process_account, handoff_registry=handoff):
+        assert handoff.observe(owner).lock_state == "held"
+    registry.close()
+
+
+@pytest.mark.asyncio
+async def test_platform_process_loses_authority_if_original_lock_path_is_replaced(
+    signed_handoff_target, papertrade_process_account, tmp_path
+):
+    from custos.core.platform_process_fence import PlatformProcessRegistry
+    from custos.core.platform_process_identity import PlatformFenceError
+
+    handoff, owner, _, store, _ = signed_handoff_target
+    registry = PlatformProcessRegistry.initialize(tmp_path / "platform", host_scope_id=uuid4())
+    registry.register_store(store)
+    with registry.claim_closed(
+        store, papertrade_process_account, handoff_registry=handoff
+    ) as lease:
+        lock = handoff.root / f"{owner.scope_digest}.lock"
+        original = lock.rename(lock.with_suffix(".moved"))
+        try:
+            lock.touch(mode=0o600)
+            with pytest.raises(PlatformFenceError, match="platform_handoff_account_unavailable"):
+                lease.checkpoint()
+        finally:
+            original.replace(lock)
+        lease.assert_current()
+    assert handoff.observe(owner).lock_state == "free"
+    registry.close()
+
+
+@pytest.mark.asyncio
+async def test_host_reap_retains_original_account_until_node_disposal_succeeds(
+    signed_handoff_target, papertrade_process_account, tmp_path
+):
+    from custos.core.platform_process_fence import PlatformProcessRegistry
+    from custos.engines.nautilus.host import NtTradingNodeHost
+
+    handoff, owner, _, store, verified = signed_handoff_target
+    registry = PlatformProcessRegistry.initialize(tmp_path / "platform", host_scope_id=uuid4())
+    registry.register_store(store)
+    host = NtTradingNodeHost()
+    instance = str(verified.command.deployment_instance_id)
+    terminated = asyncio.get_running_loop().create_future()
+    terminated.set_result(None)
+    can_dispose = False
+
+    def dispose():
+        assert handoff.observe(owner).lock_state == "held"
+        if not can_dispose:
+            raise RuntimeError("injected disposal failure")
+
+    runtime = SimpleNamespace(task=terminated, node=SimpleNamespace(dispose=dispose))
+    with registry.claim_closed(
+        store, papertrade_process_account, handoff_registry=handoff
+    ) as lease:
+        host._platform_process_leases[instance] = lease
+        host._active_nodes[instance] = runtime
+        host._on_node_task_done(instance, terminated)
+        assert host._active_nodes[instance] is runtime
+        assert handoff.observe(owner).lock_state == "held"
+        can_dispose = True
+        host._on_node_task_done(instance, terminated)
+        assert instance not in host._active_nodes
+        assert instance not in host._platform_process_leases
+        assert handoff.observe(owner).lock_state == "free"
+    registry.close()
 
 
 @pytest.mark.asyncio

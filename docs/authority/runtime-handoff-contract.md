@@ -215,6 +215,15 @@ admission and fresh venue evidence are separate requirements. The check
 ends when the account lock is released and does not establish a process
 lease or grant permission to send orders.
 
+The closed Papertrade process claim requires the original registered
+account lock before taking platform alias locks. It transfers that held
+lock to the process lease and checks the retained host commit during
+platform ownership checks. A failed claim releases the lock, and a
+cancelled claim waits for cleanup. The host retains the lock after a
+failed disposal and releases it once disposal succeeds and the platform
+lease retires. The binding to the actual Native client configuration and
+fresh account observation remain prerequisites for a Papertrade start.
+
 ### Sign the committed host receipt with the enrolled Runner
 
 `arx-runner local production-handoff-export-commit --run-manifest <path> --permit <path>`
