@@ -309,7 +309,15 @@ The document carries `tenant_id`, `runner_id`, `credential_id`,
 `expires_at_unix`, `transfer_id`, `target_deployment_instance_id`,
 `target_authorization_epoch`, `target_generation` set to 1,
 `account_scope`, `deployment_spec_id`, `deployment_spec_sha256`,
-`receipt_sha256` and the combined `flat` witness. Expiry is exclusive.
+`receipt_sha256`, the combined `flat` witness and `settlement_cash`.
+Settlement cash retains the exact USDC amount agreed by the held Native
+snapshot, the public balance and the public available balance. The amount
+uses canonical decimal text derived from the 18-decimal venue units. The
+document binds the Native journal ID, checkpoint revision and snapshot
+digest. PAPER balance, stake, pending base and reward debt retain their
+original integer units in the separate `paper` object. They are outside
+the USDC amount. The proof requires the checked account to be flat and
+resolved. Expiry is exclusive.
 It is bounded by the earliest witness timestamp plus the original
 run's freshness window, capped at 15 seconds, and by the local machine
 credential deadline. The owner must independently validate the current

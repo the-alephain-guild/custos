@@ -14,7 +14,7 @@ from custos.core.machine_credential_vault import MachineCredential
 from custos.core.runtime_handoff_commit import HandoffCommitReceipt
 from custos.core.runtime_handoff_flat import (
     OPENING_OBSERVATION_MAX_AGE_SECONDS,
-    HandoffFlatWitness,
+    PapertradeOpeningObservation,
 )
 
 _SIGNATURE_DOMAIN = b"CUSTOS-RUNTIME-HANDOFF-COMMIT-V1\x00"
@@ -57,13 +57,14 @@ def sign_handoff_commit(
 
 def sign_opening_observation(
     receipt: HandoffCommitReceipt,
-    witness: HandoffFlatWitness,
+    observation: PapertradeOpeningObservation,
     machine: MachineCredential,
     *,
     issued_at_unix: int,
     maximum_age: int,
 ) -> bytes:
     _assert_host_signer(receipt, machine)
+    witness = observation.flat
     if type(issued_at_unix) is not int or issued_at_unix < receipt.committed_at_unix:
         raise ValueError("opening attestation cannot predate the ownership commit")
     if type(maximum_age) is not int or not 0 < maximum_age <= OPENING_OBSERVATION_MAX_AGE_SECONDS:
@@ -99,6 +100,7 @@ def sign_opening_observation(
                 receipt.canonical_payload().encode("ascii")
             ).hexdigest(),
             "flat": asdict(witness),
+            "settlement_cash": asdict(observation.settlement_cash),
         }
     )
     return _sign_envelope(

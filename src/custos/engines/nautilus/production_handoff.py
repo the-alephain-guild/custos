@@ -18,6 +18,9 @@ from custos.core.runtime_handoff_commit import HandoffPreparedIdentity
 from custos.core.runtime_handoff_flat import (
     OPENING_OBSERVATION_MAX_AGE_SECONDS,
     HandoffFlatWitness,
+    PapertradeOpeningObservation,
+    PapertradeRewardState,
+    PapertradeSettlementCash,
 )
 from custos.engines.nautilus.account_observation import NativeAccountObservation
 from custos.engines.nautilus.local_host import _account_from_factory, _require_direct_connection
@@ -27,8 +30,10 @@ from custos.engines.nautilus.production_handoff_chain import (
     observe_old_sessions_on_chain,
 )
 from custos.engines.nautilus.production_preflight import (
+    _COLLATERAL_SCALE,
     _public_funds,
     _public_tip,
+    _raw_uint,
     _sessions,
     flat_public_account_digest,
     measure_installed_python_wheel,
@@ -228,15 +233,15 @@ async def export_signed_opening_observation(
         if not chain.old_sessions_absent:
             raise ValueError("Papertrade opening found a previous session on chain")
         native, public = await observe_readonly_account(account, maximum_age, quiet_stdout=True)
-        witness = check_opening_observation(
+        observation = check_opening_observation(
             source, committed.flat, native, public, chain, maximum_age=maximum_age
         )
         machine = read_production_handoff_principal(profile)
         guard.require_current_handoff(checkpoint)
-        witness.require_fresh(now=time.time(), maximum_age=maximum_age)
+        observation.flat.require_fresh(now=time.time(), maximum_age=maximum_age)
         return sign_opening_observation(
             committed,
-            witness,
+            observation,
             machine,
             issued_at_unix=time.time_ns() // 1_000_000_000,
             maximum_age=maximum_age,
@@ -287,7 +292,7 @@ def check_opening_observation(
     chain: FinalizedSessionObservation,
     *,
     maximum_age: int,
-) -> HandoffFlatWitness:
+) -> PapertradeOpeningObservation:
     report = check_handoff_venue_observation(
         source.stop, source.sessions, native, public, maximum_age=maximum_age, now=time.time()
     )
@@ -296,7 +301,45 @@ def check_opening_observation(
     witness = _flat_witness(native, public, chain)
     witness.require_source(source)
     witness.require_not_behind(previous)
-    return witness
+    return PapertradeOpeningObservation(witness, _settlement_cash(native, public))
+
+
+def _settlement_cash(
+    native: NativeAccountObservation, public: dict[str, object]
+) -> PapertradeSettlementCash:
+    available, reserved, reserved_queued = _public_funds(public)
+    if (
+        native.balance_raw != available
+        or _raw_uint(public.get("balance")) != available
+        or reserved
+        or reserved_queued
+        or any(_raw_uint(public.get(key)) for key in ("queued", "locked", "consumableDebt"))
+        or type(public.get("queueNodeCount")) is not int
+        or public["queueNodeCount"] != 0
+    ):
+        raise ValueError("Papertrade opening settlement cash differs from the flat venue account")
+    rewards = public.get("paper")
+    if not isinstance(rewards, dict) or set(rewards) != {
+        "balance",
+        "staked",
+        "pendingBase",
+        "rewardDebt",
+    }:
+        raise ValueError("Papertrade opening reward accounting is unavailable")
+    whole, fraction = divmod(available, _COLLATERAL_SCALE)
+    amount = f"{whole}.{fraction:018d}".rstrip("0") if fraction else str(whole)
+    return PapertradeSettlementCash(
+        amount=amount,
+        native_journal_id=str(native.journal.store_id),
+        native_checkpoint_revision=native.checkpoint_revision,
+        native_account_snapshot_keccak256=native.account_snapshot_keccak256,
+        paper=PapertradeRewardState(
+            balance=rewards["balance"],
+            staked=rewards["staked"],
+            pending_base=rewards["pendingBase"],
+            reward_debt=rewards["rewardDebt"],
+        ),
+    )
 
 
 async def commit_production_handoff(

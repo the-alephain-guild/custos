@@ -13,7 +13,12 @@ from custos_toolkit.contracts.strategy_execution import canonical_json_bytes
 from custos.core.machine_credential_vault import MachineCredential, _key_id
 from custos.core.runtime_handoff import RuntimeHandoffRequest
 from custos.core.runtime_handoff_commit import HandoffCommitReceipt, HandoffPreparedIdentity
-from custos.core.runtime_handoff_flat import HandoffFlatWitness
+from custos.core.runtime_handoff_flat import (
+    HandoffFlatWitness,
+    PapertradeOpeningObservation,
+    PapertradeRewardState,
+    PapertradeSettlementCash,
+)
 from custos.local.handoff_commit_signing import sign_opening_observation
 
 _NOW = 1_800_000_000
@@ -88,13 +93,20 @@ def _inputs():
         machine_credential="rkc1.only-a-wire-fixture",
         private_key_bytes=key.private_bytes_raw(),
     )
-    return receipt, witness, machine
+    cash = PapertradeSettlementCash(
+        amount="1000.000000000000000001",
+        native_journal_id=str(_id(11)),
+        native_checkpoint_revision=7,
+        native_account_snapshot_keccak256="0x" + "5" * 64,
+        paper=PapertradeRewardState("900", "10", "20", "30"),
+    )
+    return receipt, PapertradeOpeningObservation(witness, cash), machine
 
 
 def opening_vector() -> bytes:
-    receipt, witness, machine = _inputs()
+    receipt, observation, machine = _inputs()
     envelope = sign_opening_observation(
-        receipt, witness, machine, issued_at_unix=_NOW, maximum_age=15
+        receipt, observation, machine, issued_at_unix=_NOW, maximum_age=15
     )
     return canonical_json_bytes(
         {
@@ -112,7 +124,8 @@ def test_opening_observation_wire_vector_is_exact():
 
 @pytest.mark.parametrize("case", ["mismatched_runner", "stale", "replaced_finalized_hash", "long"])
 def test_opening_signer_refuses_unusable_evidence(case):
-    receipt, witness, machine = _inputs()
+    receipt, observation, machine = _inputs()
+    witness = observation.flat
     maximum_age = 15
     if case == "mismatched_runner":
         machine = replace(machine, runner_id=_id(12))
@@ -124,5 +137,18 @@ def test_opening_signer_refuses_unusable_evidence(case):
         maximum_age = 16
     with pytest.raises(ValueError):
         sign_opening_observation(
-            receipt, witness, machine, issued_at_unix=_NOW, maximum_age=maximum_age
+            receipt,
+            replace(observation, flat=witness),
+            machine,
+            issued_at_unix=_NOW,
+            maximum_age=maximum_age,
         )
+
+
+@pytest.mark.parametrize(
+    "amount", ["-0", "1.0", "0.0000000000000000001", "9" * 21, "9" * 20 + "." + "9" * 18]
+)
+def test_opening_cash_requires_the_exact_shared_decimal_range(amount):
+    _, observation, _ = _inputs()
+    with pytest.raises(ValueError):
+        replace(observation.settlement_cash, amount=amount)

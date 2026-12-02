@@ -862,7 +862,7 @@ async def test_fixed_papertrade_node_is_checked_by_the_host_before_start(
     real_build = opening._build_native_node
 
     async def observation(_opening):
-        return flat_witness()
+        return SimpleNamespace(flat=flat_witness())
 
     def build(account, journal):
         if not same_wallet:
@@ -902,6 +902,8 @@ async def test_fixed_papertrade_node_is_checked_by_the_host_before_start(
         "target_missing",
         "target_expiry_mismatch",
         "target_expires_during_stop",
+        "cash_mismatch",
+        "reward_unknown",
     ],
 )
 async def test_held_papertrade_observation_drains_before_releasing_lock(
@@ -938,6 +940,7 @@ async def test_held_papertrade_observation_drains_before_releasing_lock(
         indexedThroughBlock=111,
         indexedThroughTimestamp=210,
         sessionKeys=[[target, str(expiry)]],
+        paper={"balance": "0", "staked": "0", "pendingBase": "0", "rewardDebt": "0"},
     )
     old = source.sessions[0].session_address
     if case == "revived":
@@ -946,6 +949,8 @@ async def test_held_papertrade_observation_drains_before_releasing_lock(
         public["sessionKeys"] = []
     elif case == "target_expiry_mismatch":
         public["sessionKeys"] = [[target, str(expiry - 1)]]
+    elif case == "reward_unknown":
+        del public["paper"]["pendingBase"]
     native = SimpleNamespace(
         account_source_healthy=True,
         reconciliation_complete=True,
@@ -961,6 +966,10 @@ async def test_held_papertrade_observation_drains_before_releasing_lock(
         queued_raw=0,
         queue_node_count=0,
         consumable_debt_raw=0,
+        balance_raw=int(public["balance"]) + (case == "cash_mismatch"),
+        journal=SimpleNamespace(store_id=uuid4()),
+        checkpoint_revision=4,
+        account_snapshot_keccak256="0x" + "a" * 64,
     )
     if case == "mismatch":
         native.account_material_keccak256 = "0x" + "c" * 64

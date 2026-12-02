@@ -27,7 +27,10 @@ from custos.core.runtime_authority import (
     RuntimeAccountOccupied,
     RuntimeAuthorityError,
 )
-from custos.core.runtime_handoff_flat import OPENING_OBSERVATION_MAX_AGE_SECONDS, HandoffFlatWitness
+from custos.core.runtime_handoff_flat import (
+    OPENING_OBSERVATION_MAX_AGE_SECONDS,
+    PapertradeOpeningObservation,
+)
 from custos.engines.nautilus.local_host import _require_direct_connection, wait_for_native_stop
 from custos.engines.nautilus.order_evidence import decode_document, journal_identity
 from custos.engines.nautilus.production_handoff import _observe_chain, check_opening_observation
@@ -166,7 +169,7 @@ class PapertradeClosedOpening:
         if self._running is not None:
             await wait_for_native_stop(self._running, lambda _: None)
 
-    async def observe(self) -> HandoffFlatWitness:
+    async def observe(self) -> PapertradeOpeningObservation:
         """Read current flat and old-session evidence on the same held Native node."""
         lease, prepared = self._lease, self._prepared
         if lease is None or prepared is None or self._running is not None:
@@ -198,7 +201,7 @@ class PapertradeClosedOpening:
             native, public = await read_papertrade_observation(
                 probe, running, account, journal, _MAXIMUM_ACCOUNT_AGE
             )
-            witness = check_opening_observation(
+            observation = check_opening_observation(
                 source,
                 committed.flat,
                 native,
@@ -219,10 +222,10 @@ class PapertradeClosedOpening:
             raise RuntimeAuthorityError("Papertrade opening was stopped during observation")
         lease.assert_current()
         now = time.time()
-        witness.require_fresh(now=now, maximum_age=_MAXIMUM_ACCOUNT_AGE)
+        observation.flat.require_fresh(now=now, maximum_age=_MAXIMUM_ACCOUNT_AGE)
         if session_expiry <= now:
             raise RuntimeAuthorityError("Papertrade target session expired during observation")
-        return witness
+        return observation
 
     def close(self) -> None:
         if self._running is not None and not self._running.done():

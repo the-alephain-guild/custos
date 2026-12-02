@@ -699,7 +699,15 @@ async def _check_signed_opening_export(
         assert_held()
         assert (account, age, quiet_stdout) == (owner, 15, True)
         calls.append("read_account")
-        public = dict(wallet, indexedThroughBlock=113, indexedThroughTimestamp=now)
+        raw_balance = "1000000000000000000001"
+        public = dict(
+            wallet,
+            indexedThroughBlock=113,
+            indexedThroughTimestamp=now,
+            balance=raw_balance,
+            funds={**wallet["funds"], "availableBalance": raw_balance},
+            paper={"balance": "900", "staked": "10", "pendingBase": "20", "rewardDebt": "30"},
+        )
         native = SimpleNamespace(
             account_source_healthy=True,
             reconciliation_complete=True,
@@ -714,6 +722,10 @@ async def _check_signed_opening_export(
             queued_raw=0,
             queue_node_count=0,
             consumable_debt_raw=0,
+            balance_raw=int(raw_balance),
+            journal=SimpleNamespace(store_id=uuid4()),
+            checkpoint_revision=3,
+            account_snapshot_keccak256="0x" + "b" * 64,
             account_material_keccak256=handoff.flat_public_account_digest(public),
         )
         return native, public
@@ -762,6 +774,17 @@ async def _check_signed_opening_export(
     assert document["target_generation"] == 1
     assert document["expires_at_unix"] == now + 3
     assert document["flat"]["finalized_block"] == 111
+    cash = document["settlement_cash"]
+    assert cash["amount"] == "1000.000000000000000001"
+    assert cash["currency"] == "USDC"
+    assert cash["native_checkpoint_revision"] == 3
+    assert cash["native_account_snapshot_keccak256"] == "0x" + "b" * 64
+    assert cash["paper"] == {
+        "balance": "900",
+        "staked": "10",
+        "pending_base": "20",
+        "reward_debt": "30",
+    }
     assert machine.machine_credential.encode() not in payload + document_bytes
 
     def stale_machine_read(_):

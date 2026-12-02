@@ -1284,7 +1284,7 @@ class NtTradingNodeHost:
                 try:
                     opening.prepare(credential)
                     try:
-                        witness = await opening.observe()
+                        witness = (await opening.observe()).flat
                     except (ValueError, OSError) as error:
                         raise EngineDependencyUnavailable(
                             "Papertrade opening venue evidence could not be verified"

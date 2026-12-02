@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
+from uuid import UUID
 
 from custos.core.runtime_authority import (
     RuntimeAccountIdentity,
@@ -20,6 +21,62 @@ from custos.core.runtime_handoff import (
 )
 
 OPENING_OBSERVATION_MAX_AGE_SECONDS = 15
+
+
+@dataclass(frozen=True)
+class PapertradeRewardState:
+    balance: str
+    staked: str
+    pending_base: str
+    reward_debt: str
+
+    def __post_init__(self) -> None:
+        for value in (self.balance, self.staked, self.pending_base, self.reward_debt):
+            if (
+                type(value) is not str
+                or re.fullmatch(r"0|[1-9][0-9]{0,77}", value) is None
+                or int(value) >= 2**256
+            ):
+                raise RuntimeAuthorityError("Papertrade reward state requires canonical raw units")
+
+
+@dataclass(frozen=True)
+class PapertradeSettlementCash:
+    amount: str
+    native_journal_id: str
+    native_checkpoint_revision: int
+    native_account_snapshot_keccak256: str
+    paper: PapertradeRewardState
+    currency: str = field(default="USDC", init=False)
+
+    def __post_init__(self) -> None:
+        from custos.core.runner_fact import RunnerFactContractError, _signed_decimal
+
+        if (
+            type(self.amount) is not str
+            or re.fullmatch(r"(0|[1-9][0-9]{0,19})(\.[0-9]{0,17}[1-9])?", self.amount) is None
+            or type(self.native_journal_id) is not str
+            or str(UUID(self.native_journal_id)) != self.native_journal_id
+            or UUID(self.native_journal_id).int == 0
+            or type(self.native_checkpoint_revision) is not int
+            or not 0 < self.native_checkpoint_revision < 2**63
+            or type(self.native_account_snapshot_keccak256) is not str
+            or re.fullmatch(r"0x[0-9a-f]{64}", self.native_account_snapshot_keccak256) is None
+            or not isinstance(self.paper, PapertradeRewardState)
+        ):
+            raise RuntimeAuthorityError("Papertrade settlement cash observation is invalid")
+        try:
+            _signed_decimal(self.amount, "settlement cash", bounded=True)
+        except RunnerFactContractError as error:
+            raise RuntimeAuthorityError(
+                "Papertrade settlement cash exceeds the wire range"
+            ) from error
+
+
+@dataclass(frozen=True)
+class PapertradeOpeningObservation:
+    flat: HandoffFlatWitness
+    settlement_cash: PapertradeSettlementCash
 
 
 @dataclass(frozen=True)
