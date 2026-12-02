@@ -9889,9 +9889,17 @@ class RunnerStateStore:
         storage = self._outbox._platform_storage_snapshot_on(connection, self._outbox.path.lstat())
         return self._platform_snapshot_for_context(connection, storage, original)
 
-    def _record_platform_process_binding(self, account, registry_id, owner_id, epoch) -> None:
+    def _record_platform_process_binding(
+        self, account, registry_id, owner_id, epoch, *, recovery_stop=None
+    ) -> None:
         with self._outbox._platform_storage_read(write=True) as (connection, _):
-            context = self._platform_context(connection, account.context.authority)
+            context = (
+                self._platform_context(connection, account.context.authority)
+                if recovery_stop is None
+                else self.papertrade_stop_snapshot_on(
+                    connection, account.context, recovery_stop
+                ).context
+            )
             if context.binding_bytes != account.context.binding_bytes:
                 raise PlatformFenceError("platform_desired_stale")
             instance = str(context.authority.deployment_instance_id)

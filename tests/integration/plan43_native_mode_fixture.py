@@ -1114,6 +1114,68 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                         EngineDependencyUnavailable, match="requires original journal recovery"
                     ):
                         await host.stop_at_signed_boundary(stop)
+                    original = lease._papertrade_journal
+                    assert original.journal_id is not None
+                    with pytest.raises(
+                        PlatformFenceError, match="platform_storage_binding_differs"
+                    ):
+                        registry.claim_papertrade_stop_recovery(
+                            state, stop, handoff_registry=handoff, session_address="0x" + "9" * 40
+                        )
+                    original_file = original.path.with_suffix(".saved")
+                    original.path.rename(original_file)
+                    try:
+                        original.path.touch(mode=0o600, exist_ok=False)
+                        with pytest.raises(PlatformFenceError, match="platform_storage_replaced"):
+                            registry.claim_papertrade_stop_recovery(
+                                state, stop, handoff_registry=handoff, session_address=target
+                            )
+                    finally:
+                        original_file.replace(original.path)
+
+                    def fail_recovery_binding(*args, **kwargs):
+                        assert kwargs["recovery_stop"] is stop
+                        assert handoff.observe(account).lock_state == "held"
+                        raise RuntimeError("fixture interrupted before recovery mirror")
+
+                    with monkeypatch.context() as interrupt:
+                        interrupt.setattr(
+                            state, "_record_platform_process_binding", fail_recovery_binding
+                        )
+                        with pytest.raises(
+                            RuntimeError, match="interrupted before recovery mirror"
+                        ):
+                            registry.claim_papertrade_stop_recovery(
+                                state, stop, handoff_registry=handoff, session_address=target
+                            )
+                    assert handoff.observe(account).lock_state == "free"
+                    assert (
+                        state.papertrade_stop_recovery_snapshot(stop).current_owner_id
+                        == lease.owner_id
+                    )
+                    recovered, journal = registry.claim_papertrade_stop_recovery(
+                        state, stop, handoff_registry=handoff, session_address=target
+                    )
+                    try:
+                        assert recovered.owner_id != lease.owner_id
+                        assert recovered.process_epoch > lease.process_epoch + 1
+                        assert journal == original
+                        assert journal.native_open_args == {
+                            "journal_mode": "recover_existing",
+                            "expected_journal_id": str(original.journal_id),
+                            "minimum_journal_revision": original.minimum_revision,
+                        }
+                        with pytest.raises(PlatformFenceError, match="platform_desired"):
+                            recovered.assert_current()
+                        with recovered.papertrade_stop_action(stop):
+                            assert handoff.observe(account).lock_state == "held"
+                        with pytest.raises(PlatformFenceError, match="platform_account_occupied"):
+                            registry.claim_papertrade_stop_recovery(
+                                state, stop, handoff_registry=handoff, session_address=target
+                            )
+                    finally:
+                        recovered.close()
+                    assert handoff.observe(account).lock_state == "free"
                     from custos.contracts.crucible_runner_command import (
                         canonical_deployment_spec_digest,
                     )

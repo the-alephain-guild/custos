@@ -12,7 +12,7 @@ import sys
 import threading
 import tomllib
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -29,12 +29,14 @@ from custos.core.platform_process_identity import (
     PlatformFenceError,
     canonical_platform_bytes,
     papertrade_opening_account,
+    signed_account_aliases,
 )
 from custos.core.runtime_authority import RuntimeAccountOccupied, RuntimeAuthorityError
 
 if TYPE_CHECKING:
     from custos.core.local_runtime_state import RuntimeAuthorityRegistry, RuntimeStoreIdentity
     from custos.core.platform_process_identity import PlatformProcessContext
+    from custos.core.runner_command_intake import VerifiedRunnerCommand
     from custos.core.runtime_account_guard import HandoffAccountLease
 
 _DESCRIPTORS: set[int] = set()
@@ -734,11 +736,122 @@ class PlatformProcessRegistry:
         *,
         handoff_registry: RuntimeAuthorityRegistry | None = None,
         held_handoff: HandoffAccountLease | None = None,
+    ) -> PlatformProcessLease:
+        return self._claim_closed(
+            store,
+            account,
+            handoff_registry=handoff_registry,
+            held_handoff=held_handoff,
+        )
+
+    def claim_papertrade_stop_recovery(
+        self,
+        store,
+        verified: VerifiedRunnerCommand,
+        *,
+        handoff_registry: RuntimeAuthorityRegistry,
+        session_address: str,
+    ) -> tuple[PlatformProcessLease, PlatformPapertradeJournal]:
+        """Hold the original account and registered journal for the current STOP."""
+        self._require_current()
+        self._require_store(store)
+        snapshot = store.papertrade_stop_recovery_snapshot(verified)
+        if snapshot is None:
+            raise PlatformFenceError("platform_desired_stale")
+        context = snapshot.context
+        account = PlatformAccountAliases._from_native_resolution(
+            context,
+            signed_account_aliases(context),
+            canonical_platform_bytes(asdict(papertrade_opening_account(context))),
+        )
+        lease = self._claim_closed(
+            store,
+            account,
+            handoff_registry=handoff_registry,
+            recovery=(verified, session_address),
+        )
+        assert lease._papertrade_journal is not None
+        return lease, lease._papertrade_journal
+
+    def _recovery_journal(
+        self, connection, snapshot, account, session_address: str
+    ) -> PlatformPapertradeJournal:
+        """Verify that recovery still names the last physical claim and file."""
+        previous = next(
+            (
+                binding
+                for binding in snapshot.mirrors
+                if binding.owner_id == snapshot.current_owner_id
+            ),
+            None,
+        )
+        if (
+            previous is None
+            or previous.aliases_bytes != account.aliases_bytes
+            or previous.context_bytes != account.context.binding_bytes
+            or previous.adapter_binding != account.adapter_binding
+        ):
+            raise PlatformFenceError("platform_storage_binding_differs")
+        heads = {
+            tuple(
+                connection.execute(
+                    "SELECT owner_id, process_epoch FROM platform_alias_heads WHERE digest=?",
+                    (alias.digest,),
+                ).fetchone()
+                or ()
+            )
+            for alias in account.aliases
+        }
+        if len(heads) != 1 or () in heads:
+            raise PlatformFenceError("platform_owner_stale")
+        ((owner, epoch),) = heads
+        if (owner, epoch) != (str(previous.owner_id), previous.process_epoch):
+            interrupted = connection.execute(
+                "SELECT * FROM platform_process_claims WHERE owner_id=?", (owner,)
+            ).fetchone()
+            if (
+                interrupted is None
+                or interrupted["phase"] != "claim_pending"
+                or epoch <= previous.process_epoch
+                or epoch != interrupted["process_epoch"]
+                or interrupted["store_id"] != str(snapshot.storage.store_id)
+                or bytes(interrupted["context"]) != account.context.binding_bytes
+                or bytes(interrupted["aliases"]) != account.aliases_bytes
+                or bytes(interrupted["adapter_binding"]) != account.adapter_binding
+            ):
+                raise PlatformFenceError("platform_owner_stale")
+        journal = self._load_papertrade_journal(
+            connection, account.context, snapshot.storage.store_id, session_address
+        )
+        if journal.journal_id is None:
+            raise PlatformFenceError("platform_storage_unregistered")
+        return journal
+
+    def _claim_closed(
+        self,
+        store,
+        account: PlatformAccountAliases,
+        *,
+        handoff_registry: RuntimeAuthorityRegistry | None,
+        held_handoff: HandoffAccountLease | None = None,
+        recovery: tuple[VerifiedRunnerCommand, str] | None = None,
     ):
         self._require_current()
         self._require_store(store)
         if type(account) is not PlatformAccountAliases:
             raise PlatformFenceError("platform_account_identity_invalid")
+        stop = recovery[0] if recovery is not None else None
+
+        def current_snapshot():
+            snapshot = (
+                store.platform_process_snapshot(account.context.authority)
+                if stop is None
+                else store.papertrade_stop_recovery_snapshot(stop)
+            )
+            if snapshot is None or snapshot.context.binding_bytes != account.context.binding_bytes:
+                raise PlatformFenceError("platform_desired_stale")
+            return snapshot
+
         with self._mutex, ExitStack() as acquisition:
             handoff = None
             if account.context.spec["connector"] == "papertrade":
@@ -773,12 +886,15 @@ class PlatformProcessRegistry:
                 raise PlatformFenceError("platform_account_identity_invalid")
             locks = self._lock_aliases(account)
             try:
-                snapshot = store.platform_process_snapshot(account.context.authority)
-                if snapshot.context.binding_bytes != account.context.binding_bytes:
-                    raise PlatformFenceError("platform_desired_stale")
+                snapshot = current_snapshot()
                 owner = uuid4()
+                recovery_journal = None
                 with self._transaction() as connection:
                     self._check_snapshot(connection, snapshot)
+                    if recovery is not None:
+                        recovery_journal = self._recovery_journal(
+                            connection, snapshot, account, recovery[1]
+                        )
                     epochs = [
                         row[0]
                         for alias in account.aliases
@@ -833,10 +949,15 @@ class PlatformProcessRegistry:
                                     *_identity(os.fstat(descriptor)),
                                 ),
                             )
-                store._record_platform_process_binding(
-                    account, self.binding.registry_id, owner, epoch
-                )
-                snapshot = store.platform_process_snapshot(account.context.authority)
+                if stop is None:
+                    store._record_platform_process_binding(
+                        account, self.binding.registry_id, owner, epoch
+                    )
+                else:
+                    store._record_platform_process_binding(
+                        account, self.binding.registry_id, owner, epoch, recovery_stop=stop
+                    )
+                snapshot = current_snapshot()
                 with self._transaction() as connection:
                     self._check_snapshot(connection, snapshot)
                     if snapshot.current_owner_id != owner:
@@ -859,7 +980,12 @@ class PlatformProcessRegistry:
                     snapshot.storage.mutation_seq,
                     handoff=handoff,
                 )
-                lease.assert_current()
+                if stop is None:
+                    lease.assert_current()
+                else:
+                    lease._papertrade_journal = recovery_journal
+                    with lease.papertrade_stop_action(stop):
+                        pass
                 self._leases[owner] = lease
                 acquisition.pop_all()
                 return lease
