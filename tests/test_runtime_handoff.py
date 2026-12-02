@@ -791,6 +791,8 @@ async def test_papertrade_native_probe_precedes_platform_binding(
         assert secret == papertrade_platform_credential["api_secret"]
         assert leverage == verified.command.to_runtime_spec().leverage
         assert (window.risk_increase_until, window.exit_until) == (212, 8000)
+        assert journal.native_open_args == {"journal_mode": "initialize_new"}
+        journal.path.touch(mode=0o600)
         events.append("build")
 
         def probe():
@@ -800,7 +802,7 @@ async def test_papertrade_native_probe_precedes_platform_binding(
                 "journal_id": str(uuid4()),
                 "revision": 1,
                 "owner": (f"{owner.chain_id}:{owner.exchange}:{native_wallet}:PAPERTRADE-001"),
-                "canonical_path": str(journal),
+                "canonical_path": str(journal.path),
             }
             return SimpleNamespace(snapshot_json=lambda: json.dumps(snapshot))
 
@@ -957,12 +959,13 @@ async def test_platform_native_never_starts_if_session_does_not_cover_exit(
         return FinalizedSessionObservation(110, "0x" + "a" * 64, 210, True, 8000)
 
     def build(account, journal, *_args):
+        journal.path.touch(mode=0o600)
         snapshot = {
             "schema_version": 1,
             "journal_id": str(uuid4()),
             "revision": 1,
             "owner": f"{account.chain_id}:{account.exchange}:{account.wallet_address}:PAPERTRADE-001",
-            "canonical_path": str(journal),
+            "canonical_path": str(journal.path),
         }
         return SimpleNamespace(
             dispose=lambda: None,
@@ -990,6 +993,186 @@ async def test_platform_native_never_starts_if_session_does_not_cover_exit(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "case", ["recover", "missing", "replacement", "uuid", "rollback", "session"]
+)
+async def test_signed_papertrade_reopens_only_the_registered_journal(
+    signed_handoff_target, papertrade_platform_credential, tmp_path, monkeypatch, case
+):
+    import json
+
+    from custos.core.local_runtime_state import RuntimeStoreIdentity
+    from custos.core.platform_process_fence import PlatformProcessRegistry
+    from custos.core.platform_process_identity import PlatformFenceError
+    from custos.engines.nautilus import papertrade_platform_opening as opening
+    from tests.integration.platform_process_fence_worker import signed_process_store
+
+    handoff, owner, _, store, verified = signed_handoff_target
+    authority = EngineLifecycleAuthority.from_verified_command(verified)
+    registry = PlatformProcessRegistry.initialize(tmp_path / "platform", host_scope_id=uuid4())
+    registry.register_store(store)
+    binding = registry.binding
+    journal_id = uuid4()
+    revision = 1
+    calls = []
+
+    def build(account, journal, *_args):
+        assert handoff.observe(owner).lock_state == "held"
+        calls.append(journal)
+        if journal.journal_id is None:
+            assert journal.native_open_args == {"journal_mode": "initialize_new"}
+            journal.path.touch(mode=0o600)
+        else:
+            assert journal.native_open_args == {
+                "journal_mode": "recover_existing",
+                "expected_journal_id": str(journal_id),
+                "minimum_journal_revision": 6,
+            }
+
+        def snapshot_json():
+            observed_id = uuid4() if len(calls) == 2 and case == "uuid" else journal_id
+            return json.dumps(
+                {
+                    "schema_version": 1,
+                    "journal_id": str(observed_id),
+                    "revision": revision,
+                    "owner": f"{account.chain_id}:{account.exchange}:{account.wallet_address}:PAPERTRADE-001",
+                    "canonical_path": str(journal.path),
+                }
+            )
+
+        return SimpleNamespace(
+            dispose=lambda: None,
+            probe=SimpleNamespace(snapshot_json=snapshot_json),
+        )
+
+    monkeypatch.setattr(opening, "_build_native_node", build)
+    monkeypatch.setattr(opening, "_native_journal_probe", lambda node: node.probe)
+    first = opening.PapertradeClosedOpening(registry, store, handoff, authority)
+    try:
+        first.prepare(papertrade_platform_credential)
+        assert store.load_opening_gate_state_sync(authority) == "awaiting_release"
+        revision = 6
+    finally:
+        first.close()
+        registry.close()
+    assert handoff.observe(owner).lock_state == "free"
+
+    path = calls[0].path
+    credential = papertrade_platform_credential.copy()
+    if case == "missing":
+        path.unlink()
+    elif case == "replacement":
+        path.rename(path.with_suffix(".retained"))
+        path.touch(mode=0o600)
+    elif case == "session":
+        credential["api_secret"] = "0x" + "7" * 64
+    elif case == "rollback":
+        revision = 5
+
+    reopened = PlatformProcessRegistry.open_registered(binding)
+    second = opening.PapertradeClosedOpening(reopened, store, handoff, authority)
+    try:
+        if case == "recover":
+            second.prepare(credential)
+            assert handoff.observe(owner).lock_state == "held"
+            assert len(calls) == 2
+            assert calls[1].path == path
+            assert store.load_opening_gate_state_sync(authority) == "awaiting_release"
+            _assert_forked_checkpoint_refuses(
+                second._lease, RuntimeStoreIdentity(journal_id, revision)
+            )
+            context = store.platform_process_snapshot(authority).context
+            await signed_process_store(
+                tmp_path / "signed-runner.sqlite3",
+                {
+                    "connector": "papertrade",
+                    "trading_mode": "live",
+                    "tenant_id": context.tenant_id,
+                    "runner_id": str(context.runner_id),
+                    "instance_id": str(authority.deployment_instance_id),
+                    "promotion_id": context.spec["promotion_id"],
+                    "venue": context.spec["nautilus_config"]["venue"],
+                    "generation": 2,
+                    "lifecycle_state": "stopped",
+                },
+            )
+            revision = 7
+        else:
+            expected = {
+                "missing": "platform_registry_storage_unavailable",
+                "replacement": "platform_storage_replaced",
+                "uuid": "platform_storage_replaced",
+                "rollback": "platform_storage_continuity_regressed",
+                "session": "platform_storage_binding_differs",
+            }[case]
+            with pytest.raises(PlatformFenceError, match=expected):
+                second.prepare(credential)
+            assert len(calls) == (2 if case in {"uuid", "rollback"} else 1)
+    finally:
+        second.close()
+        reopened.close()
+    assert handoff.observe(owner).lock_state == "free"
+    if case == "recover":
+        with sqlite3.connect(binding.authority_root / "registry.sqlite3") as connection:
+            assert connection.execute(
+                "SELECT revision FROM platform_papertrade_journals"
+            ).fetchone() == (7,)
+
+
+def _assert_forked_checkpoint_refuses(lease, observed):
+    import os
+    import select
+    import signal
+    import warnings
+
+    from custos.core.platform_process_identity import PlatformFenceError
+
+    def hold(lock, ready, release):
+        with lock:
+            ready.set()
+            release.wait()
+
+    for lock in (lease._registry._mutex, lease._state_lock):
+        ready, release = threading.Event(), threading.Event()
+        worker = threading.Thread(target=hold, args=(lock, ready, release))
+        worker.start()
+        read_end, write_end = os.pipe()
+        pid = 0
+        completed = False
+        try:
+            assert ready.wait(2)
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", category=DeprecationWarning, message=r".*fork.*")
+                pid = os.fork()
+            if pid == 0:
+                try:
+                    lease.checkpoint_papertrade_journal(observed)
+                except PlatformFenceError as error:
+                    if error.reason_code == "platform_owner_stale":
+                        os.write(write_end, b"refused")
+                        os._exit(0)
+                os._exit(1)
+            assert select.select([read_end], [], [], 2)[0], (
+                "forked checkpoint waited on an inherited lock"
+            )
+            assert os.read(read_end, 7) == b"refused"
+            completed = True
+        finally:
+            release.set()
+            worker.join()
+            os.close(read_end)
+            os.close(write_end)
+            if pid:
+                if not completed:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                os.waitpid(pid, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "case",
     [
         "success",
@@ -1012,6 +1195,7 @@ async def test_held_papertrade_observation_drains_before_releasing_lock(
 ):
     import json
 
+    from custos.core.local_runtime_state import RuntimeStoreIdentity
     from custos.core.platform_process_fence import PlatformProcessRegistry
     from custos.engines.nautilus import papertrade_platform_opening as opening
     from custos.engines.nautilus import production_preflight
@@ -1069,7 +1253,7 @@ async def test_held_papertrade_observation_drains_before_releasing_lock(
         queue_node_count=0,
         consumable_debt_raw=0,
         balance_raw=int(public["balance"]) + (case == "cash_mismatch"),
-        journal=SimpleNamespace(store_id=uuid4()),
+        journal=RuntimeStoreIdentity(uuid4(), 4),
         checkpoint_revision=4,
         account_snapshot_keccak256="0x" + "a" * 64,
     )
@@ -1096,6 +1280,7 @@ async def test_held_papertrade_observation_drains_before_releasing_lock(
         assert handoff.observe(owner).lock_state == "held"
         assert secret == papertrade_platform_credential["api_secret"]
         assert (window.risk_increase_until, window.exit_until) == (212, 8000)
+        journal.path.touch(mode=0o600)
 
         async def run():
             began.set()
@@ -1113,10 +1298,10 @@ async def test_held_papertrade_observation_drains_before_releasing_lock(
 
         snapshot = {
             "schema_version": 1,
-            "journal_id": str(uuid4()),
-            "revision": 1,
+            "journal_id": str(native.journal.store_id),
+            "revision": native.journal.sequence,
             "owner": f"{owner.chain_id}:{owner.exchange}:{owner.wallet_address}:PAPERTRADE-001",
-            "canonical_path": str(journal),
+            "canonical_path": str(journal.path),
         }
         probe = SimpleNamespace(snapshot_json=lambda: json.dumps(snapshot))
         return SimpleNamespace(

@@ -16,6 +16,47 @@ from custos.core.runner_fact import RunnerFactOutbox
 from tests.test_runner_fact_store import _runner_fact_store, _verified_command
 
 
+def test_papertrade_journal_upgrade_preserves_the_host_marker_and_old_store_binding(tmp_path):
+    from custos.core.platform_process_fence import PlatformProcessRegistry, _registry_guards
+
+    outbox, store = _runner_fact_store(tmp_path / "runner.sqlite3")
+    registry = PlatformProcessRegistry.initialize(tmp_path / "authority", host_scope_id=uuid4())
+    registry.register_store(store)
+    binding = registry.binding
+    registry.close()
+
+    marker = binding.authority_root / "registry.identity"
+    database = binding.authority_root / "registry.sqlite3"
+    retained = marker.read_bytes()
+    device_inode = marker.stat().st_dev, marker.stat().st_ino
+    with sqlite3.connect(database) as connection:
+        connection.execute("DROP TABLE platform_papertrade_journals")
+        connection.execute("DROP TRIGGER platform_registry_meta_guard_update")
+        connection.execute("UPDATE platform_registry_meta SET schema_version=1")
+        connection.execute(_registry_guards(1)["platform_registry_meta_guard_update"])
+        row = connection.execute("SELECT * FROM platform_store_bindings").fetchone()
+
+    upgraded = PlatformProcessRegistry.open_registered(binding)
+    try:
+        assert marker.read_bytes() == retained
+        assert (marker.stat().st_dev, marker.stat().st_ino) == device_inode
+        with sqlite3.connect(database) as connection:
+            assert connection.execute(
+                "SELECT schema_version FROM platform_registry_meta"
+            ).fetchone() == (2,)
+            assert connection.execute("SELECT * FROM platform_store_bindings").fetchone() == row
+            assert connection.execute(
+                "SELECT count(*) FROM platform_papertrade_journals"
+            ).fetchone() == (0,)
+        assert str(outbox.platform_storage_snapshot().store_id) == row[0]
+    finally:
+        upgraded.close()
+    with sqlite3.connect(database) as connection:
+        connection.execute("DROP TABLE platform_papertrade_journals")
+    with pytest.raises(PlatformFenceError, match="platform_registry_schema_differs"):
+        PlatformProcessRegistry.open_registered(binding)
+
+
 def test_new_runner_store_has_one_identity_that_survives_reopening(tmp_path):
     database = tmp_path / "runner.sqlite3"
     first = RunnerFactOutbox(database).platform_storage_snapshot()

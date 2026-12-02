@@ -226,13 +226,25 @@ fresh account observation remain prerequisites for a Papertrade start.
 
 For the Papertrade opening preparation, the host builds the fixed Native
 client with the target session from the scoped vault and a private
-temporary preparation journal. The original account lock is held
-throughout. Before a platform owner is recorded, the
-sole execution client's journal probe must match the expected chain,
-Exchange, wallet, account ID and journal path. The platform process uses
-the same already-held account lock. A mismatch discards the node before
-releasing the lock. A failed disposal keeps the preparation owned so a
-stop can retry cleanup.
+journal in the registered platform authority directory. The original
+account lock is held throughout. The registry reserves one path per
+target UUID and binds it to the runner store, durable signed command
+and session address. Before starting Native, the host retains the journal
+UUID, file identity and minimum revision through the closed process lease.
+The sole execution client's journal probe must match the expected chain,
+Exchange, wallet, account ID and journal path.
+
+A later process opens the same journal in registered recovery mode. A
+missing or replaced file, foreign scope or session, or regressing Native
+revision refuses recovery. The host can retry initial creation after a
+reservation only while no journal file or registered identity exists.
+An unbound file leaves the target closed. On stop, the leased host saves
+the last Native revision before disposing the node and releasing the locks.
+A failed checkpoint or disposal retains ownership for cleanup.
+
+Opening a version 1 platform registry upgrades its SQLite schema in one
+transaction. The host marker and existing claims remain valid. Stop
+processes using the old schema before the coordinated upgrade.
 
 The signed desired state supplies integer Unix seconds in
 `nautilus_config.venue.execution_window`, with exactly

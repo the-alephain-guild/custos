@@ -78,11 +78,13 @@ class HandoffAccountLease:
         if self._pid != os.getpid():
             raise RuntimeFenceStale("handoff account lease belongs to another process")
 
-    def assert_current(self) -> None:
+    def assert_current(self, *, context: PlatformProcessContext | None = None) -> None:
         self._require_process()
         with self._lock:
             if self._closed:
                 raise RuntimeFenceStale("handoff account lease is closed")
+            if context is not None and context != self._context:
+                raise RuntimeFenceStale("handoff account lease belongs to another signed target")
             checkpoint = self._registry._prepare_handoff_commit_locked(
                 self._account, self._descriptor
             )

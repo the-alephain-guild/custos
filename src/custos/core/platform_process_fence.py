@@ -12,6 +12,7 @@ import sys
 import threading
 import tomllib
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -32,12 +33,14 @@ from custos.core.platform_process_identity import (
 from custos.core.runtime_authority import RuntimeAccountOccupied, RuntimeAuthorityError
 
 if TYPE_CHECKING:
-    from custos.core.local_runtime_state import RuntimeAuthorityRegistry
+    from custos.core.local_runtime_state import RuntimeAuthorityRegistry, RuntimeStoreIdentity
+    from custos.core.platform_process_identity import PlatformProcessContext
     from custos.core.runtime_account_guard import HandoffAccountLease
 
 _DESCRIPTORS: set[int] = set()
 _DESCRIPTOR_GUARD = threading.RLock()
 _MAX_EPOCH = 2**63 - 1
+_REGISTRY_SCHEMA_VERSION = 2
 _REGISTRY_DDL = """
 CREATE TABLE platform_registry_meta(registry_id TEXT NOT NULL,host_scope_id TEXT NOT NULL,schema_version INTEGER NOT NULL);
 CREATE TABLE platform_registry_files(name TEXT PRIMARY KEY,device INTEGER NOT NULL,inode INTEGER NOT NULL);
@@ -50,17 +53,28 @@ CREATE TABLE platform_process_claims(owner_id TEXT PRIMARY KEY,store_id TEXT NOT
 CREATE TABLE platform_alias_heads(digest TEXT PRIMARY KEY,alias BLOB NOT NULL,owner_id TEXT NOT NULL,
  process_epoch INTEGER NOT NULL,device INTEGER NOT NULL,inode INTEGER NOT NULL);
 """
+_JOURNAL_DDL = """
+CREATE TABLE platform_papertrade_journals(
+ instance_id TEXT PRIMARY KEY,store_id TEXT NOT NULL,context BLOB NOT NULL,session_address TEXT NOT NULL,
+ journal_id TEXT UNIQUE,device INTEGER,inode INTEGER,revision INTEGER,
+ CHECK((journal_id IS NULL AND device IS NULL AND inode IS NULL AND revision IS NULL) OR
+       (journal_id IS NOT NULL AND typeof(device)='integer' AND typeof(inode)='integer'
+        AND typeof(revision)='integer' AND revision>0)));
+"""
 
 
-def _registry_guards() -> dict[str, str]:
+def _registry_guards(version: int = _REGISTRY_SCHEMA_VERSION) -> dict[str, str]:
     guards = {}
-    for table in (
+    tables = (
         "platform_registry_meta",
         "platform_registry_files",
         "platform_store_bindings",
         "platform_process_claims",
         "platform_alias_heads",
-    ):
+    )
+    if version >= 2:
+        tables += ("platform_papertrade_journals",)
+    for table in tables:
         name = table + "_no_delete"
         guards[name] = (
             f"CREATE TRIGGER {name} BEFORE DELETE ON {table} BEGIN SELECT RAISE(ABORT,'platform history is retained'); END"
@@ -71,6 +85,7 @@ def _registry_guards() -> dict[str, str]:
             "platform_process_claims": "owner_id",
             "platform_alias_heads": "digest",
             "platform_registry_files": "name",
+            "platform_papertrade_journals": "instance_id",
         }.get(table)
         condition = "1" if key is None else f"{key}=NEW.{key}"
         guards[name] = (
@@ -83,6 +98,14 @@ def _registry_guards() -> dict[str, str]:
         "platform_alias_heads": "NEW.digest<>OLD.digest OR NEW.alias<>OLD.alias OR NEW.device<>OLD.device OR NEW.inode<>OLD.inode OR typeof(NEW.process_epoch)<>'integer' OR NEW.process_epoch<=OLD.process_epoch",
         "platform_process_claims": "NEW.owner_id<>OLD.owner_id OR NEW.store_id<>OLD.store_id OR NEW.process_epoch<>OLD.process_epoch OR NEW.aliases<>OLD.aliases OR NEW.context<>OLD.context OR NEW.adapter_binding<>OLD.adapter_binding OR NOT ((OLD.phase='claim_pending' AND NEW.phase='claimed_closed' AND NEW.reason IS NULL) OR (OLD.phase IN ('claim_pending','claimed_closed') AND NEW.phase='recovery_required' AND NEW.reason='abandoned_claim') OR (OLD.phase='claimed_closed' AND NEW.phase='retired' AND NEW.reason IS NULL))",
     }
+    if version >= 2:
+        updates["platform_papertrade_journals"] = (
+            "NEW.instance_id<>OLD.instance_id OR NEW.store_id<>OLD.store_id OR NEW.context<>OLD.context "
+            "OR NEW.session_address<>OLD.session_address OR "
+            "(OLD.journal_id IS NOT NULL AND (NEW.journal_id IS NOT OLD.journal_id "
+            "OR NEW.device IS NOT OLD.device OR NEW.inode IS NOT OLD.inode "
+            "OR typeof(NEW.revision)<>'integer' OR NEW.revision<OLD.revision))"
+        )
     for table, condition in updates.items():
         name = table + "_guard_update"
         guards[name] = (
@@ -91,13 +114,18 @@ def _registry_guards() -> dict[str, str]:
     return guards
 
 
-def _validate_registry_schema(connection):
+def _validate_registry_schema(connection) -> int:
+    versions = connection.execute("SELECT schema_version FROM platform_registry_meta").fetchall()
+    if len(versions) != 1 or type(versions[0][0]) is not int or versions[0][0] not in (1, 2):
+        raise PlatformFenceError("platform_registry_schema_differs")
+    version = versions[0][0]
     expected = {}
-    for statement in _REGISTRY_DDL.split(";"):
+    schema = _REGISTRY_DDL + (_JOURNAL_DDL if version >= 2 else "")
+    for statement in schema.split(";"):
         if statement.strip():
             expected[statement.split()[2].split("(")[0]] = " ".join(statement.split())
     expected.update(
-        {name: " ".join(statement.split()) for name, statement in _registry_guards().items()}
+        {name: " ".join(statement.split()) for name, statement in _registry_guards(version).items()}
     )
     actual = {
         row[0]: " ".join(row[1].split())
@@ -107,6 +135,26 @@ def _validate_registry_schema(connection):
     }
     if actual != expected:
         raise PlatformFenceError("platform_registry_schema_differs")
+    return version
+
+
+@dataclass(frozen=True)
+class PlatformPapertradeJournal:
+    path: Path
+    session_address: str
+    journal_id: UUID | None
+    file_identity: tuple[int, int] | None
+    minimum_revision: int
+
+    @property
+    def native_open_args(self) -> dict[str, str | int]:
+        if self.journal_id is None:
+            return {"journal_mode": "initialize_new"}
+        return {
+            "journal_mode": "recover_existing",
+            "expected_journal_id": str(self.journal_id),
+            "minimum_journal_revision": self.minimum_revision,
+        }
 
 
 def _fork_child() -> None:
@@ -144,6 +192,14 @@ def _close(descriptor: int) -> None:
 
 def _identity(value) -> tuple[int, int]:
     return value.st_dev, value.st_ino
+
+
+def _papertrade_journal_file(path: Path) -> tuple[int, int]:
+    _require_private(path, directory=False)
+    value = path.lstat()
+    if not stat.S_ISREG(value.st_mode) or value.st_nlink != 1:
+        raise PlatformFenceError("platform_registry_storage_unsafe")
+    return _identity(value)
 
 
 def _require_private(path: Path, *, directory: bool) -> None:
@@ -252,12 +308,12 @@ class PlatformProcessRegistry:
         try:
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("PRAGMA synchronous=FULL")
-            connection.executescript(_REGISTRY_DDL)
+            connection.executescript(_REGISTRY_DDL + _JOURNAL_DDL)
             for statement in _registry_guards().values():
                 connection.execute(statement)
             connection.execute(
-                "INSERT INTO platform_registry_meta VALUES(?,?,1)",
-                (str(registry_id), str(host_scope_id)),
+                "INSERT INTO platform_registry_meta VALUES(?,?,?)",
+                (str(registry_id), str(host_scope_id), _REGISTRY_SCHEMA_VERSION),
             )
             connection.commit()
         finally:
@@ -403,10 +459,9 @@ class PlatformProcessRegistry:
             registry._require_current()
             with registry._transaction(write=False) as connection:
                 rows = connection.execute("SELECT * FROM platform_registry_meta").fetchall()
-                if len(rows) != 1 or tuple(rows[0]) != (
+                if len(rows) != 1 or tuple(rows[0])[:2] != (
                     str(binding.registry_id),
                     str(binding.host_scope_id),
-                    1,
                 ):
                     raise PlatformFenceError("platform_registry_binding_invalid")
                 marker_identity = connection.execute(
@@ -416,6 +471,9 @@ class PlatformProcessRegistry:
                     os.fstat(descriptor)
                 ):
                     raise PlatformFenceError("platform_registry_replaced")
+                version = rows[0]["schema_version"]
+            if version < _REGISTRY_SCHEMA_VERSION:
+                registry._upgrade_schema()
             return registry
         except BaseException as error:
             for descriptor in registry._fds.values():
@@ -465,6 +523,101 @@ class PlatformProcessRegistry:
             raise PlatformFenceError("platform_registry_unavailable") from error
         finally:
             connection.close()
+
+    def _upgrade_schema(self) -> None:
+        with self._transaction() as connection:
+            if _validate_registry_schema(connection) == _REGISTRY_SCHEMA_VERSION:
+                return
+            connection.execute(_JOURNAL_DDL)
+            for name, statement in _registry_guards().items():
+                if name.startswith("platform_papertrade_journals_"):
+                    connection.execute(statement)
+            # The marker describes the host identity format, which is unchanged.
+            # Only this transaction changes the guarded database schema version.
+            connection.execute("DROP TRIGGER platform_registry_meta_guard_update")
+            connection.execute(
+                "UPDATE platform_registry_meta SET schema_version=?",
+                (_REGISTRY_SCHEMA_VERSION,),
+            )
+            connection.execute(_registry_guards()["platform_registry_meta_guard_update"])
+            _validate_registry_schema(connection)
+
+    def prepare_papertrade_journal(
+        self,
+        store,
+        context: PlatformProcessContext,
+        handoff: HandoffAccountLease,
+        session_address: str,
+    ) -> PlatformPapertradeJournal:
+        self._require_store(store)
+        try:
+            handoff.assert_current(context=context)
+        except (OSError, sqlite3.Error, RuntimeAuthorityError) as error:
+            raise PlatformFenceError("platform_handoff_account_unavailable") from error
+        snapshot = store.platform_process_snapshot(context.authority)
+        if snapshot.context != context or context.spec["connector"] != "papertrade":
+            raise PlatformFenceError("platform_desired_stale")
+        instance = str(context.authority.deployment_instance_id)
+        with self._transaction() as connection:
+            self._check_snapshot(connection, snapshot)
+            saved = connection.execute(
+                "SELECT * FROM platform_papertrade_journals WHERE instance_id=?", (instance,)
+            ).fetchone()
+            if saved is None:
+                connection.execute(
+                    "INSERT INTO platform_papertrade_journals (instance_id,store_id,context,session_address) VALUES(?,?,?,?)",
+                    (
+                        instance,
+                        str(snapshot.storage.store_id),
+                        context.binding_bytes,
+                        session_address,
+                    ),
+                )
+            return self._load_papertrade_journal(
+                connection, context, snapshot.storage.store_id, session_address
+            )
+
+    def _load_papertrade_journal(
+        self,
+        connection,
+        context,
+        store_id: UUID,
+        session_address: str,
+        *,
+        initializing: bool = False,
+    ) -> PlatformPapertradeJournal:
+        instance = str(context.authority.deployment_instance_id)
+        path = self.binding.authority_root / f"papertrade-{instance}.redb"
+        saved = connection.execute(
+            "SELECT * FROM platform_papertrade_journals WHERE instance_id=?", (instance,)
+        ).fetchone()
+        if saved is None or (
+            saved["store_id"],
+            bytes(saved["context"]),
+            saved["session_address"],
+        ) != (str(store_id), context.binding_bytes, session_address):
+            raise PlatformFenceError("platform_storage_binding_differs")
+        if saved["journal_id"] is None:
+            if not initializing:
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise PlatformFenceError("platform_storage_unregistered")
+            return PlatformPapertradeJournal(path, session_address, None, None, 0)
+        identity = (saved["device"], saved["inode"])
+        if _papertrade_journal_file(path) != identity:
+            raise PlatformFenceError("platform_storage_replaced")
+        try:
+            journal_id = UUID(saved["journal_id"])
+        except ValueError as error:
+            raise PlatformFenceError("platform_storage_identity_invalid") from error
+        if str(journal_id) != saved["journal_id"] or journal_id.int == 0:
+            raise PlatformFenceError("platform_storage_identity_invalid")
+        return PlatformPapertradeJournal(
+            path, session_address, journal_id, identity, saved["revision"]
+        )
 
     def register_store(self, store) -> None:
         self._require_store(store)
@@ -791,6 +944,7 @@ class PlatformProcessLease:
         self._pid, self._closed = os.getpid(), False
         self._state_lock = threading.RLock()
         self._handoff = handoff
+        self._papertrade_journal: PlatformPapertradeJournal | None = None
 
     def __enter__(self):
         self.assert_current()
@@ -894,6 +1048,22 @@ class PlatformProcessLease:
             except (OSError, sqlite3.Error, RuntimeAuthorityError) as error:
                 raise PlatformFenceError("platform_handoff_account_unavailable") from error
         self._registry._check_snapshot(connection, snapshot)
+        self._require_registry_claim(connection)
+        self._require_alias_locks(connection)
+        journal = self._papertrade_journal
+        if (
+            journal is not None
+            and self._registry._load_papertrade_journal(
+                connection,
+                self._account.context,
+                snapshot.storage.store_id,
+                journal.session_address,
+            )
+            != journal
+        ):
+            raise PlatformFenceError("platform_storage_binding_differs")
+
+    def _require_registry_claim(self, connection) -> sqlite3.Row:
         claim = connection.execute(
             "SELECT * FROM platform_process_claims WHERE owner_id=?", (str(self.owner_id),)
         ).fetchone()
@@ -903,6 +1073,9 @@ class PlatformProcessLease:
             or claim["process_epoch"] != self.process_epoch
         ):
             raise PlatformFenceError("platform_owner_stale")
+        return claim
+
+    def _require_alias_locks(self, connection) -> None:
         for alias, descriptor in self._locks:
             path = self._registry.binding.authority_root / "locks" / (alias.digest + ".lock")
             _require_private(path, directory=False)
@@ -918,6 +1091,77 @@ class PlatformProcessLease:
             ):
                 raise PlatformFenceError("platform_alias_lock_replaced")
 
+    def bind_papertrade_journal(
+        self, expected: PlatformPapertradeJournal, observed: RuntimeStoreIdentity
+    ) -> None:
+        snapshot = self._current_snapshot()
+        with self._state_lock:
+            if self._handoff is None or self._papertrade_journal is not None:
+                raise PlatformFenceError("platform_storage_binding_differs")
+            with self._registry._transaction() as connection:
+                self._assert_snapshot(connection, snapshot)
+                stored = self._registry._load_papertrade_journal(
+                    connection,
+                    self._account.context,
+                    snapshot.storage.store_id,
+                    expected.session_address,
+                    initializing=True,
+                )
+                if stored != expected:
+                    raise PlatformFenceError("platform_storage_binding_differs")
+                saved = self._record_papertrade_journal(connection, stored, observed)
+            self._papertrade_journal = saved
+
+    def checkpoint_papertrade_journal(self, observed: RuntimeStoreIdentity) -> None:
+        """Retain the Native watermark even when STOP supersedes the desired state."""
+        self._require_open()
+        with self._registry._mutex, self._state_lock:
+            self._require_open()
+            expected = self._papertrade_journal
+            if expected is None or self._handoff is None:
+                raise PlatformFenceError("platform_storage_unregistered")
+            try:
+                self._handoff.assert_current(context=self._account.context)
+            except (OSError, sqlite3.Error, RuntimeAuthorityError) as error:
+                raise PlatformFenceError("platform_handoff_account_unavailable") from error
+            with self._registry._transaction() as connection:
+                claim = self._require_registry_claim(connection)
+                self._require_alias_locks(connection)
+                stored = self._registry._load_papertrade_journal(
+                    connection,
+                    self._account.context,
+                    UUID(claim["store_id"]),
+                    expected.session_address,
+                )
+                if stored != expected:
+                    raise PlatformFenceError("platform_storage_binding_differs")
+                saved = self._record_papertrade_journal(connection, stored, observed)
+            self._papertrade_journal = saved
+
+    def _record_papertrade_journal(
+        self, connection, expected: PlatformPapertradeJournal, observed: RuntimeStoreIdentity
+    ) -> PlatformPapertradeJournal:
+        if observed.store_id.int == 0 or not 1 <= observed.sequence <= _MAX_EPOCH:
+            raise PlatformFenceError("platform_storage_identity_invalid")
+        identity = _papertrade_journal_file(expected.path)
+        if expected.journal_id is not None:
+            if observed.store_id != expected.journal_id or identity != expected.file_identity:
+                raise PlatformFenceError("platform_storage_replaced")
+            if observed.sequence < expected.minimum_revision:
+                raise PlatformFenceError("platform_storage_continuity_regressed")
+        connection.execute(
+            "UPDATE platform_papertrade_journals SET journal_id=?,device=?,inode=?,revision=? WHERE instance_id=?",
+            (
+                str(observed.store_id),
+                *identity,
+                observed.sequence,
+                str(self.authority.deployment_instance_id),
+            ),
+        )
+        return PlatformPapertradeJournal(
+            expected.path, expected.session_address, observed.store_id, identity, observed.sequence
+        )
+
     def checkpoint(self) -> None:
         # Finish the outbox read before taking the registry writer; never hold two writers.
         snapshot = self._current_snapshot()
@@ -932,12 +1176,7 @@ class PlatformProcessLease:
     def retire_closed(self) -> None:
         with self._state_lock, self._registry._transaction() as connection:
             self._require_open()
-            row = connection.execute(
-                "SELECT process_epoch,phase FROM platform_process_claims WHERE owner_id=?",
-                (str(self.owner_id),),
-            ).fetchone()
-            if row is None or row[0] != self.process_epoch or row[1] != "claimed_closed":
-                raise PlatformFenceError("platform_owner_stale")
+            self._require_registry_claim(connection)
             for alias, _ in self._locks:
                 head = connection.execute(
                     "SELECT owner_id,process_epoch FROM platform_alias_heads WHERE digest=?",

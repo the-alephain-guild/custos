@@ -6,12 +6,15 @@ import asyncio
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Any, cast
 
 from custos.core.engine_protocol import EngineDeploymentRefused, EngineLifecycleAuthority
-from custos.core.local_runtime_state import RuntimeAuthorityRegistry
-from custos.core.platform_process_fence import PlatformProcessLease, PlatformProcessRegistry
+from custos.core.local_runtime_state import RuntimeAuthorityRegistry, RuntimeStoreIdentity
+from custos.core.platform_process_fence import (
+    PlatformPapertradeJournal,
+    PlatformProcessLease,
+    PlatformProcessRegistry,
+)
 from custos.core.platform_process_identity import (
     PlatformAccountAliases,
     PlatformFenceError,
@@ -97,7 +100,7 @@ class _ExecutionWindow:
 
 def _build_native_node(
     account: RuntimeAccountIdentity,
-    journal: Path,
+    journal: PlatformPapertradeJournal,
     secret: str,
     leverage: int,
     window: _ExecutionWindow,
@@ -114,14 +117,14 @@ def _build_native_node(
     config = PapertradeExecutionClientConfig(
         AccountId(_ACCOUNT_ID),
         account.wallet_address,
-        str(journal),
+        str(journal.path),
         "custos-platform-papertrade-opening",
         session_private_key=secret,
         leverage=leverage,
-        journal_mode="initialize_new",
         risk_increase_until=window.risk_increase_until,
         exit_until=window.exit_until,
         risk_blocker=blocker,
+        **journal.native_open_args,
     )
     return _build_papertrade_account_node(config, "CUSTOS-PAPERTRADE-OPENING")
 
@@ -130,6 +133,19 @@ def _native_journal_probe(node):
     from nautilus_trader.model import ClientId
 
     return node.journal_identity_probe(ClientId(_CLIENT_ID), require_sole_execution_client=True)
+
+
+def _read_journal_identity(
+    probe: NativeJournalProbe, account: RuntimeAccountIdentity, journal: Path
+) -> RuntimeStoreIdentity:
+    try:
+        return journal_identity(
+            decode_document(probe.snapshot_json(), maximum_bytes=4096),
+            owner=f"{account.chain_id}:{account.exchange}:{account.wallet_address}:{_ACCOUNT_ID}",
+            path=journal,
+        )
+    except (ValueError, RuntimeError) as error:
+        raise PlatformFenceError("platform_adapter_identity_differs") from error
 
 
 class PapertradeTargetCredentialInvalid(ValueError):
@@ -175,7 +191,6 @@ class PapertradeClosedOpening:
         self._authority = authority
         self._account_lock: HandoffAccountLease | None = None
         self._lease: PlatformProcessLease | None = None
-        self._scratch: TemporaryDirectory | None = None
         self._node: Any = None
         self._prepared: (
             tuple[RuntimeAccountIdentity, Path, NativeJournalProbe, str, _ExecutionWindow] | None
@@ -207,10 +222,9 @@ class PapertradeClosedOpening:
                     "Papertrade target session was used by the source"
                 )
             window = _ExecutionWindow.from_context(context)
-            self._scratch = TemporaryDirectory(
-                prefix=".papertrade-opening-", dir=self._handoff.root
+            journal = self._platform.prepare_papertrade_journal(
+                self._store, context, self._account_lock, target_session
             )
-            journal = (Path(self._scratch.name) / "opening.redb").resolve()
             self._node = _build_native_node(
                 account,
                 journal,
@@ -218,25 +232,16 @@ class PapertradeClosedOpening:
                 context.spec["leverage"],
                 window,
             )
-            try:
-                probe = _native_journal_probe(self._node)
-                owner = (
-                    f"{account.chain_id}:{account.exchange}:{account.wallet_address}:{_ACCOUNT_ID}"
-                )
-                journal_identity(
-                    decode_document(probe.snapshot_json(), maximum_bytes=4096),
-                    owner=owner,
-                    path=journal,
-                )
-            except (ValueError, RuntimeError) as error:
-                raise PlatformFenceError("platform_adapter_identity_differs") from error
+            probe = _native_journal_probe(self._node)
+            observed = _read_journal_identity(probe, account, journal.path)
             native_account = PlatformAccountAliases._from_native_resolution(
                 context, signed_account_aliases(context), canonical_platform_bytes(asdict(account))
             )
             self._lease = self._platform.claim_closed(
                 self._store, native_account, held_handoff=self._account_lock
             )
-            self._prepared = account, journal, probe, target_session, window
+            self._lease.bind_papertrade_journal(journal, observed)
+            self._prepared = account, journal.path, probe, target_session, window
         except BaseException:
             self.close()
             raise
@@ -316,6 +321,7 @@ class PapertradeClosedOpening:
         if self._stop_requested:
             raise RuntimeAuthorityError("Papertrade opening was stopped during observation")
         lease.assert_current()
+        lease.checkpoint_papertrade_journal(native.journal)
         now = time.time()
         observation.flat.require_fresh(now=now, maximum_age=_MAXIMUM_ACCOUNT_AGE)
         window.require_time()
@@ -325,14 +331,16 @@ class PapertradeClosedOpening:
         if self._running is not None and not self._running.done():
             raise RuntimeAuthorityError("Papertrade observation cannot be disposed while running")
         if self._node is not None:
+            if self._lease is not None and self._prepared is not None:
+                account, journal, probe, _, _ = self._prepared
+                self._lease.checkpoint_papertrade_journal(
+                    _read_journal_identity(probe, account, journal)
+                )
             self._node.dispose()
             self._node = None
         self._handle = None
         self._prepared = None
         self._running = None
-        if self._scratch is not None:
-            self._scratch.cleanup()
-            self._scratch = None
         if self._lease is not None:
             self._lease.close()
             self._lease = None
