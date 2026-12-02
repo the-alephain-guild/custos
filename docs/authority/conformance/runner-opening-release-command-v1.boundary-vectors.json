@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "contract_id": "alephain.crucible.runner_opening_release_command.v1",
-  "contract_revision": 1,
+  "contract_revision": 2,
   "scope": "command acceptance; signed event identity and byte checks are separate",
   "vectors": [
     {
@@ -76,6 +76,36 @@
         "credential_scope_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "credential_scope_id": "00000000-0000-0000-0000-000000000006",
         "currency": "USDT",
+        "deployment_instance_id": "00000000-0000-0000-0000-000000000004",
+        "deployment_spec_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "deployment_spec_id": "00000000-0000-0000-0000-000000000005",
+        "generation": 17,
+        "issued_at": "2026-11-11T05:00:00.123456789Z",
+        "opening_valuation_event_id": "00000000-0000-0000-0000-000000000008",
+        "release_id": "00000000-0000-0000-0000-000000000001",
+        "runner_id": "00000000-0000-0000-0000-000000000003",
+        "schema_version": 1,
+        "tenant_id": "tenant-a",
+        "trading_mode": "live"
+      }
+    },
+    {
+      "name": "papertrade_live",
+      "accept": true,
+      "command": {
+        "account_identity": {
+          "account": {
+            "chain_id": 999,
+            "exchange": "0x6cd5661646289fb6e65ea5c032310fded797d0a2",
+            "wallet_address": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "kind": "papertrade_account"
+        },
+        "basis_amount": "40000.00000001",
+        "basis_version_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "credential_scope_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "credential_scope_id": "00000000-0000-0000-0000-000000000006",
+        "currency": "USDC",
         "deployment_instance_id": "00000000-0000-0000-0000-000000000004",
         "deployment_spec_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "deployment_spec_id": "00000000-0000-0000-0000-000000000005",
@@ -2337,6 +2367,248 @@
         "credential_scope_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "credential_scope_id": "00000000-0000-0000-0000-000000000006",
         "currency": "USDT",
+        "deployment_instance_id": "00000000-0000-0000-0000-000000000004",
+        "deployment_spec_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "deployment_spec_id": "00000000-0000-0000-0000-000000000005",
+        "generation": 17,
+        "issued_at": "2026-11-11T05:00:00.123456789Z",
+        "opening_valuation_event_id": "00000000-0000-0000-0000-000000000008",
+        "release_id": "00000000-0000-0000-0000-000000000001",
+        "runner_id": "00000000-0000-0000-0000-000000000003",
+        "schema_version": 1,
+        "tenant_id": "tenant-a",
+        "trading_mode": "live"
+      }
+    },
+    {
+      "name": "papertrade_testnet",
+      "accept": false,
+      "command": {
+        "account_identity": {
+          "account": {
+            "chain_id": 999,
+            "exchange": "0x6cd5661646289fb6e65ea5c032310fded797d0a2",
+            "wallet_address": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "kind": "papertrade_account"
+        },
+        "basis_amount": "40000.00000001",
+        "basis_version_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "credential_scope_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "credential_scope_id": "00000000-0000-0000-0000-000000000006",
+        "currency": "USDC",
+        "deployment_instance_id": "00000000-0000-0000-0000-000000000004",
+        "deployment_spec_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "deployment_spec_id": "00000000-0000-0000-0000-000000000005",
+        "generation": 17,
+        "issued_at": "2026-11-11T05:00:00.123456789Z",
+        "opening_valuation_event_id": "00000000-0000-0000-0000-000000000008",
+        "release_id": "00000000-0000-0000-0000-000000000001",
+        "runner_id": "00000000-0000-0000-0000-000000000003",
+        "schema_version": 1,
+        "tenant_id": "tenant-a",
+        "trading_mode": "testnet"
+      }
+    },
+    {
+      "name": "papertrade_non_usdc",
+      "accept": false,
+      "command": {
+        "account_identity": {
+          "account": {
+            "chain_id": 999,
+            "exchange": "0x6cd5661646289fb6e65ea5c032310fded797d0a2",
+            "wallet_address": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "kind": "papertrade_account"
+        },
+        "basis_amount": "40000.00000001",
+        "basis_version_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "credential_scope_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "credential_scope_id": "00000000-0000-0000-0000-000000000006",
+        "currency": "USDT",
+        "deployment_instance_id": "00000000-0000-0000-0000-000000000004",
+        "deployment_spec_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "deployment_spec_id": "00000000-0000-0000-0000-000000000005",
+        "generation": 17,
+        "issued_at": "2026-11-11T05:00:00.123456789Z",
+        "opening_valuation_event_id": "00000000-0000-0000-0000-000000000008",
+        "release_id": "00000000-0000-0000-0000-000000000001",
+        "runner_id": "00000000-0000-0000-0000-000000000003",
+        "schema_version": 1,
+        "tenant_id": "tenant-a",
+        "trading_mode": "live"
+      }
+    },
+    {
+      "name": "invalid_papertrade_chain_id_998",
+      "accept": false,
+      "command": {
+        "account_identity": {
+          "account": {
+            "chain_id": 998,
+            "exchange": "0x6cd5661646289fb6e65ea5c032310fded797d0a2",
+            "wallet_address": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "kind": "papertrade_account"
+        },
+        "basis_amount": "40000.00000001",
+        "basis_version_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "credential_scope_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "credential_scope_id": "00000000-0000-0000-0000-000000000006",
+        "currency": "USDC",
+        "deployment_instance_id": "00000000-0000-0000-0000-000000000004",
+        "deployment_spec_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "deployment_spec_id": "00000000-0000-0000-0000-000000000005",
+        "generation": 17,
+        "issued_at": "2026-11-11T05:00:00.123456789Z",
+        "opening_valuation_event_id": "00000000-0000-0000-0000-000000000008",
+        "release_id": "00000000-0000-0000-0000-000000000001",
+        "runner_id": "00000000-0000-0000-0000-000000000003",
+        "schema_version": 1,
+        "tenant_id": "tenant-a",
+        "trading_mode": "live"
+      }
+    },
+    {
+      "name": "invalid_papertrade_chain_id_999.0",
+      "accept": false,
+      "command": {
+        "account_identity": {
+          "account": {
+            "chain_id": 999.0,
+            "exchange": "0x6cd5661646289fb6e65ea5c032310fded797d0a2",
+            "wallet_address": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "kind": "papertrade_account"
+        },
+        "basis_amount": "40000.00000001",
+        "basis_version_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "credential_scope_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "credential_scope_id": "00000000-0000-0000-0000-000000000006",
+        "currency": "USDC",
+        "deployment_instance_id": "00000000-0000-0000-0000-000000000004",
+        "deployment_spec_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "deployment_spec_id": "00000000-0000-0000-0000-000000000005",
+        "generation": 17,
+        "issued_at": "2026-11-11T05:00:00.123456789Z",
+        "opening_valuation_event_id": "00000000-0000-0000-0000-000000000008",
+        "release_id": "00000000-0000-0000-0000-000000000001",
+        "runner_id": "00000000-0000-0000-0000-000000000003",
+        "schema_version": 1,
+        "tenant_id": "tenant-a",
+        "trading_mode": "live"
+      },
+      "schema_accept": true
+    },
+    {
+      "name": "invalid_papertrade_exchange_0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "accept": false,
+      "command": {
+        "account_identity": {
+          "account": {
+            "chain_id": 999,
+            "exchange": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "wallet_address": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "kind": "papertrade_account"
+        },
+        "basis_amount": "40000.00000001",
+        "basis_version_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "credential_scope_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "credential_scope_id": "00000000-0000-0000-0000-000000000006",
+        "currency": "USDC",
+        "deployment_instance_id": "00000000-0000-0000-0000-000000000004",
+        "deployment_spec_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "deployment_spec_id": "00000000-0000-0000-0000-000000000005",
+        "generation": 17,
+        "issued_at": "2026-11-11T05:00:00.123456789Z",
+        "opening_valuation_event_id": "00000000-0000-0000-0000-000000000008",
+        "release_id": "00000000-0000-0000-0000-000000000001",
+        "runner_id": "00000000-0000-0000-0000-000000000003",
+        "schema_version": 1,
+        "tenant_id": "tenant-a",
+        "trading_mode": "live"
+      }
+    },
+    {
+      "name": "invalid_papertrade_wallet_address_0x0000000000000000000000000000000000000000",
+      "accept": false,
+      "command": {
+        "account_identity": {
+          "account": {
+            "chain_id": 999,
+            "exchange": "0x6cd5661646289fb6e65ea5c032310fded797d0a2",
+            "wallet_address": "0x0000000000000000000000000000000000000000"
+          },
+          "kind": "papertrade_account"
+        },
+        "basis_amount": "40000.00000001",
+        "basis_version_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "credential_scope_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "credential_scope_id": "00000000-0000-0000-0000-000000000006",
+        "currency": "USDC",
+        "deployment_instance_id": "00000000-0000-0000-0000-000000000004",
+        "deployment_spec_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "deployment_spec_id": "00000000-0000-0000-0000-000000000005",
+        "generation": 17,
+        "issued_at": "2026-11-11T05:00:00.123456789Z",
+        "opening_valuation_event_id": "00000000-0000-0000-0000-000000000008",
+        "release_id": "00000000-0000-0000-0000-000000000001",
+        "runner_id": "00000000-0000-0000-0000-000000000003",
+        "schema_version": 1,
+        "tenant_id": "tenant-a",
+        "trading_mode": "live"
+      }
+    },
+    {
+      "name": "invalid_papertrade_wallet_address_0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "accept": false,
+      "command": {
+        "account_identity": {
+          "account": {
+            "chain_id": 999,
+            "exchange": "0x6cd5661646289fb6e65ea5c032310fded797d0a2",
+            "wallet_address": "0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          },
+          "kind": "papertrade_account"
+        },
+        "basis_amount": "40000.00000001",
+        "basis_version_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "credential_scope_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "credential_scope_id": "00000000-0000-0000-0000-000000000006",
+        "currency": "USDC",
+        "deployment_instance_id": "00000000-0000-0000-0000-000000000004",
+        "deployment_spec_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "deployment_spec_id": "00000000-0000-0000-0000-000000000005",
+        "generation": 17,
+        "issued_at": "2026-11-11T05:00:00.123456789Z",
+        "opening_valuation_event_id": "00000000-0000-0000-0000-000000000008",
+        "release_id": "00000000-0000-0000-0000-000000000001",
+        "runner_id": "00000000-0000-0000-0000-000000000003",
+        "schema_version": 1,
+        "tenant_id": "tenant-a",
+        "trading_mode": "live"
+      }
+    },
+    {
+      "name": "invalid_papertrade_credential_unexpected",
+      "accept": false,
+      "command": {
+        "account_identity": {
+          "account": {
+            "chain_id": 999,
+            "exchange": "0x6cd5661646289fb6e65ea5c032310fded797d0a2",
+            "wallet_address": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "credential": "unexpected"
+          },
+          "kind": "papertrade_account"
+        },
+        "basis_amount": "40000.00000001",
+        "basis_version_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "credential_scope_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "credential_scope_id": "00000000-0000-0000-0000-000000000006",
+        "currency": "USDC",
         "deployment_instance_id": "00000000-0000-0000-0000-000000000004",
         "deployment_spec_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "deployment_spec_id": "00000000-0000-0000-0000-000000000005",

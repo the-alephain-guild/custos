@@ -1,7 +1,7 @@
 {
   "vector_set_version": 1,
   "contract_id": "alephain.custos.runner_fact_batch.v1",
-  "contract_revision": 8,
+  "contract_revision": 9,
   "canonicalization": "utf8-json-sort-keys-compact-v1",
   "digest": "sha256-hex",
   "error_classes": [
@@ -9193,6 +9193,202 @@
             "provider_unsupported"
           ]
         }
+      }
+    },
+    {
+      "id": "opening-papertrade-account",
+      "origin": "producer-canonical",
+      "covers": [
+        "closed opening inventory acceptance domain and preserved risk equity"
+      ],
+      "raw": "{\"batch_id\":\"75cad4d7-0404-482d-adbb-002e730496b9\",\"capability_manifest_digest\":\"6c20633e215b43e39dc3fedc458c42df3f3b3cb9b208eeb680b2fc7b14e6e173\",\"capability_version\":1,\"capability_version_id\":\"50000000-0000-4000-8000-000000000005\",\"deployment_instance_id\":\"20000000-0000-4000-8000-000000000002\",\"deployment_spec_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"deployment_spec_id\":\"30000000-0000-4000-8000-000000000003\",\"emitted_at\":\"2026-11-04T00:00:01Z\",\"facts\":[{\"account_inventory\":{\"capability_binding\":{\"capability_manifest_digest\":\"6c20633e215b43e39dc3fedc458c42df3f3b3cb9b208eeb680b2fc7b14e6e173\",\"capability_version\":1,\"capability_version_id\":\"50000000-0000-4000-8000-000000000005\",\"capture_api_revision\":\"papertrade-account-observation-v1\",\"inventory_schema_revision\":1,\"mapping_revision\":null,\"model_revision\":\"papertrade-account-state-v1\",\"runtime_artifact_digest\":null},\"completeness\":{\"balances\":null,\"common_boundary\":null,\"identity\":null,\"liabilities\":null,\"order_kinds\":null,\"ordinary_orders\":null,\"pagination\":null,\"positions\":null},\"equity_binding\":{\"amount\":null,\"capture_token\":null,\"currency\":null,\"observed_at\":null,\"reason\":\"inventory_unavailable\",\"status\":\"unproven\",\"valuation_rule\":null},\"inventory_complete\":false,\"native_capture\":null,\"observations\":{\"balances\":{\"block_height\":null,\"capture_token\":null,\"pagination\":\"unknown\",\"reason\":\"provider_unsupported\",\"received_at\":null,\"requested_at\":null,\"response_digest\":null,\"rows\":null,\"source_time\":null,\"status\":\"unavailable\"},\"identity\":{\"block_height\":123,\"capture_token\":null,\"pagination\":\"unknown\",\"reason\":null,\"received_at\":null,\"requested_at\":null,\"response_digest\":null,\"rows\":[{\"account\":{\"chain_id\":999,\"exchange\":\"0x6cd5661646289fb6e65ea5c032310fded797d0a2\",\"wallet_address\":\"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"kind\":\"papertrade_account\"}],\"source_time\":\"2026-11-04T00:00:00Z\",\"status\":\"observed\"},\"liabilities\":{\"block_height\":null,\"capture_token\":null,\"pagination\":\"unknown\",\"reason\":\"provider_unsupported\",\"received_at\":null,\"requested_at\":null,\"response_digest\":null,\"rows\":null,\"source_time\":null,\"status\":\"unavailable\"},\"ordinary_orders\":{\"block_height\":null,\"capture_token\":null,\"pagination\":\"unknown\",\"reason\":\"provider_unsupported\",\"received_at\":null,\"requested_at\":null,\"response_digest\":null,\"rows\":null,\"source_time\":null,\"status\":\"unavailable\"},\"positions\":{\"block_height\":null,\"capture_token\":null,\"pagination\":\"unknown\",\"reason\":\"provider_unsupported\",\"received_at\":null,\"requested_at\":null,\"response_digest\":null,\"rows\":null,\"source_time\":null,\"status\":\"unavailable\"}},\"reasons\":[\"provider_unsupported\"],\"scope\":{\"connector\":\"papertrade\",\"deployment_instance_id\":\"20000000-0000-4000-8000-000000000002\",\"deployment_spec_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"deployment_spec_id\":\"30000000-0000-4000-8000-000000000003\",\"generation\":7,\"runner_id\":\"10000000-0000-4000-8000-000000000001\",\"source\":{\"account\":{\"chain_id\":999,\"exchange\":\"0x6cd5661646289fb6e65ea5c032310fded797d0a2\",\"wallet_address\":\"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"kind\":\"papertrade_venue_account\"},\"tenant_id\":\"acme\",\"trading_mode\":\"live\"},\"status\":\"observed\"},\"amount\":\"1234.5\",\"currency\":\"USDC\",\"event_id\":\"92000000-0000-4000-8000-000000000006\",\"kind\":\"equity_snapshot\",\"observed_at\":\"2026-10-04T13:52:00Z\",\"seq\":1,\"trading_gate\":\"awaiting_release\"}],\"generation\":7,\"key_id\":\"ed25519-65b60673d6ed884bf01c2c222d82ada0\",\"payload_digest\":\"4ba646a274d487102f7d47886df6d53c087561bdbc888a98a41108357abcbbd0\",\"runner_id\":\"10000000-0000-4000-8000-000000000001\",\"schema_version\":1,\"signature\":\"LAwZqguFwPKxdtsdkID1-U0ZHvPjbU6tqN91rvDvsZPXOsXDRlOiGf3r4rfSKfuNHrtWeBRfmu4yIVJCzTLpDg\",\"source_seq_end\":1,\"source_seq_start\":1,\"strategy_id\":\"40000000-0000-4000-8000-000000000004\",\"tenant_id\":\"acme\",\"trading_mode\":\"live\"}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "capability_mismatch",
+        "stage": "admission"
+      },
+      "producer_input": {
+        "opening_inventory": {
+          "status": "observed",
+          "scope": {
+            "tenant_id": "acme",
+            "trading_mode": "live",
+            "runner_id": "10000000-0000-4000-8000-000000000001",
+            "deployment_instance_id": "20000000-0000-4000-8000-000000000002",
+            "deployment_spec_id": "30000000-0000-4000-8000-000000000003",
+            "deployment_spec_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "generation": 7,
+            "connector": "papertrade",
+            "source": {
+              "kind": "papertrade_venue_account",
+              "account": {
+                "chain_id": 999,
+                "exchange": "0x6cd5661646289fb6e65ea5c032310fded797d0a2",
+                "wallet_address": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              }
+            }
+          },
+          "capability_binding": {
+            "capability_version_id": "50000000-0000-4000-8000-000000000005",
+            "capability_version": 1,
+            "capability_manifest_digest": "6c20633e215b43e39dc3fedc458c42df3f3b3cb9b208eeb680b2fc7b14e6e173",
+            "inventory_schema_revision": 1,
+            "capture_api_revision": "papertrade-account-observation-v1",
+            "model_revision": "papertrade-account-state-v1",
+            "mapping_revision": null,
+            "runtime_artifact_digest": null
+          },
+          "native_capture": null,
+          "observations": {
+            "identity": {
+              "status": "observed",
+              "rows": [
+                {
+                  "kind": "papertrade_account",
+                  "account": {
+                    "chain_id": 999,
+                    "exchange": "0x6cd5661646289fb6e65ea5c032310fded797d0a2",
+                    "wallet_address": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                  }
+                }
+              ],
+              "requested_at": null,
+              "received_at": null,
+              "source_time": "2026-11-04T00:00:00Z",
+              "block_height": 123,
+              "capture_token": null,
+              "response_digest": null,
+              "pagination": "unknown",
+              "reason": null
+            },
+            "balances": {
+              "status": "unavailable",
+              "rows": null,
+              "requested_at": null,
+              "received_at": null,
+              "source_time": null,
+              "block_height": null,
+              "capture_token": null,
+              "response_digest": null,
+              "pagination": "unknown",
+              "reason": "provider_unsupported"
+            },
+            "liabilities": {
+              "status": "unavailable",
+              "rows": null,
+              "requested_at": null,
+              "received_at": null,
+              "source_time": null,
+              "block_height": null,
+              "capture_token": null,
+              "response_digest": null,
+              "pagination": "unknown",
+              "reason": "provider_unsupported"
+            },
+            "positions": {
+              "status": "unavailable",
+              "rows": null,
+              "requested_at": null,
+              "received_at": null,
+              "source_time": null,
+              "block_height": null,
+              "capture_token": null,
+              "response_digest": null,
+              "pagination": "unknown",
+              "reason": "provider_unsupported"
+            },
+            "ordinary_orders": {
+              "status": "unavailable",
+              "rows": null,
+              "requested_at": null,
+              "received_at": null,
+              "source_time": null,
+              "block_height": null,
+              "capture_token": null,
+              "response_digest": null,
+              "pagination": "unknown",
+              "reason": "provider_unsupported"
+            }
+          },
+          "completeness": {
+            "identity": null,
+            "balances": null,
+            "liabilities": null,
+            "positions": null,
+            "ordinary_orders": null,
+            "order_kinds": null,
+            "pagination": null,
+            "common_boundary": null
+          },
+          "equity_binding": {
+            "status": "unproven",
+            "capture_token": null,
+            "currency": null,
+            "amount": null,
+            "observed_at": null,
+            "valuation_rule": null,
+            "reason": "inventory_unavailable"
+          },
+          "inventory_complete": false,
+          "reasons": [
+            "provider_unsupported"
+          ]
+        }
+      }
+    },
+    {
+      "id": "opening-papertrade-wallet-mismatch",
+      "origin": "tolerance",
+      "covers": [
+        "closed opening inventory acceptance domain and preserved risk equity"
+      ],
+      "raw": "{\"batch_id\":\"beaaa97a-f883-4534-ba05-9ca07e99f95d\",\"capability_manifest_digest\":\"6c20633e215b43e39dc3fedc458c42df3f3b3cb9b208eeb680b2fc7b14e6e173\",\"capability_version\":1,\"capability_version_id\":\"50000000-0000-4000-8000-000000000005\",\"deployment_instance_id\":\"20000000-0000-4000-8000-000000000002\",\"deployment_spec_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"deployment_spec_id\":\"30000000-0000-4000-8000-000000000003\",\"emitted_at\":\"2026-11-04T00:00:01Z\",\"facts\":[{\"account_inventory\":{\"capability_binding\":{\"capability_manifest_digest\":\"6c20633e215b43e39dc3fedc458c42df3f3b3cb9b208eeb680b2fc7b14e6e173\",\"capability_version\":1,\"capability_version_id\":\"50000000-0000-4000-8000-000000000005\",\"capture_api_revision\":\"papertrade-account-observation-v1\",\"inventory_schema_revision\":1,\"mapping_revision\":null,\"model_revision\":\"papertrade-account-state-v1\",\"runtime_artifact_digest\":null},\"completeness\":{\"balances\":null,\"common_boundary\":null,\"identity\":null,\"liabilities\":null,\"order_kinds\":null,\"ordinary_orders\":null,\"pagination\":null,\"positions\":null},\"equity_binding\":{\"amount\":null,\"capture_token\":null,\"currency\":null,\"observed_at\":null,\"reason\":\"inventory_unavailable\",\"status\":\"unproven\",\"valuation_rule\":null},\"inventory_complete\":false,\"native_capture\":null,\"observations\":{\"balances\":{\"block_height\":null,\"capture_token\":null,\"pagination\":\"unknown\",\"reason\":\"provider_unsupported\",\"received_at\":null,\"requested_at\":null,\"response_digest\":null,\"rows\":null,\"source_time\":null,\"status\":\"unavailable\"},\"identity\":{\"block_height\":123,\"capture_token\":null,\"pagination\":\"unknown\",\"reason\":null,\"received_at\":null,\"requested_at\":null,\"response_digest\":null,\"rows\":[{\"account\":{\"chain_id\":999,\"exchange\":\"0x6cd5661646289fb6e65ea5c032310fded797d0a2\",\"wallet_address\":\"0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"kind\":\"papertrade_account\"}],\"source_time\":\"2026-11-04T00:00:00Z\",\"status\":\"observed\"},\"liabilities\":{\"block_height\":null,\"capture_token\":null,\"pagination\":\"unknown\",\"reason\":\"provider_unsupported\",\"received_at\":null,\"requested_at\":null,\"response_digest\":null,\"rows\":null,\"source_time\":null,\"status\":\"unavailable\"},\"ordinary_orders\":{\"block_height\":null,\"capture_token\":null,\"pagination\":\"unknown\",\"reason\":\"provider_unsupported\",\"received_at\":null,\"requested_at\":null,\"response_digest\":null,\"rows\":null,\"source_time\":null,\"status\":\"unavailable\"},\"positions\":{\"block_height\":null,\"capture_token\":null,\"pagination\":\"unknown\",\"reason\":\"provider_unsupported\",\"received_at\":null,\"requested_at\":null,\"response_digest\":null,\"rows\":null,\"source_time\":null,\"status\":\"unavailable\"}},\"reasons\":[\"provider_unsupported\"],\"scope\":{\"connector\":\"papertrade\",\"deployment_instance_id\":\"20000000-0000-4000-8000-000000000002\",\"deployment_spec_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"deployment_spec_id\":\"30000000-0000-4000-8000-000000000003\",\"generation\":7,\"runner_id\":\"10000000-0000-4000-8000-000000000001\",\"source\":{\"account\":{\"chain_id\":999,\"exchange\":\"0x6cd5661646289fb6e65ea5c032310fded797d0a2\",\"wallet_address\":\"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"kind\":\"papertrade_venue_account\"},\"tenant_id\":\"acme\",\"trading_mode\":\"live\"},\"status\":\"observed\"},\"amount\":\"1234.5\",\"currency\":\"USDC\",\"event_id\":\"92000000-0000-4000-8000-000000000006\",\"kind\":\"equity_snapshot\",\"observed_at\":\"2026-10-04T13:52:00Z\",\"seq\":1,\"trading_gate\":\"awaiting_release\"}],\"generation\":7,\"key_id\":\"ed25519-65b60673d6ed884bf01c2c222d82ada0\",\"payload_digest\":\"feb8dd2cdbee17aaf0c143f2d525f8c8ebb89c02a3216dcf0dc2bbb59211711d\",\"runner_id\":\"10000000-0000-4000-8000-000000000001\",\"schema_version\":1,\"signature\":\"3iQI2DyQPHe7wuAJ7BIPFIDadcGDBn_LG0ci3rxA6aiIXIGQawAdaCDXOxy3y48daH1ihDZu9fJ9UinITRmxBg\",\"source_seq_end\":1,\"source_seq_start\":1,\"strategy_id\":\"40000000-0000-4000-8000-000000000004\",\"tenant_id\":\"acme\",\"trading_mode\":\"live\"}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "schema_violation",
+        "stage": "decode",
+        "schema_outcome": "accept"
+      }
+    },
+    {
+      "id": "opening-papertrade-wrong-chain",
+      "origin": "tolerance",
+      "covers": [
+        "closed opening inventory acceptance domain and preserved risk equity"
+      ],
+      "raw": "{\"batch_id\":\"4c30a151-10ef-4a3f-9e71-3a71bc4feff8\",\"capability_manifest_digest\":\"6c20633e215b43e39dc3fedc458c42df3f3b3cb9b208eeb680b2fc7b14e6e173\",\"capability_version\":1,\"capability_version_id\":\"50000000-0000-4000-8000-000000000005\",\"deployment_instance_id\":\"20000000-0000-4000-8000-000000000002\",\"deployment_spec_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"deployment_spec_id\":\"30000000-0000-4000-8000-000000000003\",\"emitted_at\":\"2026-11-04T00:00:01Z\",\"facts\":[{\"account_inventory\":{\"capability_binding\":{\"capability_manifest_digest\":\"6c20633e215b43e39dc3fedc458c42df3f3b3cb9b208eeb680b2fc7b14e6e173\",\"capability_version\":1,\"capability_version_id\":\"50000000-0000-4000-8000-000000000005\",\"capture_api_revision\":\"papertrade-account-observation-v1\",\"inventory_schema_revision\":1,\"mapping_revision\":null,\"model_revision\":\"papertrade-account-state-v1\",\"runtime_artifact_digest\":null},\"completeness\":{\"balances\":null,\"common_boundary\":null,\"identity\":null,\"liabilities\":null,\"order_kinds\":null,\"ordinary_orders\":null,\"pagination\":null,\"positions\":null},\"equity_binding\":{\"amount\":null,\"capture_token\":null,\"currency\":null,\"observed_at\":null,\"reason\":\"inventory_unavailable\",\"status\":\"unproven\",\"valuation_rule\":null},\"inventory_complete\":false,\"native_capture\":null,\"observations\":{\"balances\":{\"block_height\":null,\"capture_token\":null,\"pagination\":\"unknown\",\"reason\":\"provider_unsupported\",\"received_at\":null,\"requested_at\":null,\"response_digest\":null,\"rows\":null,\"source_time\":null,\"status\":\"unavailable\"},\"identity\":{\"block_height\":123,\"capture_token\":null,\"pagination\":\"unknown\",\"reason\":null,\"received_at\":null,\"requested_at\":null,\"response_digest\":null,\"rows\":[{\"account\":{\"chain_id\":999,\"exchange\":\"0x6cd5661646289fb6e65ea5c032310fded797d0a2\",\"wallet_address\":\"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"kind\":\"papertrade_account\"}],\"source_time\":\"2026-11-04T00:00:00Z\",\"status\":\"observed\"},\"liabilities\":{\"block_height\":null,\"capture_token\":null,\"pagination\":\"unknown\",\"reason\":\"provider_unsupported\",\"received_at\":null,\"requested_at\":null,\"response_digest\":null,\"rows\":null,\"source_time\":null,\"status\":\"unavailable\"},\"ordinary_orders\":{\"block_height\":null,\"capture_token\":null,\"pagination\":\"unknown\",\"reason\":\"provider_unsupported\",\"received_at\":null,\"requested_at\":null,\"response_digest\":null,\"rows\":null,\"source_time\":null,\"status\":\"unavailable\"},\"positions\":{\"block_height\":null,\"capture_token\":null,\"pagination\":\"unknown\",\"reason\":\"provider_unsupported\",\"received_at\":null,\"requested_at\":null,\"response_digest\":null,\"rows\":null,\"source_time\":null,\"status\":\"unavailable\"}},\"reasons\":[\"provider_unsupported\"],\"scope\":{\"connector\":\"papertrade\",\"deployment_instance_id\":\"20000000-0000-4000-8000-000000000002\",\"deployment_spec_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"deployment_spec_id\":\"30000000-0000-4000-8000-000000000003\",\"generation\":7,\"runner_id\":\"10000000-0000-4000-8000-000000000001\",\"source\":{\"account\":{\"chain_id\":998,\"exchange\":\"0x6cd5661646289fb6e65ea5c032310fded797d0a2\",\"wallet_address\":\"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"kind\":\"papertrade_venue_account\"},\"tenant_id\":\"acme\",\"trading_mode\":\"live\"},\"status\":\"observed\"},\"amount\":\"1234.5\",\"currency\":\"USDC\",\"event_id\":\"92000000-0000-4000-8000-000000000006\",\"kind\":\"equity_snapshot\",\"observed_at\":\"2026-10-04T13:52:00Z\",\"seq\":1,\"trading_gate\":\"awaiting_release\"}],\"generation\":7,\"key_id\":\"ed25519-65b60673d6ed884bf01c2c222d82ada0\",\"payload_digest\":\"30a87416ebd5994fbe566598854bbe0c75fd72dc813d1fc6c30f676c495d834b\",\"runner_id\":\"10000000-0000-4000-8000-000000000001\",\"schema_version\":1,\"signature\":\"DitptleyaZe21z0AaKijxDt-DgdETfUK3owwxycww2SZyN8PFqCQTaDIvyozTJXbTNXKyUFJ_-vuSJy5bYSTAw\",\"source_seq_end\":1,\"source_seq_start\":1,\"strategy_id\":\"40000000-0000-4000-8000-000000000004\",\"tenant_id\":\"acme\",\"trading_mode\":\"live\"}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "schema_violation",
+        "stage": "decode"
+      }
+    },
+    {
+      "id": "opening-papertrade-wrong-model",
+      "origin": "tolerance",
+      "covers": [
+        "closed opening inventory acceptance domain and preserved risk equity"
+      ],
+      "raw": "{\"batch_id\":\"167a01d0-166c-4b5d-affa-4c301ef7114f\",\"capability_manifest_digest\":\"6c20633e215b43e39dc3fedc458c42df3f3b3cb9b208eeb680b2fc7b14e6e173\",\"capability_version\":1,\"capability_version_id\":\"50000000-0000-4000-8000-000000000005\",\"deployment_instance_id\":\"20000000-0000-4000-8000-000000000002\",\"deployment_spec_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"deployment_spec_id\":\"30000000-0000-4000-8000-000000000003\",\"emitted_at\":\"2026-11-04T00:00:01Z\",\"facts\":[{\"account_inventory\":{\"capability_binding\":{\"capability_manifest_digest\":\"6c20633e215b43e39dc3fedc458c42df3f3b3cb9b208eeb680b2fc7b14e6e173\",\"capability_version\":1,\"capability_version_id\":\"50000000-0000-4000-8000-000000000005\",\"capture_api_revision\":\"papertrade-account-observation-v1\",\"inventory_schema_revision\":1,\"mapping_revision\":null,\"model_revision\":\"sandbox-account-state-v1\",\"runtime_artifact_digest\":null},\"completeness\":{\"balances\":null,\"common_boundary\":null,\"identity\":null,\"liabilities\":null,\"order_kinds\":null,\"ordinary_orders\":null,\"pagination\":null,\"positions\":null},\"equity_binding\":{\"amount\":null,\"capture_token\":null,\"currency\":null,\"observed_at\":null,\"reason\":\"inventory_unavailable\",\"status\":\"unproven\",\"valuation_rule\":null},\"inventory_complete\":false,\"native_capture\":null,\"observations\":{\"balances\":{\"block_height\":null,\"capture_token\":null,\"pagination\":\"unknown\",\"reason\":\"provider_unsupported\",\"received_at\":null,\"requested_at\":null,\"response_digest\":null,\"rows\":null,\"source_time\":null,\"status\":\"unavailable\"},\"identity\":{\"block_height\":123,\"capture_token\":null,\"pagination\":\"unknown\",\"reason\":null,\"received_at\":null,\"requested_at\":null,\"response_digest\":null,\"rows\":[{\"account\":{\"chain_id\":999,\"exchange\":\"0x6cd5661646289fb6e65ea5c032310fded797d0a2\",\"wallet_address\":\"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"kind\":\"papertrade_account\"}],\"source_time\":\"2026-11-04T00:00:00Z\",\"status\":\"observed\"},\"liabilities\":{\"block_height\":null,\"capture_token\":null,\"pagination\":\"unknown\",\"reason\":\"provider_unsupported\",\"received_at\":null,\"requested_at\":null,\"response_digest\":null,\"rows\":null,\"source_time\":null,\"status\":\"unavailable\"},\"ordinary_orders\":{\"block_height\":null,\"capture_token\":null,\"pagination\":\"unknown\",\"reason\":\"provider_unsupported\",\"received_at\":null,\"requested_at\":null,\"response_digest\":null,\"rows\":null,\"source_time\":null,\"status\":\"unavailable\"},\"positions\":{\"block_height\":null,\"capture_token\":null,\"pagination\":\"unknown\",\"reason\":\"provider_unsupported\",\"received_at\":null,\"requested_at\":null,\"response_digest\":null,\"rows\":null,\"source_time\":null,\"status\":\"unavailable\"}},\"reasons\":[\"provider_unsupported\"],\"scope\":{\"connector\":\"papertrade\",\"deployment_instance_id\":\"20000000-0000-4000-8000-000000000002\",\"deployment_spec_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"deployment_spec_id\":\"30000000-0000-4000-8000-000000000003\",\"generation\":7,\"runner_id\":\"10000000-0000-4000-8000-000000000001\",\"source\":{\"account\":{\"chain_id\":999,\"exchange\":\"0x6cd5661646289fb6e65ea5c032310fded797d0a2\",\"wallet_address\":\"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"kind\":\"papertrade_venue_account\"},\"tenant_id\":\"acme\",\"trading_mode\":\"live\"},\"status\":\"observed\"},\"amount\":\"1234.5\",\"currency\":\"USDC\",\"event_id\":\"92000000-0000-4000-8000-000000000006\",\"kind\":\"equity_snapshot\",\"observed_at\":\"2026-10-04T13:52:00Z\",\"seq\":1,\"trading_gate\":\"awaiting_release\"}],\"generation\":7,\"key_id\":\"ed25519-65b60673d6ed884bf01c2c222d82ada0\",\"payload_digest\":\"e1efe73f410f1e4e606c7bd6d6c51f3b3da3525949618d2c7009cf8a37944a71\",\"runner_id\":\"10000000-0000-4000-8000-000000000001\",\"schema_version\":1,\"signature\":\"O72EMCVeWZ3ZqB9bhVKth_R_JgJi7bN_kqTjjWbTRLeeTEvBrgywvKQtuiH3NQvCQtVRJZvdpliVQJS5mTiGBg\",\"source_seq_end\":1,\"source_seq_start\":1,\"strategy_id\":\"40000000-0000-4000-8000-000000000004\",\"tenant_id\":\"acme\",\"trading_mode\":\"live\"}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "schema_violation",
+        "stage": "decode",
+        "schema_outcome": "accept"
+      }
+    },
+    {
+      "id": "opening-papertrade-unproven-completeness",
+      "origin": "tolerance",
+      "covers": [
+        "closed opening inventory acceptance domain and preserved risk equity"
+      ],
+      "raw": "{\"batch_id\":\"7e52f3e3-ed7b-4be0-960b-f9c9331876da\",\"capability_manifest_digest\":\"6c20633e215b43e39dc3fedc458c42df3f3b3cb9b208eeb680b2fc7b14e6e173\",\"capability_version\":1,\"capability_version_id\":\"50000000-0000-4000-8000-000000000005\",\"deployment_instance_id\":\"20000000-0000-4000-8000-000000000002\",\"deployment_spec_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"deployment_spec_id\":\"30000000-0000-4000-8000-000000000003\",\"emitted_at\":\"2026-11-04T00:00:01Z\",\"facts\":[{\"account_inventory\":{\"capability_binding\":{\"capability_manifest_digest\":\"6c20633e215b43e39dc3fedc458c42df3f3b3cb9b208eeb680b2fc7b14e6e173\",\"capability_version\":1,\"capability_version_id\":\"50000000-0000-4000-8000-000000000005\",\"capture_api_revision\":\"papertrade-account-observation-v1\",\"inventory_schema_revision\":1,\"mapping_revision\":null,\"model_revision\":\"papertrade-account-state-v1\",\"runtime_artifact_digest\":null},\"completeness\":{\"balances\":null,\"common_boundary\":null,\"identity\":true,\"liabilities\":null,\"order_kinds\":null,\"ordinary_orders\":null,\"pagination\":null,\"positions\":null},\"equity_binding\":{\"amount\":null,\"capture_token\":null,\"currency\":null,\"observed_at\":null,\"reason\":\"inventory_unavailable\",\"status\":\"unproven\",\"valuation_rule\":null},\"inventory_complete\":false,\"native_capture\":null,\"observations\":{\"balances\":{\"block_height\":null,\"capture_token\":null,\"pagination\":\"unknown\",\"reason\":\"provider_unsupported\",\"received_at\":null,\"requested_at\":null,\"response_digest\":null,\"rows\":null,\"source_time\":null,\"status\":\"unavailable\"},\"identity\":{\"block_height\":123,\"capture_token\":null,\"pagination\":\"unknown\",\"reason\":null,\"received_at\":null,\"requested_at\":null,\"response_digest\":null,\"rows\":[{\"account\":{\"chain_id\":999,\"exchange\":\"0x6cd5661646289fb6e65ea5c032310fded797d0a2\",\"wallet_address\":\"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"kind\":\"papertrade_account\"}],\"source_time\":\"2026-11-04T00:00:00Z\",\"status\":\"observed\"},\"liabilities\":{\"block_height\":null,\"capture_token\":null,\"pagination\":\"unknown\",\"reason\":\"provider_unsupported\",\"received_at\":null,\"requested_at\":null,\"response_digest\":null,\"rows\":null,\"source_time\":null,\"status\":\"unavailable\"},\"ordinary_orders\":{\"block_height\":null,\"capture_token\":null,\"pagination\":\"unknown\",\"reason\":\"provider_unsupported\",\"received_at\":null,\"requested_at\":null,\"response_digest\":null,\"rows\":null,\"source_time\":null,\"status\":\"unavailable\"},\"positions\":{\"block_height\":null,\"capture_token\":null,\"pagination\":\"unknown\",\"reason\":\"provider_unsupported\",\"received_at\":null,\"requested_at\":null,\"response_digest\":null,\"rows\":null,\"source_time\":null,\"status\":\"unavailable\"}},\"reasons\":[\"provider_unsupported\"],\"scope\":{\"connector\":\"papertrade\",\"deployment_instance_id\":\"20000000-0000-4000-8000-000000000002\",\"deployment_spec_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"deployment_spec_id\":\"30000000-0000-4000-8000-000000000003\",\"generation\":7,\"runner_id\":\"10000000-0000-4000-8000-000000000001\",\"source\":{\"account\":{\"chain_id\":999,\"exchange\":\"0x6cd5661646289fb6e65ea5c032310fded797d0a2\",\"wallet_address\":\"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"kind\":\"papertrade_venue_account\"},\"tenant_id\":\"acme\",\"trading_mode\":\"live\"},\"status\":\"observed\"},\"amount\":\"1234.5\",\"currency\":\"USDC\",\"event_id\":\"92000000-0000-4000-8000-000000000006\",\"kind\":\"equity_snapshot\",\"observed_at\":\"2026-10-04T13:52:00Z\",\"seq\":1,\"trading_gate\":\"awaiting_release\"}],\"generation\":7,\"key_id\":\"ed25519-65b60673d6ed884bf01c2c222d82ada0\",\"payload_digest\":\"bb66122703b2688afef46fcc84f0196f3a7a583d892cd23c8ed4d60d26715169\",\"runner_id\":\"10000000-0000-4000-8000-000000000001\",\"schema_version\":1,\"signature\":\"tw1KAX4ohsgLVVQaNLPYhanIKnMv-NWBm5JPfVd4AjgXwUG_U-Fhe3-xukk5PZ6Z1Uk-VScqQ6Jlf5zpw-3hBg\",\"source_seq_end\":1,\"source_seq_start\":1,\"strategy_id\":\"40000000-0000-4000-8000-000000000004\",\"tenant_id\":\"acme\",\"trading_mode\":\"live\"}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "schema_violation",
+        "stage": "decode",
+        "schema_outcome": "accept"
       }
     },
     {

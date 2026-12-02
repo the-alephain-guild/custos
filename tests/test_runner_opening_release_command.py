@@ -130,6 +130,68 @@ def test_verifies_exact_crucible_release_fixture_and_rejects_subject_substitutio
     assert expected["signature"] == json.loads(raw)["signature"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", [None, "wallet", "identity_type"])
+async def test_papertrade_signed_release_requires_the_same_account_from_durable_desired(
+    tmp_path,
+    fault,
+):
+    from custos.core.runtime_authority import PAPERTRADE_CHAIN_ID, PAPERTRADE_EXCHANGE
+    from tests.integration.platform_process_fence_worker import signed_process_store
+
+    account = {
+        "chain_id": PAPERTRADE_CHAIN_ID,
+        "exchange": PAPERTRADE_EXCHANGE,
+        "wallet_address": "0x" + "a" * 40,
+    }
+    _, desired = await signed_process_store(
+        tmp_path / "signed.sqlite3",
+        {
+            "connector": "papertrade",
+            "trading_mode": "live",
+            "tenant_id": "tenant-a",
+            "runner_id": uid(3),
+            "venue": account,
+        },
+    )
+    command = desired.command
+    document = release_document()
+    document["event_plane"]["trading_mode"] = "live"
+    identity = {"kind": "papertrade_account", "account": dict(account)}
+    if fault == "wallet":
+        identity["account"]["wallet_address"] = "0x" + "b" * 40
+    elif fault == "identity_type":
+        identity = {
+            "kind": "sodex_account",
+            "main_wallet": account["wallet_address"],
+            "account_id": 1,
+        }
+    payload = document["payload"]
+    payload.update(
+        trading_mode="live",
+        currency="USDC",
+        deployment_instance_id=str(command.deployment_instance_id),
+        deployment_spec_id=str(command.deployment_spec_id),
+        deployment_spec_digest=command.deployment_spec_digest,
+        generation=command.generation,
+        credential_scope_id=command.deployment_spec["credential_scope"]["scope_id"],
+        credential_scope_digest=command.deployment_spec["credential_scope"]["scope_digest"],
+        account_identity=identity,
+    )
+    auth = CrucibleRunnerCommandAuthenticator(
+        "tenant-a", UUID(int=3), frozenset({"live"}), {KEY_ID: KEY.public_key()}
+    )
+    subject = release_subject(payload)
+    release = auth.verify_opening_release(
+        subject=subject, signed_envelope_bytes=signed(subject, document)
+    )
+    if fault:
+        with pytest.raises(ValueError, match="signed account|desired connector"):
+            release.command.require_current_desired(command)
+    else:
+        release.command.require_current_desired(command)
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [

@@ -18,12 +18,15 @@ from custos.core.runner_fact import (
     _signed_decimal,
     _uuid,
 )
+from custos.core.runtime_authority import PAPERTRADE_CHAIN_ID, PAPERTRADE_EXCHANGE
 
 INVENTORY_SCHEMA_REVISION = 1
 MAX_INVENTORY_ROWS = 192
 MAX_INVENTORY_REASON_COUNT = 16
 NATIVE_CAPTURE_API = "execution-account-capture-v1"
 NATIVE_CAPTURE_MODEL = "sandbox-account-state-v1"
+PAPERTRADE_CAPTURE_API = "papertrade-account-observation-v1"
+PAPERTRADE_CAPTURE_MODEL = "papertrade-account-state-v1"
 NATIVE_CAPTURE_CHANNELS = (
     "time_events",
     "system_events",
@@ -80,6 +83,7 @@ Connector = Literal[
     "okx_perpetual",
     "sodex",
     "sodex_perpetual",
+    "papertrade",
 ]
 Currency = Literal["USD", "USDT", "USDC", "BTC", "ETH", "VUSDC", "VBTC", "VETH"]
 U64 = Annotated[int, Field(ge=0, le=2**64 - 1)]
@@ -149,6 +153,21 @@ class SodexSource(_Closed):
     account_type: Literal["spot", "perps"]
 
 
+class PapertradePhysicalAccount(_Closed):
+    chain_id: Annotated[int, Field(ge=PAPERTRADE_CHAIN_ID, le=PAPERTRADE_CHAIN_ID)]
+    exchange: Annotated[
+        str, Field(min_length=42, max_length=42, pattern=f"^{PAPERTRADE_EXCHANGE}$")
+    ]
+    wallet_address: Annotated[
+        str, Field(min_length=42, max_length=42, pattern=r"^0x[0-9a-f]*[1-9a-f][0-9a-f]*$")
+    ]
+
+
+class PapertradeSource(_Closed):
+    kind: Literal["papertrade_venue_account"]
+    account: PapertradePhysicalAccount
+
+
 class SandboxSource(_Closed):
     kind: Literal["sandbox_engine"]
     incarnation: UuidText
@@ -169,7 +188,7 @@ class SandboxSource(_Closed):
         return self
 
 
-Source = Annotated[SodexSource | SandboxSource, Field(discriminator="kind")]
+Source = Annotated[SodexSource | SandboxSource | PapertradeSource, Field(discriminator="kind")]
 
 
 class InventoryScope(_Closed):
@@ -185,6 +204,13 @@ class InventoryScope(_Closed):
 
     @model_validator(mode="after")
     def source_mode(self):
+        if self.connector == "papertrade" and (
+            self.trading_mode != "live"
+            or (self.source is not None and not isinstance(self.source, PapertradeSource))
+        ):
+            raise ValueError("Papertrade inventory requires its live account source")
+        if isinstance(self.source, PapertradeSource) and self.connector != "papertrade":
+            raise ValueError("Papertrade inventory source differs from connector")
         if isinstance(self.source, SodexSource):
             if self.trading_mode == "sandbox" or self.connector not in {"sodex", "sodex_perpetual"}:
                 raise ValueError("SoDEX inventory source differs from mode or connector")
@@ -214,6 +240,11 @@ class ReportedIdentity(_Closed):
     kind: Literal["sodex_account"]
     main_wallet: Annotated[str, Field(pattern=r"^0x[0-9a-fA-F]{40}$")]
     account_id: PositiveU64
+
+
+class PapertradeIdentity(_Closed):
+    kind: Literal["papertrade_account"]
+    account: PapertradePhysicalAccount
 
 
 class NativeIdentity(_Closed):
@@ -269,7 +300,9 @@ class NativeCapture(_Closed):
         return self
 
 
-AccountIdentity = Annotated[ReportedIdentity | NativeIdentity, Field(discriminator="kind")]
+AccountIdentity = Annotated[
+    ReportedIdentity | NativeIdentity | PapertradeIdentity, Field(discriminator="kind")
+]
 
 
 class Balance(_Closed):
@@ -434,6 +467,21 @@ class OpeningInventory(_Closed):
                 raise ValueError("unavailable inventory must not contain observed rows")
         elif self.scope.source is None or not any(read.status == "observed" for read in observed):
             raise ValueError("observed inventory requires a source and an actual observation")
+        source = self.scope.source
+        if isinstance(source, PapertradeSource) and (
+            self.capability_binding.capture_api_revision != PAPERTRADE_CAPTURE_API
+            or self.capability_binding.model_revision != PAPERTRADE_CAPTURE_MODEL
+        ):
+            raise ValueError("Papertrade inventory source differs from the capability binding")
+        identities = self.observations.identity.rows
+        if identities is not None:
+            if isinstance(source, PapertradeSource):
+                if identities != [
+                    PapertradeIdentity(kind="papertrade_account", account=source.account)
+                ]:
+                    raise ValueError("Papertrade inventory identity differs from its source")
+            elif any(isinstance(identity, PapertradeIdentity) for identity in identities):
+                raise ValueError("Papertrade inventory identity requires its account source")
         for name in ("balances", "positions", "ordinary_orders"):
             rows = getattr(self.observations, name).rows
             if rows is None:

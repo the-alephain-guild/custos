@@ -728,6 +728,24 @@ async def test_platform_process_owns_the_original_lock_until_it_closes(
         lease.assert_current()
         assert store.load_opening_gate_state_sync(lease.authority, lease) == "awaiting_release"
         assert handoff.observe(owner).lock_state == "held"
+        coordinates = {
+            "chain_id": owner.chain_id,
+            "exchange": owner.exchange,
+            "wallet_address": owner.wallet_address,
+        }
+        inventory = {
+            "scope": {
+                "connector": "papertrade",
+                "source": {
+                    "kind": "papertrade_venue_account",
+                    "account": coordinates,
+                },
+            }
+        }
+        lease.require_observed_account(inventory)
+        coordinates["wallet_address"] = "0x" + "9" * 40
+        with pytest.raises(PlatformFenceError, match="platform_adapter_identity_differs"):
+            lease.require_observed_account(inventory)
         with pytest.raises(RuntimeAccountOccupied):
             with handoff.account_guard(owner):
                 pytest.fail("platform process has not released the account")

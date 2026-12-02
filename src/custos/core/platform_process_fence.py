@@ -821,6 +821,12 @@ class PlatformProcessLease:
                 source[field] != binding[field] for field in ("venue", "account_id", "account_type")
             ):
                 raise PlatformFenceError("platform_adapter_identity_differs")
+        elif binding["connector"] == "papertrade":
+            account = {
+                field: binding[field] for field in ("chain_id", "exchange", "wallet_address")
+            }
+            if source != {"kind": "papertrade_venue_account", "account": account}:
+                raise PlatformFenceError("platform_adapter_identity_differs")
         elif (
             source["kind"] != "sodex_venue_account"
             or source["main_wallet"].lower() != binding["wallet_address"].lower()

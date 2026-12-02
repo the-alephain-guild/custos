@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "custos://gateway-contract/v1/runner_fact_batch_v1.schema.json",
   "x-contract-id": "alephain.custos.runner_fact_batch.v1",
-  "x-contract-revision": 8,
+  "x-contract-revision": 9,
   "title": "Custos RunnerFactBatchV1",
   "type": "object",
   "additionalProperties": false,
@@ -4906,6 +4906,7 @@
               "items": {
                 "discriminator": {
                   "mapping": {
+                    "papertrade_account": "#/$defs/PapertradeIdentity",
                     "sandbox_account": "#/$defs/NativeIdentity",
                     "sodex_account": "#/$defs/ReportedIdentity"
                   },
@@ -4917,6 +4918,9 @@
                   },
                   {
                     "$ref": "#/$defs/NativeIdentity"
+                  },
+                  {
+                    "$ref": "#/$defs/PapertradeIdentity"
                   }
                 ]
               },
@@ -5110,7 +5114,8 @@
             "okx",
             "okx_perpetual",
             "sodex",
-            "sodex_perpetual"
+            "sodex_perpetual",
+            "papertrade"
           ],
           "title": "Connector",
           "type": "string"
@@ -5120,6 +5125,7 @@
             {
               "discriminator": {
                 "mapping": {
+                  "papertrade_venue_account": "#/$defs/PapertradeSource",
                   "sandbox_engine": "#/$defs/SandboxSource",
                   "sodex_venue_account": "#/$defs/SodexSource"
                 },
@@ -5131,6 +5137,9 @@
                 },
                 {
                   "$ref": "#/$defs/SandboxSource"
+                },
+                {
+                  "$ref": "#/$defs/PapertradeSource"
                 }
               ]
             },
@@ -6184,6 +6193,76 @@
         "pending"
       ],
       "title": "Order",
+      "type": "object"
+    },
+    "PapertradeIdentity": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "papertrade_account",
+          "title": "Kind",
+          "type": "string"
+        },
+        "account": {
+          "$ref": "#/$defs/PapertradePhysicalAccount"
+        }
+      },
+      "required": [
+        "kind",
+        "account"
+      ],
+      "title": "PapertradeIdentity",
+      "type": "object"
+    },
+    "PapertradePhysicalAccount": {
+      "additionalProperties": false,
+      "properties": {
+        "chain_id": {
+          "maximum": 999,
+          "minimum": 999,
+          "title": "Chain Id",
+          "type": "integer"
+        },
+        "exchange": {
+          "maxLength": 42,
+          "minLength": 42,
+          "pattern": "^0x6cd5661646289fb6e65ea5c032310fded797d0a2$",
+          "title": "Exchange",
+          "type": "string"
+        },
+        "wallet_address": {
+          "maxLength": 42,
+          "minLength": 42,
+          "pattern": "^0x[0-9a-f]*[1-9a-f][0-9a-f]*$",
+          "title": "Wallet Address",
+          "type": "string"
+        }
+      },
+      "required": [
+        "chain_id",
+        "exchange",
+        "wallet_address"
+      ],
+      "title": "PapertradePhysicalAccount",
+      "type": "object"
+    },
+    "PapertradeSource": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "papertrade_venue_account",
+          "title": "Kind",
+          "type": "string"
+        },
+        "account": {
+          "$ref": "#/$defs/PapertradePhysicalAccount"
+        }
+      },
+      "required": [
+        "kind",
+        "account"
+      ],
+      "title": "PapertradeSource",
       "type": "object"
     },
     "Position": {

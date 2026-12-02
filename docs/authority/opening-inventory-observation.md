@@ -88,6 +88,14 @@ fixtures do not establish actual native runtime acceptance or release permission
 
 ## Completeness and acceptance
 
+Papertrade opening inventory and the signed release carry the same live
+account coordinates. The identity binds the HyperEVM chain, fixed
+Exchange and canonical nonzero wallet. Custos checks the identity against
+both its current signed desired state and the platform account lease.
+The account observation consumer also checks the exact projected spec.
+The Papertrade release is denominated in USDC. The identity alone proves
+none of the other inventory dimensions or an opening valuation.
+
 `account_identity_matches` checks the reported main-wallet/account echo and a
 positive observed height. It does not prove signer-key registration or complete
 account identity. Wrong echoes are false; missing or zero-height evidence stays

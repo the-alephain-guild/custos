@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://schemas.alephain.org/crucible/runner-opening-release-command-v1.schema.json",
   "x-contract-id": "alephain.crucible.runner_opening_release_command.v1",
-  "x-contract-revision": 1,
+  "x-contract-revision": 2,
   "title": "Independent Runner Opening Release Command V1",
   "$ref": "#/$defs/signed_envelope",
   "$defs": {
@@ -89,6 +89,9 @@
             },
             {
               "$ref": "#/$defs/ReportedIdentity"
+            },
+            {
+              "$ref": "#/$defs/PapertradeIdentity"
             }
           ]
         },
@@ -135,7 +138,33 @@
           "else": {
             "properties": {
               "account_identity": {
-                "$ref": "#/$defs/ReportedIdentity"
+                "oneOf": [
+                  {
+                    "$ref": "#/$defs/ReportedIdentity"
+                  },
+                  {
+                    "$ref": "#/$defs/PapertradeIdentity"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "account_identity": {
+                "$ref": "#/$defs/PapertradeIdentity"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "trading_mode": {
+                "const": "live"
+              },
+              "currency": {
+                "const": "USDC"
               }
             }
           }
@@ -358,6 +387,57 @@
         "account_id"
       ],
       "title": "ReportedIdentity",
+      "type": "object"
+    },
+    "PapertradeIdentity": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "papertrade_account",
+          "title": "Kind",
+          "type": "string"
+        },
+        "account": {
+          "$ref": "#/$defs/PapertradePhysicalAccount"
+        }
+      },
+      "required": [
+        "kind",
+        "account"
+      ],
+      "title": "PapertradeIdentity",
+      "type": "object"
+    },
+    "PapertradePhysicalAccount": {
+      "additionalProperties": false,
+      "properties": {
+        "chain_id": {
+          "maximum": 999,
+          "minimum": 999,
+          "title": "Chain Id",
+          "type": "integer"
+        },
+        "exchange": {
+          "maxLength": 42,
+          "minLength": 42,
+          "pattern": "^0x6cd5661646289fb6e65ea5c032310fded797d0a2$",
+          "title": "Exchange",
+          "type": "string"
+        },
+        "wallet_address": {
+          "maxLength": 42,
+          "minLength": 42,
+          "pattern": "^0x[0-9a-f]*[1-9a-f][0-9a-f]*$",
+          "title": "Wallet Address",
+          "type": "string"
+        }
+      },
+      "required": [
+        "chain_id",
+        "exchange",
+        "wallet_address"
+      ],
+      "title": "PapertradePhysicalAccount",
       "type": "object"
     }
   },

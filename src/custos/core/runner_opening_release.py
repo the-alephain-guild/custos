@@ -15,10 +15,12 @@ from custos.core.nats_transport import RUNNER_OPENING_RELEASE_SUBJECT_PREFIX
 from custos.core.opening_inventory_contract import (
     AccountIdentity,
     Digest,
+    PapertradeIdentity,
     Timestamp,
     UnsignedMoney,
     UuidText,
 )
+from custos.core.runtime_authority import RuntimeAccountIdentity
 
 _EVENT_TYPE = "RunnerOpeningReleaseCommand.v1"
 _EVENT_FIELDS = frozenset(
@@ -67,6 +69,10 @@ class RunnerOpeningReleaseCommandV1(BaseModel):
     def validate_account_mode(self) -> Self:
         if (self.account_identity.kind == "sandbox_account") != (self.trading_mode == "sandbox"):
             raise ValueError("opening release account identity differs from its trading mode")
+        if isinstance(self.account_identity, PapertradeIdentity) and (
+            self.trading_mode != "live" or self.currency != "USDC"
+        ):
+            raise ValueError("Papertrade opening release requires live USDC settlement")
         return self
 
     @classmethod
@@ -120,6 +126,29 @@ class RunnerOpeningReleaseCommandV1(BaseModel):
             or scope.get("scope_digest") != self.credential_scope_digest
         ):
             raise ValueError("opening release differs from the current running desired target")
+        execution = desired.deployment_spec["execution_config"]
+        identity = self.account_identity
+        if (execution["connector"] == "papertrade") != isinstance(identity, PapertradeIdentity):
+            raise ValueError("opening release account identity differs from the desired connector")
+        if isinstance(identity, PapertradeIdentity):
+            try:
+                options = execution["nautilus_config"]["venue"]
+                account = RuntimeAccountIdentity(
+                    "papertrade",
+                    desired.trading_mode,
+                    options["chain_id"],
+                    options["exchange"],
+                    options["wallet_address"],
+                )
+            except (KeyError, TypeError, ValueError) as error:
+                raise ValueError("signed Papertrade account is invalid") from error
+            target = identity.account
+            if (target.chain_id, target.exchange, target.wallet_address) != (
+                account.chain_id,
+                account.exchange,
+                account.wallet_address,
+            ):
+                raise ValueError("Papertrade opening release differs from the signed account")
 
     def require_current_target(
         self, desired: CrucibleRunnerDeploymentCommandV1, account_identity: AccountIdentity

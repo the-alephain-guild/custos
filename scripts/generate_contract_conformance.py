@@ -32,6 +32,8 @@ from custos.core import runner_deployment_lifecycle_fact as lifecycle_module
 from custos.core import runtime_log_fact as runtime_log_module
 from custos.core.opening_inventory_contract import (
     NATIVE_CAPTURE_CHANNELS,
+    PAPERTRADE_CAPTURE_API,
+    PAPERTRADE_CAPTURE_MODEL,
     native_capture_token,
     unavailable_opening_inventory,
 )
@@ -57,6 +59,7 @@ from custos.core.runner_fact import (
     settlement_fill,
 )
 from custos.core.runner_fact_producer import RunnerFactDeployment, RunnerFactEventBridge
+from custos.core.runtime_authority import PAPERTRADE_CHAIN_ID, PAPERTRADE_EXCHANGE
 from custos.core.runtime_log_fact import RunnerRuntimeLogEmitter, RuntimeLogRedactor
 from custos.core.utc_time import render_utc_nanos
 
@@ -65,7 +68,7 @@ RUNNER_FACT_VECTORS_PATH = Path("docs/authority/conformance/runner-fact-batch-v1
 RUNNER_FACT_SEQUENCES_PATH = Path("docs/authority/conformance/runner-fact-batch-v1.sequences.json")
 LINEAGE_GOLDEN_PATH = Path("docs/authority/runner-fact-lineage-golden-v1.json")
 STRATEGY_VECTORS_PATH = Path("docs/authority/conformance/strategy-canonical-json-v1.vectors.json")
-RUNNER_FACT_CONTRACT = ("alephain.custos.runner_fact_batch.v1", 8)
+RUNNER_FACT_CONTRACT = ("alephain.custos.runner_fact_batch.v1", 9)
 STRATEGY_CANONICAL_CONTRACT = ("alephain.custos.strategy_canonical_json.v1", 1)
 CAPABILITY_MANIFEST_PATH = Path("docs/authority/runner-fact-capability-manifest-v1.json")
 
@@ -911,6 +914,8 @@ def _opening_inventory_vectors() -> list[dict[str, Any]]:
         risk_amount="1234.5",
     ):
         fact = _equity(risk_amount)
+        if inventory["scope"]["connector"] == "papertrade":
+            fact["currency"] = "USDC"
         if (
             inventory["equity_binding"]["status"] == "coherent"
             and inventory["equity_binding"]["observed_at"] is not None
@@ -946,7 +951,8 @@ def _opening_inventory_vectors() -> list[dict[str, Any]]:
         if (
             outcome == "accept"
             and inventory["scope"]["source"] is not None
-            and inventory["scope"]["source"]["kind"] == "sandbox_engine"
+            and inventory["scope"]["source"]["kind"]
+            in {"sandbox_engine", "papertrade_venue_account"}
         ):
             expected = reject("capability_mismatch", "admission")
         if coarse:
@@ -968,6 +974,41 @@ def _opening_inventory_vectors() -> list[dict[str, Any]]:
             unavailable_opening_inventory(authority(), connector),
             "accept",
         )
+    live = replace(authority(), trading_mode="live")
+    papertrade = unavailable_opening_inventory(live, "papertrade")
+    account = {
+        "chain_id": PAPERTRADE_CHAIN_ID,
+        "exchange": PAPERTRADE_EXCHANGE,
+        "wallet_address": "0x" + "a" * 40,
+    }
+    papertrade["status"] = "observed"
+    papertrade["scope"]["source"] = {"kind": "papertrade_venue_account", "account": account}
+    papertrade["capability_binding"].update(
+        model_revision=PAPERTRADE_CAPTURE_MODEL,
+        capture_api_revision=PAPERTRADE_CAPTURE_API,
+    )
+    papertrade["observations"]["identity"].update(
+        status="observed",
+        reason=None,
+        block_height=123,
+        source_time="2026-11-04T00:00:00Z",
+        rows=[{"kind": "papertrade_account", "account": dict(account)}],
+    )
+    vector("opening-papertrade-account", papertrade, "accept", auth=live)
+    mismatch = copy.deepcopy(papertrade)
+    mismatch["observations"]["identity"]["rows"][0]["account"]["wallet_address"] = "0x" + "b" * 40
+    vector("opening-papertrade-wallet-mismatch", mismatch, "reject", coarse=True, auth=live)
+    wrong_chain = copy.deepcopy(papertrade)
+    wrong_chain["scope"]["source"]["account"]["chain_id"] = 998
+    vector("opening-papertrade-wrong-chain", wrong_chain, "reject", auth=live)
+    wrong_model = copy.deepcopy(papertrade)
+    wrong_model["capability_binding"]["model_revision"] = "sandbox-account-state-v1"
+    vector("opening-papertrade-wrong-model", wrong_model, "reject", coarse=True, auth=live)
+    false_complete = copy.deepcopy(papertrade)
+    false_complete["completeness"]["identity"] = True
+    vector(
+        "opening-papertrade-unproven-completeness", false_complete, "reject", coarse=True, auth=live
+    )
     partial = unavailable_opening_inventory(authority(), "binance")
     partial["scope"]["source"] = {
         "kind": "sandbox_engine",

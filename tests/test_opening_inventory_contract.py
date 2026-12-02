@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from uuid import UUID
@@ -9,10 +10,13 @@ from uuid import UUID
 import pytest
 
 from custos.core.opening_inventory_contract import (
+    PAPERTRADE_CAPTURE_API,
+    PAPERTRADE_CAPTURE_MODEL,
     normalize_opening_inventory,
     unavailable_opening_inventory,
 )
 from custos.core.runner_fact import RunnerFactAuthority, RunnerFactContractError, equity_snapshot
+from custos.core.runtime_authority import PAPERTRADE_CHAIN_ID, PAPERTRADE_EXCHANGE
 
 AT = datetime(2026, 11, 4, tzinfo=UTC)
 
@@ -52,6 +56,47 @@ def test_equity_carries_unavailable_inventory_without_replacing_risk_equity(auth
     assert inventory["inventory_complete"] is False
     assert inventory["equity_binding"]["status"] == "unproven"
     assert all(read["rows"] is None for read in inventory["observations"].values())
+
+
+@pytest.mark.parametrize("fault", [None, "wallet", "chain", "connector", "model", "complete"])
+def test_papertrade_inventory_binds_one_live_account_without_proving_completeness(authority, fault):
+    authority = replace(authority, trading_mode="live")
+    inventory = unavailable_opening_inventory(authority, "papertrade")
+    account = {
+        "chain_id": PAPERTRADE_CHAIN_ID,
+        "exchange": PAPERTRADE_EXCHANGE,
+        "wallet_address": "0x" + "a" * 40,
+    }
+    inventory["status"] = "observed"
+    inventory["scope"]["source"] = {"kind": "papertrade_venue_account", "account": account}
+    inventory["capability_binding"].update(
+        model_revision=PAPERTRADE_CAPTURE_MODEL, capture_api_revision=PAPERTRADE_CAPTURE_API
+    )
+    observed_account = dict(account)
+    inventory["observations"]["identity"].update(
+        status="observed",
+        reason=None,
+        rows=[{"kind": "papertrade_account", "account": observed_account}],
+    )
+    if fault == "wallet":
+        observed_account["wallet_address"] = "0x" + "b" * 40
+    elif fault == "chain":
+        account["chain_id"] = 998
+    elif fault == "connector":
+        inventory["scope"]["connector"] = "sodex"
+    elif fault == "model":
+        inventory["capability_binding"]["model_revision"] = "sandbox-account-state-v1"
+    elif fault == "complete":
+        inventory["completeness"]["identity"] = True
+    if fault:
+        with pytest.raises(RunnerFactContractError):
+            normalize_opening_inventory(inventory, amount="1", currency="USDC", authority=authority)
+    else:
+        normalized = normalize_opening_inventory(
+            inventory, amount="1", currency="USDC", authority=authority
+        )
+        assert normalized == inventory
+        assert not normalized["inventory_complete"]
 
 
 @pytest.mark.parametrize(
