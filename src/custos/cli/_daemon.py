@@ -1386,6 +1386,10 @@ async def run_daemon(args: argparse.Namespace) -> int:
                 state_store=state_store,
                 material_authority=material_authority,
             )
+            from custos.engines.nautilus.platform_account_identity import (
+                verify_production_papertrade_opening,
+            )
+
             command_runtime = RunnerCommandRuntimeCoordinator(
                 intake=intake,
                 durability=state_store,
@@ -1400,6 +1404,9 @@ async def run_daemon(args: argparse.Namespace) -> int:
                     capability, verified
                 ),
                 node_capacity=_engine_node_capacity(getattr(args, "engine", "nautilus"), host),
+                papertrade_opening_verifier=partial(
+                    verify_production_papertrade_opening, state_store
+                ),
             )
             manifest = capability.capability_manifest
             opening_release_observer = None

@@ -205,6 +205,16 @@ command reports `transferred` and the target run and epoch when the original
 account lock is free. Actual target opening, runner authorization and a
 new venue observation are required before execution.
 
+For a signed Papertrade opening command, the daemon checks the retained
+desired state again under the original account lock before resolving the
+strategy or reading its trading credentials. This check requires the
+committed tenant, Runner, reserved instance, exact specification identity,
+promotion and the first running generation. The prepared receipt's old
+expiry remains part of the historical commit record. Current opening
+admission and fresh venue evidence are separate requirements. The check
+ends when the account lock is released and does not establish a process
+lease or grant permission to send orders.
+
 ### Sign the committed host receipt with the enrolled Runner
 
 `arx-runner local production-handoff-export-commit --run-manifest <path> --permit <path>`

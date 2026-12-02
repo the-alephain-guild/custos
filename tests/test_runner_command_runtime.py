@@ -58,6 +58,18 @@ class _DevelopmentCommand(_Command):
     is_development_source = True
 
 
+class _PapertradeSpec(_RuntimeSpec):
+    def model_dump(self, *, mode: str) -> dict:
+        return super().model_dump(mode=mode) | {"connector": "papertrade", "trading_mode": "live"}
+
+
+class _PapertradeCommand(_Command):
+    trading_mode = "live"
+
+    def to_runtime_spec(self) -> _RuntimeSpec:
+        return _PapertradeSpec()
+
+
 VERIFIED_DEVELOPMENT = SimpleNamespace(
     command=_DevelopmentCommand(),
     command_fingerprint="e" * 64,
@@ -206,6 +218,22 @@ def test_coordinator_refuses_lifecycle_without_terminal_supervision() -> None:
 
     with pytest.raises(TypeError, match="supervise_once"):
         _coordinator([], _Resolver(), lifecycle=lifecycle)
+
+
+@pytest.mark.asyncio
+async def test_papertrade_opening_requires_handoff_before_artifact_resolution() -> None:
+    events: list[str] = []
+    verified = SimpleNamespace(command=_PapertradeCommand(), command_fingerprint="e" * 64)
+    delivery = _Delivery()
+    runtime = _coordinator(
+        events,
+        _Resolver(StrategyReleaseResolutionRejected("artifact resolution ran before handoff")),
+        intake=_Intake(verified=verified),
+    )
+    result = await runtime.process(delivery)
+    assert result.reason_code == "runtime_dependency_unavailable:enginelifecycleblocked"
+    assert all("resolution ran before handoff" not in event for event in events)
+    assert "apply" not in events
 
 
 @pytest.mark.asyncio

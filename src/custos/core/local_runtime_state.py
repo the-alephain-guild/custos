@@ -677,10 +677,10 @@ class RuntimeAuthorityRegistry:
             return guard.claim(checkpoint, stores=stores)
 
     @contextmanager
-    def account_guard(self, account: RuntimeAccountIdentity):
+    def account_guard(self, account: RuntimeAccountIdentity, *, require_registered: bool = False):
         from custos.core.runtime_account_guard import RuntimeAccountGuard
 
-        descriptor = self._acquire_account_lock(account)
+        descriptor = self._acquire_account_lock(account, require_registered=require_registered)
         guard = RuntimeAccountGuard(self, account, descriptor, _release_lock)
         try:
             with guard.preparation():
@@ -688,7 +688,9 @@ class RuntimeAuthorityRegistry:
         finally:
             guard.close()
 
-    def _acquire_account_lock(self, account: RuntimeAccountIdentity) -> int:
+    def _acquire_account_lock(
+        self, account: RuntimeAccountIdentity, *, require_registered: bool
+    ) -> int:
         if self._read_only:
             raise RuntimeAuthorityError("read-only registry cannot acquire account control")
         with self._transaction() as connection:
@@ -696,6 +698,8 @@ class RuntimeAuthorityRegistry:
                 "SELECT lock_device,lock_inode FROM account_authority WHERE scope=?",
                 (account.scope_digest,),
             ).fetchone()
+        if registered is None and require_registered:
+            raise RuntimeAuthorityError("account has no registered lock")
         lock_path = self.root / f"{account.scope_digest}.lock"
         flags = os.O_RDWR | os.O_NOFOLLOW
         if registered is None:

@@ -1,13 +1,17 @@
 """Durable drain ownership and retry behavior for a dedicated venue account."""
 
 import sqlite3
-from dataclasses import replace
+from dataclasses import asdict, replace
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
+from custos.core.engine_protocol import EngineLifecycleAuthority
 from custos.core.local_runtime_state import RuntimeAuthorityRegistry
+from custos.core.platform_process_identity import PlatformProcessContext, canonical_platform_bytes
 from custos.core.runtime_authority import (
+    RuntimeAccountOccupied,
     RuntimeAuthorityError,
     RuntimeFenceStale,
     RuntimeStorageUnavailable,
@@ -478,6 +482,220 @@ def commitment_material(retired_handoff, monkeypatch):
         expires_at_unix=215,
     )
     return registry, owner, prepared, registration
+
+
+def platform_opening_context(owner, request, prepared):
+    authority = EngineLifecycleAuthority(
+        deployment_instance_id=request.target_run_id,
+        deployment_spec_id=prepared.deployment_spec_id,
+        deployment_spec_digest=prepared.deployment_spec_sha256,
+        generation=1,
+        trading_mode="live",
+    )
+    spec = {
+        "connector": "papertrade",
+        "nautilus_config": {
+            "venue": {
+                "chain_id": owner.chain_id,
+                "exchange": owner.exchange,
+                "wallet_address": owner.wallet_address,
+            }
+        },
+        "lifecycle_state": "running",
+        "promotion_id": str(prepared.promotion_id),
+    }
+    return PlatformProcessContext(
+        tenant_id=prepared.tenant_id,
+        runner_id=prepared.target_runner_id,
+        authority=authority,
+        command_fingerprint="f" * 64,
+        _spec_bytes=canonical_platform_bytes(spec),
+    )
+
+
+def test_platform_opening_checks_durable_commit_under_original_lock(
+    commitment_material, monkeypatch
+):
+    registry, owner, prepared, registration = commitment_material
+    request = registry.read_handoff(owner)
+    context = platform_opening_context(owner, request, prepared)
+    with registry.account_guard(owner) as guard:
+        with pytest.raises(RuntimeAuthorityError, match="no committed platform handoff"):
+            guard.verify_platform_handoff_opening(context)
+        checkpoint = guard.prepare_handoff()
+        result = guard.commit_handoff(checkpoint, prepared, flat_witness(), maximum_age=15)
+
+    reopened = RuntimeAuthorityRegistry.open(registry.root, identity_probe=probe)
+    monkeypatch.setattr("custos.core.local_runtime_state.time.time", lambda: 1000)
+    with reopened.account_guard(owner) as guard:
+        assert guard.verify_platform_handoff_opening(context) == result
+        assert guard.verify_platform_handoff_opening(context) == result
+        with pytest.raises(RuntimeAccountOccupied):
+            with registry.account_guard(owner):
+                pytest.fail("competing guard entered the held account")
+    with pytest.raises(RuntimeFenceStale, match="closed"):
+        guard.verify_platform_handoff_opening(context)
+    assert reopened.read(owner) == registration
+    assert reopened.read_handoff_commit(owner) == result
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    (
+        ("wallet_address", "0x" + "9" * 40),
+        ("chain_id", True),
+        ("exchange", "0x" + "9" * 40),
+        ("connector", "sodex"),
+        ("tenant_id", "other-platform"),
+        ("runner_id", uuid4()),
+        ("deployment_instance_id", uuid4()),
+        ("deployment_spec_id", uuid4()),
+        ("deployment_spec_digest", "5" * 64),
+        ("promotion_id", str(uuid4())),
+        ("generation", 2),
+        ("trading_mode", "testnet"),
+        ("lifecycle_state", "paused"),
+    ),
+    ids=lambda value: str(value) if isinstance(value, str) and value.isidentifier() else None,
+)
+def test_platform_opening_refuses_other_signed_targets(commitment_material, field, value):
+    registry, owner, prepared, registration = commitment_material
+    request = registry.read_handoff(owner)
+    context = platform_opening_context(owner, request, prepared)
+    spec = context.spec
+    venue = spec["nautilus_config"]["venue"]
+    if field in venue:
+        venue[field] = value
+        context = replace(context, _spec_bytes=canonical_platform_bytes(spec))
+    elif field in spec:
+        spec[field] = value
+        context = replace(context, _spec_bytes=canonical_platform_bytes(spec))
+    elif field in {"tenant_id", "runner_id"}:
+        context = replace(context, **{field: value})
+    else:
+        context = replace(context, authority=replace(context.authority, **{field: value}))
+    with registry.account_guard(owner) as guard:
+        result = guard.commit_handoff(
+            guard.prepare_handoff(), prepared, flat_witness(), maximum_age=15
+        )
+    with registry.account_guard(owner) as guard:
+        with pytest.raises(RuntimeAuthorityError, match="platform opening"):
+            guard.verify_platform_handoff_opening(context)
+    assert registry.read_handoff_commit(owner) == result
+    assert registry.read(owner) == registration
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("superseded", (False, True))
+async def test_production_opening_rechecks_command_while_holding_the_account(
+    commitment_material, monkeypatch, superseded
+):
+    from custos.core.engine_lifecycle import EngineLifecycleBlocked
+    from custos.engines.nautilus import platform_account_identity
+
+    registry, owner, prepared, _ = commitment_material
+    request = registry.read_handoff(owner)
+    context = platform_opening_context(owner, request, prepared)
+    with registry.account_guard(owner) as guard:
+        guard.commit_handoff(guard.prepare_handoff(), prepared, flat_witness(), maximum_age=15)
+    checked_under_lock = False
+    reads = 0
+
+    def snapshot(authority):
+        nonlocal checked_under_lock, reads
+        assert authority == context.authority
+        reads += 1
+        if reads == 1:
+            return SimpleNamespace(context=context)
+        with pytest.raises(RuntimeAccountOccupied):
+            with registry.account_guard(owner):
+                pytest.fail("durable command recheck lost the account guard")
+        checked_under_lock = True
+        current = replace(context, command_fingerprint="5" * 64) if superseded else context
+        return SimpleNamespace(context=current)
+
+    monkeypatch.setattr(platform_account_identity, "load_production_service_identity", object)
+    monkeypatch.setattr(platform_account_identity, "open_production_registry", lambda _: registry)
+    verified = SimpleNamespace(
+        command=SimpleNamespace(**asdict(context.authority)),
+        command_fingerprint=context.command_fingerprint,
+    )
+    store = SimpleNamespace(platform_process_snapshot=snapshot)
+    operation = platform_account_identity.verify_production_papertrade_opening(store, verified)
+    if superseded:
+        with pytest.raises(EngineLifecycleBlocked, match="host handoff could not be verified"):
+            await operation
+    else:
+        await operation
+    assert checked_under_lock
+    assert registry.observe(owner).lock_state == "free"
+
+
+@pytest.mark.asyncio
+async def test_signed_papertrade_command_matches_committed_host_after_registry_reopen(
+    commitment_material, monkeypatch, tmp_path
+):
+    from custos.engines.nautilus import platform_account_identity
+    from tests.integration.platform_process_fence_worker import signed_process_store
+
+    registry, owner, prepared, _ = commitment_material
+    request = registry.read_handoff(owner)
+    store, verified = await signed_process_store(
+        tmp_path / "signed-runner.sqlite3",
+        {
+            "connector": "papertrade",
+            "trading_mode": "live",
+            "tenant_id": prepared.tenant_id,
+            "runner_id": str(prepared.target_runner_id),
+            "instance_id": str(request.target_run_id),
+            "promotion_id": str(prepared.promotion_id),
+            "generation": 1,
+            "venue": {
+                "chain_id": owner.chain_id,
+                "exchange": owner.exchange,
+                "wallet_address": owner.wallet_address,
+            },
+        },
+    )
+    prepared = replace(
+        prepared,
+        deployment_spec_id=verified.command.deployment_spec_id,
+        deployment_spec_sha256=verified.command.deployment_spec_digest,
+    )
+    with registry.account_guard(owner) as guard:
+        committed = guard.commit_handoff(
+            guard.prepare_handoff(), prepared, flat_witness(), maximum_age=15
+        )
+    reopened = RuntimeAuthorityRegistry.open(registry.root, identity_probe=probe)
+    monkeypatch.setattr(platform_account_identity, "load_production_service_identity", object)
+    monkeypatch.setattr(platform_account_identity, "open_production_registry", lambda _: reopened)
+    await platform_account_identity.verify_production_papertrade_opening(store, verified)
+    assert reopened.read_handoff_commit(owner) == committed
+    assert reopened.observe(owner).lock_state == "free"
+
+
+@pytest.mark.asyncio
+async def test_platform_opening_cannot_create_an_unregistered_account_lock(
+    commitment_material, monkeypatch
+):
+    from custos.core.engine_lifecycle import EngineLifecycleBlocked
+    from custos.engines.nautilus import platform_account_identity
+
+    registry, owner, prepared, _ = commitment_material
+    request = registry.read_handoff(owner)
+    other = replace(owner, wallet_address="0x" + "9" * 40)
+    context = platform_opening_context(other, request, prepared)
+    verified = SimpleNamespace(
+        command=SimpleNamespace(**asdict(context.authority)),
+        command_fingerprint=context.command_fingerprint,
+    )
+    store = SimpleNamespace(platform_process_snapshot=lambda _: SimpleNamespace(context=context))
+    monkeypatch.setattr(platform_account_identity, "load_production_service_identity", object)
+    monkeypatch.setattr(platform_account_identity, "open_production_registry", lambda _: registry)
+    assert registry.observe(other).lock_state == "absent"
+    with pytest.raises(EngineLifecycleBlocked, match="host handoff could not be verified"):
+        await platform_account_identity.verify_production_papertrade_opening(store, verified)
+    assert registry.observe(other).lock_state == "absent"
 
 
 def test_commit_atomically_transfers_control_and_replays_the_original_receipt(

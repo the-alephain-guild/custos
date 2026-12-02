@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Protocol
@@ -135,6 +135,8 @@ class RunnerCommandRuntimeCoordinator:
         delivery_policy: CommandDeliveryPolicy,
         capability_binding: Callable[[VerifiedRunnerCommand], str | None],
         node_capacity: EngineNodeCapacity | None = None,
+        papertrade_opening_verifier: Callable[[VerifiedRunnerCommand], Awaitable[None]]
+        | None = None,
     ) -> None:
         self._intake = intake
         self._durability = durability
@@ -155,6 +157,7 @@ class RunnerCommandRuntimeCoordinator:
         self._capability_binding = capability_binding
         # The engine's one-node limit, or None for an engine without one.
         self._node_capacity = node_capacity
+        self._papertrade_opening_verifier = papertrade_opening_verifier
         self._engine_supervisions: dict[object, asyncio.Task[None]] = {}
         self._engine_supervision_failures: asyncio.Queue[BaseException] = asyncio.Queue()
         # One lifecycle operation per deployment at a time, and the background
@@ -516,6 +519,12 @@ class RunnerCommandRuntimeCoordinator:
         EngineReadyReceipt,
     ]:
         self._require_node_capacity(verified)
+        runtime_spec_model = verified.command.to_runtime_spec()
+        runtime_spec = runtime_spec_model.model_dump(mode="python")
+        if runtime_spec.get("connector") == "papertrade":
+            if self._papertrade_opening_verifier is None:
+                raise EngineLifecycleBlocked("Papertrade host handoff verifier is unavailable")
+            await self._papertrade_opening_verifier(verified)
         if verified.command.is_development_source:
             development_artifact_runtime = self._development_artifact_runtime
             if development_artifact_runtime is None:
@@ -550,12 +559,10 @@ class RunnerCommandRuntimeCoordinator:
                 loader=self._entry_point_loader,
             )
             artifact_policy_id = prepared.receipt.runner_local_policy_decision.policy_id
-        runtime_spec_model = verified.command.to_runtime_spec()
         credential = await self._credential_resolver.resolve(
             verified,
             runtime_spec_model.credential_scope,
         )
-        runtime_spec = runtime_spec_model.model_dump(mode="python")
         # The signed command timestamp is the earliest authoritative boundary
         # for a fresh runtime's first independent venue-ledger snapshot. A
         # startup recovery must not replay the full deployment history into a

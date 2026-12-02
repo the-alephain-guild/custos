@@ -37,11 +37,16 @@ async def signed_process_store(database: Path, options: dict):
         instance = options.get("instance_id", payload["deployment_instance_id"])
         generation = options.get("generation", payload["generation"])
         spec.update(tenant_id=tenant, trading_mode=mode, target_runner_id=str(runner))
+        if "promotion_id" in options:
+            spec["promotion_id"] = options["promotion_id"]
+            spec["promotion_evidence_digest"] = "e" * 64
         if "scope_id" in options:
             spec["credential_scope"]["scope_id"] = options["scope_id"]
         execution = spec["execution_config"]
         execution["connector"] = options.get("connector", execution["connector"])
-        if mode != "sandbox":
+        if "venue" in options:
+            execution["nautilus_config"] = {"venue": options["venue"]}
+        elif mode != "sandbox":
             execution["nautilus_config"] = {
                 "venue": {
                     "wallet_address": options["wallet_address"],

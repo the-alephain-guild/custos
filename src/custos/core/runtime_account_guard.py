@@ -8,7 +8,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from uuid import UUID
 
 from custos.core.local_runtime_state import (
@@ -27,6 +27,24 @@ from custos.core.runtime_authority import (
 from custos.core.runtime_handoff import HandoffSourceEvidence
 from custos.core.runtime_handoff_commit import HandoffCommitReceipt, HandoffPreparedIdentity
 from custos.core.runtime_handoff_flat import HandoffFlatWitness
+
+if TYPE_CHECKING:
+    from custos.core.platform_process_identity import PlatformProcessContext
+
+
+def papertrade_opening_account(context: PlatformProcessContext) -> RuntimeAccountIdentity:
+    spec = context.spec
+    try:
+        venue = spec["nautilus_config"]["venue"]
+        return RuntimeAccountIdentity(
+            connector=spec["connector"],
+            trading_mode=context.authority.trading_mode,
+            chain_id=venue["chain_id"],
+            exchange=venue["exchange"],
+            wallet_address=venue["wallet_address"],
+        )
+    except (KeyError, TypeError, RuntimeAuthorityError) as error:
+        raise RuntimeAuthorityError("platform opening account is invalid") from error
 
 
 @dataclass(frozen=True)
@@ -178,6 +196,34 @@ class RuntimeAccountGuard:
             self._account, self._descriptor
         )
         return self._handoff
+
+    def verify_platform_handoff_opening(
+        self, context: PlatformProcessContext
+    ) -> HandoffCommitReceipt:
+        """Check signed opening identity under the original physical account lock."""
+        self._require_preparing()
+        spec = context.spec
+        authority = context.authority
+        if papertrade_opening_account(context) != self._account:
+            raise RuntimeAuthorityError("platform opening account differs from the held account")
+
+        checkpoint = self._registry._prepare_handoff_commit_locked(self._account, self._descriptor)
+        receipt = checkpoint.committed
+        if receipt is None:
+            raise RuntimeAuthorityError("no committed platform handoff for this account")
+        if (
+            receipt.request.control_registry_id != self._registry.registry_id
+            or receipt.request.target_run_id != authority.deployment_instance_id
+            or receipt.prepared.tenant_id != context.tenant_id
+            or receipt.prepared.target_runner_id != context.runner_id
+            or receipt.prepared.deployment_spec_id != authority.deployment_spec_id
+            or receipt.prepared.deployment_spec_sha256 != authority.deployment_spec_digest
+            or str(receipt.prepared.promotion_id) != spec.get("promotion_id")
+            or authority.generation != 1
+            or spec.get("lifecycle_state") != "running"
+        ):
+            raise RuntimeAuthorityError("platform opening differs from the committed target")
+        return receipt
 
     def commit_handoff(
         self,

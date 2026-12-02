@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from typing import TYPE_CHECKING
 
+from custos.core.engine_lifecycle import EngineLifecycleBlocked
 from custos.core.engine_protocol import EngineLifecycleAuthority
 from custos.core.platform_process_fence import PlatformProcessLease, PlatformProcessRegistry
 from custos.core.platform_process_identity import (
@@ -14,7 +16,44 @@ from custos.core.platform_process_identity import (
     signed_account_aliases,
 )
 from custos.core.runner_fact import RunnerStateStore
+from custos.core.runtime_account_guard import papertrade_opening_account
+from custos.core.runtime_authority import RuntimeAuthorityError
 from custos.engines.nautilus.venues import venue_for_connector
+from custos.local.production_identity import (
+    load_production_service_identity,
+    open_production_registry,
+)
+
+if TYPE_CHECKING:
+    from custos.core.runner_command_intake import VerifiedRunnerCommand
+
+
+async def verify_production_papertrade_opening(
+    state_store: RunnerStateStore, verified: VerifiedRunnerCommand
+) -> None:
+    """Check the handoff on the managed host before resolving an artifact or credential."""
+    await asyncio.to_thread(_verify_papertrade_opening, state_store, verified)
+
+
+def _verify_papertrade_opening(
+    state_store: RunnerStateStore, verified: VerifiedRunnerCommand
+) -> None:
+    try:
+        authority = EngineLifecycleAuthority.from_verified_command(verified)
+        context = state_store.platform_process_snapshot(authority).context
+        if context.command_fingerprint != verified.command_fingerprint:
+            raise RuntimeAuthorityError("platform opening command changed")
+        profile = load_production_service_identity()
+        registry = open_production_registry(profile)
+        with registry.account_guard(
+            papertrade_opening_account(context), require_registered=True
+        ) as guard:
+            current = state_store.platform_process_snapshot(authority).context
+            if current != context:
+                raise RuntimeAuthorityError("platform opening command changed")
+            guard.verify_platform_handoff_opening(current)
+    except (OSError, ValueError, PlatformFenceError) as error:
+        raise EngineLifecycleBlocked("Papertrade host handoff could not be verified") from error
 
 
 def resolve_platform_account_identity(
