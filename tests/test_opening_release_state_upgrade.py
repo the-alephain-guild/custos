@@ -14,7 +14,12 @@ from uuid import UUID
 import pytest
 
 from custos.core.platform_process_fence import PlatformProcessRegistry
-from custos.core.platform_process_identity import PlatformAuthorityBinding, PlatformFenceError
+from custos.core.platform_process_identity import (
+    RECOVERED_OPENING_FACTS_MARKER,
+    RECOVERED_OPENING_FACTS_TABLE,
+    PlatformAuthorityBinding,
+    PlatformFenceError,
+)
 from custos.core.runner_fact import RunnerFactOutbox
 from tests.test_runner_fact_store import _runner_fact_store
 
@@ -81,6 +86,64 @@ def test_real_predecessor_keeps_store_stream_signed_bytes_and_registry_binding(p
         registry.register_store(store)
     finally:
         registry.close()
+
+
+def test_existing_opening_store_upgrades_recovered_fill_state_without_changing_its_identity(
+    predecessor,
+):
+    directory, before = predecessor
+    database = directory / "runner.sqlite3"
+    original = RunnerFactOutbox(database)
+    snapshot = original.platform_storage_snapshot()
+    with original._connect() as connection:
+        connection.execute(f"DROP TRIGGER {RECOVERED_OPENING_FACTS_MARKER}")
+        connection.execute(f"DROP TABLE {RECOVERED_OPENING_FACTS_TABLE}")
+
+    reopened = RunnerFactOutbox(database)
+    assert reopened.platform_storage_snapshot() == snapshot
+    with reopened._connect() as connection:
+        assert (
+            connection.execute(f"SELECT count(*) FROM {RECOVERED_OPENING_FACTS_TABLE}").fetchone()[
+                0
+            ]
+            == 0
+        )
+        assert [
+            base64.b64encode(row[0]).decode()
+            for row in connection.execute(
+                "SELECT payload FROM runner_fact_outbox ORDER BY source_seq_start"
+            )
+        ] == before["outbox"]
+
+
+def test_registered_recovered_fill_table_cannot_be_recreated_after_loss(tmp_path):
+    database = tmp_path / "runner.sqlite3"
+    outbox = RunnerFactOutbox(database)
+    with outbox._connect() as connection:
+        connection.execute(
+            f"INSERT INTO {RECOVERED_OPENING_FACTS_TABLE} VALUES(?,?,?,?)",
+            ("fixture-fill", "fixture-instance", b"fixture-scope", b"fixture-debt"),
+        )
+    with outbox._connect() as connection:
+        connection.execute(f"DROP TABLE {RECOVERED_OPENING_FACTS_TABLE}")
+        assert (
+            connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?",
+                (RECOVERED_OPENING_FACTS_MARKER,),
+            ).fetchone()
+            is not None
+        )
+
+    with pytest.raises(PlatformFenceError, match="platform_storage_schema_differs"):
+        RunnerFactOutbox(database)
+    with sqlite3.connect(database) as connection:
+        assert (
+            connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (RECOVERED_OPENING_FACTS_TABLE,),
+            ).fetchone()
+            is None
+        )
 
 
 @pytest.mark.parametrize(

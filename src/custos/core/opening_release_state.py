@@ -10,6 +10,12 @@ from uuid import UUID
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+RECOVERED_OPENING_FACTS_DDL = """
+    CREATE TABLE IF NOT EXISTS runner_recovered_opening_facts (
+      event_id TEXT PRIMARY KEY, instance_id TEXT NOT NULL, scope BLOB NOT NULL, facts BLOB NOT NULL
+    )
+"""
+
 
 def install(connection):
     statements = """
@@ -43,6 +49,7 @@ def install(connection):
     for statement in statements.split(";"):
         if statement.strip():
             connection.execute(statement)
+    connection.execute(RECOVERED_OPENING_FACTS_DDL)
     present = {
         row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='trigger'")
     }

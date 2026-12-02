@@ -13,6 +13,9 @@ from uuid import UUID
 from custos.core.engine_protocol import EngineLifecycleAuthority
 from custos.core.runtime_authority import RuntimeAccountIdentity, RuntimeAuthorityError
 
+RECOVERED_OPENING_FACTS_TABLE = "runner_recovered_opening_facts"
+RECOVERED_OPENING_FACTS_MARKER = "runner_recovered_opening_facts_required"
+
 PLATFORM_STATE_TABLES = frozenset(
     """runner_fact_stream runner_fact_atomic_group runner_fact_seen_event runner_fact_outbox
     runner_fact_last_equity runner_fact_owed_month_close runner_terminal_valuation_fact
@@ -28,10 +31,10 @@ PLATFORM_STATE_TABLES = frozenset(
     kept_command_unbound_notice command_in_progress_lease order_reservation
     runner_exposure_checkpoint runner_position_exposure_lot runner_order_reservation_event
     platform_process_bindings platform_process_heads""".split()
-)
+) | {RECOVERED_OPENING_FACTS_TABLE}
 
 
-def platform_counter_triggers() -> dict[str, str]:
+def platform_counter_triggers(*, recovered_opening_facts: bool = True) -> dict[str, str]:
     """Return the closed trigger definition used by both installation and verification."""
     triggers = {
         "platform_store_identity_no_reinsert": """CREATE TRIGGER platform_store_identity_no_reinsert
@@ -59,7 +62,29 @@ def platform_counter_triggers() -> dict[str, str]:
         "WHEN EXISTS(SELECT 1 FROM platform_process_bindings WHERE owner_id=NEW.owner_id) "
         "BEGIN SELECT RAISE(ABORT,'platform process binding is append-only'); END"
     )
-    for table in sorted(PLATFORM_STATE_TABLES):
+    tables = PLATFORM_STATE_TABLES
+    if recovered_opening_facts:
+        triggers[RECOVERED_OPENING_FACTS_MARKER] = (
+            f"CREATE TRIGGER {RECOVERED_OPENING_FACTS_MARKER} "
+            "BEFORE UPDATE ON runner_state_schema "
+            "WHEN NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='runner_recovered_opening_facts') "
+            "BEGIN SELECT RAISE(ABORT,'recovered opening facts table is required'); END"
+        )
+        triggers["runner_recovered_opening_facts_no_update"] = (
+            "CREATE TRIGGER runner_recovered_opening_facts_no_update "
+            "BEFORE UPDATE ON runner_recovered_opening_facts "
+            "BEGIN SELECT RAISE(ABORT,'recovered opening facts are immutable'); END"
+        )
+        triggers["runner_recovered_opening_facts_no_replace"] = (
+            "CREATE TRIGGER runner_recovered_opening_facts_no_replace "
+            "BEFORE INSERT ON runner_recovered_opening_facts "
+            "WHEN EXISTS(SELECT 1 FROM runner_recovered_opening_facts WHERE event_id=NEW.event_id) "
+            "BEGIN SELECT RAISE(ABORT,'recovered opening facts are immutable'); END"
+        )
+    else:
+        tables = tables - {RECOVERED_OPENING_FACTS_TABLE}
+    for table in sorted(tables):
         for operation in ("INSERT", "UPDATE", "DELETE"):
             name = f"platform_mutation_{table}_{operation.lower()}"
             triggers[name] = (

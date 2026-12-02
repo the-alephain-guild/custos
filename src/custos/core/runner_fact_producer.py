@@ -409,6 +409,10 @@ class RunnerFactEventBridge:
         self._order_roles: dict[str, str] = {}
         self._owned_order_ids: set[str] = set()
 
+    @property
+    def authority(self) -> RunnerFactAuthority:
+        return self._deployment.authority
+
     def bootstrap(self, forwarder: Any) -> None:
         """Register with the host's event forwarder.
 
@@ -462,74 +466,92 @@ class RunnerFactEventBridge:
             return
         if event_name != "OrderFilled":
             return
+        self._emit_order_fill(event)
+
+    def recovered_opening_facts(self, event: Any) -> tuple[dict[str, Any], ...]:
+        """Build facts for a fill matched to the original reservation and Native journal."""
+        if (
+            self._deployment.connector != "papertrade"
+            or self._deployment.authority.trading_mode != "live"
+            or type(event).__name__ != "OrderFilled"
+            or not self._event_client_order_id(event)
+            or not getattr(event, "trade_id", None)
+        ):
+            raise RunnerFactContractError("recovered Papertrade opening lacks its fill identity")
+        return self._order_fill_facts(event)
+
+    def emit_recovered_opening_facts(self, facts: tuple[dict[str, Any], ...]) -> None:
+        self._emitter.emit_sync(self._deployment.authority, facts)
+
+    def _emit_order_fill(self, event: Any) -> None:
         try:
-            data = type(event).to_dict(event)
-            authority = self._deployment.authority
-            venue = self._deployment.venue
-            stable_trade_id = str(data.get("trade_id") or data.get("event_id") or "").strip()
-            if not stable_trade_id:
-                raise RunnerFactContractError("OrderFilled has no stable trade identity")
-            client_order_id = str(data.get("client_order_id") or "").strip() or None
-            venue_order_id = str(data.get("venue_order_id") or "").strip()
-            if not venue_order_id:
-                if client_order_id is None:
-                    raise RunnerFactContractError("OrderFilled has no venue or client order id")
-                venue_order_id = f"sandbox:{client_order_id}"
-            fee_amount, fee_currency = _money(data.get("commission", "0"), "commission")
-            currency = self._deployment.currency
-            fee_currency = (fee_currency or currency).upper()
-            occurred_at = _nt_timestamp(data.get("ts_event"))
-            instrument = str(data.get("instrument_id") or "")
-            quantity = str(data.get("last_qty") or "")
-            if self._quantity_to_base is not None:
-                quantity = self._quantity_to_base(instrument, quantity)
-            fill_id = _scoped_event_id(
-                authority, "fill_identity", venue, instrument, stable_trade_id
-            )
-            facts = (
-                execution_fill(
-                    event_id=_scoped_event_id(
-                        authority, "execution_fill", venue, instrument, stable_trade_id
-                    ),
-                    venue=venue,
-                    venue_trade_id=stable_trade_id,
-                    client_order_id=client_order_id,
-                    venue_order_id=venue_order_id,
-                    instrument=instrument,
-                    side=str(data.get("order_side") or ""),
-                    quantity=quantity,
-                    price=str(data.get("last_px") or ""),
-                    fee=fee_amount,
-                    fee_currency=fee_currency,
-                    currency=currency,
-                    occurred_at=occurred_at,
-                ),
-                settlement_fill(
-                    event_id=_scoped_event_id(
-                        authority, "settlement_fill", venue, instrument, stable_trade_id
-                    ),
-                    fill_id=fill_id,
-                    order_type=str(data.get("order_type") or "unknown"),
-                    category=str(data.get("liquidity_side") or "execution"),
-                    price=str(data.get("last_px") or ""),
-                    avg_fill_price=str(data.get("avg_px") or data.get("last_px") or ""),
-                    currency=currency,
-                    filled_at=occurred_at,
-                ),
-                settlement_fee(
-                    event_id=_scoped_event_id(
-                        authority, "settlement_fee", venue, instrument, stable_trade_id
-                    ),
-                    fill_id=fill_id,
-                    amount=fee_amount,
-                    currency=fee_currency,
-                    assessed_at=occurred_at,
-                ),
-            )
-            self._emitter.emit_sync(authority, facts)
+            self._emitter.emit_sync(self._deployment.authority, self._order_fill_facts(event))
         except Exception as exc:  # the forwarder isolates and records audit failures
             _log.error("runner_fact_execution_event_failed", error=str(exc))
             raise
+
+    def _order_fill_facts(self, event: Any) -> tuple[dict[str, Any], ...]:
+        data = type(event).to_dict(event)
+        authority = self._deployment.authority
+        venue = self._deployment.venue
+        stable_trade_id = str(data.get("trade_id") or data.get("event_id") or "").strip()
+        if not stable_trade_id:
+            raise RunnerFactContractError("OrderFilled has no stable trade identity")
+        client_order_id = str(data.get("client_order_id") or "").strip() or None
+        venue_order_id = str(data.get("venue_order_id") or "").strip()
+        if not venue_order_id:
+            if client_order_id is None:
+                raise RunnerFactContractError("OrderFilled has no venue or client order id")
+            venue_order_id = f"sandbox:{client_order_id}"
+        fee_amount, fee_currency = _money(data.get("commission", "0"), "commission")
+        currency = self._deployment.currency
+        fee_currency = (fee_currency or currency).upper()
+        occurred_at = _nt_timestamp(data.get("ts_event"))
+        instrument = str(data.get("instrument_id") or "")
+        quantity = str(data.get("last_qty") or "")
+        if self._quantity_to_base is not None:
+            quantity = self._quantity_to_base(instrument, quantity)
+        fill_id = _scoped_event_id(authority, "fill_identity", venue, instrument, stable_trade_id)
+        return (
+            execution_fill(
+                event_id=_scoped_event_id(
+                    authority, "execution_fill", venue, instrument, stable_trade_id
+                ),
+                venue=venue,
+                venue_trade_id=stable_trade_id,
+                client_order_id=client_order_id,
+                venue_order_id=venue_order_id,
+                instrument=instrument,
+                side=str(data.get("order_side") or ""),
+                quantity=quantity,
+                price=str(data.get("last_px") or ""),
+                fee=fee_amount,
+                fee_currency=fee_currency,
+                currency=currency,
+                occurred_at=occurred_at,
+            ),
+            settlement_fill(
+                event_id=_scoped_event_id(
+                    authority, "settlement_fill", venue, instrument, stable_trade_id
+                ),
+                fill_id=fill_id,
+                order_type=str(data.get("order_type") or "unknown"),
+                category=str(data.get("liquidity_side") or "execution"),
+                price=str(data.get("last_px") or ""),
+                avg_fill_price=str(data.get("avg_px") or data.get("last_px") or ""),
+                currency=currency,
+                filled_at=occurred_at,
+            ),
+            settlement_fee(
+                event_id=_scoped_event_id(
+                    authority, "settlement_fee", venue, instrument, stable_trade_id
+                ),
+                fill_id=fill_id,
+                amount=fee_amount,
+                currency=fee_currency,
+                assessed_at=occurred_at,
+            ),
+        )
 
     def _on_order_initialized(self, event: Any) -> None:
         try:

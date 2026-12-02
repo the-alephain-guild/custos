@@ -302,6 +302,7 @@ class _NodeRuntime:
     portfolio: object
     strategies: tuple
     reconciliation_enabled: bool
+    recovered_opening_fact_bridge: RunnerFactEventBridge | None = None
 
     @property
     def is_running(self) -> bool:
@@ -1473,12 +1474,25 @@ class NtTradingNodeHost:
                 gate.bind_process_lease(lease)
                 cache = node.cache
                 fact_context = self._build_runner_fact_context(spec, credential, identity)
-                self._attach_runtime_bridges(
+                fact_bridge = self._attach_runtime_bridges(
                     instance, strategy, cache, fact_context, boundary, source_authority=authority
                 )
+                if fact_bridge is None:
+                    raise EngineDependencyUnavailable(
+                        "Papertrade STOP recovery requires its signed fill bridge"
+                    )
                 handle, portfolio = node.handle(), node.portfolio
                 task = opening.start_stop_recovery(verified)
-                runtime = _NodeRuntime(node, task, handle, cache, portfolio, (strategy,), True)
+                runtime = _NodeRuntime(
+                    node,
+                    task,
+                    handle,
+                    cache,
+                    portfolio,
+                    (strategy,),
+                    True,
+                    recovered_opening_fact_bridge=fact_bridge,
+                )
                 self._runner_fact_contexts[instance] = fact_context
                 self._runner_safety_boundaries[instance] = boundary
                 self._platform_process_leases[instance] = lease
@@ -1797,7 +1811,7 @@ class NtTradingNodeHost:
         cancel_discipline: CancelDiscipline | None = None,
         source_authority: EngineLifecycleAuthority | None = None,
         okx_ledger_slot: OkxLedgerOwnerSlot | None = None,
-    ) -> None:
+    ) -> RunnerFactEventBridge | None:
         """Wire the runner onto the strategy, or refuse the deploy.
 
         2.0 delivers order and position events nowhere else -- the internal message
@@ -1891,6 +1905,7 @@ class NtTradingNodeHost:
                 deployment_instance_id=deployment_instance_id,
                 forwarding_failure=forwarding_failure,
             )
+        return fact_bridge
 
     def _record_external_source_order_event(
         self, deployment_instance_id: str, authority: EngineLifecycleAuthority, event: Any
@@ -2390,6 +2405,7 @@ class NtTradingNodeHost:
                         record_order_event=boundary.on_order_event
                         if boundary is not None
                         else None,
+                        fact_bridge=runtime.recovered_opening_fact_bridge,
                     )
         except BaseException:
             self._stopping.discard(deployment_instance_id)

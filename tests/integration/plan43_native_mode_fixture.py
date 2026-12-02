@@ -1,6 +1,7 @@
 """Opt-in fixed Native Host fixture for Crucible's isolated MODE/NATS test."""
 
 import asyncio
+import base64
 import gc
 import hashlib
 import ipaddress
@@ -203,6 +204,7 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
         RunnerStateStore,
         capability_scope_binding_values,
         normalize_capability_scope_bindings,
+        runner_fact_signing_preimage,
     )
     from custos.core.runtime_handoff import RuntimeHandoffRequest, SourceStopWitness
     from custos.core.runtime_handoff_commit import HandoffPreparedIdentity
@@ -417,6 +419,8 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
     )
     recover_stop = stop_fixture == "recover"
     late_open_fill = recover_stop and os.environ.get("PLAN43_NATIVE_LATE_OPEN_FILL") == "1"
+    legacy_booked_fill = recover_stop and os.environ.get("PLAN43_NATIVE_LEGACY_BOOKED_FILL") == "1"
+    assert not (late_open_fill and legacy_booked_fill)
 
     from custos.core.credential_resolver import VaultRunnerCredentialResolverV1
 
@@ -976,6 +980,34 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
             )
             assert runtime.cache.order(rolled_back.client_order_id) is None and not scenario.posts
             opening_order = buy()
+            original_order_id = str(opening_order.client_order_id)
+
+            def is_original_fill(facts):
+                return any(
+                    fact.get("client_order_id") == original_order_id
+                    and fact["kind"] == "execution_fill"
+                    for fact in facts
+                )
+
+            def recovered_fill_packets():
+                matches = []
+                for packet in state._outbox._pending(256):
+                    envelope = json.loads(packet.payload)
+                    if is_original_fill(envelope["facts"]):
+                        matches.append((packet, envelope))
+                return matches
+
+            if legacy_booked_fill:
+                emit = emitter.emit_sync
+                signer_available = False
+
+                def temporarily_unavailable_signer(fact_authority, facts):
+                    facts = tuple(facts)
+                    if not signer_available and is_original_fill(facts):
+                        raise RuntimeError("fixture signing unavailable for the original opening")
+                    return emit(fact_authority, facts)
+
+                monkeypatch.setattr(emitter, "emit_sync", temporarily_unavailable_signer)
             assert strategy.submit_order(opening_order, client_id=ClientId("PAPERTRADE")) is True
             await _until(lambda: scenario.ids.get("openPosition"), runtime.task)
             print(
@@ -1384,6 +1416,31 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                             )
                             == original
                         )
+                        emit = emitter.emit_sync
+                        signing_attempts = 0
+
+                        def interrupt_first_fill_signature(fact_authority, facts):
+                            nonlocal signing_attempts
+                            facts = tuple(facts)
+                            if not is_original_fill(facts) or signing_attempts >= 2:
+                                return emit(fact_authority, facts)
+                            signing_attempts += 1
+                            # Read from a second connection, outside the STOP writer.
+                            with state._outbox._connect() as connection:
+                                (reserved,) = connection.execute(
+                                    "SELECT reserved_notional FROM order_reservation "
+                                    "WHERE deployment_instance_id=? AND client_order_id=?",
+                                    (instance, original_order_id),
+                                ).fetchone()
+                                assert Decimal(reserved) == 500
+                            assert recovered_fill_packets() == []
+                            batch_id = emit(fact_authority, facts)
+                            assert batch_id is not None
+                            if signing_attempts == 1:
+                                raise RuntimeError("fixture interruption after signed fill writes")
+                            return batch_id
+
+                        monkeypatch.setattr(emitter, "emit_sync", interrupt_first_fill_signature)
                     stop_coordinator = command_coordinator(supervisor)
                     await _recover_durable_commands(
                         state_store=state, command_runtime=stop_coordinator, capability=capability
@@ -1446,11 +1503,30 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                         ]
                         with recovered._lease.papertrade_stop_action(stop):
                             host._runner_safety_boundaries[instance].on_order_event(fill)
+                            bridge = stop_runtime.recovered_opening_fact_bridge
+                            bridge.emit_recovered_opening_facts(
+                                bridge.recovered_opening_facts(fill)
+                            )
                         assert (
                             state.load_order_reservation_sync(
                                 authority.deployment_instance_id, str(opening_order.client_order_id)
                             )
                             == booked
+                        )
+                        assert signing_attempts == 2
+                        (signed_fill,) = recovered_fill_packets()
+                        _, envelope = signed_fill
+                        assert envelope["generation"] == authority.generation
+                        assert envelope["deployment_instance_id"] == instance
+                        assert [fact["kind"] for fact in envelope["facts"]] == [
+                            "execution_fill",
+                            "fill",
+                            "fee",
+                        ]
+                        assert envelope["facts"][0]["venue_trade_id"] == str(fill.trade_id)
+                        Ed25519PublicKey.from_public_bytes(identity.public_key_bytes).verify(
+                            base64.urlsafe_b64decode(envelope["signature"] + "=="),
+                            runner_fact_signing_preimage(envelope),
                         )
                     assert (
                         len(scenario.posts) == 2
@@ -1458,6 +1534,12 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                     )
                     assert scenario.posts[-1]["signed"]["positionIds"] == ["9001"]
                     assert handoff.observe(account).lock_state == "held" and not stopping.done()
+                    if legacy_booked_fill:
+                        with recovered._lease.papertrade_stop_action(stop):
+                            (queued,) = state.pending_recovered_opening_facts_sync(
+                                authority.deployment_instance_id
+                            )
+                        assert is_original_fill(queued) and recovered_fill_packets() == []
                     with scenario.lock:
                         scenario.close()
                         scenario.history[0]["marginRaw"] = str(100 * 10**18)
@@ -1496,6 +1578,24 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                                 client_order_id=missing_order,
                                 reason="canceled",
                             )
+                    if legacy_booked_fill:
+                        await _until(
+                            lambda: (
+                                not stop_runtime.cache.positions_open()
+                                and not recovered._read_account().positions
+                            ),
+                            stop_runtime.task,
+                        )
+                        assert handoff.observe(account).lock_state == "held" and not stopping.done()
+                        assert (
+                            await state.load_engine_lifecycle_state(stop)
+                        ).desired_status == "recorded"
+                        with recovered._lease.papertrade_stop_action(stop):
+                            assert state.pending_recovered_opening_facts_sync(
+                                authority.deployment_instance_id
+                            ) == (queued,)
+                        assert recovered_fill_packets() == []
+                        signer_available = True
                     await asyncio.wait_for(stopping, timeout=18)
                     if recover_stop:
                         assert (
@@ -1510,6 +1610,19 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                         if late_open_fill:
                             print(
                                 "Recovered opening booked once; other booked risk drained while an unknown reservation stayed held",
+                                flush=True,
+                            )
+                        if legacy_booked_fill:
+                            assert len(recovered_fill_packets()) == 1
+                            with state._outbox._connect() as connection:
+                                assert (
+                                    connection.execute(
+                                        "SELECT count(*) FROM runner_recovered_opening_facts"
+                                    ).fetchone()[0]
+                                    == 0
+                                )
+                            print(
+                                "Booked opening was signed after confirmed flat recovery",
                                 flush=True,
                             )
                         print(
@@ -1541,6 +1654,19 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                 "SELECT owner_id,process_epoch FROM runner_opening_confirmations"
             ).fetchone()
             assert tuple(owner) == (str(lease.owner_id), lease.process_epoch)
+        if late_open_fill or legacy_booked_fill:
+            for packet in await state._outbox.pending(limit=256):
+                ack = await js.publish(
+                    packet.subject, packet.payload, headers={"Nats-Msg-Id": str(packet.batch_id)}
+                )
+                await state._outbox.commit_puback(
+                    packet.batch_id,
+                    broker_stream=ack.stream,
+                    broker_sequence=ack.seq,
+                    broker_domain=ack.domain or None,
+                    duplicate=bool(ack.duplicate),
+                )
+            assert await state._outbox.pending() == []
 
     finally:
         if stop_coordinator is not None:

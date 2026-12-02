@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 from uuid import UUID
 
 from custos.core.engine_protocol import (
@@ -16,6 +16,7 @@ from custos.core.engine_protocol import (
     EngineLifecycleAuthority,
 )
 from custos.core.local_runtime_state import RuntimeAuthorityRegistry, RuntimeStoreIdentity
+from custos.core.log import get_logger
 from custos.core.native_runtime_bundle import PAPERTRADE_HOLD_PROFILES
 from custos.core.platform_process_fence import (
     PlatformPapertradeJournal,
@@ -72,11 +73,15 @@ from custos.engines.nautilus.runtime_storage import NativeJournalProbe
 from custos.engines.nautilus.strategy_trading_scope import require_authorized_trading_scope
 from custos.local.production_vault import session_address
 
+if TYPE_CHECKING:
+    from custos.core.runner_fact_producer import RunnerFactEventBridge
+
 _ACCOUNT_ID = "PAPERTRADE-001"
 _CLIENT_ID = "PAPERTRADE"
 # Match the accepted Plan 43 production run's account freshness window.
 _MAXIMUM_ACCOUNT_AGE = OPENING_OBSERVATION_MAX_AGE_SECONDS
 _MAX_NATIVE_DEADLINE = (2**64 - 1) // 10**9
+_log = get_logger("custos.papertrade_platform_opening")
 
 
 @dataclass(frozen=True)
@@ -724,6 +729,7 @@ class PapertradeClosedOpening:
         timeout_secs: float,
         flatten: bool,
         record_order_event: Callable[[Any], None] | None = None,
+        fact_bridge: RunnerFactEventBridge | None = None,
     ) -> None:
         """Drain only the original account. Preserve its lease on an unproved exit."""
         from nautilus_trader.model import AccountId, ClientId
@@ -731,9 +737,9 @@ class PapertradeClosedOpening:
 
         if not self._execution_released or self._strategy is None or self._risk_blocker is None:
             raise RuntimeAuthorityError("Papertrade STOP has no released original Native node")
-        if self._stop_recovery and record_order_event is None:
+        if self._stop_recovery and (record_order_event is None or fact_bridge is None):
             raise RuntimeAuthorityError(
-                "Papertrade STOP recovery requires its original risk ledger"
+                "Papertrade STOP recovery requires its original risk ledger and signed fill bridge"
             )
         with self._lease.papertrade_stop_action(verified):
             self._risk_blocker.freeze()
@@ -760,10 +766,13 @@ class PapertradeClosedOpening:
                 positions = list(cache.positions_open(account_id=account_id))
                 orders = self._stop_orders(cache, account_id)
                 pending = ()
+                pending_facts = ()
                 closable = None
                 if self._stop_recovery:
                     instance = self._authority.deployment_instance_id
                     pending = self._store.unsettled_order_reservations_sync(instance)
+                    pending_facts = self._store.pending_recovered_opening_facts_sync(instance)
+                    self._flush_recovered_opening_facts(instance, pending_facts, fact_bridge)
                     # A settlement made below must commit before that position can
                     # close. Unknown reservations must not block other booked lots.
                     closable = {
@@ -777,11 +786,27 @@ class PapertradeClosedOpening:
                             quantity=position.quantity.as_decimal(),
                         )
                     }
-                    if pending:
-                        self._reconcile_recovered_openings(
-                            source, cache, pending, record_order_event, leverage=leverage
+                    if pending or closable:
+                        uncommitted = self._reconcile_recovered_openings(
+                            source,
+                            cache,
+                            pending,
+                            booked_opening_ids={
+                                str(position.opening_order_id)
+                                for position in positions
+                                if str(position.id) in closable
+                            },
+                            queued_event_ids={facts[0]["event_id"] for facts in pending_facts},
+                            record_order_event=record_order_event,
+                            fact_bridge=fact_bridge,
+                            leverage=leverage,
                         )
-                if not pending and self._stop_is_flat(source, positions, orders):
+                        closable.difference_update(uncommitted)
+                if (
+                    not pending
+                    and not pending_facts
+                    and self._stop_is_flat(source, positions, orders)
+                ):
                     return
                 if (source.positions or positions) and not flatten:
                     raise RuntimeAuthorityError("signed Papertrade STOP lacks a flatten policy")
@@ -817,14 +842,26 @@ class PapertradeClosedOpening:
         raise RuntimeAuthorityError("signed Papertrade STOP could not confirm a flat account")
 
     def _reconcile_recovered_openings(
-        self, source, cache, pending, record_order_event, *, leverage
-    ) -> None:
+        self,
+        source,
+        cache,
+        pending,
+        *,
+        booked_opening_ids,
+        queued_event_ids,
+        record_order_event,
+        fact_bridge,
+        leverage,
+    ) -> set[str]:
         """Settle pending pre-crash openings under the signed STOP's SQLite writer."""
         instance = self._authority.deployment_instance_id
         account, path, probe, _, _ = self._prepared
         semantics = NautilusCachedOrderSemantics(cache)
-        for reservation in pending:
-            key = reservation.client_order_id
+        pending_ids = {reservation.client_order_id for reservation in pending}
+        uncommitted = set()
+        for key in sorted(pending_ids | booked_opening_ids):
+            if key not in pending_ids and not self._store.has_order_reservation_sync(instance, key):
+                continue
             try:
                 observed = order_evidence(
                     probe.order_evidence_json(key),
@@ -846,11 +883,15 @@ class PapertradeClosedOpening:
                 or current.account_snapshot_keccak256 != source.account_snapshot_keccak256
                 or not 0 <= time.time() - current.source_timestamp <= _MAXIMUM_ACCOUNT_AGE
             ):
-                return
-            if observed.kind == "proven_no_fill" and (
-                key not in current.pending_client_order_ids
-                and binding.intent_id not in current.venue_operation_intent_ids
-                and all(p.opening_intent_id != binding.intent_id for p in current.positions)
+                return uncommitted
+            if (
+                key in pending_ids
+                and observed.kind == "proven_no_fill"
+                and (
+                    key not in current.pending_client_order_ids
+                    and binding.intent_id not in current.venue_operation_intent_ids
+                    and all(p.opening_intent_id != binding.intent_id for p in current.positions)
+                )
             ):
                 self._store.release_order_reservation_sync(
                     event_id=f"papertrade-stop-no-fill:{instance}:{observed.journal.store_id}:{binding.command_keccak256}",
@@ -864,7 +905,50 @@ class PapertradeClosedOpening:
                     event is not None
                     and str(event.strategy_id) == self._lease.papertrade_native_strategy_id
                 ):
-                    record_order_event(event)
+                    facts = fact_bridge.recovered_opening_facts(event)
+                    if facts[0]["event_id"] in queued_event_ids:
+                        continue
+                    try:
+                        with self._store._outbox.scoped_connection(instance=instance, write=True):
+                            if key in pending_ids:
+                                record_order_event(event)
+                            booked = self._store.load_order_reservation_sync(instance, key)
+                            if (
+                                booked.reserved_notional
+                                or booked.filled_exposure <= 0
+                                or booked.filled_quantity != event.last_qty.as_decimal()
+                            ):
+                                raise RuntimeAuthorityError(
+                                    "recovered opening fill differs from its booked lot"
+                                )
+                            fact_bridge.emit_recovered_opening_facts(facts)
+                    except Exception as error:
+                        if key not in pending_ids:
+                            self._store.remember_recovered_opening_facts_sync(instance, facts)
+                            # Only allow the position to close once its obligation
+                            # survives the STOP writer committing.
+                            uncommitted.add(str(event.position_id))
+                        _log.warning(
+                            "papertrade_recovered_opening_fill_write_failed",
+                            deployment_instance_id=str(instance),
+                            client_order_id=key,
+                            error_type=type(error).__name__,
+                        )
+        return uncommitted
+
+    def _flush_recovered_opening_facts(self, instance, groups, fact_bridge) -> None:
+        for facts in groups:
+            try:
+                with self._store._outbox.scoped_connection(instance=instance, write=True):
+                    fact_bridge.emit_recovered_opening_facts(facts)
+                    self._store.complete_recovered_opening_facts_sync(fact_bridge.authority, facts)
+            except Exception as error:
+                _log.warning(
+                    "papertrade_recovered_opening_fact_retry_failed",
+                    deployment_instance_id=str(instance),
+                    event_id=facts[0]["event_id"],
+                    error_type=type(error).__name__,
+                )
 
     @staticmethod
     def _stop_orders(cache, account_id):

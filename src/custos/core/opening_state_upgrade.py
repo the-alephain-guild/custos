@@ -8,6 +8,7 @@ from uuid import UUID
 
 from custos.core.platform_process_identity import (
     PLATFORM_STATE_TABLES,
+    RECOVERED_OPENING_FACTS_TABLE,
     PlatformFenceError,
     platform_counter_triggers,
 )
@@ -35,6 +36,25 @@ def upgrade_known_opening_state(connection, validate_current):
         )
     }
     if actual_tables == current_tables:
+        return
+    if actual_tables == current_tables - {RECOVERED_OPENING_FACTS_TABLE}:
+        from custos.core.opening_release_state import RECOVERED_OPENING_FACTS_DDL
+
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if (
+                connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                    (RECOVERED_OPENING_FACTS_TABLE,),
+                ).fetchone()
+                is None
+            ):
+                validate_current(connection, recovered_opening_facts=False)
+                connection.execute(RECOVERED_OPENING_FACTS_DDL)
+                for name, statement in platform_counter_triggers().items():
+                    if RECOVERED_OPENING_FACTS_TABLE in name:
+                        connection.execute(statement)
+            validate_current(connection)
         return
     if actual_tables != previous_tables:
         raise PlatformFenceError("platform_storage_schema_differs")

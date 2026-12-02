@@ -48,6 +48,8 @@ from custos.core.native_runtime_bundle import PAPERTRADE_HOLD_RUNTIME_DIGESTS
 from custos.core.opening_observation import ObservabilityFactPlan
 from custos.core.platform_process_identity import (
     PLATFORM_STATE_TABLES,
+    RECOVERED_OPENING_FACTS_MARKER,
+    RECOVERED_OPENING_FACTS_TABLE,
     PlatformFenceError,
     PlatformProcessBinding,
     PlatformProcessContext,
@@ -3830,8 +3832,10 @@ class RunnerFactOutbox:
         os.chmod(self.path, 0o600)
 
     @staticmethod
-    def _validate_platform_storage_contract(connection: sqlite3.Connection) -> None:
-        from custos.core.opening_release_state import evidence_triggers
+    def _validate_platform_storage_contract(
+        connection: sqlite3.Connection, *, recovered_opening_facts: bool = True
+    ) -> None:
+        from custos.core.opening_release_state import RECOVERED_OPENING_FACTS_DDL, evidence_triggers
 
         tables = {
             row[0]
@@ -3841,11 +3845,28 @@ class RunnerFactOutbox:
         triggers = dict(
             connection.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger'")
         )
-        if tables != PLATFORM_STATE_TABLES | {"runner_store_identity"} or any(
+        expected_tables = PLATFORM_STATE_TABLES | {"runner_store_identity"}
+        if not recovered_opening_facts:
+            if RECOVERED_OPENING_FACTS_MARKER in triggers:
+                raise PlatformFenceError("platform_storage_schema_differs")
+            expected_tables -= {RECOVERED_OPENING_FACTS_TABLE}
+        if tables != expected_tables or any(
             " ".join(triggers.get(name, "").split()) != " ".join(statement.split())
-            for name, statement in (platform_counter_triggers() | evidence_triggers()).items()
+            for name, statement in (
+                platform_counter_triggers(recovered_opening_facts=recovered_opening_facts)
+                | evidence_triggers()
+            ).items()
         ):
             raise PlatformFenceError("platform_storage_schema_differs")
+        if recovered_opening_facts:
+            (schema,) = connection.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+                (RECOVERED_OPENING_FACTS_TABLE,),
+            ).fetchone()
+            if " ".join(schema.split()) != " ".join(
+                RECOVERED_OPENING_FACTS_DDL.replace("IF NOT EXISTS ", "").split()
+            ):
+                raise PlatformFenceError("platform_storage_schema_differs")
 
     def platform_storage_snapshot(self) -> PlatformStorageSnapshot:
         """Read an existing store identity without creating or adopting an old database."""
@@ -9032,6 +9053,86 @@ class RunnerStateStore:
                 return False
             booked += part
         return quantity > 0 and booked == quantity
+
+    def _recovered_opening_fact_scope(self, instance: str) -> bytes:
+        control = self._outbox._opening_control
+        if control.connection is None or control.scope is None or control.scope[2] != instance:
+            raise RunnerStateAuthorityError(
+                "recovered opening facts require their held STOP writer"
+            )
+        return _canonical_json_bytes(control.scope)
+
+    def remember_recovered_opening_facts_sync(
+        self, deployment_instance_id: UUID, facts: Sequence[Mapping[str, Any]]
+    ) -> None:
+        """Preserve the exact opening facts while risk reduction remains available."""
+        instance = _uuid(deployment_instance_id, "deployment_instance_id")
+        scope = self._recovered_opening_fact_scope(instance)
+        if tuple(fact["kind"] for fact in facts) != ("execution_fill", "fill", "fee"):
+            raise RunnerFactContractError("recovered opening facts are incomplete")
+        for fact in facts:
+            validate_runner_fact_payload(fact)
+        event_id = _uuid(facts[0]["event_id"], "execution fill event")
+        payload = _canonical_json_bytes(facts)
+        with self._outbox.scoped_connection(instance=instance, write=True) as connection:
+            existing = connection.execute(
+                "SELECT scope,facts FROM runner_recovered_opening_facts WHERE event_id=?",
+                (event_id,),
+            ).fetchone()
+            if existing is None:
+                connection.execute(
+                    "INSERT INTO runner_recovered_opening_facts VALUES(?,?,?,?)",
+                    (event_id, instance, scope, payload),
+                )
+            elif tuple(existing) != (scope, payload):
+                raise RunnerStateDurabilityError("recovered opening fact payload changed")
+
+    def pending_recovered_opening_facts_sync(
+        self, deployment_instance_id: UUID
+    ) -> tuple[tuple[dict[str, Any], ...], ...]:
+        instance = _uuid(deployment_instance_id, "deployment_instance_id")
+        scope = self._recovered_opening_fact_scope(instance)
+        with self._outbox.scoped_connection(instance=instance) as connection:
+            rows = connection.execute(
+                """
+                SELECT event_id,scope,facts FROM runner_recovered_opening_facts
+                WHERE instance_id=? ORDER BY event_id
+                """,
+                (instance,),
+            ).fetchall()
+        groups = []
+        for row in rows:
+            facts = json.loads(row["facts"])
+            if (
+                row["scope"] != scope
+                or _canonical_json_bytes(facts) != row["facts"]
+                or tuple(fact["kind"] for fact in facts) != ("execution_fill", "fill", "fee")
+                or facts[0]["event_id"] != row["event_id"]
+            ):
+                raise RunnerStateDurabilityError("recovered opening fact scope changed")
+            groups.append(tuple(facts))
+        return tuple(groups)
+
+    def complete_recovered_opening_facts_sync(
+        self, authority: RunnerFactAuthority, facts: Sequence[Mapping[str, Any]]
+    ) -> None:
+        self._outbox._require_control_fact_scope(authority)
+        instance = str(authority.deployment_instance_id)
+        scope = self._recovered_opening_fact_scope(instance)
+        event_ids = tuple(_uuid(fact["event_id"], "recovered event") for fact in facts)
+        with self._outbox.scoped_connection(instance=instance, write=True) as connection:
+            seen = connection.execute(
+                "SELECT count(*) FROM runner_fact_seen_event WHERE stream_key=? AND event_id IN (?,?,?)",
+                (authority.stream_key, *event_ids),
+            ).fetchone()[0]
+            if seen != 3:
+                raise RunnerStateDurabilityError("recovered opening facts have not been enqueued")
+            deleted = connection.execute(
+                "DELETE FROM runner_recovered_opening_facts WHERE event_id=? AND scope=? AND facts=?",
+                (event_ids[0], scope, _canonical_json_bytes(facts)),
+            )
+            if deleted.rowcount != 1:
+                raise RunnerStateDurabilityError("recovered opening obligation changed")
 
     def has_order_reservation_sync(
         self,
