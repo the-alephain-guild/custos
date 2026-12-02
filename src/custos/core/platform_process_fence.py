@@ -580,6 +580,7 @@ class PlatformProcessRegistry:
         account: PlatformAccountAliases,
         *,
         handoff_registry: RuntimeAuthorityRegistry | None = None,
+        held_handoff: HandoffAccountLease | None = None,
     ):
         self._require_current()
         self._require_store(store)
@@ -589,20 +590,33 @@ class PlatformProcessRegistry:
             handoff = None
             if account.context.spec["connector"] == "papertrade":
                 from custos.core.local_runtime_state import RuntimeAuthorityRegistry
+                from custos.core.runtime_account_guard import HandoffAccountLease
 
-                if not isinstance(handoff_registry, RuntimeAuthorityRegistry):
+                if held_handoff is not None:
+                    if (
+                        type(held_handoff) is not HandoffAccountLease
+                        or handoff_registry is not None
+                    ):
+                        raise PlatformFenceError("platform_handoff_account_unavailable")
+                    handoff = held_handoff
+                elif not isinstance(handoff_registry, RuntimeAuthorityRegistry):
                     raise PlatformFenceError("platform_handoff_account_unavailable")
+                else:
+                    try:
+                        with handoff_registry.account_guard(
+                            papertrade_opening_account(account.context), require_registered=True
+                        ) as guard:
+                            handoff = guard.claim_platform_handoff_opening(account.context)
+                    except RuntimeAccountOccupied as error:
+                        raise PlatformFenceError("platform_account_occupied") from error
+                    except (OSError, sqlite3.Error, RuntimeAuthorityError) as error:
+                        raise PlatformFenceError("platform_handoff_account_unavailable") from error
+                    acquisition.callback(handoff.close)
                 try:
-                    with handoff_registry.account_guard(
-                        papertrade_opening_account(account.context), require_registered=True
-                    ) as guard:
-                        handoff = guard.claim_platform_handoff_opening(account.context)
-                except RuntimeAccountOccupied as error:
-                    raise PlatformFenceError("platform_account_occupied") from error
+                    handoff.bind_platform_process(account.context)
                 except (OSError, sqlite3.Error, RuntimeAuthorityError) as error:
                     raise PlatformFenceError("platform_handoff_account_unavailable") from error
-                acquisition.callback(handoff.close)
-            elif handoff_registry is not None:
+            elif handoff_registry is not None or held_handoff is not None:
                 raise PlatformFenceError("platform_account_identity_invalid")
             locks = self._lock_aliases(account)
             try:

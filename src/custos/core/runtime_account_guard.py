@@ -61,14 +61,17 @@ class HandoffAccountLease:
         descriptor: int,
         release: Callable[[int], None],
         receipt: HandoffCommitReceipt,
+        context: PlatformProcessContext,
     ) -> None:
         self._registry = registry
         self._account = account
         self._descriptor = descriptor
         self._release = release
         self._receipt = receipt
+        self._context = context
         self._pid = os.getpid()
         self._closed = False
+        self._claimed = False
         self._lock = threading.RLock()
 
     def _require_process(self) -> None:
@@ -85,6 +88,14 @@ class HandoffAccountLease:
             )
             if checkpoint.committed != self._receipt:
                 raise RuntimeFenceStale("committed handoff changed while the account was held")
+
+    def bind_platform_process(self, context: PlatformProcessContext) -> None:
+        self._require_process()
+        with self._lock:
+            if self._claimed or self._context != context:
+                raise RuntimeFenceStale("handoff account lock does not authorize this process")
+            self.assert_current()
+            self._claimed = True
 
     def close(self) -> None:
         self._require_process()
@@ -259,7 +270,7 @@ class RuntimeAccountGuard:
             raise RuntimeAuthorityError("account guard already has prepared evidence")
         receipt = self.verify_platform_handoff_opening(context)
         lease = HandoffAccountLease(
-            self._registry, self._account, self._descriptor, self._release, receipt
+            self._registry, self._account, self._descriptor, self._release, receipt, context
         )
         self._transferred = True
         return lease

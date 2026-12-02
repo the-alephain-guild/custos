@@ -224,6 +224,16 @@ failed disposal and releases it once disposal succeeds and the platform
 lease retires. The binding to the actual Native client configuration and
 fresh account observation remain prerequisites for a Papertrade start.
 
+For the Papertrade opening preparation, the host builds the fixed Native
+client in read-only mode with a private temporary journal. The original
+account lock is held throughout. Before a platform owner is recorded, the
+sole execution client's journal probe must match the expected chain,
+Exchange, wallet, account ID and journal path. The platform process uses
+the same already-held account lock. A mismatch discards the node before
+releasing the lock. A failed disposal keeps the preparation owned so a
+stop can retry cleanup. The node remains unstarted while the signed opening
+observation capability is unavailable.
+
 ### Sign the committed host receipt with the enrolled Runner
 
 `arx-runner local production-handoff-export-commit --run-manifest <path> --permit <path>`

@@ -18,6 +18,11 @@ from custos.core.platform_process_identity import (
 )
 from custos.core.runner_fact import RunnerStateStore
 from custos.core.runtime_authority import RuntimeAuthorityError
+from custos.engines.nautilus.native_runtime_artifact import (
+    NativeRuntimeMeasurementError,
+    measure_native_runtime_archive,
+)
+from custos.engines.nautilus.papertrade_platform_opening import PapertradeClosedOpening
 from custos.engines.nautilus.venues import venue_for_connector
 from custos.local.production_identity import (
     load_production_service_identity,
@@ -127,3 +132,18 @@ class PlatformExecutionProcessFence:
         snapshot = await asyncio.to_thread(self._state_store.platform_process_snapshot, authority)
         account = resolve_platform_account_identity(snapshot.context, exec_config)
         return await self._registry.claim_closed_async(self._state_store, account)
+
+    async def open_papertrade_preparation(
+        self, authority: EngineLifecycleAuthority
+    ) -> PapertradeClosedOpening:
+        try:
+            profile = await asyncio.to_thread(load_production_service_identity)
+            handoff = await asyncio.to_thread(open_production_registry, profile)
+            await measure_native_runtime_archive(
+                profile.nautilus.path,
+                archive_sha256=profile.nautilus.sha256,
+                distribution_version=profile.nautilus.version,
+            )
+        except (OSError, ValueError, NativeRuntimeMeasurementError) as error:
+            raise PlatformFenceError("platform_handoff_account_unavailable") from error
+        return PapertradeClosedOpening(self._registry, self._state_store, handoff, authority)

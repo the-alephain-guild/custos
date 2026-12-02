@@ -24,7 +24,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from inspect import isawaitable
 from pathlib import Path
-from typing import Any
+from typing import Any, Never
 from uuid import UUID
 
 from custos.core.engine_protocol import (
@@ -88,6 +88,7 @@ from custos.engines.nautilus.opening_inventory import (
     InventoryUnavailable,
     OpeningAccountInventory,
 )
+from custos.engines.nautilus.papertrade_platform_opening import PapertradeClosedOpening
 from custos.engines.nautilus.platform_account_identity import PlatformExecutionProcessFence
 from custos.engines.nautilus.portfolio_snapshot import (
     NautilusPortfolioSnapshot,
@@ -719,6 +720,7 @@ class NtTradingNodeHost:
         self._execution_account_partitions: dict[str, tuple[str, str]] = {}
         self._platform_process_fence = platform_process_fence
         self._platform_process_leases: dict[str, PlatformProcessLease] = {}
+        self._papertrade_opening: tuple[str, PapertradeClosedOpening] | None = None
         self._platform_start_lock = asyncio.Lock()
         # Decimal equity high-water mark per instance so get_engine_status can
         # report drawdown percentage over time. Never a float (red line 0.4).
@@ -929,6 +931,9 @@ class NtTradingNodeHost:
         A node whose run has already ended no longer holds the runner, even before
         its done-callback has removed it from the registry.
         """
+        if self._papertrade_opening is not None:
+            instance, _ = self._papertrade_opening
+            return EngineNodeHolder(deployment_instance_id=instance, releasing=False)
         for instance in self._platform_process_leases:
             return EngineNodeHolder(
                 deployment_instance_id=instance, releasing=instance in self._stopping
@@ -1208,6 +1213,8 @@ class NtTradingNodeHost:
         credential: dict,
         artifact: ActivatedEngineArtifactV1,
     ) -> str:
+        if spec.get("connector") == "papertrade":
+            return await self._prepare_papertrade_opening(spec)
         instance = str(spec.get("deployment_instance_id"))
         ledger_slot = self._okx_ledger_slots.get(instance)
         ledger_owner = None
@@ -1252,6 +1259,44 @@ class NtTradingNodeHost:
                 raise
             safe_error = _safe_okx_deployment_error(exc, resolved.credential)
         raise safe_error from None
+
+    async def _prepare_papertrade_opening(self, spec: dict) -> Never:
+        fence = self._platform_process_fence
+        if fence is None:
+            raise EngineDependencyUnavailable(
+                "Papertrade opening requires the registered platform fence"
+            )
+        authority = EngineLifecycleAuthority.from_spec(spec)
+        async with self._platform_start_lock:
+            instance = str(authority.deployment_instance_id)
+            self._require_the_only_node(instance)
+            try:
+                opening = await fence.open_papertrade_preparation(authority)
+                self._papertrade_opening = (instance, opening)
+                try:
+                    opening.prepare()
+                finally:
+                    self._close_papertrade_opening()
+            except PlatformFenceError as error:
+                if error.reason_code in {
+                    "platform_account_occupied",
+                    "platform_handoff_account_unavailable",
+                    "platform_registry_unavailable",
+                    "platform_storage_unavailable",
+                }:
+                    raise EngineDependencyUnavailable(error.reason_code) from error
+                raise EngineDeploymentRefused(
+                    error.reason_code, "registered Papertrade opening ownership is unavailable"
+                ) from error
+            raise EngineDependencyUnavailable(
+                "Papertrade requires signed opening observation support"
+            )
+
+    def _close_papertrade_opening(self) -> None:
+        if self._papertrade_opening is not None:
+            _, opening = self._papertrade_opening
+            opening.close()
+            self._papertrade_opening = None
 
     async def _deploy(
         self,
@@ -2059,6 +2104,11 @@ class NtTradingNodeHost:
 
     async def _stop_at_boundary_once(self, deployment_instance_id: str) -> EngineStopBoundary:
         requested_at = datetime.now(UTC)
+        if (
+            self._papertrade_opening is not None
+            and self._papertrade_opening[0] == deployment_instance_id
+        ):
+            self._close_papertrade_opening()
         pending = self._pending_reaps.get(deployment_instance_id)
         if pending is not None:
             return EngineStopBoundary(

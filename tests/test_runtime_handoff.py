@@ -727,6 +727,130 @@ async def test_platform_process_owns_the_original_lock_until_it_closes(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("same_wallet", "dispose_blocked"), [(True, False), (False, False), (False, True)]
+)
+async def test_papertrade_native_probe_precedes_platform_binding(
+    signed_handoff_target, tmp_path, monkeypatch, same_wallet, dispose_blocked
+):
+    import json
+
+    from custos.core.platform_process_fence import PlatformProcessRegistry
+    from custos.core.platform_process_identity import PlatformFenceError
+    from custos.engines.nautilus import papertrade_platform_opening as opening
+
+    handoff, owner, _, store, verified = signed_handoff_target
+    authority = EngineLifecycleAuthority.from_verified_command(verified)
+    registry = PlatformProcessRegistry.initialize(tmp_path / "platform", host_scope_id=uuid4())
+    registry.register_store(store)
+    events = []
+    native_wallet = owner.wallet_address if same_wallet else "0x" + "9" * 40
+
+    def build(account, journal):
+        assert account == owner
+        assert handoff.observe(owner).lock_state == "held"
+        events.append("build")
+
+        def probe():
+            events.append("probe")
+            snapshot = {
+                "schema_version": 1,
+                "journal_id": str(uuid4()),
+                "revision": 1,
+                "owner": (f"{owner.chain_id}:{owner.exchange}:{native_wallet}:PAPERTRADE-001"),
+                "canonical_path": str(journal),
+            }
+            return SimpleNamespace(snapshot_json=lambda: json.dumps(snapshot))
+
+        def dispose():
+            assert handoff.observe(owner).lock_state == "held"
+            if dispose_blocked:
+                raise RuntimeError("injected disposal failure")
+            events.append("dispose")
+
+        return SimpleNamespace(dispose=dispose, test_probe=probe)
+
+    monkeypatch.setattr(opening, "_build_native_node", build)
+    monkeypatch.setattr(opening, "_native_journal_probe", lambda node: node.test_probe())
+    prepared = opening.PapertradeClosedOpening(registry, store, handoff, authority)
+    try:
+        if same_wallet:
+            prepared.prepare()
+            assert store.load_opening_gate_state_sync(authority) == "awaiting_release"
+            assert store.platform_process_snapshot(authority).current_owner_id is not None
+            assert handoff.observe(owner).lock_state == "held"
+            assert events == ["build", "probe"]
+        elif not dispose_blocked:
+            with pytest.raises(PlatformFenceError, match="platform_adapter_identity_differs"):
+                prepared.prepare()
+            assert store.platform_process_snapshot(authority).current_owner_id is None
+            assert handoff.observe(owner).lock_state == "free"
+        else:
+            with pytest.raises(RuntimeError, match="injected disposal failure"):
+                prepared.prepare()
+            assert store.platform_process_snapshot(authority).current_owner_id is None
+            assert handoff.observe(owner).lock_state == "held"
+    finally:
+        dispose_blocked = False
+        prepared.close()
+        registry.close()
+    assert events == ["build", "probe", "dispose"]
+    assert handoff.observe(owner).lock_state == "free"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_wallet", [True, False])
+async def test_fixed_papertrade_node_is_checked_by_the_host_before_start(
+    signed_handoff_target, tmp_path, monkeypatch, same_wallet
+):
+    pytest.importorskip("nautilus_trader.adapters.papertrade")
+    import nautilus_trader
+
+    from custos.core.engine_protocol import EngineDependencyUnavailable, EngineDeploymentRefused
+    from custos.core.platform_process_fence import PlatformProcessRegistry
+    from custos.engines.nautilus import papertrade_platform_opening as opening
+    from custos.engines.nautilus.host import NtTradingNodeHost
+    from custos.engines.nautilus.platform_account_identity import PlatformExecutionProcessFence
+
+    if nautilus_trader.__version__ != "2.0.0rc5+papertrade.7":
+        pytest.skip("fixed Papertrade Native candidate is required")
+    handoff, owner, _, store, verified = signed_handoff_target
+    authority = EngineLifecycleAuthority.from_verified_command(verified)
+    platform = PlatformProcessRegistry.initialize(tmp_path / "platform", host_scope_id=uuid4())
+    platform.register_store(store)
+    fence = PlatformExecutionProcessFence(platform, store)
+
+    async def open_preparation(actual_authority):
+        assert actual_authority == authority
+        return opening.PapertradeClosedOpening(platform, store, handoff, authority)
+
+    real_build = opening._build_native_node
+
+    def build(account, journal):
+        if not same_wallet:
+            account = replace(account, wallet_address="0x" + "9" * 40)
+        return real_build(account, journal)
+
+    monkeypatch.setattr(fence, "open_papertrade_preparation", open_preparation)
+    monkeypatch.setattr(opening, "_build_native_node", build)
+    host = NtTradingNodeHost(platform_process_fence=fence)
+    command = verified.command.to_runtime_spec().model_dump(mode="python")
+    if same_wallet:
+        with pytest.raises(EngineDependencyUnavailable, match="signed opening observation"):
+            await host.deploy(command, {}, object())
+    else:
+        with pytest.raises(EngineDeploymentRefused) as refusal:
+            await host.deploy(command, {}, object())
+        assert refusal.value.reason_code == "platform_adapter_identity_differs"
+    snapshot = store.platform_process_snapshot(authority)
+    assert (snapshot.current_owner_id is not None) == same_wallet
+    assert host.node_holder() is None
+    assert store.load_opening_gate_state_sync(authority) == "awaiting_release"
+    assert handoff.observe(owner).lock_state == "free"
+    platform.close()
+
+
+@pytest.mark.asyncio
 async def test_platform_claim_failure_leaves_original_account_reclaimable(
     signed_handoff_target, papertrade_process_account, tmp_path, monkeypatch
 ):
