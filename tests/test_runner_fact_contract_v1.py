@@ -1372,10 +1372,15 @@ def test_capability_loader_accepts_only_the_demonstrated_native_census_tuple(tmp
 
 
 @pytest.mark.parametrize("mutation", [None, "engine", "archive", "mapping", "release", "route"])
-def test_capability_loader_accepts_the_exact_papertrade_cash_opening_tuple(tmp_path, mutation):
+@pytest.mark.parametrize(
+    "profile_id", ("native-papertrade-darwin8-v1", "native-papertrade-darwin9-v1")
+)
+def test_capability_loader_accepts_the_exact_papertrade_cash_opening_tuple(
+    tmp_path, mutation, profile_id
+):
     from custos.core.runner_fact import runner_fact_capability_shape
 
-    recipe = _json(ROOT / "packaging/runtime-profiles/native-papertrade-darwin8-v1.json")
+    recipe = _json(ROOT / f"packaging/runtime-profiles/{profile_id}.json")
 
     def edit(manifest):
         projectors, contracts = runner_fact_capability_shape(opening_release=True)

@@ -340,15 +340,18 @@ def test_a_local_resource_cannot_override_the_installed_released_toolkit(tmp_pat
         subject._installed_descriptor()
 
 
-def test_papertrade_cash_scope_requires_exact_measurement_before_daemon_start(monkeypatch):
+@pytest.mark.parametrize(
+    "profile_id", ("native-papertrade-darwin8-v1", "native-papertrade-darwin9-v1")
+)
+def test_papertrade_cash_scope_requires_exact_measurement_before_daemon_start(
+    monkeypatch, profile_id
+):
     from custos_toolkit.contracts import engine_profile
 
     from custos.core import native_runtime_bundle as subject
     from custos.engines.nautilus.native_opening_inventory import NativeRuntimeArtifactIdentity
 
-    fixture = json.loads(
-        (ROOT / "packaging/runtime-profiles/native-papertrade-darwin8-v1.json").read_text()
-    )
+    fixture = json.loads((ROOT / f"packaging/runtime-profiles/{profile_id}.json").read_text())
     actual = NativeRuntimeArtifactIdentity(fixture["engine"]["artifact_sha256"], "0.64.0")
     inventory = {"complete_models": []}
     manifest = {"runner_fact_contracts": {"risk": {"opening_inventory": inventory}}}
@@ -363,7 +366,12 @@ def test_papertrade_cash_scope_requires_exact_measurement_before_daemon_start(mo
         with pytest.raises(subject.NativeRuntimeBundleError, match="measured Native wheel"):
             subject.require_papertrade_cash_measurement(manifest, measured)
     subject.require_papertrade_cash_measurement(manifest, actual)
-    inventory["runtime_artifact_digests"] = ["0" * 64]
+    (other_digest,) = [
+        digest
+        for name, (_, digest) in subject.PAPERTRADE_HOLD_PROFILES.items()
+        if name != profile_id
+    ]
+    inventory["runtime_artifact_digests"] = [other_digest]
     with pytest.raises(subject.NativeRuntimeBundleError, match="measured Native wheel"):
         subject.require_papertrade_cash_measurement(manifest, actual)
 
