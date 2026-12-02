@@ -193,6 +193,28 @@
           }
         }
       }
+    },
+    {
+      "properties": {
+        "profile_id": {"const": "native-papertrade-darwin9-v1"},
+        "engine": {
+          "properties": {
+            "version": {"const": "2.0.0rc5+papertrade.9"},
+            "native_build": {"properties": {"profile": {"const": "release"}}}
+          }
+        }
+      }
+    },
+    {
+      "properties": {
+        "profile_id": {"const": "native-papertrade-darwin10-v1"},
+        "engine": {
+          "properties": {
+            "version": {"const": "2.0.0rc5+papertrade.10"},
+            "native_build": {"properties": {"profile": {"const": "release"}}}
+          }
+        }
+      }
     }
   ],
   "$defs": {

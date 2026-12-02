@@ -409,7 +409,8 @@ def test_candidate_build_identity_cannot_cross_the_independent_and_platform_prof
     assert subject.native_build_descriptor(original, "a" * 40)["engine"] == original["engine"]
 
 
-def test_candidate_profile_schema_rejects_swapped_profile_engine_pairs(bundle):
+@pytest.mark.parametrize("release_candidate", [8, 9, 10])
+def test_candidate_profile_schema_rejects_swapped_profile_engine_pairs(bundle, release_candidate):
     from jsonschema import Draft202012Validator
 
     _, independent, _, _ = bundle
@@ -422,14 +423,26 @@ def test_candidate_profile_schema_rejects_swapped_profile_engine_pairs(bundle):
     )
     validator.validate(independent)
     platform = json.loads(json.dumps(independent))
-    platform["profile_id"] = "native-papertrade-darwin8-v1"
+    platform["profile_id"] = f"native-papertrade-darwin{release_candidate}-v1"
     assert not validator.is_valid(platform)
-    platform["engine"]["version"] = "2.0.0rc5+papertrade.8"
+    platform["engine"]["version"] = f"2.0.0rc5+papertrade.{release_candidate}"
     assert not validator.is_valid(platform)
     platform["engine"]["native_build"]["profile"] = "release"
     validator.validate(platform)
     platform["profile_id"] = independent["profile_id"]
     assert not validator.is_valid(platform)
+
+
+def test_dispatch_candidate_bundle_does_not_grant_platform_opening():
+    from custos.core import native_runtime_bundle as subject
+
+    profile = "native-papertrade-darwin10-v1"
+    recipe = json.loads((ROOT / f"packaging/runtime-profiles/{profile}.json").read_bytes())
+    descriptor = subject.native_build_descriptor(recipe, "a" * 40)
+    assert descriptor["profile_id"] == profile
+    assert descriptor["engine"] == recipe["engine"]
+    assert descriptor["engine"]["version"] == "2.0.0rc5+papertrade.10"
+    assert profile not in subject.PAPERTRADE_HOLD_PROFILES
 
 
 @pytest.mark.parametrize("resource_kind", ["missing", "directory"])

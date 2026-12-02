@@ -36,6 +36,7 @@ PAPERTRADE_HOLD_RUNTIME_DIGESTS = MappingProxyType(
 NATIVE_CANDIDATE_PROFILES = MappingProxyType(
     {
         PROFILE_ID: ("2.0.0rc5+papertrade.7", "dev"),
+        "native-papertrade-darwin10-v1": ("2.0.0rc5+papertrade.10", "release"),
         **{key: (version, "release") for key, (version, _) in PAPERTRADE_HOLD_PROFILES.items()},
     }
 )

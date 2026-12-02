@@ -33,6 +33,7 @@ def _candidate_tree(tmp_path, profile_id="native-capture-darwin7-v1"):
         ("native-capture-darwin7-v1", "2.0.0rc5+papertrade.7"),
         ("native-papertrade-darwin8-v1", "2.0.0rc5+papertrade.8"),
         ("native-papertrade-darwin9-v1", "2.0.0rc5+papertrade.9"),
+        ("native-papertrade-darwin10-v1", "2.0.0rc5+papertrade.10"),
     ],
 )
 def test_rendered_candidate_uses_existing_v1_models_without_accepting_released_engine(
@@ -54,7 +55,7 @@ accepted=StrategyManifestV1.model_validate(manifest)
 assert accepted.engine_version==ENGINE_VERSION==engine_version
 assert ENGINE_PROFILE_ID==profile_id
 assert accepted.base_contracts_version==accepted.engine_toolkit_version=='1.0.0rc1'
-for version in {'2.0.0rc5+sodex.3','arbitrary','2.0.0rc5+papertrade.7','2.0.0rc5+papertrade.8','2.0.0rc5+papertrade.9'} - {engine_version}:
+for version in {'2.0.0rc5+sodex.3','arbitrary','2.0.0rc5+papertrade.7','2.0.0rc5+papertrade.8','2.0.0rc5+papertrade.9','2.0.0rc5+papertrade.10'} - {engine_version}:
     try: StrategyManifestV1.model_validate({**manifest,'engine_version':version})
     except ValidationError as error: assert any(e['loc']==('engine_version',) for e in error.errors())
     else: raise AssertionError(version)
