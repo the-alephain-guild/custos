@@ -309,6 +309,10 @@ class RunnerReservationBoundary:
             self._unsettled_reductions.pop(client_order_id, None)
 
     def before_submit_order(self, command: Any) -> tuple[_Reservation, ...]:
+        if self.has_platform_risk_observation and self._has_reservation(
+            str(command.order.client_order_id)
+        ):
+            raise RuntimeAuthorityError("Papertrade client order reservation already exists")
         if self._durable_reductions is not None:
             self.assert_control_current()
             if self._durable_reductions.prepare_submit(command):
@@ -332,9 +336,18 @@ class RunnerReservationBoundary:
     def has_platform_risk_observation(self) -> bool:
         return self._platform_risk_observation is not None
 
-    def defer_platform_order_dispatch(self, dispatch: Callable[[], None]) -> None:
+    def defer_platform_order_dispatch(
+        self, reservations: tuple[_Reservation, ...], dispatch: Callable[[], None]
+    ) -> None:
+        (reservation,) = reservations
         self._platform_risk_observation(self._policy_id, False)
-        self.platform_opening_gate.defer_dispatch_until_commit(dispatch)
+        self.platform_opening_gate.defer_dispatch_until_commit(
+            dispatch, client_order_id=reservation.client_order_id
+        )
+
+    def begin_platform_order_dispatch(self, reservations: tuple[_Reservation, ...]) -> bool:
+        (reservation,) = reservations
+        return self.platform_opening_gate.begin_papertrade_dispatch(reservation.client_order_id)
 
     def arm_committed_platform_order(
         self, order: Any, reservations: tuple[_Reservation, ...]

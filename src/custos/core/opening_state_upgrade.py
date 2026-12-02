@@ -7,6 +7,7 @@ from importlib.resources import files
 from uuid import UUID
 
 from custos.core.platform_process_identity import (
+    PAPERTRADE_OPENING_DISPATCH_TABLE,
     PLATFORM_STATE_TABLES,
     RECOVERED_OPENING_FACTS_TABLE,
     PlatformFenceError,
@@ -37,22 +38,33 @@ def upgrade_known_opening_state(connection, validate_current):
     }
     if actual_tables == current_tables:
         return
-    if actual_tables == current_tables - {RECOVERED_OPENING_FACTS_TABLE}:
-        from custos.core.opening_release_state import RECOVERED_OPENING_FACTS_DDL
+    supported_extensions = {
+        frozenset({PAPERTRADE_OPENING_DISPATCH_TABLE}),
+        frozenset({PAPERTRADE_OPENING_DISPATCH_TABLE, RECOVERED_OPENING_FACTS_TABLE}),
+    }
+    if (
+        not (actual_tables - current_tables)
+        and current_tables - actual_tables in supported_extensions
+    ):
+        from custos.core.opening_release_state import OPENING_EXTENSION_DDL
 
         with connection:
             connection.execute("BEGIN IMMEDIATE")
-            if (
-                connection.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-                    (RECOVERED_OPENING_FACTS_TABLE,),
-                ).fetchone()
-                is None
-            ):
-                validate_current(connection, recovered_opening_facts=False)
-                connection.execute(RECOVERED_OPENING_FACTS_DDL)
+            actual = {
+                row[0]
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                )
+            }
+            omitted = frozenset(current_tables - actual)
+            if omitted:
+                if omitted not in supported_extensions:
+                    raise PlatformFenceError("platform_storage_schema_differs")
+                validate_current(connection, omitted_opening_tables=omitted)
+                for table in sorted(omitted):
+                    connection.execute(OPENING_EXTENSION_DDL[table])
                 for name, statement in platform_counter_triggers().items():
-                    if RECOVERED_OPENING_FACTS_TABLE in name:
+                    if any(table in name for table in omitted):
                         connection.execute(statement)
             validate_current(connection)
         return

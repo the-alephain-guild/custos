@@ -1101,14 +1101,45 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                     return emit(fact_authority, facts)
 
                 monkeypatch.setattr(emitter, "emit_sync", temporarily_unavailable_signer)
-            assert strategy.submit_order(opening_order, client_id=ClientId("PAPERTRADE")) is True
-            await _until(lambda: scenario.ids.get("openPosition"), runtime.task)
-            print(
-                "The signed risk boundary rejected stale cash and admitted a reconciled Native order",
-                flush=True,
-            )
-            assert scenario.posts[0]["signed"]["size"] == str(100 * 10**18)
-            assert scenario.posts[0]["signed"]["leverage"] == "5"
+            crash_outcome = os.environ.get("PLAN43_NATIVE_OPEN_CRASH_OUTCOME")
+            before_native = opening_crash and crash_outcome in {"queued", "attempted"}
+            if before_native:
+                committed = asyncio.Event()
+                defer = boundary.platform_opening_gate.defer_dispatch_until_commit
+
+                def park_before_dispatch(_callback, *, client_order_id):
+                    def checkpoint():
+                        if crash_outcome == "attempted":
+                            gate = boundary.platform_opening_gate
+                            assert gate.begin_papertrade_dispatch(client_order_id)
+                            assert not gate.begin_papertrade_dispatch(client_order_id)
+                        committed.set()
+
+                    defer(checkpoint, client_order_id=client_order_id)
+
+                with monkeypatch.context() as before_dispatch:
+                    before_dispatch.setattr(
+                        boundary.platform_opening_gate,
+                        "defer_dispatch_until_commit",
+                        park_before_dispatch,
+                    )
+                    assert (
+                        strategy.submit_order(opening_order, client_id=ClientId("PAPERTRADE"))
+                        is True
+                    )
+                await asyncio.wait_for(committed.wait(), timeout=3)
+                assert scenario.posts == []
+            else:
+                assert (
+                    strategy.submit_order(opening_order, client_id=ClientId("PAPERTRADE")) is True
+                )
+                await _until(lambda: scenario.ids.get("openPosition"), runtime.task)
+                print(
+                    "The signed risk boundary rejected stale cash and admitted a reconciled Native order",
+                    flush=True,
+                )
+                assert scenario.posts[0]["signed"]["size"] == str(100 * 10**18)
+                assert scenario.posts[0]["signed"]["leverage"] == "5"
             if opening_crash:
                 reservation = state.load_order_reservation_sync(
                     authority.deployment_instance_id, original_order_id
@@ -1117,8 +1148,32 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                 assert not runtime.cache.positions_open()
                 journal = lease._papertrade_journal
                 evidence = json.loads(held._prepared[2].order_evidence_json(original_order_id))
-                assert evidence["kind"] == "unproven"
-                assert evidence["binding"]["intent_id"] == scenario.ids["openPosition"]
+                if before_native:
+                    assert evidence["kind"] == "missing"
+                    intent_id = None
+                else:
+                    assert evidence["kind"] == "unproven"
+                    intent_id = evidence["binding"]["intent_id"]
+                    assert intent_id == scenario.ids["openPosition"]
+                with state._outbox._connect() as connection:
+                    phase = connection.execute(
+                        "SELECT phase FROM runner_papertrade_opening_dispatch "
+                        "WHERE instance_id=? AND client_order_id=?",
+                        (instance, original_order_id),
+                    ).fetchone()[0]
+                assert phase == ("queued" if crash_outcome == "queued" else "attempted")
+                if crash_outcome == "attempted":
+                    with (
+                        state._outbox._connect() as connection,
+                        pytest.raises(
+                            sqlite3.IntegrityError, match="dispatch history is immutable"
+                        ),
+                    ):
+                        connection.execute(
+                            "UPDATE runner_papertrade_opening_dispatch SET phase='queued' "
+                            "WHERE instance_id=? AND client_order_id=?",
+                            (instance, original_order_id),
+                        )
                 ready = Path(os.environ["PLAN43_NATIVE_OPEN_CRASH_READY"])
                 temporary = ready.with_suffix(".tmp")
                 temporary.write_text(
@@ -1132,7 +1187,7 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                             "journal_id": str(journal.journal_id),
                             "strategy_id": lease.papertrade_native_strategy_id,
                             "order_id": original_order_id,
-                            "intent_id": evidence["binding"]["intent_id"],
+                            "intent_id": intent_id,
                             "instance_id": instance,
                             "wallet": account.wallet_address,
                         }

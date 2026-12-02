@@ -689,7 +689,9 @@ class RunnerSafetyOrderGate:
                 dispatch = partial(
                     self._submit_committed_platform_order, submit, intent, reservations
                 )
-                self._boundary.defer_platform_order_dispatch(partial(loop.call_soon, dispatch))
+                self._boundary.defer_platform_order_dispatch(
+                    reservations, partial(loop.call_soon, dispatch)
+                )
                 return True
             if not self._boundary.before_dispatch(reservations):
                 self._refuse((order,), "custos_local_close_already_dispatched")
@@ -724,6 +726,12 @@ class RunnerSafetyOrderGate:
             raise
 
     def _submit_committed_platform_order(self, submit, intent, reservations) -> None:
+        try:
+            if not self._boundary.begin_platform_order_dispatch(reservations):
+                return
+        except Exception as exc:  # no engine dispatch without a committed attempt
+            self._refuse((intent.order,), self._reservation_refusal_reason(exc), exc=exc)
+            return
         entered_submit = False
         try:
             with self._boundary.dispatch_control():

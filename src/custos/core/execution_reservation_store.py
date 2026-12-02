@@ -77,8 +77,19 @@ class PlatformOpeningGate:
     def defer_refusal(self, callback: Callable[[], None]) -> bool:
         return self._store.defer_opening_control_callback(callback)
 
-    def defer_dispatch_until_commit(self, callback: Callable[[], None]) -> None:
+    def defer_dispatch_until_commit(
+        self, callback: Callable[[], None], *, client_order_id: str
+    ) -> None:
+        self._store.record_papertrade_opening_queued_sync(self._process_lease, client_order_id)
         self._store.defer_opening_dispatch_until_commit(self.authority, callback)
+
+    def begin_papertrade_dispatch(self, client_order_id: str) -> bool:
+        if self._store._outbox._opening_control.connection is not None:
+            raise RunnerStateAuthorityError("Papertrade dispatch attempt requires its own commit")
+        with self.control_action():
+            return self._store.record_papertrade_opening_attempt_sync(
+                self._process_lease, client_order_id
+            )
 
     async def current_observation_desired(self):
         current = await self._store.load_durable_desired_command(

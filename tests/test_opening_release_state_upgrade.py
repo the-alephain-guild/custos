@@ -15,6 +15,8 @@ import pytest
 
 from custos.core.platform_process_fence import PlatformProcessRegistry
 from custos.core.platform_process_identity import (
+    PAPERTRADE_OPENING_DISPATCH_MARKER,
+    PAPERTRADE_OPENING_DISPATCH_TABLE,
     RECOVERED_OPENING_FACTS_MARKER,
     RECOVERED_OPENING_FACTS_TABLE,
     PlatformAuthorityBinding,
@@ -88,20 +90,31 @@ def test_real_predecessor_keeps_store_stream_signed_bytes_and_registry_binding(p
         registry.close()
 
 
-def test_existing_opening_store_upgrades_recovered_fill_state_without_changing_its_identity(
+@pytest.mark.parametrize("has_recovered_opening_facts", [False, True])
+def test_existing_opening_store_upgrades_dispatch_state_without_changing_its_identity(
     predecessor,
+    has_recovered_opening_facts,
 ):
     directory, before = predecessor
     database = directory / "runner.sqlite3"
     original = RunnerFactOutbox(database)
     snapshot = original.platform_storage_snapshot()
     with original._connect() as connection:
-        connection.execute(f"DROP TRIGGER {RECOVERED_OPENING_FACTS_MARKER}")
-        connection.execute(f"DROP TABLE {RECOVERED_OPENING_FACTS_TABLE}")
+        connection.execute(f"DROP TRIGGER {PAPERTRADE_OPENING_DISPATCH_MARKER}")
+        connection.execute(f"DROP TABLE {PAPERTRADE_OPENING_DISPATCH_TABLE}")
+        if not has_recovered_opening_facts:
+            connection.execute(f"DROP TRIGGER {RECOVERED_OPENING_FACTS_MARKER}")
+            connection.execute(f"DROP TABLE {RECOVERED_OPENING_FACTS_TABLE}")
 
     reopened = RunnerFactOutbox(database)
     assert reopened.platform_storage_snapshot() == snapshot
     with reopened._connect() as connection:
+        assert (
+            connection.execute(
+                f"SELECT count(*) FROM {PAPERTRADE_OPENING_DISPATCH_TABLE}"
+            ).fetchone()[0]
+            == 0
+        )
         assert (
             connection.execute(f"SELECT count(*) FROM {RECOVERED_OPENING_FACTS_TABLE}").fetchone()[
                 0
@@ -114,6 +127,23 @@ def test_existing_opening_store_upgrades_recovered_fill_state_without_changing_i
                 "SELECT payload FROM runner_fact_outbox ORDER BY source_seq_start"
             )
         ] == before["outbox"]
+
+
+def test_registered_dispatch_table_cannot_be_recreated_after_loss(tmp_path):
+    database = tmp_path / "runner.sqlite3"
+    outbox = RunnerFactOutbox(database)
+    with outbox._connect() as connection:
+        connection.execute(f"DROP TABLE {PAPERTRADE_OPENING_DISPATCH_TABLE}")
+    with pytest.raises(PlatformFenceError, match="platform_storage_schema_differs"):
+        RunnerFactOutbox(database)
+    with sqlite3.connect(database) as connection:
+        assert (
+            connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (PAPERTRADE_OPENING_DISPATCH_TABLE,),
+            ).fetchone()
+            is None
+        )
 
 
 def test_registered_recovered_fill_table_cannot_be_recreated_after_loss(tmp_path):

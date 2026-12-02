@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 import nats
+import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from nats.js.errors import NotFoundError
 from nautilus_trader.adapters import papertrade
@@ -96,8 +97,11 @@ async def _kill_opening_process(origin, scenario, directory):
         handoff = RuntimeAuthorityRegistry.open(root / "handoff", identity_probe=probe)
         assert not exited.done() and handoff.observe(account).lock_state == "held"
         with scenario.lock:
-            assert [item["action"] for item in scenario.posts] == ["openPosition"]
-            assert scenario.ids["openPosition"] == checkpoint["intent_id"]
+            if checkpoint["intent_id"] is None:
+                assert scenario.posts == [] and scenario.ids == {}
+            else:
+                assert [item["action"] for item in scenario.posts] == ["openPosition"]
+                assert scenario.ids["openPosition"] == checkpoint["intent_id"]
             assert not scenario.wallet["openPositions"]
     except (AssertionError, TimeoutError) as error:
         raise AssertionError(output_path.read_text(errors="replace")[-8000:]) from error
@@ -107,7 +111,7 @@ async def _kill_opening_process(origin, scenario, directory):
         await asyncio.wait_for(exited, timeout=5)
     assert child.returncode == -signal.SIGKILL
     assert handoff.observe(account).lock_state == "free"
-    print("Killed the original Custos opening process with its venue intent unproved", flush=True)
+    print("Killed the original Custos opening process with its opening unresolved", flush=True)
     return checkpoint, handoff
 
 
@@ -201,8 +205,12 @@ async def recover_opening_after_sigkill(execution_source, directory, monkeypatch
     assert account.wallet_address == checkpoint["wallet"]
     order_id = checkpoint["order_id"]
     outcome = os.environ.get("PLAN43_NATIVE_OPEN_CRASH_OUTCOME", "fill")
-    assert outcome in {"fill", "cancel"}
+    assert outcome in {"fill", "cancel", "queued", "attempted"}
     cancel = outcome == "cancel"
+    queued = outcome == "queued"
+    attempted = outcome == "attempted"
+    before_native = queued or attempted
+    assert before_native == (checkpoint["intent_id"] is None)
     reserved = state.load_order_reservation_sync(instance, order_id)
     assert reserved.reserved_notional == 500 and reserved.filled_quantity == 0
     with registry._transaction(write=False) as connection:
@@ -332,7 +340,7 @@ async def recover_opening_after_sigkill(execution_source, directory, monkeypatch
                 scenario.wallet["operations"] = [
                     [checkpoint["intent_id"], "openPosition", *([None] * 8)]
                 ]
-            else:
+            elif not before_native:
                 scenario.open()
                 scenario.wallet["openPositions"][0][5:7] = [str(100 * 10**18), 5]
                 scenario.wallet["balance"] = str(900 * 10**18)
@@ -350,10 +358,58 @@ async def recover_opening_after_sigkill(execution_source, directory, monkeypatch
         assert str(recovered._lease._papertrade_journal.journal_id) == checkpoint["journal_id"]
         assert recovered._lease.papertrade_native_strategy_id == checkpoint["strategy_id"]
         assert recovered._risk_blocker.is_frozen()
+        if attempted:
+            with scenario.lock:
+                scenario.advance()
+                fresh_block = scenario.wallet["indexedThroughBlock"]
+
+            def reconciled():
+                try:
+                    source = recovered._read_account()
+                except (RuntimeError, ValueError):
+                    return False
+                return (
+                    source.account_source_healthy
+                    and source.reconciliation_complete
+                    and source.source_block >= fresh_block
+                )
+
+            await _until(reconciled, runtime.task)
+            # Let the real drain process another reconciled observation.
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(asyncio.shield(stopped), timeout=1)
+            assert (await state.load_engine_lifecycle_state(stop)).desired_status == "recorded"
+            assert state.load_order_reservation_sync(instance, order_id) == reserved
+            assert handoff.observe(account).lock_state == "held"
+            assert scenario.posts == [] and scenario.cancellations == []
+            await coordinator.close_recoveries()
+            pending_stop = host._stops_in_flight.get(str(instance))
+            runtime.handle.stop()
+            await asyncio.wait_for(runtime.task, timeout=5)
+            if pending_stop is not None:
+                await asyncio.gather(pending_stop, return_exceptions=True)
+            if str(instance) in host._active_nodes:
+                host._release_stopped_node(str(instance), runtime)
+            print(
+                "Cold STOP retained the reservation after a committed attempt without Native proof",
+                flush=True,
+            )
+            return
         if cancel:
             await _complete_no_fill(
                 scenario, recovered, runtime, stopped, state, checkpoint, monkeypatch
             )
+        elif queued:
+            await asyncio.wait_for(stopped, timeout=15)
+            assert scenario.posts == [] and scenario.cancellations == []
+            with outbox._connect() as connection:
+                (event_id,) = connection.execute(
+                    "SELECT event_id FROM runner_order_reservation_event "
+                    "WHERE client_order_id=? AND event_kind='release'",
+                    (order_id,),
+                ).fetchone()
+            assert event_id == f"papertrade-stop-not-dispatched:{instance}:{order_id}"
+            print("Cold STOP released the opening committed before Native dispatch", flush=True)
         else:
             await _until(lambda: scenario.ids.get("closePositions"), runtime.task)
             booked = state.load_order_reservation_sync(instance, order_id)
@@ -376,7 +432,7 @@ async def recover_opening_after_sigkill(execution_source, directory, monkeypatch
         final = state.load_order_reservation_sync(instance, order_id)
         assert final.reserved_notional == final.filled_exposure == 0
         assert final.policy_id == reserved.policy_id
-        if not cancel:
+        if not cancel and not queued:
             with scenario.lock:
                 assert [item["action"] for item in scenario.posts] == [
                     "openPosition",
@@ -389,7 +445,7 @@ async def recover_opening_after_sigkill(execution_source, directory, monkeypatch
             for fact in json.loads(packet.payload)["facts"]
             if fact.get("client_order_id") == order_id and fact["kind"] == "execution_fill"
         ]
-        if cancel:
+        if cancel or queued:
             assert fills == []
         else:
             assert len(fills) == 1 and fills[0]["venue_order_id"] == checkpoint["intent_id"]

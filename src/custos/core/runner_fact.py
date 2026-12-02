@@ -33,7 +33,9 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 from uuid import UUID, uuid4, uuid5
 
 if TYPE_CHECKING:
+    from custos.core.local_runtime_state import RuntimeStoreIdentity
     from custos.core.okx_ledger_binding import OkxLedgerAccountBinding, OkxLedgerObservationOwner
+    from custos.core.platform_process_fence import PlatformProcessLease
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -47,9 +49,8 @@ from custos.core.log import get_logger
 from custos.core.native_runtime_bundle import PAPERTRADE_HOLD_RUNTIME_DIGESTS
 from custos.core.opening_observation import ObservabilityFactPlan
 from custos.core.platform_process_identity import (
+    OPENING_EXTENSION_MARKERS,
     PLATFORM_STATE_TABLES,
-    RECOVERED_OPENING_FACTS_MARKER,
-    RECOVERED_OPENING_FACTS_TABLE,
     PlatformFenceError,
     PlatformProcessBinding,
     PlatformProcessContext,
@@ -3833,9 +3834,9 @@ class RunnerFactOutbox:
 
     @staticmethod
     def _validate_platform_storage_contract(
-        connection: sqlite3.Connection, *, recovered_opening_facts: bool = True
+        connection: sqlite3.Connection, *, omitted_opening_tables: frozenset[str] = frozenset()
     ) -> None:
-        from custos.core.opening_release_state import RECOVERED_OPENING_FACTS_DDL, evidence_triggers
+        from custos.core.opening_release_state import OPENING_EXTENSION_DDL, evidence_triggers
 
         tables = {
             row[0]
@@ -3845,27 +3846,27 @@ class RunnerFactOutbox:
         triggers = dict(
             connection.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger'")
         )
-        expected_tables = PLATFORM_STATE_TABLES | {"runner_store_identity"}
-        if not recovered_opening_facts:
-            if RECOVERED_OPENING_FACTS_MARKER in triggers:
-                raise PlatformFenceError("platform_storage_schema_differs")
-            expected_tables -= {RECOVERED_OPENING_FACTS_TABLE}
+        expected_tables = (
+            PLATFORM_STATE_TABLES | {"runner_store_identity"}
+        ) - omitted_opening_tables
+        if any(OPENING_EXTENSION_MARKERS[table] in triggers for table in omitted_opening_tables):
+            raise PlatformFenceError("platform_storage_schema_differs")
         if tables != expected_tables or any(
             " ".join(triggers.get(name, "").split()) != " ".join(statement.split())
             for name, statement in (
-                platform_counter_triggers(recovered_opening_facts=recovered_opening_facts)
+                platform_counter_triggers(omitted_opening_tables=omitted_opening_tables)
                 | evidence_triggers()
             ).items()
         ):
             raise PlatformFenceError("platform_storage_schema_differs")
-        if recovered_opening_facts:
+        for table, ddl in OPENING_EXTENSION_DDL.items():
+            if table in omitted_opening_tables:
+                continue
             (schema,) = connection.execute(
                 "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
-                (RECOVERED_OPENING_FACTS_TABLE,),
+                (table,),
             ).fetchone()
-            if " ".join(schema.split()) != " ".join(
-                RECOVERED_OPENING_FACTS_DDL.replace("IF NOT EXISTS ", "").split()
-            ):
+            if " ".join(schema.split()) != " ".join(ddl.replace("IF NOT EXISTS ", "").split()):
                 raise PlatformFenceError("platform_storage_schema_differs")
 
     def platform_storage_snapshot(self) -> PlatformStorageSnapshot:
@@ -9018,6 +9019,136 @@ class RunnerStateStore:
             for row in rows
             if Decimal(row["reserved_notional"]) != 0
         )
+
+    def _papertrade_dispatch_writer(self, lease: PlatformProcessLease) -> sqlite3.Connection:
+        authority = lease.authority
+        control = self._outbox._opening_control
+        if (
+            control.connection is None
+            or not control.connection.in_transaction
+            or authority.trading_mode != "live"
+            or control.scope
+            != (
+                self._tenant_id,
+                str(self._runner_id),
+                str(authority.deployment_instance_id),
+                str(authority.deployment_spec_id),
+                authority.deployment_spec_digest,
+                authority.generation,
+                authority.trading_mode,
+            )
+        ):
+            raise RunnerStateAuthorityError("Papertrade dispatch requires its signed scope writer")
+        return control.connection
+
+    def record_papertrade_opening_queued_sync(
+        self, lease: PlatformProcessLease, client_order_id: str
+    ) -> None:
+        """Commit dispatch provenance alongside the opening's notional reservation."""
+        connection = self._papertrade_dispatch_writer(lease)
+        instance = str(lease.authority.deployment_instance_id)
+        journal = lease.registered_papertrade_journal
+        reservation = self._reservation_snapshot(
+            self._reservation_row(connection, instance, client_order_id)
+        )
+        if (
+            journal.journal_id is None
+            or reservation.state != "reserved"
+            or reservation.reserved_notional <= 0
+            or reservation.filled_quantity
+            or reservation.filled_exposure
+        ):
+            raise RunnerStateAuthorityError(
+                "Papertrade queued dispatch differs from its reservation"
+            )
+        connection.execute(
+            """
+            INSERT INTO runner_papertrade_opening_dispatch
+                (instance_id,client_order_id,owner_id,journal_id,minimum_revision,policy_id,reserved_notional,phase)
+            VALUES (?,?,?,?,?,?,?,'queued')
+            """,
+            (
+                instance,
+                client_order_id,
+                str(lease.owner_id),
+                str(journal.journal_id),
+                journal.minimum_revision,
+                str(reservation.policy_id),
+                _decimal(reservation.reserved_notional, "reserved_notional"),
+            ),
+        )
+
+    def record_papertrade_opening_attempt_sync(
+        self, lease: PlatformProcessLease, client_order_id: str
+    ) -> bool:
+        """Move a queued opening out of the provably unsent state."""
+        connection = self._papertrade_dispatch_writer(lease)
+        instance = str(lease.authority.deployment_instance_id)
+        journal = lease.registered_papertrade_journal
+        row = connection.execute(
+            """
+            SELECT phase FROM runner_papertrade_opening_dispatch
+            WHERE instance_id=? AND client_order_id=? AND owner_id=? AND journal_id=?
+            """,
+            (instance, client_order_id, str(lease.owner_id), str(journal.journal_id)),
+        ).fetchone()
+        if row is None:
+            raise RunnerStateAuthorityError("Papertrade dispatch has no committed queue record")
+        if row["phase"] != "queued":
+            return False
+        connection.execute(
+            """
+            UPDATE runner_papertrade_opening_dispatch SET phase='attempted'
+            WHERE instance_id=? AND client_order_id=?
+            """,
+            (instance, client_order_id),
+        )
+        return True
+
+    def release_unsent_papertrade_opening_sync(
+        self,
+        lease: PlatformProcessLease,
+        client_order_id: str,
+        missing_journal: RuntimeStoreIdentity,
+    ) -> bool:
+        """Release a predecessor's queue record that never crossed the dispatch boundary."""
+        connection = self._papertrade_dispatch_writer(lease)
+        lease.require_papertrade_journal(missing_journal)
+        instance = str(lease.authority.deployment_instance_id)
+        row = connection.execute(
+            """
+            SELECT dispatch.minimum_revision,dispatch.policy_id,dispatch.reserved_notional
+            FROM runner_papertrade_opening_dispatch AS dispatch
+            JOIN platform_process_bindings AS previous ON previous.owner_id=dispatch.owner_id
+            JOIN platform_process_bindings AS current ON current.owner_id=?
+            WHERE dispatch.instance_id=? AND dispatch.client_order_id=? AND dispatch.journal_id=?
+              AND dispatch.phase='queued' AND previous.process_epoch<current.process_epoch
+              AND previous.instance_id=current.instance_id AND current.instance_id=dispatch.instance_id
+              AND previous.registry_id=current.registry_id AND previous.context=current.context
+              AND previous.aliases=current.aliases AND previous.adapter_binding=current.adapter_binding
+            """,
+            (str(lease.owner_id), instance, client_order_id, str(missing_journal.store_id)),
+        ).fetchone()
+        if row is None or missing_journal.sequence < row["minimum_revision"]:
+            return False
+        reservation = self._reservation_snapshot(
+            self._reservation_row(connection, instance, client_order_id)
+        )
+        if (
+            reservation.state != "reserved"
+            or reservation.filled_quantity
+            or reservation.filled_exposure
+            or str(reservation.policy_id) != row["policy_id"]
+            or reservation.reserved_notional != Decimal(row["reserved_notional"])
+        ):
+            return False
+        self.release_order_reservation_sync(
+            event_id=f"papertrade-stop-not-dispatched:{instance}:{client_order_id}",
+            deployment_instance_id=lease.authority.deployment_instance_id,
+            client_order_id=client_order_id,
+            reason="canceled",
+        )
+        return True
 
     def papertrade_stop_position_is_booked_sync(
         self,

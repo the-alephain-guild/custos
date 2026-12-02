@@ -1315,13 +1315,17 @@ class PlatformProcessLease:
 
     @property
     def papertrade_native_strategy_id(self) -> str | None:
+        return self.registered_papertrade_journal.native_strategy_id
+
+    @property
+    def registered_papertrade_journal(self) -> PlatformPapertradeJournal:
         self._require_open()
         with self._state_lock:
             self._require_open()
             journal = self._papertrade_journal
             if journal is None:
                 raise PlatformFenceError("platform_storage_unregistered")
-            return journal.native_strategy_id
+            return journal
 
     def bind_papertrade_native_strategy(self, strategy_id: str) -> None:
         """Remember the ID assigned by Native before opening the hold."""

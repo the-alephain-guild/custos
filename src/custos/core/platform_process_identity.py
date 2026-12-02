@@ -15,6 +15,12 @@ from custos.core.runtime_authority import RuntimeAccountIdentity, RuntimeAuthori
 
 RECOVERED_OPENING_FACTS_TABLE = "runner_recovered_opening_facts"
 RECOVERED_OPENING_FACTS_MARKER = "runner_recovered_opening_facts_required"
+PAPERTRADE_OPENING_DISPATCH_TABLE = "runner_papertrade_opening_dispatch"
+PAPERTRADE_OPENING_DISPATCH_MARKER = "runner_papertrade_opening_dispatch_required"
+OPENING_EXTENSION_MARKERS = {
+    RECOVERED_OPENING_FACTS_TABLE: RECOVERED_OPENING_FACTS_MARKER,
+    PAPERTRADE_OPENING_DISPATCH_TABLE: PAPERTRADE_OPENING_DISPATCH_MARKER,
+}
 
 PLATFORM_STATE_TABLES = frozenset(
     """runner_fact_stream runner_fact_atomic_group runner_fact_seen_event runner_fact_outbox
@@ -31,10 +37,12 @@ PLATFORM_STATE_TABLES = frozenset(
     kept_command_unbound_notice command_in_progress_lease order_reservation
     runner_exposure_checkpoint runner_position_exposure_lot runner_order_reservation_event
     platform_process_bindings platform_process_heads""".split()
-) | {RECOVERED_OPENING_FACTS_TABLE}
+) | frozenset(OPENING_EXTENSION_MARKERS)
 
 
-def platform_counter_triggers(*, recovered_opening_facts: bool = True) -> dict[str, str]:
+def platform_counter_triggers(
+    *, omitted_opening_tables: frozenset[str] = frozenset()
+) -> dict[str, str]:
     """Return the closed trigger definition used by both installation and verification."""
     triggers = {
         "platform_store_identity_no_reinsert": """CREATE TRIGGER platform_store_identity_no_reinsert
@@ -62,15 +70,22 @@ def platform_counter_triggers(*, recovered_opening_facts: bool = True) -> dict[s
         "WHEN EXISTS(SELECT 1 FROM platform_process_bindings WHERE owner_id=NEW.owner_id) "
         "BEGIN SELECT RAISE(ABORT,'platform process binding is append-only'); END"
     )
-    tables = PLATFORM_STATE_TABLES
-    if recovered_opening_facts:
-        triggers[RECOVERED_OPENING_FACTS_MARKER] = (
-            f"CREATE TRIGGER {RECOVERED_OPENING_FACTS_MARKER} "
+    for table, marker in OPENING_EXTENSION_MARKERS.items():
+        if table in omitted_opening_tables:
+            continue
+        subject = (
+            "recovered opening facts"
+            if table == RECOVERED_OPENING_FACTS_TABLE
+            else "Papertrade opening dispatch"
+        )
+        triggers[marker] = (
+            f"CREATE TRIGGER {marker} "
             "BEFORE UPDATE ON runner_state_schema "
             "WHEN NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' "
-            "AND name='runner_recovered_opening_facts') "
-            "BEGIN SELECT RAISE(ABORT,'recovered opening facts table is required'); END"
+            f"AND name='{table}') "
+            f"BEGIN SELECT RAISE(ABORT,'{subject} table is required'); END"
         )
+    if RECOVERED_OPENING_FACTS_TABLE not in omitted_opening_tables:
         triggers["runner_recovered_opening_facts_no_update"] = (
             "CREATE TRIGGER runner_recovered_opening_facts_no_update "
             "BEFORE UPDATE ON runner_recovered_opening_facts "
@@ -82,9 +97,28 @@ def platform_counter_triggers(*, recovered_opening_facts: bool = True) -> dict[s
             "WHEN EXISTS(SELECT 1 FROM runner_recovered_opening_facts WHERE event_id=NEW.event_id) "
             "BEGIN SELECT RAISE(ABORT,'recovered opening facts are immutable'); END"
         )
-    else:
-        tables = tables - {RECOVERED_OPENING_FACTS_TABLE}
-    for table in sorted(tables):
+    if PAPERTRADE_OPENING_DISPATCH_TABLE not in omitted_opening_tables:
+        table = PAPERTRADE_OPENING_DISPATCH_TABLE
+        triggers[f"{table}_guard_update"] = (
+            f"CREATE TRIGGER {table}_guard_update BEFORE UPDATE ON {table} "
+            "WHEN OLD.phase<>'queued' OR NEW.phase<>'attempted' "
+            "OR NEW.instance_id<>OLD.instance_id OR NEW.client_order_id<>OLD.client_order_id "
+            "OR NEW.owner_id<>OLD.owner_id OR NEW.journal_id<>OLD.journal_id "
+            "OR NEW.minimum_revision<>OLD.minimum_revision "
+            "OR NEW.policy_id<>OLD.policy_id OR NEW.reserved_notional<>OLD.reserved_notional "
+            "BEGIN SELECT RAISE(ABORT,'Papertrade dispatch history is immutable'); END"
+        )
+        triggers[f"{table}_no_delete"] = (
+            f"CREATE TRIGGER {table}_no_delete BEFORE DELETE ON {table} "
+            "BEGIN SELECT RAISE(ABORT,'Papertrade dispatch history is retained'); END"
+        )
+        triggers[f"{table}_no_replace"] = (
+            f"CREATE TRIGGER {table}_no_replace BEFORE INSERT ON {table} "
+            f"WHEN EXISTS(SELECT 1 FROM {table} WHERE instance_id=NEW.instance_id "
+            "AND client_order_id=NEW.client_order_id) "
+            "BEGIN SELECT RAISE(ABORT,'Papertrade dispatch history is retained'); END"
+        )
+    for table in sorted(PLATFORM_STATE_TABLES - omitted_opening_tables):
         for operation in ("INSERT", "UPDATE", "DELETE"):
             name = f"platform_mutation_{table}_{operation.lower()}"
             triggers[name] = (

@@ -854,6 +854,8 @@ class PapertradeClosedOpening:
         leverage,
     ) -> set[str]:
         """Settle pending pre-crash openings under the signed STOP's SQLite writer."""
+        from nautilus_trader.model import ClientOrderId
+
         instance = self._authority.deployment_instance_id
         account, path, probe, _, _ = self._prepared
         semantics = NautilusCachedOrderSemantics(cache)
@@ -875,7 +877,9 @@ class PapertradeClosedOpening:
                 continue
             self._lease.require_papertrade_journal(observed.journal)
             binding = observed.binding
-            if binding is None or binding.action != "openPosition" or binding.reduce_only:
+            if observed.kind != "missing" and (
+                binding is None or binding.action != "openPosition" or binding.reduce_only
+            ):
                 continue
             current = self._read_account()
             if (
@@ -884,6 +888,16 @@ class PapertradeClosedOpening:
                 or not 0 <= time.time() - current.source_timestamp <= _MAXIMUM_ACCOUNT_AGE
             ):
                 return uncommitted
+            if observed.kind == "missing":
+                if (
+                    key in pending_ids
+                    and key not in current.pending_client_order_ids
+                    and semantics.cached_order(ClientOrderId(key)) is None
+                ):
+                    self._store.release_unsent_papertrade_opening_sync(
+                        self._lease, key, observed.journal
+                    )
+                continue
             if (
                 key in pending_ids
                 and observed.kind == "proven_no_fill"

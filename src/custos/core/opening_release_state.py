@@ -10,11 +10,32 @@ from uuid import UUID
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+from custos.core.platform_process_identity import (
+    PAPERTRADE_OPENING_DISPATCH_TABLE,
+    RECOVERED_OPENING_FACTS_TABLE,
+)
+
 RECOVERED_OPENING_FACTS_DDL = """
     CREATE TABLE IF NOT EXISTS runner_recovered_opening_facts (
       event_id TEXT PRIMARY KEY, instance_id TEXT NOT NULL, scope BLOB NOT NULL, facts BLOB NOT NULL
     )
 """
+PAPERTRADE_OPENING_DISPATCH_DDL = """
+    CREATE TABLE IF NOT EXISTS runner_papertrade_opening_dispatch (
+      instance_id TEXT NOT NULL, client_order_id TEXT NOT NULL,
+      owner_id TEXT NOT NULL REFERENCES platform_process_bindings(owner_id),
+      journal_id TEXT NOT NULL, minimum_revision INTEGER NOT NULL CHECK(minimum_revision>0),
+      policy_id TEXT NOT NULL, reserved_notional TEXT NOT NULL,
+      phase TEXT NOT NULL CHECK(phase IN ('queued','attempted')),
+      PRIMARY KEY(instance_id,client_order_id),
+      FOREIGN KEY(instance_id,client_order_id)
+        REFERENCES order_reservation(deployment_instance_id,client_order_id)
+    )
+"""
+OPENING_EXTENSION_DDL = {
+    RECOVERED_OPENING_FACTS_TABLE: RECOVERED_OPENING_FACTS_DDL,
+    PAPERTRADE_OPENING_DISPATCH_TABLE: PAPERTRADE_OPENING_DISPATCH_DDL,
+}
 
 
 def install(connection):
@@ -49,7 +70,8 @@ def install(connection):
     for statement in statements.split(";"):
         if statement.strip():
             connection.execute(statement)
-    connection.execute(RECOVERED_OPENING_FACTS_DDL)
+    for ddl in OPENING_EXTENSION_DDL.values():
+        connection.execute(ddl)
     present = {
         row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='trigger'")
     }
