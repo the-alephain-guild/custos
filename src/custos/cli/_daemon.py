@@ -390,6 +390,7 @@ def _build_host(
     native_runtime_artifact_identity=None,
     state_store: RunnerStateStore | None = None,
     ledger_credential_resolver=None,
+    papertrade_stop_credential_resolver=None,
 ) -> RunnerExecutionHost:
     """Pick the execution engine host from the clean-break ``--engine`` enum.
 
@@ -428,6 +429,7 @@ def _build_host(
             native_runtime_artifact_identity=native_runtime_artifact_identity,
             state_store=state_store,
             ledger_credential_resolver=ledger_credential_resolver,
+            papertrade_stop_credential_resolver=papertrade_stop_credential_resolver,
             venue_proxy=venue_proxy,
             source_inbox_path=(
                 args.source_runner_options.inbox_path
@@ -526,9 +528,9 @@ async def _recover_durable_commands(
             recoverable.append((0, verified))
             continue
         recoverable.append((1 if state.desired_status == "applied" else 2, verified))
-    # Commands that stop an instance come first and hold nothing: the instance was
-    # never started by this process, so they neither need nor take the engine
-    # node. Among running commands, instances that were running before the
+    # Commands that stop an instance come first. A Papertrade STOP can reclaim
+    # the original account and take the engine slot until the exit is proved.
+    # Among running commands, instances that were running before the
     # restart come next: on an engine that runs one node per process the first
     # recovery holds it, and a command that was only recorded is the one refused
     # as occupied. The sort is stable, so each group keeps the store's order.
@@ -1352,6 +1354,7 @@ async def run_daemon(args: argparse.Namespace) -> int:
                 platform_process_fence=platform_process_fence,
                 state_store=state_store,
                 ledger_credential_resolver=ledger_credential_resolver,
+                papertrade_stop_credential_resolver=ledger_credential_resolver,
                 runner_safety_boundary_factory=_build_runner_safety_boundary_factory(
                     state_store=state_store,
                     safety_policy_resolver=safety_policy_resolver,

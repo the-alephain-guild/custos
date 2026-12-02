@@ -285,25 +285,32 @@ class RunnerCommandRuntimeCoordinator:
         return task
 
     def schedule_recoveries(self, verified_commands: Sequence[VerifiedRunnerCommand]) -> None:
-        """Recover durable commands, running ones in turn on a one-node engine.
+        """Recover durable commands, using a single queue for engine slot holders.
 
         An engine that runs one node per process can recover only one instance;
         recovering running commands concurrently makes the outcome a race. They
         are recovered in the order given (the daemon puts applied instances
         before recorded ones), so the first that starts holds the node and each
         later one is refused as occupied and reported. Without that limit they
-        recover concurrently, as before. A command that stops, pauses or
-        archives an instance takes no node, so it neither waits for a running
-        recovery nor holds one back.
+        recover concurrently, as before. A live Papertrade STOP can start a
+        drain-only node for the original journal, so it shares the queue.
+        Other non-running commands do not take a node.
         """
 
         previous: asyncio.Task[None] | None = None
         for verified in verified_commands:
-            if verified.command.lifecycle_state != "running":
+            command = verified.command
+            papertrade_stop = False
+            if command.lifecycle_state == "stopped" and command.trading_mode == "live":
+                config = command.deployment_spec.get("execution_config")
+                papertrade_stop = (
+                    isinstance(config, dict) and config.get("connector") == "papertrade"
+                )
+            takes_slot = command.lifecycle_state == "running" or papertrade_stop
+            if self._node_capacity is None or not takes_slot:
                 self.schedule_recovery(verified)
                 continue
-            after = previous if self._node_capacity is not None else None
-            previous = self.schedule_recovery(verified, after=after)
+            previous = self.schedule_recovery(verified, after=previous)
 
     def recovery_in_progress(self, instance: object) -> bool:
         task = self._recoveries.get(instance)

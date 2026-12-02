@@ -25,7 +25,7 @@ from decimal import Decimal
 from hashlib import sha256
 from inspect import isawaitable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from custos.core.engine_protocol import (
@@ -44,6 +44,8 @@ from custos.core.engine_protocol import (
     PositionSnapshot,
     StopBoundaryValuation,
 )
+from custos.core.execution_reservation_store import PlatformOpeningGate, PlatformReservationStore
+from custos.core.fallback_breaker import FallbackBreaker, FallbackBreakerConfig
 from custos.core.log import get_logger
 from custos.core.native_runtime_bundle import PAPERTRADE_HOLD_PROFILES
 from custos.core.okx_ledger_binding import (
@@ -63,6 +65,7 @@ from custos.core.runner_fact import (
     RunnerFactAuthority,
     RunnerFactContractError,
     RunnerFactEmitter,
+    RunnerStateAuthorityError,
     RunnerStateStore,
     _canonical_json_bytes,
     runner_fact_event_id,
@@ -110,6 +113,10 @@ from custos.engines.nautilus.venues import (
     venue_module_name_for,
     venue_module_name_for_venue,
 )
+
+if TYPE_CHECKING:
+    from custos.core.runner_command_intake import VerifiedRunnerCommand
+    from custos.core.runner_command_runtime import RunnerCredentialResolverV1
 
 
 class ExternalSourceLineageUnavailable(RuntimeError):
@@ -651,6 +658,7 @@ class NtTradingNodeHost:
         platform_process_fence: PlatformExecutionProcessFence | None = None,
         state_store: RunnerStateStore | None = None,
         ledger_credential_resolver: LedgerCredentialResolver | None = None,
+        papertrade_stop_credential_resolver: RunnerCredentialResolverV1 | None = None,
     ) -> None:
         # deployment_instance_id -> its running node and the state captured with it.
         # Never holds credentials.
@@ -664,6 +672,7 @@ class NtTradingNodeHost:
         self._okx_ledger_slots: dict[str, OkxLedgerOwnerSlot] = {}
         self._state_store = state_store
         self._ledger_credential_resolver = ledger_credential_resolver
+        self._papertrade_stop_credential_resolver = papertrade_stop_credential_resolver
         # deployment_instance_id -> signed fact scope plus independent venue ledger adapter.
         self._runner_fact_contexts: dict[str, tuple[RunnerFactDeployment, object | None]] = {}
         self._opening_inventory_providers: dict[
@@ -1395,6 +1404,98 @@ class NtTradingNodeHost:
             self._papertrade_opening = None
             self._execution_account_partitions.pop(instance, None)
             self._event_forwarding_failures.pop(instance, None)
+
+    async def _recover_papertrade_stop_node(
+        self, verified: VerifiedRunnerCommand
+    ) -> _NodeRuntime | None:
+        if self._state_store is None:
+            return None
+        async with self._platform_start_lock:
+            snapshot = await asyncio.to_thread(
+                self._state_store.papertrade_stop_recovery_snapshot, verified
+            )
+            if snapshot is None:
+                return None
+            context = snapshot.context
+            authority, spec = context.authority, context.spec
+            instance = str(authority.deployment_instance_id)
+            fence, resolver = (
+                self._platform_process_fence,
+                self._papertrade_stop_credential_resolver,
+            )
+            receipt = self._capability_receipt
+            if (
+                fence is None
+                or resolver is None
+                or receipt is None
+                or context.tenant_id != self._tenant_id
+                or str(context.runner_id) != self._runner_id
+                or context.runner_id != receipt.runner_id
+                or not self.supports_venue("papertrade", authority.trading_mode)
+            ):
+                raise EngineDependencyUnavailable(
+                    "Papertrade STOP requires original journal recovery"
+                )
+            if self.node_holder() is not None:
+                raise EngineDependencyUnavailable("Papertrade STOP recovery awaits the Native slot")
+            scope = verified.command.to_runtime_spec().credential_scope
+            credential = await resolver.resolve(verified, scope)
+            opening = await fence.open_papertrade_preparation(authority)
+            self._papertrade_opening = instance, opening
+            try:
+                identity = _deployment_identity(spec, authority)
+                policy = _shutdown_policy_from_spec(spec)
+                try:
+                    recorded = await self._state_store.load_recorded_runner_safety_policy(
+                        authority.trading_mode
+                    )
+                except RunnerStateAuthorityError as error:
+                    raise EngineDependencyUnavailable(
+                        "Papertrade STOP recovery requires its durable policy identity"
+                    ) from error
+                breaker = FallbackBreaker(
+                    FallbackBreakerConfig.from_verified_policy(recorded.policy)
+                )
+                breaker.restore(peak_equity=Decimal(0), frozen=True)
+                gate = PlatformOpeningGate(self._state_store, authority)
+                boundary = RunnerReservationBoundary(
+                    store=PlatformReservationStore(
+                        self._state_store, deployment_instance_id=authority.deployment_instance_id
+                    ),
+                    runtime_id=authority.deployment_instance_id,
+                    policy_id=recorded.policy.policy_id,
+                    fallback_breaker=breaker,
+                    trading_mode=authority.trading_mode,
+                    platform_opening_gate=gate,
+                )
+                self._claim_execution_account_partition(spec, identity)
+                node, strategy, lease = opening.prepare_stop_recovery(verified, context, credential)
+                gate.bind_process_lease(lease)
+                cache = node.cache
+                fact_context = self._build_runner_fact_context(spec, credential, identity)
+                self._attach_runtime_bridges(
+                    instance, strategy, cache, fact_context, boundary, source_authority=authority
+                )
+                handle, portfolio = node.handle(), node.portfolio
+                task = opening.start_stop_recovery(verified)
+                runtime = _NodeRuntime(node, task, handle, cache, portfolio, (strategy,), True)
+                self._runner_fact_contexts[instance] = fact_context
+                self._runner_safety_boundaries[instance] = boundary
+                self._platform_process_leases[instance] = lease
+                self._papertrade_runtimes[instance] = opening
+                self._settlement_currencies[instance] = identity.settlement_currency
+                self._shutdown_policies[instance] = policy
+                self._active_nodes[instance] = runtime
+                task.add_done_callback(functools.partial(self._on_node_task_done, instance))
+                self._papertrade_opening = None
+                return runtime
+            finally:
+                if self._papertrade_opening == (instance, opening):
+                    opening.request_stop()
+                    try:
+                        await opening.wait_for_stop()
+                    finally:
+                        self._close_papertrade_opening()
 
     async def _deploy(
         self,
@@ -2245,17 +2346,9 @@ class NtTradingNodeHost:
         if runtime is None:
             if deployment_instance_id in self._platform_process_leases:
                 raise RuntimeError("platform account ownership remains held after startup cleanup")
-            if (
-                verified_stop is not None
-                and self._state_store is not None
-                and await asyncio.to_thread(
-                    self._state_store.papertrade_stop_recovery_snapshot, verified_stop
-                )
-                is not None
-            ):
-                raise EngineDependencyUnavailable(
-                    "Papertrade STOP requires original journal recovery"
-                )
+            if verified_stop is not None:
+                runtime = await self._recover_papertrade_stop_node(verified_stop)
+        if runtime is None:
             # Idempotent: stopping an unknown / already-stopped spec is a no-op.
             _log.info(
                 "nt_stop_noop_unknown_instance",

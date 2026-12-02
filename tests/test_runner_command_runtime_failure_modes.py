@@ -1157,14 +1157,20 @@ class _GatedStopLifecycle(_OneNodeEngineLifecycle):
 
 
 @pytest.mark.asyncio
-async def test_a_kept_stop_does_not_hold_the_one_node_recovery_chain() -> None:
+@pytest.mark.parametrize("papertrade_stop", [False, True])
+async def test_only_a_papertrade_stop_takes_a_slot_in_the_one_node_recovery_chain(
+    papertrade_stop,
+) -> None:
     from custos.cli._daemon import _recover_durable_commands
 
     stop_verified = SimpleNamespace(
         command=SimpleNamespace(
             deployment_instance_id=INSTANCE,
             generation=2,
-            trading_mode="sandbox",
+            trading_mode="live" if papertrade_stop else "sandbox",
+            deployment_spec={
+                "execution_config": {"connector": "papertrade" if papertrade_stop else "binance"}
+            },
             lifecycle_state="stopped",
             is_development_source=False,
         ),
@@ -1178,7 +1184,7 @@ async def test_a_kept_stop_does_not_hold_the_one_node_recovery_chain() -> None:
         async def list_recoverable_desired_command_identities(self):
             return tuple(
                 SimpleNamespace(
-                    trading_mode="sandbox",
+                    trading_mode=by_instance[instance].command.trading_mode,
                     deployment_instance_id=instance,
                     deployment_spec_id=UUID(int=4),
                     deployment_spec_digest="a" * 64,
@@ -1224,12 +1230,19 @@ async def test_a_kept_stop_does_not_hold_the_one_node_recovery_chain() -> None:
         capability=_BindingCapability(None),
     )
 
-    async def running_applied() -> None:
-        while f"apply:{OTHER_INSTANCE.int}" not in events:
+    async def see(event) -> None:
+        while event not in events:
             await asyncio.sleep(0)
 
-    await asyncio.wait_for(running_applied(), timeout=1)
-    assert f"stop_begin:{INSTANCE.int}" in events, "the stop runs alongside, not after"
+    apply = f"apply:{OTHER_INSTANCE.int}"
+    begin = f"stop_begin:{INSTANCE.int}"
+    end = f"stop_end:{INSTANCE.int}"
+    await asyncio.wait_for(see(begin), timeout=1)
+    if papertrade_stop:
+        await asyncio.sleep(0)
+        assert apply not in events
+    else:
+        await asyncio.wait_for(see(apply), timeout=1)
     assert f"stop_end:{INSTANCE.int}" not in events
     lifecycle.stop_gate.set()
     await asyncio.wait_for(subject.recoveries_settled(), timeout=5)
@@ -1237,8 +1250,7 @@ async def test_a_kept_stop_does_not_hold_the_one_node_recovery_chain() -> None:
     stop.set()
     await subject.run_engine_supervision(stop)
 
-    assert f"stop_end:{INSTANCE.int}" in events
-    assert not [event for event in events if event.startswith("refusal:")]
+    assert events == ([begin, end, apply] if papertrade_stop else [begin, apply, end])
 
 
 @pytest.mark.asyncio

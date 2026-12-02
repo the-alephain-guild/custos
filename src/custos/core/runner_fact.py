@@ -7803,10 +7803,27 @@ class RunnerStateStore:
     def _load_effective_runner_safety_policy(
         self, trading_mode: str, now: datetime
     ) -> DurableRunnerSafetyPolicy:
-        if trading_mode not in {"sandbox", "testnet", "live"}:
-            raise RunnerStateAuthorityError("runner policy trading mode is invalid")
         if now.tzinfo is None:
             raise RunnerStateAuthorityError("runner policy evaluation time must be timezone aware")
+        durable = self._load_recorded_runner_safety_policy(trading_mode)
+        policy = durable.policy
+        if policy.status != "active":
+            raise RunnerStateAuthorityError("verified runner policy is not active")
+        if now < policy.effective_at:
+            raise RunnerStateAuthorityError("verified runner policy is not effective")
+        if now >= policy.expires_at:
+            raise RunnerStateAuthorityError("verified runner policy is expired")
+        return durable
+
+    async def load_recorded_runner_safety_policy(
+        self, trading_mode: str
+    ) -> DurableRunnerSafetyPolicy:
+        """Read verified ledger identity without asserting current order authority."""
+        return await asyncio.to_thread(self._load_recorded_runner_safety_policy, trading_mode)
+
+    def _load_recorded_runner_safety_policy(self, trading_mode: str) -> DurableRunnerSafetyPolicy:
+        if trading_mode not in {"sandbox", "testnet", "live"}:
+            raise RunnerStateAuthorityError("runner policy trading mode is invalid")
         with self._outbox._connect() as connection:
             row = connection.execute(
                 """
@@ -7819,12 +7836,6 @@ class RunnerStateStore:
         if row is None:
             raise RunnerStateAuthorityError("verified runner policy is missing")
         policy = RunnerAggregateCapPolicyV1.model_validate_json(str(row["policy_json"]))
-        if policy.status != "active":
-            raise RunnerStateAuthorityError("verified runner policy is not active")
-        if now < policy.effective_at:
-            raise RunnerStateAuthorityError("verified runner policy is not effective")
-        if now >= policy.expires_at:
-            raise RunnerStateAuthorityError("verified runner policy is expired")
         exact_event_bytes = bytes(row["exact_event_bytes"])
         if _sha256_hex(exact_event_bytes) != row["verified_event_bytes_digest"]:
             raise RunnerStateDurabilityError("verified runner policy event bytes changed on disk")
@@ -9865,6 +9876,10 @@ class RunnerStateStore:
         authority = original.authority
         instance = authority.deployment_instance_id
         desired = self._platform_verified_desired(connection, instance)
+        status = connection.execute(
+            "SELECT desired_status FROM desired_deployments WHERE deployment_instance_id=?",
+            (str(instance),),
+        ).fetchone()
         command = desired.command
         event = json.loads(command.exact_signed_event_bytes)
         if (
@@ -9881,6 +9896,7 @@ class RunnerStateStore:
             != f"DeploymentInstanceDesiredStateChanged.{command.runner_id}.{instance}"
             or desired.command_fingerprint != verified.command_fingerprint
             or command.exact_signed_event_bytes != verified.command.exact_signed_event_bytes
+            or status["desired_status"] != "recorded"
         ):
             raise PlatformFenceError("platform_desired_stale")
         terminal = EngineLifecycleAuthority.from_verified_command(verified)

@@ -1,12 +1,15 @@
 """Opt-in fixed Native Host fixture for Crucible's isolated MODE/NATS test."""
 
 import asyncio
+import gc
 import hashlib
 import ipaddress
 import json
 import math
 import os
+import signal
 import sqlite3
+import sys
 import threading
 import time
 from dataclasses import replace
@@ -141,15 +144,62 @@ real_time = time.time
 now = int(real_time())
 
 
+async def _kill_reconciled_stop_owner(tmp_path, *, origin, registry, handoff, account, stop_wire):
+    worker = Path(__file__).with_name("plan43_papertrade_stop_crash_worker.py")
+    ready = tmp_path / "recovery-owner-ready.json"
+    output_path = tmp_path / "recovery-owner.log"
+    with output_path.open("wb") as output:
+        child = await asyncio.create_subprocess_exec(
+            sys.executable,
+            str(worker),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=output,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+    exited = asyncio.create_task(child.wait())
+    try:
+        child.stdin.write(
+            json.dumps(
+                {
+                    "root": str(tmp_path),
+                    "origin": origin,
+                    "registry_id": str(registry.binding.registry_id),
+                    "host_scope_id": str(registry.binding.host_scope_id),
+                    "stop_wire": stop_wire.hex(),
+                }
+            ).encode()
+        )
+        await child.stdin.drain()
+        child.stdin.close()
+        await _until(ready.is_file, exited)
+        assert not exited.done() and handoff.observe(account).lock_state == "held"
+        proof = json.loads(ready.read_text())
+    except (AssertionError, TimeoutError) as error:
+        raise AssertionError(output_path.read_text(errors="replace")[-8000:]) from error
+    finally:
+        if child.returncode is None:
+            child.kill()
+        await asyncio.wait_for(exited, timeout=5)
+    assert child.returncode == -signal.SIGKILL
+    assert handoff.observe(account).lock_state == "free"
+    return proof
+
+
 @pytest.mark.asyncio
 async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monkeypatch):
-    from custos.cli._daemon import _runner_fact_authority
+    from custos.cli._daemon import _recover_durable_commands, _runner_fact_authority
     from custos.core.local_runtime_state import RuntimeAuthorityRegistry
-    from custos.core.runner_command_intake import CrucibleRunnerCommandAuthenticator
+    from custos.core.runner_command_intake import (
+        CommandDeliveryPolicy,
+        CommandIntakeCoordinator,
+        CrucibleRunnerCommandAuthenticator,
+    )
+    from custos.core.runner_command_runtime import RunnerCommandRuntimeCoordinator
     from custos.core.runner_fact import (
         RunnerCapabilityReceipt,
         RunnerFactIdentity,
         RunnerFactOutbox,
+        RunnerStateAuthorityError,
         RunnerStateStore,
         capability_scope_binding_values,
         normalize_capability_scope_bindings,
@@ -162,7 +212,7 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
     stop_fixture = os.environ.get("PLAN43_NATIVE_STOP_FIXTURE")
     expected_profile = (
         "native-papertrade-darwin9-v1"
-        if stop_fixture == "cancel-covered"
+        if stop_fixture in {"cancel-covered", "recover"}
         else "native-papertrade-darwin8-v1"
     )
     recipe_path = (
@@ -336,11 +386,12 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
     from custos.core.utc_time import render_utc
-    from tests.test_runner_policy_runtime import _verified_policy
+    from tests.test_runner_policy_runtime import _prior, _verified_policy
 
     policy_time = datetime.now(UTC).replace(microsecond=0)
+    policy_key = Ed25519PrivateKey.from_private_bytes(bytes([89]) * 32)
     verified_policy = _verified_policy(
-        Ed25519PrivateKey.from_private_bytes(bytes([89]) * 32),
+        policy_key,
         tenant_id=verified.command.tenant_id,
         runner_id=verified.command.runner_id,
         trading_mode="live",
@@ -364,6 +415,15 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
         trading_mode="live",
         platform_opening_gate=PlatformOpeningGate(state, authority),
     )
+    recover_stop = stop_fixture == "recover"
+
+    from custos.core.credential_resolver import VaultRunnerCredentialResolverV1
+
+    class FixtureVault:
+        def decrypt(self, scope_id):
+            assert scope_id == str(verified.command.to_runtime_spec().credential_scope.scope_id)
+            return papertrade_platform_credential
+
     host = NtTradingNodeHost(
         state_store=state,
         tenant_id=verified.command.tenant_id,
@@ -371,6 +431,9 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
         runner_fact_emitter=emitter,
         capability_receipt=capability,
         runner_safety_boundary_factory=lambda spec: boundary,
+        papertrade_stop_credential_resolver=(
+            VaultRunnerCredentialResolverV1(FixtureVault()) if recover_stop else None
+        ),
         platform_process_fence=fence,
         native_runtime_artifact_identity=NativeRuntimeArtifactIdentity(
             native_archive_sha, "0.64.0"
@@ -380,7 +443,7 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
     origin, scenario = execution_source
     covered_cancel = stop_fixture == "cancel-covered"
     cancel_pending = covered_cancel or stop_fixture == "cancel"
-    signed_stop = stop_fixture == "1" or cancel_pending
+    signed_stop = stop_fixture in {"1", "recover"} or cancel_pending
     stop_before_release = stop_fixture == "held"
     target = session_address(papertrade_platform_credential["api_secret"])
     expiry = (
@@ -529,6 +592,7 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
         ready = await host.wait_ready(authority, timeout_secs=20)
         assert ready.checks.ready
         runtime = host._active_nodes[instance]
+        original_node_task = runtime.task
         assert not runtime.task.done() and flow == ["strategy", "native_reconciled"]
         assert handoff.observe(account).lock_state == "held"
         assert state.load_opening_gate_state_sync(authority) == "awaiting_release"
@@ -745,9 +809,10 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
             await nc.flush()
             async with asyncio.timeout(18):
                 while True:
+                    stop_wire = await receive(cfg["startup_subject"])
                     stop = auth.verify(
                         subject=cfg["startup_subject"],
-                        signed_envelope_bytes=await receive(cfg["startup_subject"]),
+                        signed_envelope_bytes=stop_wire,
                     )
                     if stop.command.lifecycle_state == "stopped":
                         break
@@ -760,17 +825,40 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
             )
             with pytest.raises(PlatformFenceError, match="platform_desired_not_running"):
                 lease.assert_current()
-            return EngineLifecycleSupervisor(
+            supervisor = EngineLifecycleSupervisor(
                 engine=host,
                 state_store=state,
                 artifact_capability=SimpleNamespace(ready=True),
-            ), stop
+            )
+            return supervisor, stop, stop_wire
+
+        def command_coordinator(supervisor):
+            policy = CommandDeliveryPolicy(
+                max_deliver=2,
+                quarantine_after_deliveries=2,
+                backoff_seconds=(0.1,),
+                in_progress_interval_seconds=0.01,
+            )
+            return RunnerCommandRuntimeCoordinator(
+                intake=CommandIntakeCoordinator(
+                    authenticator=auth, durability=state, policy=policy
+                ),
+                durability=state,
+                release_resolver=None,
+                artifact_runtime=None,
+                entry_point_loader=None,
+                credential_resolver=None,
+                engine_lifecycle=supervisor,
+                delivery_policy=policy,
+                capability_binding=lambda _: None,
+                node_capacity=host,
+            )
 
         if stop_before_release:
             assert release_native
             fresh = await refresh_after(accepted.confirmation.confirmed_at)
             assert fresh.native is not None and fresh.trading_gate == "awaiting_release"
-            supervisor, stop = await receive_stop()
+            supervisor, stop, _ = await receive_stop()
             assert (
                 await state.record_opening_release(
                     auth, subject=subject, signed_envelope=confirmation_wire
@@ -915,39 +1003,14 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                 with pytest.raises(RuntimeAuthorityError, match="requires its signed STOP"):
                     await host.stop(instance)
                 assert not scenario.cancellations and handoff.observe(account).lock_state == "held"
-                supervisor, stop = await receive_stop()
+                supervisor, stop, _ = await receive_stop()
                 if covered_cancel:
                     from nats.js.api import ConsumerConfig, DeliverPolicy
 
-                    from custos.core.runner_command_intake import (
-                        CommandDeliveryPolicy,
-                        CommandIntakeCoordinator,
-                    )
-                    from custos.core.runner_command_runtime import (
-                        RunnerCommandRuntimeCoordinator,
-                        RunnerCommandRuntimeStatus,
-                    )
+                    from custos.core.runner_command_runtime import RunnerCommandRuntimeStatus
                     from custos.core.runner_control_consumer import JetStreamCommandDelivery
 
-                    policy = CommandDeliveryPolicy(
-                        max_deliver=2,
-                        quarantine_after_deliveries=2,
-                        backoff_seconds=(0.1,),
-                        in_progress_interval_seconds=0.01,
-                    )
-                    stop_coordinator = RunnerCommandRuntimeCoordinator(
-                        intake=CommandIntakeCoordinator(
-                            authenticator=auth, durability=state, policy=policy
-                        ),
-                        durability=state,
-                        release_resolver=None,
-                        artifact_runtime=None,
-                        entry_point_loader=None,
-                        credential_resolver=None,
-                        engine_lifecycle=supervisor,
-                        delivery_policy=policy,
-                        capability_binding=lambda _: None,
-                    )
+                    stop_coordinator = command_coordinator(supervisor)
                     stop_subscription = await js.pull_subscribe(
                         cfg["startup_subject"],
                         stream="PLAN43_LIVE_OPENING_FIXTURE",
@@ -1244,15 +1307,84 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                 with pytest.raises(RuntimeAuthorityError, match="requires its signed STOP"):
                     await host.stop(instance)
                 assert not runtime.task.done() and len(scenario.posts) == 1
-                supervisor, stop = await receive_stop()
-                stopping = asyncio.create_task(
-                    supervisor.apply_non_running(
-                        delivery_id="plan43-signed-stop-fixture",
-                        verified=stop,
+                supervisor, stop, stop_wire = await receive_stop()
+                if recover_stop:
+                    runtime.handle.stop()
+                    await asyncio.wait_for(asyncio.shield(runtime.task), timeout=5)
+                    assert host.node_holder() is None
+                    assert handoff.observe(account).lock_state == "free"
+                    assert len(scenario.posts) == 1
+                    # Drop fixture references to the disposed Native kernel before
+                    # testing the independent process and OS journal lock.
+                    original_node_task = None
+                    runtime = None
+                    held = None
+                    strategy = None
+                    gc.collect()
+                    revoked = _verified_policy(
+                        policy_key,
+                        revision=2,
+                        previous=_prior(verified_policy),
+                        status="revoked",
+                        tenant_id=verified_policy.policy.tenant_id,
+                        runner_id=verified_policy.policy.runner_id,
+                        trading_mode="live",
+                        settlement_currency="USDC",
+                        effective_at=render_utc(policy_time),
+                        expires_at=render_utc(policy_time + timedelta(hours=1)),
                     )
-                )
+                    await state.record_verified_runner_safety_policy(revoked)
+                    with pytest.raises(RunnerStateAuthorityError, match="not active"):
+                        await state.load_effective_runner_safety_policy("live")
+                    crashed = await _kill_reconciled_stop_owner(
+                        tmp_path,
+                        origin=origin,
+                        registry=registry,
+                        handoff=handoff,
+                        account=account,
+                        stop_wire=stop_wire,
+                    )
+                    assert state.papertrade_stop_recovery_snapshot(stop).current_owner_id == UUID(
+                        crashed["owner_id"]
+                    )
+                    assert len(scenario.posts) == 1
+                    stop_coordinator = command_coordinator(supervisor)
+                    await _recover_durable_commands(
+                        state_store=state, command_runtime=stop_coordinator, capability=capability
+                    )
+                    stopping = asyncio.create_task(stop_coordinator.recoveries_settled())
+                else:
+                    stopping = asyncio.create_task(
+                        supervisor.apply_non_running(
+                            delivery_id="plan43-signed-stop-fixture",
+                            verified=stop,
+                        )
+                    )
                 try:
-                    await _until(lambda: scenario.ids.get("closePositions"), runtime.task)
+                    stop_runtime = runtime
+                    if recover_stop:
+                        stop_runtime = await _until(
+                            lambda: host._active_nodes.get(instance), stopping
+                        )
+                        recovered = host._papertrade_runtimes[instance]
+                        assert recovered._risk_blocker.is_frozen()
+                        assert recovered._lease.process_epoch > crashed["epoch"]
+                        assert recovered._lease.owner_id != lease.owner_id
+                        assert (
+                            recovered._lease._papertrade_journal.journal_id
+                            == lease._papertrade_journal.journal_id
+                        )
+                        assert (
+                            recovered._lease._papertrade_journal.path
+                            == lease._papertrade_journal.path
+                        )
+                        assert type(recovered._strategy).__name__ == "RecoveryStrategy"
+                        assert flow.count("strategy") == 1 and len(native_holds) == 2
+                        with pytest.raises(
+                            PlatformFenceError, match="platform_desired_not_running"
+                        ):
+                            recovered._lease.assert_current()
+                    await _until(lambda: scenario.ids.get("closePositions"), stop_runtime.task)
                     assert (
                         len(scenario.posts) == 2
                         and scenario.posts[-1]["action"] == "closePositions"
@@ -1265,6 +1397,20 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                         scenario.history[0]["leverage"] = 5
                         scenario.receipt_ready = True
                     await asyncio.wait_for(stopping, timeout=18)
+                    if recover_stop:
+                        assert (
+                            await state.load_engine_lifecycle_state(stop)
+                        ).desired_status == "applied"
+                        assert stop_runtime.task.done()
+                        assert state.papertrade_stop_recovery_snapshot(stop) is None
+                        reservation = state.load_order_reservation_sync(
+                            authority.deployment_instance_id, str(opening_order.client_order_id)
+                        )
+                        assert reservation.filled_exposure == reservation.reserved_notional == 0
+                        print(
+                            "After SIGKILL, Host recovered the original journal under signed STOP and flattened",
+                            flush=True,
+                        )
                 finally:
                     if not stopping.done():
                         stopping.cancel()
@@ -1275,7 +1421,8 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                 )
         elif not stop_before_release:
             await host.stop(instance)
-        assert host.node_holder() is None and runtime.task.done()
+        assert host.node_holder() is None
+        assert original_node_task is None or original_node_task.done()
         assert handoff.observe(account).lock_state == "free"
         assert len(scenario.posts) == (1 if cancel_pending else 2 if signed_stop else 0)
         assert (

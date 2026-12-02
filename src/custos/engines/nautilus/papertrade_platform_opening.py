@@ -29,6 +29,7 @@ from custos.core.platform_process_identity import (
     papertrade_opening_account,
     signed_account_aliases,
 )
+from custos.core.runner_command_intake import VerifiedRunnerCommand
 from custos.core.runner_fact import RunnerFactAuthority, RunnerStateStore
 from custos.core.runtime_account_guard import HandoffAccountLease
 from custos.core.runtime_authority import (
@@ -79,7 +80,9 @@ class _ExecutionWindow:
     exit_until: int
 
     @classmethod
-    def from_context(cls, context: PlatformProcessContext) -> _ExecutionWindow:
+    def from_context(
+        cls, context: PlatformProcessContext, *, for_stop: bool = False
+    ) -> _ExecutionWindow:
         spec = context.spec
         configuration = spec["nautilus_config"]["venue"].get("execution_window")
         if not isinstance(configuration, dict) or set(configuration) != {
@@ -104,7 +107,10 @@ class _ExecutionWindow:
         policy = spec.get("shutdown_policy")
         confirmation = 30 if policy is None else policy["confirmation_timeout_secs"]
         result = cls(papertrade_stop_cutoff(risk, exit_until, confirmation), exit_until)
-        result.require_time()
+        if for_stop:
+            result.require_exit_time()
+        else:
+            result.require_time()
         return result
 
     def require_time(self) -> None:
@@ -113,6 +119,10 @@ class _ExecutionWindow:
                 "papertrade_execution_window_invalid",
                 "signed Papertrade execution window cannot preserve its exit reserve",
             )
+
+    def require_exit_time(self) -> None:
+        if time.time() >= self.exit_until:
+            raise RuntimeAuthorityError("signed Papertrade exit window has elapsed")
 
 
 _PreparedOpening = tuple[RuntimeAccountIdentity, Path, NativeJournalProbe, str, _ExecutionWindow]
@@ -300,6 +310,7 @@ class PapertradeClosedOpening:
         self._node: Any = None
         self._execution_hold: _NativeExecutionHold | None = None
         self._execution_released = False
+        self._stop_recovery = False
         self._risk_blocker: _NativeRiskBlocker | None = None
         self._last_risk_observation: NativeAccountObservation | None = None
         self._strategy: Any = None
@@ -378,6 +389,97 @@ class PapertradeClosedOpening:
             self.close()
             raise
 
+    def prepare_stop_recovery(
+        self,
+        verified: VerifiedRunnerCommand,
+        context: PlatformProcessContext,
+        credential: dict[str, object],
+    ) -> tuple[Any, Any, PlatformProcessLease]:
+        """Reopen the registered journal with a frozen Native execution client."""
+        from custos_toolkit.contracts.engine_profile import ENGINE_PROFILE_ID
+        from nautilus_trader.model import InstrumentId, OmsType
+        from nautilus_trader.trading import Strategy, StrategyConfig
+
+        if (
+            self._node is not None
+            or self._lease is not None
+            or self._account_lock is not None
+            or self._stop_requested
+            or context.authority != self._authority
+            or ENGINE_PROFILE_ID not in PAPERTRADE_HOLD_PROFILES
+        ):
+            raise RuntimeAuthorityError("Papertrade STOP recovery requires a new held Native node")
+        _require_direct_connection()
+        window = _ExecutionWindow.from_context(context, for_stop=True)
+        account = papertrade_opening_account(context)
+        target_session = _target_session_address(context, account, credential)
+        instruments = [
+            InstrumentId.from_str(value) for value in _papertrade_instrument_ids(context.spec)
+        ]
+
+        class RecoveryStrategy(Strategy):
+            """Own the execution callbacks without running strategy signals."""
+
+        try:
+            self._lease, journal = self._platform.claim_papertrade_stop_recovery(
+                self._store,
+                verified,
+                handoff_registry=self._handoff,
+                session_address=target_session,
+            )
+            self._execution_hold = _new_native_execution_hold()
+            self._risk_blocker = _new_native_risk_blocker()
+            self._risk_blocker.freeze()
+            self._node = _build_native_node(
+                account,
+                journal,
+                cast(str, credential["api_secret"]),
+                context.spec["leverage"],
+                window,
+                execution_hold=self._execution_hold,
+                risk_blocker=self._risk_blocker,
+            )
+            probe = _native_journal_probe(self._node)
+            observed = _read_journal_identity(probe, account, journal.path)
+            self._lease.checkpoint_papertrade_journal(observed)
+            self._prepared = account, journal.path, probe, target_session, window
+            self._strategy = RecoveryStrategy(
+                StrategyConfig(
+                    order_id_tag="STOP",
+                    oms_type=OmsType.HEDGING,
+                    use_uuid_client_order_ids=True,
+                    use_hyphens_in_client_order_ids=False,
+                    external_order_instrument_ids=instruments,
+                )
+            )
+            self._stop_recovery = True
+            return self._node, self._strategy, self._lease
+        except BaseException:
+            self.close()
+            raise
+
+    def start_stop_recovery(self, verified: VerifiedRunnerCommand) -> asyncio.Task:
+        """Run reconciliation and allow only the exits gated by this STOP."""
+        if (
+            not self._stop_recovery
+            or self._prepared is None
+            or self._lease is None
+            or self._execution_hold is None
+            or self._risk_blocker is None
+            or not self._risk_blocker.is_frozen()
+            or self._running is not None
+            or self._stop_requested
+        ):
+            raise RuntimeAuthorityError("Papertrade STOP recovery is not prepared")
+        self._node.add_strategy(self._strategy)
+        self._handle = self._node.handle()
+        with self._lease.papertrade_stop_action(verified):
+            self._prepared[-1].require_exit_time()
+            self._execution_hold.release()
+            self._execution_released = True
+            self._running = asyncio.create_task(self._node.run_async())
+        return self._running
+
     @property
     def execution_released(self) -> bool:
         return self._execution_released
@@ -390,6 +492,7 @@ class PapertradeClosedOpening:
             or task.done()
             or self._stop_requested
             or self._observation_lock.locked()
+            or self._stop_recovery
             or self._execution_hold is None
             or self._execution_released
         ):
@@ -427,6 +530,7 @@ class PapertradeClosedOpening:
             or self._execution_hold is None
             or self._running is not None
             or self._stop_requested
+            or self._stop_recovery
         ):
             raise RuntimeAuthorityError("Papertrade strategy mount requires its current held node")
         self._lease.assert_current()
