@@ -7,21 +7,24 @@ import json
 import os
 import re
 import stat
+from collections.abc import Mapping
 from copy import deepcopy
 from importlib.resources import files
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from custos.engines.nautilus.native_opening_inventory import NativeRuntimeArtifactIdentity
 
 PROFILE_ID = "native-capture-darwin7-v1"
 PAPERTRADE_HOLD_PROFILE_ID = "native-papertrade-darwin8-v1"
+PAPERTRADE_HOLD_ENGINE_VERSION = "2.0.0rc5+papertrade.8"
+PAPERTRADE_HOLD_WHEEL_SHA256 = "f1faba6cc7936757485e59f498f1dcd97617f2fdbb864797583a529083b7cc67"
 NATIVE_CANDIDATE_PROFILES = MappingProxyType(
     {
         PROFILE_ID: ("2.0.0rc5+papertrade.7", "dev"),
-        PAPERTRADE_HOLD_PROFILE_ID: ("2.0.0rc5+papertrade.8", "release"),
+        PAPERTRADE_HOLD_PROFILE_ID: (PAPERTRADE_HOLD_ENGINE_VERSION, "release"),
     }
 )
 DESCRIPTOR_RESOURCE = "_native_build_descriptor_v1.json"
@@ -29,6 +32,22 @@ DESCRIPTOR_RESOURCE = "_native_build_descriptor_v1.json"
 
 class NativeRuntimeBundleError(ValueError):
     """A candidate bundle does not match the build-selected native identity."""
+
+
+def require_papertrade_cash_measurement(
+    manifest: Mapping[str, Any], measured: NativeRuntimeArtifactIdentity | None
+) -> None:
+    from custos_toolkit.contracts.engine_profile import ENGINE_PROFILE_ID
+
+    inventory = (
+        manifest.get("runner_fact_contracts", {}).get("risk", {}).get("opening_inventory", {})
+    )
+    if "papertrade-account-state-v1" in inventory.get("complete_models", ()) and (
+        ENGINE_PROFILE_ID != PAPERTRADE_HOLD_PROFILE_ID
+        or measured is None
+        or measured.artifact_digest != PAPERTRADE_HOLD_WHEEL_SHA256
+    ):
+        raise NativeRuntimeBundleError("Papertrade opening cash requires its measured Native wheel")
 
 
 def validate_native_engine(value: object, *, profile_id: str = PROFILE_ID) -> dict:

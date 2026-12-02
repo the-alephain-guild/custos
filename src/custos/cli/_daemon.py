@@ -1201,12 +1201,16 @@ async def run_daemon(args: argparse.Namespace) -> int:
     from custos.core.native_runtime_bundle import (
         NativeRuntimeBundleError,
         measure_candidate_native_bundle,
+        require_papertrade_cash_measurement,
     )
 
     native_bundle = getattr(args, "native_runtime_bundle", None)
     if native_bundle is not None and getattr(args, "engine", "nautilus") != "nautilus":
         raise NativeRuntimeBundleError("a native runtime bundle requires the native host")
     native_runtime_artifact_identity = await measure_candidate_native_bundle(native_bundle)
+    require_papertrade_cash_measurement(
+        capability.capability_manifest, native_runtime_artifact_identity
+    )
     fact_outbox = RunnerFactOutbox(args.runner_fact_outbox)
     fact_publisher = RunnerFactJetStreamPublisher(
         connection_profiles=transport_profiles,

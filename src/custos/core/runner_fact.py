@@ -44,6 +44,10 @@ from custos.contracts.crucible_runner_safety_policy import (
 )
 from custos.core.engine_protocol import EngineLifecycleAuthority, EngineStopBoundary
 from custos.core.log import get_logger
+from custos.core.native_runtime_bundle import (
+    PAPERTRADE_HOLD_ENGINE_VERSION,
+    PAPERTRADE_HOLD_WHEEL_SHA256,
+)
 from custos.core.opening_observation import ObservabilityFactPlan
 from custos.core.platform_process_identity import (
     PLATFORM_STATE_TABLES,
@@ -604,6 +608,46 @@ QUALIFIED_NATIVE_CENSUS_INVENTORY: Final[Mapping[str, object]] = {
     ],
     "complete_models": ["sandbox-account-state-v1"],
 }
+QUALIFIED_PAPERTRADE_CASH_INVENTORY: Final[Mapping[str, object]] = {
+    "schema_revision": 1,
+    "source_models": ["unavailable", "sodex_public_account_v1", "papertrade-account-state-v1"],
+    "capture_apis": ["sodex_public_get_v1", "papertrade-account-observation-v1"],
+    "mapping_revisions": ["papertrade_usdc_raw18_v1"],
+    "runtime_artifact_digests": [PAPERTRADE_HOLD_WHEEL_SHA256],
+    "complete_models": ["papertrade-account-state-v1"],
+}
+
+
+def _known_qualified_opening_contract(manifest: Mapping[str, Any]) -> bool:
+    runtime = manifest.get("runtime")
+    if not isinstance(runtime, dict):
+        return False
+    version = runtime.get("engine_version")
+    if version == "2.0.0rc5+papertrade.7":
+        qualified, release, route = QUALIFIED_NATIVE_CENSUS_INVENTORY, None, None
+    elif version == PAPERTRADE_HOLD_ENGINE_VERSION:
+        qualified, release, route = QUALIFIED_PAPERTRADE_CASH_INVENTORY, "v1", "risk"
+    else:
+        return False
+
+    contracts = deepcopy(manifest.get("runner_fact_contracts"))
+    projectors = manifest.get("fact_kind_projectors")
+    if not isinstance(contracts, dict) or not isinstance(projectors, dict):
+        return False
+    risk = contracts.get("risk")
+    if (
+        not isinstance(risk, dict)
+        or risk.get("opening_inventory") != qualified
+        or type(risk["opening_inventory"]["schema_revision"]) is not int
+        or risk.get("opening_release") != release
+        or projectors.get(OPENING_RELEASE_FACT_KIND) != route
+    ):
+        return False
+    risk["opening_inventory"] = deepcopy(
+        RUNNER_FACT_PROJECTOR_CONTRACTS["risk"]["opening_inventory"]
+    )
+    return (projectors, contracts) in RUNNER_FACT_CAPABILITY_SHAPES
+
 
 # A terminal valuation is only "same boundary" when its prices and the stop it
 # values are this close to the moment the portfolio was read.
@@ -10753,31 +10797,10 @@ class RunnerCapabilityReceipt:
             manifest.get("fact_kind_projectors"),
             manifest.get("runner_fact_contracts"),
         )
-        known_contract = declared_contract in RUNNER_FACT_CAPABILITY_SHAPES
-        declared_runtime = manifest.get("runtime")
-        if (
-            not known_contract
-            and isinstance(declared_runtime, dict)
-            and declared_runtime.get("engine_version") == "2.0.0rc5+papertrade.7"
-        ):
-            qualified_contracts = deepcopy(manifest.get("runner_fact_contracts"))
-            if (
-                isinstance(qualified_contracts, dict)
-                and isinstance(qualified_contracts.get("risk"), dict)
-                and qualified_contracts["risk"].get("opening_inventory")
-                == QUALIFIED_NATIVE_CENSUS_INVENTORY
-                and type(qualified_contracts["risk"]["opening_inventory"]["schema_revision"]) is int
-                and "opening_release" not in qualified_contracts["risk"]
-                and isinstance(manifest.get("fact_kind_projectors"), dict)
-                and OPENING_RELEASE_FACT_KIND not in manifest["fact_kind_projectors"]
-            ):
-                qualified_contracts["risk"]["opening_inventory"] = deepcopy(
-                    RUNNER_FACT_PROJECTOR_CONTRACTS["risk"]["opening_inventory"]
-                )
-                known_contract = (
-                    manifest.get("fact_kind_projectors"),
-                    qualified_contracts,
-                ) in RUNNER_FACT_CAPABILITY_SHAPES
+        known_contract = (
+            declared_contract in RUNNER_FACT_CAPABILITY_SHAPES
+            or _known_qualified_opening_contract(manifest)
+        )
         if (
             manifest.get("closed_fact_union") is not True
             or not known_contract

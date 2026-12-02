@@ -340,6 +340,30 @@ def test_a_local_resource_cannot_override_the_installed_released_toolkit(tmp_pat
         subject._installed_descriptor()
 
 
+def test_papertrade_cash_scope_requires_exact_measurement_before_daemon_start(monkeypatch):
+    from custos_toolkit.contracts import engine_profile
+
+    from custos.core import native_runtime_bundle as subject
+    from custos.engines.nautilus.native_opening_inventory import NativeRuntimeArtifactIdentity
+
+    fixture = json.loads(
+        (ROOT / "packaging/runtime-profiles/native-papertrade-darwin8-v1.json").read_text()
+    )
+    actual = NativeRuntimeArtifactIdentity(fixture["engine"]["artifact_sha256"], "0.64.0")
+    inventory = {"complete_models": []}
+    manifest = {"runner_fact_contracts": {"risk": {"opening_inventory": inventory}}}
+    subject.require_papertrade_cash_measurement(manifest, None)
+    inventory["complete_models"] = ["papertrade-account-state-v1"]
+    monkeypatch.setattr(engine_profile, "ENGINE_PROFILE_ID", subject.PROFILE_ID)
+    with pytest.raises(subject.NativeRuntimeBundleError, match="measured Native wheel"):
+        subject.require_papertrade_cash_measurement(manifest, actual)
+    monkeypatch.setattr(engine_profile, "ENGINE_PROFILE_ID", fixture["profile_id"])
+    for measured in (None, NativeRuntimeArtifactIdentity("0" * 64, "0.64.0")):
+        with pytest.raises(subject.NativeRuntimeBundleError, match="measured Native wheel"):
+            subject.require_papertrade_cash_measurement(manifest, measured)
+    subject.require_papertrade_cash_measurement(manifest, actual)
+
+
 def test_candidate_build_identity_cannot_cross_the_independent_and_platform_profiles():
     from custos.core import native_runtime_bundle as subject
 

@@ -1369,3 +1369,47 @@ def test_capability_loader_accepts_only_the_demonstrated_native_census_tuple(tmp
     inventory = receipt.capability_manifest["runner_fact_contracts"]["risk"]["opening_inventory"]
     assert inventory["complete_models"] == ["sandbox-account-state-v1"]
     assert "opening_release" not in receipt.capability_manifest["runner_fact_contracts"]["risk"]
+
+
+@pytest.mark.parametrize("mutation", [None, "engine", "archive", "mapping", "release", "route"])
+def test_capability_loader_accepts_the_exact_papertrade_cash_opening_tuple(tmp_path, mutation):
+    from custos.core.runner_fact import runner_fact_capability_shape
+
+    recipe = _json(ROOT / "packaging/runtime-profiles/native-papertrade-darwin8-v1.json")
+
+    def edit(manifest):
+        projectors, contracts = runner_fact_capability_shape(opening_release=True)
+        manifest["fact_kind_projectors"] = projectors
+        manifest["runner_fact_contracts"] = contracts
+        manifest["runtime"]["engine_version"] = recipe["engine"]["version"]
+        inventory = contracts["risk"]["opening_inventory"]
+        inventory.update(
+            source_models=["unavailable", "sodex_public_account_v1", "papertrade-account-state-v1"],
+            capture_apis=["sodex_public_get_v1", "papertrade-account-observation-v1"],
+            mapping_revisions=["papertrade_usdc_raw18_v1"],
+            runtime_artifact_digests=[recipe["engine"]["artifact_sha256"]],
+            complete_models=["papertrade-account-state-v1"],
+        )
+        if mutation == "engine":
+            manifest["runtime"]["engine_version"] = "2.0.0rc5+papertrade.7"
+        elif mutation == "archive":
+            inventory["runtime_artifact_digests"] = ["0" * 64]
+        elif mutation == "mapping":
+            inventory["mapping_revisions"] = ["native_currency_codes_v1"]
+        elif mutation == "release":
+            contracts["risk"].pop("opening_release")
+            projectors.pop("RunnerOpeningReleaseFact.v1")
+        elif mutation == "route":
+            projectors["RunnerOpeningReleaseFact.v1"] = "settlement"
+
+    path = _receipt_with(tmp_path, "papertrade-cash-opening", edit)
+    if mutation is not None:
+        with pytest.raises(RunnerFactContractError, match="closed fact projector contract"):
+            RunnerCapabilityReceipt.load(path)
+        return
+    receipt = RunnerCapabilityReceipt.load(path)
+    risk = receipt.capability_manifest["runner_fact_contracts"]["risk"]
+    assert risk["opening_release"] == "v1"
+    assert risk["opening_inventory"]["runtime_artifact_digests"] == [
+        recipe["engine"]["artifact_sha256"]
+    ]
