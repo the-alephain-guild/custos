@@ -26,6 +26,11 @@ def install(connection):
           continuity_inventory BLOB NOT NULL, recorded_at_ns INTEGER NOT NULL,
           PRIMARY KEY(instance_id,generation,owner_id)
         );
+        CREATE TABLE IF NOT EXISTS runner_opening_confirmations (
+          release_id TEXT PRIMARY KEY REFERENCES runner_opening_acknowledgements(release_id),
+          event_id TEXT NOT NULL UNIQUE, owner_id TEXT NOT NULL, process_epoch INTEGER NOT NULL,
+          exact_subject TEXT NOT NULL, exact_event_bytes BLOB NOT NULL, signed_envelope BLOB NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS runner_opening_trade_events (
           event_id TEXT PRIMARY KEY, stream_key TEXT NOT NULL, generation INTEGER NOT NULL,
           seq INTEGER NOT NULL, kind TEXT NOT NULL
@@ -51,6 +56,7 @@ def evidence_triggers():
     for table in (
         "runner_opening_acknowledgements",
         "runner_opening_permissions",
+        "runner_opening_confirmations",
         "runner_opening_trade_events",
         "runner_opening_lifecycle",
     ):
@@ -71,7 +77,7 @@ def evidence_triggers():
                 else "instance_id=NEW.instance_id AND generation=NEW.generation"
                 if table == "runner_opening_lifecycle"
                 else "release_id=NEW.release_id"
-                if table == "runner_opening_acknowledgements"
+                if table in {"runner_opening_acknowledgements", "runner_opening_confirmations"}
                 else "event_id=NEW.event_id"
             )
             + ") BEGIN SELECT RAISE(ABORT,'opening execution evidence is retained'); END"
@@ -107,6 +113,109 @@ def _verified_ack(identity, row):
         return UUID(row["fact_batch_id"]), payload
     except Exception as error:
         raise RunnerStateDurabilityError("opening acknowledgement history is invalid") from error
+
+
+def record_confirmation(store, verified, signed_envelope):
+    """Retain MODE's confirmation for the original local ACK and process owner."""
+    from custos.core.runner_fact import RunnerStateAuthorityError, _sha256_hex
+    from custos.core.utc_time import render_utc_nanos, utc_timestamp_key
+
+    receipt = verified.confirmation
+    event = json.loads(verified.exact_signed_event_bytes)
+    with store._outbox.scoped_connection(write=True) as connection:
+        prior = connection.execute(
+            "SELECT * FROM runner_opening_confirmations WHERE release_id=? OR event_id=?",
+            (receipt.release_id, event["event_id"]),
+        ).fetchall()
+        if prior:
+            if (
+                len(prior) != 1
+                or prior[0]["exact_subject"] != verified.exact_subject
+                or bytes(prior[0]["exact_event_bytes"]) != verified.exact_signed_event_bytes
+            ):
+                raise RunnerStateAuthorityError("opening confirmation identity differs")
+            return "replayed"
+
+        desired = store._decode_durable_desired_command(
+            connection.execute(
+                "SELECT * FROM desired_deployments WHERE deployment_instance_id=?",
+                (receipt.deployment_instance_id,),
+            ).fetchone(),
+            UUID(receipt.deployment_instance_id),
+        )
+        command = desired.command
+        if command.lifecycle_state != "running" or not command.is_papertrade_opening_start:
+            raise RunnerStateAuthorityError(
+                "opening confirmation requires the held desired command"
+            )
+        venue = command.deployment_spec["execution_config"]["nautilus_config"]["venue"]
+        risk_until = venue.get("execution_window", {}).get("risk_increase_until")
+        if (
+            type(risk_until) is not int
+            or not 0 < risk_until <= (2**64 - 1) // 10**9
+            or receipt.expires_at != render_utc_nanos(risk_until * 10**9)
+            or utc_timestamp_key(render_utc_nanos(time.time_ns()))
+            >= utc_timestamp_key(receipt.expires_at)
+        ):
+            raise RunnerStateAuthorityError("opening confirmation differs from the signed window")
+
+        ack = connection.execute(
+            "SELECT * FROM runner_opening_acknowledgements WHERE release_id=?",
+            (receipt.release_id,),
+        ).fetchone()
+        if ack is None or ack["command_fingerprint"] != desired.command_fingerprint:
+            raise RunnerStateAuthorityError("opening confirmation has no current local ACK")
+        _, payload = _verified_ack(store._identity, ack)
+        batch = json.loads(payload)
+        (fact,) = batch["facts"]
+        scope = (
+            "tenant_id",
+            "trading_mode",
+            "runner_id",
+            "deployment_instance_id",
+            "deployment_spec_id",
+            "deployment_spec_digest",
+            "generation",
+        )
+        if (
+            any(getattr(receipt, field) != batch[field] for field in scope)
+            or receipt.startup_event_id != json.loads(command.exact_signed_event_bytes)["event_id"]
+            or receipt.release_command_event_id != fact["release_command_event_id"]
+            or receipt.basis_version_digest != fact["basis_version_digest"]
+            or receipt.ack_event_id != fact["event_id"]
+            or receipt.ack_batch_id != batch["batch_id"]
+            or receipt.ack_envelope_digest != _sha256_hex(payload)
+            or utc_timestamp_key(receipt.confirmed_at) < utc_timestamp_key(batch["emitted_at"])
+        ):
+            raise RunnerStateAuthorityError("opening confirmation differs from the exact local ACK")
+
+        permission = connection.execute(
+            "SELECT p.owner_id,p.process_epoch FROM runner_opening_permissions p "
+            "JOIN platform_process_heads h ON h.instance_id=p.instance_id AND h.owner_id=p.owner_id "
+            "JOIN platform_process_bindings b ON b.owner_id=p.owner_id AND b.process_epoch=p.process_epoch "
+            "WHERE p.release_id=? AND p.instance_id=? AND p.generation=? AND p.command_fingerprint=?",
+            (
+                receipt.release_id,
+                receipt.deployment_instance_id,
+                receipt.generation,
+                desired.command_fingerprint,
+            ),
+        ).fetchone()
+        if permission is None:
+            raise RunnerStateAuthorityError("opening confirmation has no current ACK process owner")
+        connection.execute(
+            "INSERT INTO runner_opening_confirmations VALUES(?,?,?,?,?,?,?)",
+            (
+                receipt.release_id,
+                event["event_id"],
+                permission["owner_id"],
+                permission["process_epoch"],
+                verified.exact_subject,
+                verified.exact_signed_event_bytes,
+                signed_envelope,
+            ),
+        )
+        return "recorded"
 
 
 def _require_observation(store, desired, observation, manifest, *, initial=True):

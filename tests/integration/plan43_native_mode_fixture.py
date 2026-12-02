@@ -559,6 +559,56 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
             )
         assert scenario.posts == [] and len(native_holds) == 1 and not runtime.task.done()
         await publish_one(2)
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+        from custos.core.runner_command_intake import VerifiedOpeningConfirmation
+        from custos.core.runner_fact import RunnerStateAuthorityError
+        from tests.test_runner_opening_release_command import signed
+
+        subject = cfg["release_subject"]
+        async with asyncio.timeout(22):
+            while True:
+                confirmation_wire = await receive(subject)
+                accepted = auth.verify_opening_control(
+                    subject=subject, signed_envelope_bytes=confirmation_wire
+                )
+                if isinstance(accepted, VerifiedOpeningConfirmation):
+                    break
+                await asyncio.sleep(0.1)
+        assert accepted.confirmation.release_id == release.command.release_id
+
+        changed = json.loads(accepted.exact_signed_event_bytes)
+        changed["payload"]["ack_envelope_digest"] = "0" * 64
+        changed_wire = signed(
+            subject,
+            changed,
+            Ed25519PrivateKey.from_private_bytes(bytes([88]) * 32),
+            "plan43-live-opening-fixture",
+        )
+        with pytest.raises(RunnerStateAuthorityError, match="exact local ACK"):
+            await state.record_opening_release(auth, subject=subject, signed_envelope=changed_wire)
+        assert (
+            await state.record_opening_release(
+                auth, subject=subject, signed_envelope=confirmation_wire
+            )
+            == "recorded"
+        )
+        assert (
+            await state.record_opening_release(
+                auth, subject=subject, signed_envelope=confirmation_wire
+            )
+            == "replayed"
+        )
+        with state._outbox._connect() as connection:
+            owner = connection.execute(
+                "SELECT owner_id,process_epoch,signed_envelope FROM runner_opening_confirmations"
+            ).fetchone()
+            assert tuple(owner) == (str(lease.owner_id), lease.process_epoch, confirmation_wire)
+        assert scenario.posts == []
+        print(
+            "Original held process durably bound the signed MODE confirmation to its ACK",
+            flush=True,
+        )
         print(
             "Same Native node and journal committed its signed MODE ACK and obtained NATS PubAck",
             flush=True,
@@ -567,6 +617,18 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
         assert host.node_holder() is None and runtime.task.done()
         assert handoff.observe(account).lock_state == "free"
         assert scenario.posts == []
+        assert (
+            await state.record_opening_release(
+                auth, subject=subject, signed_envelope=confirmation_wire
+            )
+            == "replayed"
+        )
+        with state._outbox._connect() as connection:
+            owner = connection.execute(
+                "SELECT owner_id,process_epoch FROM runner_opening_confirmations"
+            ).fetchone()
+            assert tuple(owner) == (str(lease.owner_id), lease.process_epoch)
+
     finally:
         await host.close()
         material.quarantine.destroy()

@@ -376,6 +376,15 @@ credential, the exact accepted commit and the target's current eligibility.
 This export leaves the startup command held and grants no order authority.
 The synthetic wire vector is `tests/fixtures/runtime_handoff_opening_observation_v1.json`.
 
+### Retain MODE's acknowledgement confirmation
+
+On the existing opening-release subject, Custos verifies
+RunnerOpeningReleaseConfirmed.v1 against its exact signed startup and local
+ACK. The retained receipt records the original process owner and epoch, and
+its expiry must match the signed Papertrade execution window. Identical
+replay preserves the original owner. The Native execution hold remains
+engaged while this receipt is retained.
+
 ### Local operator ingress
 
 `arx-runner local authorize-handoff` signs a local-to-platform drain request

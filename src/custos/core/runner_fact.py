@@ -5814,10 +5814,15 @@ class RunnerStateStore:
         subject: str,
         signed_envelope: bytes,
     ) -> Literal["recorded", "replayed", "retired"]:
-        """Acknowledge durable receipt only. Account proof is collected later."""
-        verified = authenticator.verify_opening_release(
+        """Retain a signed release request or its later MODE confirmation."""
+        from custos.core.opening_release_state import record_confirmation
+        from custos.core.runner_command_intake import VerifiedOpeningConfirmation
+
+        verified = authenticator.verify_opening_control(
             subject=subject, signed_envelope_bytes=signed_envelope
         )
+        if isinstance(verified, VerifiedOpeningConfirmation):
+            return await asyncio.to_thread(record_confirmation, self, verified, signed_envelope)
         return await asyncio.to_thread(self._record_opening_release, verified, signed_envelope)
 
     def _record_opening_release(

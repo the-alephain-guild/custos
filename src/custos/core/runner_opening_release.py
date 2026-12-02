@@ -159,3 +159,66 @@ class RunnerOpeningReleaseCommandV1(BaseModel):
             raise ValueError(
                 "opening release account differs from the current running desired target"
             )
+
+
+OPENING_CONFIRMATION_KIND = "RunnerOpeningReleaseConfirmed.v1"
+
+
+class RunnerOpeningReleaseConfirmationV1(BaseModel):
+    """MODE has committed the original ACK of one held Papertrade target."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    schema_version: Literal[1]
+    tenant_id: Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
+    trading_mode: Literal["live"]
+    runner_id: UuidText
+    deployment_instance_id: UuidText
+    deployment_spec_id: UuidText
+    deployment_spec_digest: Digest
+    generation: Annotated[int, Field(ge=1, le=1)]
+    release_id: UuidText
+    startup_event_id: UuidText
+    release_command_event_id: UuidText
+    ack_event_id: UuidText
+    ack_batch_id: UuidText
+    ack_envelope_digest: Digest
+    basis_version_digest: Digest
+    confirmed_at: Timestamp
+    expires_at: Timestamp
+
+    @classmethod
+    def from_verified_event(cls, subject: str, event_bytes: bytes) -> Self:
+        from custos.core.utc_time import utc_timestamp_key
+
+        event = _strict_json_object(event_bytes, "opening confirmation event")
+        payload = event.get("payload")
+        if (
+            frozenset(event) != _EVENT_FIELDS
+            or type(event["schema_version"]) is not int
+            or event["schema_version"] != 1
+            or type(event["aggregate_version"]) is not int
+            or event["aggregate_version"] != 1
+            or event["bounded_context"] != "deployment"
+            or event["aggregate_type"] != "runner_opening_release_confirmation"
+            or event["event_type"] != OPENING_CONFIRMATION_KIND
+            or event["actor_assertion_jti"] is not None
+            or not isinstance(payload, dict)
+            or type(payload.get("schema_version")) is not int
+        ):
+            raise ValueError("opening confirmation differs from the V1 authority")
+        _required_uuid(event["event_id"], "opening confirmation event id")
+        _required_uuid(event["correlation_id"], "opening confirmation correlation id")
+        confirmation = cls.model_validate(payload)
+        if (
+            subject
+            != f"{RUNNER_OPENING_RELEASE_SUBJECT_PREFIX}.{confirmation.tenant_id}.{confirmation.runner_id}.live"
+            or event["tenant_id"] != confirmation.tenant_id
+            or event["event_plane"] != {"kind": "mode", "trading_mode": "live"}
+            or event["aggregate_id"] != confirmation.release_id
+            or event["occurred_at"] != confirmation.confirmed_at
+            or utc_timestamp_key(confirmation.expires_at)
+            <= utc_timestamp_key(confirmation.confirmed_at)
+        ):
+            raise ValueError("opening confirmation differs from its signed scope")
+        return confirmation

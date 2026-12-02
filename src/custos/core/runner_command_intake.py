@@ -36,7 +36,10 @@ from custos.contracts.deployment import (
 from custos.core.log import get_logger
 
 if TYPE_CHECKING:
-    from custos.core.runner_opening_release import RunnerOpeningReleaseCommandV1
+    from custos.core.runner_opening_release import (
+        RunnerOpeningReleaseCommandV1,
+        RunnerOpeningReleaseConfirmationV1,
+    )
 
 _log = get_logger("custos.runner_command_intake")
 
@@ -145,6 +148,13 @@ class VerifiedRunnerCommand:
 @dataclass(frozen=True, slots=True)
 class VerifiedOpeningRelease:
     command: RunnerOpeningReleaseCommandV1
+    exact_subject: str
+    exact_signed_event_bytes: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedOpeningConfirmation:
+    confirmation: RunnerOpeningReleaseConfirmationV1
     exact_subject: str
     exact_signed_event_bytes: bytes
 
@@ -274,29 +284,57 @@ class CrucibleRunnerCommandAuthenticator:
     def verify_opening_release(
         self, *, subject: str, signed_envelope_bytes: bytes
     ) -> VerifiedOpeningRelease:
+        verified = self.verify_opening_control(
+            subject=subject, signed_envelope_bytes=signed_envelope_bytes
+        )
+        if not isinstance(verified, VerifiedOpeningRelease):
+            raise CommandVerificationError(
+                UntrustedCommandReason.INVALID_SCHEMA,
+                "the opening control event is not a release request",
+                raw_envelope_digest=hashlib.sha256(signed_envelope_bytes).hexdigest(),
+            )
+        return verified
+
+    def verify_opening_control(
+        self, *, subject: str, signed_envelope_bytes: bytes
+    ) -> VerifiedOpeningRelease | VerifiedOpeningConfirmation:
         from custos.core.runner_fact import RunnerFactContractError
-        from custos.core.runner_opening_release import RunnerOpeningReleaseCommandV1
+        from custos.core.runner_opening_release import (
+            OPENING_CONFIRMATION_KIND,
+            RunnerOpeningReleaseCommandV1,
+            RunnerOpeningReleaseConfirmationV1,
+        )
 
         material, raw_digest = _authenticate_exact_control_envelope(
             self.signature_keys, subject, signed_envelope_bytes
         )
         try:
-            command = RunnerOpeningReleaseCommandV1.from_verified_event(
-                subject, material.event_bytes
-            )
+            event = json.loads(material.event_bytes)
+            if isinstance(event, dict) and event.get("event_type") == OPENING_CONFIRMATION_KIND:
+                confirmation = RunnerOpeningReleaseConfirmationV1.from_verified_event(
+                    subject, material.event_bytes
+                )
+                verified = VerifiedOpeningConfirmation(confirmation, subject, material.event_bytes)
+                command = confirmation
+            else:
+                request = RunnerOpeningReleaseCommandV1.from_verified_event(
+                    subject, material.event_bytes
+                )
+                verified = VerifiedOpeningRelease(request, subject, material.event_bytes)
+                command = request
             if (
                 command.tenant_id != self.expected_tenant_id
                 or UUID(command.runner_id) != self.expected_runner_id
                 or command.trading_mode not in self.allowed_trading_modes
             ):
-                raise ValueError("opening release differs from this runner's configured authority")
+                raise ValueError("opening control differs from this runner's configured authority")
         except (RunnerFactContractError, TypeError, ValueError) as exc:
             raise CommandVerificationError(
                 UntrustedCommandReason.INVALID_SCHEMA,
-                f"signed opening release schema or scope is invalid: {exc}",
+                f"signed opening control schema or scope is invalid: {exc}",
                 raw_envelope_digest=raw_digest,
             ) from exc
-        return VerifiedOpeningRelease(command, subject, material.event_bytes)
+        return verified
 
     def verify(self, *, subject: str, signed_envelope_bytes: bytes) -> VerifiedRunnerCommand:
         material, raw_digest = _authenticate_exact_control_envelope(
