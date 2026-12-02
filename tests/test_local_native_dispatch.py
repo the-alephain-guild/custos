@@ -6,6 +6,7 @@ from decimal import Decimal
 
 import pytest
 
+from custos.core.local_runtime_state import RuntimeStoreIdentity
 from custos.core.runtime_authority import RuntimeAuthorityError, RuntimeStorageUnavailable
 from custos.local.reservations import LocalReservationStore
 from tests.test_local_reservations import fill, reserve, snapshot
@@ -386,6 +387,36 @@ def test_new_authorization_cannot_reuse_an_old_dispatch_identifier(native_risk):
     dispatch = successor.store.bind_native_dispatch(journal=successor.bindings.journal)
     with pytest.raises(RuntimeAuthorityError):
         dispatch.prepare(binding=opening_binding(), missing_revision=20)
+
+
+@pytest.mark.parametrize("fault", [None, "dispatched", "current", "journal", "revision"])
+def test_recovery_releases_only_a_predecessor_prepared_on_the_held_journal(native_risk, fault):
+    from uuid import uuid4
+
+    risk = native_risk
+    prepare_native(risk)
+    if fault == "dispatched":
+        assert risk.dispatch.begin_dispatch("entry")
+    if fault != "current":
+        risk.bindings.journal.path.write_text(f"{risk.bindings.journal.store_id}:11")
+        risk.lease.close()
+        risk = risk.make(previous=risk, recover=True)
+        risk.store.bind_reductions(account_id="PAPERTRADE-001", client_id="PAPERTRADE")
+        risk.dispatch = risk.store.bind_native_dispatch(journal=risk.bindings.journal)
+    journal = RuntimeStoreIdentity(
+        uuid4() if fault == "journal" else risk.bindings.journal.store_id,
+        9 if fault == "revision" else 11,
+    )
+    if fault is None:
+        assert risk.dispatch.recover_prepared("entry", journal=journal).state == "not_sent"
+        assert snapshot(risk).reserved_notional == 0
+        assert risk.events.risk_events(risk.manifest.run_id)[-1].risk.operation == "native_not_sent"
+        assert risk.dispatch.begin_dispatch("entry") is False
+    else:
+        with pytest.raises(RuntimeAuthorityError):
+            risk.dispatch.recover_prepared("entry", journal=journal)
+        assert snapshot(risk).reserved_notional == Decimal("500")
+    assert risk.blocker.is_frozen()
 
 
 def test_no_fill_audit_failure_rolls_back_capacity_and_dispatch_settlement(

@@ -21,7 +21,7 @@ from custos.core.order_nonexecution import (
     NativeDispatchSnapshot,
     NativeNoFillSettlement,
 )
-from custos.core.runtime_authority import RuntimeAuthorityError
+from custos.core.runtime_authority import RuntimeAuthorityError, RuntimeRiskPending
 from custos.engines.nautilus.account_observation import (
     NativeAccountObservation,
     NativeAccountPosition,
@@ -395,13 +395,24 @@ class LocalPapertradeReductions:
             leverage=self._store.authorization.manifest.limits.leverage,
         )
 
+    @staticmethod
+    def _same_covered_account(
+        account: NativeAccountObservation, current: NativeAccountObservation
+    ) -> bool:
+        return (
+            current.account_source_healthy
+            and current.reconciliation_complete
+            and current.trading_covered_block >= current.source_block
+            and current.account_snapshot_keccak256 == account.account_snapshot_keccak256
+        )
+
     def reconcile_recovery(
         self,
         account: NativeAccountObservation,
         cohort: LocalRiskCohort,
         record_order_event: Callable[[OrderFilled], None],
     ) -> bool:
-        """Reapply proven startup fills lost before the strategy began receiving events."""
+        """Settle held Native evidence before deciding whether the account can stop."""
         if account.trading_covered_block < account.source_block:
             return False
         outstanding = [
@@ -418,6 +429,24 @@ class LocalPapertradeReductions:
                 if observed.kind == "proven_no_fill":
                     changed = self.reconcile_no_fill(identifier) or changed
                 elif (
+                    observed.kind == "missing"
+                    and marker.state == "prepared"
+                    and marker.process_generation < self.runtime_lease.fence.process_generation
+                    and identifier not in account.pending_client_order_ids
+                    and self._bound_semantics().cached_order(ClientOrderId(identifier)) is None
+                ):
+                    current = self._storage.account_observation()
+                    if (
+                        not self._same_covered_account(account, current)
+                        or identifier in current.pending_client_order_ids
+                    ):
+                        break
+                    try:
+                        self._dispatch.recover_prepared(identifier, journal=observed.journal)
+                    except RuntimeRiskPending:
+                        break
+                    changed = True
+                elif (
                     observed.kind == "filled"
                     and marker.state == "dispatched"
                     and matches_native_dispatch(observed, marker)
@@ -426,12 +455,7 @@ class LocalPapertradeReductions:
                     if event is None:
                         continue
                     current = self._storage.account_observation()
-                    if (
-                        not current.account_source_healthy
-                        or not current.reconciliation_complete
-                        or current.trading_covered_block < current.source_block
-                        or current.account_snapshot_keccak256 != account.account_snapshot_keccak256
-                    ):
+                    if not self._same_covered_account(account, current):
                         break
                     record_order_event(event)
                     changed = True

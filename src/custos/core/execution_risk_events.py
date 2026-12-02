@@ -85,6 +85,7 @@ class RiskMutationRecord:
             "claim_state",
             "journal_id",
             "missing_revision",
+            "observed_revision",
             "submission_params_keccak256",
             "intent_id",
             "command_keccak256",

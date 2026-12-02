@@ -11,7 +11,7 @@ from typing import cast
 from uuid import UUID
 
 from custos.core.execution_risk_events import RiskMutationRecord, _token
-from custos.core.local_runtime_state import BoundRuntimeStore
+from custos.core.local_runtime_state import BoundRuntimeStore, RuntimeStoreIdentity
 from custos.core.order_nonexecution import (
     NativeDispatchBinding,
     NativeDispatchSnapshot,
@@ -287,36 +287,67 @@ class LocalNativeDispatch:
                 (self._ledger.identity.account_scope, identifier),
             )
 
+    def _withdraw_prepared(
+        self, connection: sqlite3.Connection, current: NativeDispatchSnapshot
+    ) -> NativeDispatchSnapshot:
+        identifier = current.binding.client_order_id
+        self._require_no_fill(connection, current)
+        if current.state == "not_sent":
+            if (
+                current.binding.reduce_only
+                and self._reductions._current(connection, identifier).state != "not_sent"
+            ):
+                raise _Refused("local_native_withdrawn_claim_state_conflict")
+            return current
+        if current.state != "prepared":
+            raise _Refused("local_native_dispatch_may_have_been_sent")
+        if current.binding.reduce_only:
+            claim = self._reductions._current(connection, identifier)
+            if claim.state != "prepared" or claim.process_generation != current.process_generation:
+                raise _Refused("local_native_unsent_claim_may_have_been_sent")
+        self._release(connection, current, proven=False)
+        connection.execute(
+            "UPDATE local_native_dispatch SET state='not_sent' WHERE account_scope=? AND client_order_id=?",
+            (self._ledger.identity.account_scope, identifier),
+        )
+        return self._current(connection, identifier)
+
     def withdraw_unsent(self, identifier: str) -> NativeDispatchSnapshot:
         def change(connection: sqlite3.Connection) -> NativeDispatchSnapshot:
             current = self._current(connection, identifier)
             if current.process_generation != self._ledger._lease.fence.process_generation:
                 raise _Refused("local_native_unsent_belongs_to_another_process")
-            self._require_no_fill(connection, current)
-            if current.state == "not_sent":
-                if (
-                    current.binding.reduce_only
-                    and self._reductions._current(connection, identifier).state != "not_sent"
-                ):
-                    raise _Refused("local_native_withdrawn_claim_state_conflict")
-                return current
-            if current.state != "prepared":
-                raise _Refused("local_native_dispatch_may_have_been_sent")
-            if current.binding.reduce_only:
-                claim = self._reductions._current(connection, identifier)
-                if (
-                    claim.state != "prepared"
-                    or claim.process_generation != current.process_generation
-                ):
-                    raise _Refused("local_native_unsent_claim_may_have_been_sent")
-            self._release(connection, current, proven=False)
-            connection.execute(
-                "UPDATE local_native_dispatch SET state='not_sent' WHERE account_scope=? AND client_order_id=?",
-                (self._ledger.identity.account_scope, identifier),
-            )
-            return self._current(connection, identifier)
+            return self._withdraw_prepared(connection, current)
 
         return cast(NativeDispatchSnapshot, self._mutate("native_not_sent", identifier, {}, change))
+
+    def recover_prepared(
+        self, identifier: str, *, journal: RuntimeStoreIdentity
+    ) -> NativeDispatchSnapshot:
+        """Withdraw a predecessor's prepared marker corroborated by the held journal."""
+        _revision(journal.sequence)
+        request = {
+            "journal_id": str(journal.store_id),
+            "observed_revision": str(journal.sequence),
+            "proof_source": "predecessor_prepared",
+        }
+
+        def change(connection: sqlite3.Connection) -> NativeDispatchSnapshot:
+            current = self._current(connection, identifier)
+            lease = self._ledger._lease
+            if (
+                current.process_generation >= lease.fence.process_generation
+                or current.journal_id != journal.store_id
+                or journal.sequence < current.missing_revision
+            ):
+                raise _Refused("local_native_prepared_recovery_conflict")
+            if journal.sequence < lease.observed_journal_sequence:
+                raise _Refused("local_native_prepared_recovery_stale", retryable=True)
+            return self._withdraw_prepared(connection, current)
+
+        return cast(
+            NativeDispatchSnapshot, self._mutate("native_not_sent", identifier, request, change)
+        )
 
     def settle_no_fill(self, evidence: NativeNoFillSettlement) -> NativeDispatchSnapshot:
         if not isinstance(evidence, NativeNoFillSettlement):

@@ -167,20 +167,21 @@ def native_fill(*, account=ACCOUNT, trade="close-trade-7", venue="venue-7"):
     )
 
 
-def build_gated(risk):
-    reserve(risk)
-    digest = hashlib.sha256(b"opening-trade").hexdigest()
-    risk.store.record_order_fill_sync(
-        event_id=f"runner-order-reservation:{risk.manifest.run_id}:fill:fill-source-v1:venue:{digest}:entry",
-        runtime_id=risk.manifest.run_id,
-        client_order_id="entry",
-        fill_notional=Decimal("500"),
-        fill_quantity=Decimal("0.005"),
-        leaves_quantity=Decimal(0),
-        position_id="PT-7",
-        instrument_id=str(INSTRUMENT),
-        side="BUY",
-    )
+def build_gated(risk, *, seed_position=True):
+    if seed_position:
+        reserve(risk)
+        digest = hashlib.sha256(b"opening-trade").hexdigest()
+        risk.store.record_order_fill_sync(
+            event_id=f"runner-order-reservation:{risk.manifest.run_id}:fill:fill-source-v1:venue:{digest}:entry",
+            runtime_id=risk.manifest.run_id,
+            client_order_id="entry",
+            fill_notional=Decimal("500"),
+            fill_quantity=Decimal("0.005"),
+            leaves_quantity=Decimal(0),
+            position_id="PT-7",
+            instrument_id=str(INSTRUMENT),
+            side="BUY",
+        )
     positions = [
         SimpleNamespace(
             id=PositionId("PT-7"),
@@ -295,6 +296,71 @@ def test_recovery_imports_only_a_close_matching_the_held_intent(gated, monkeypat
         assert not port.reconcile_recovery(
             account_observation, store.risk_cohort(), gated.boundary.on_order_event
         )
+
+
+@pytest.mark.parametrize("reduce_only", [False, True])
+@pytest.mark.parametrize("fault", [None, "pending", "cache", "coverage", "dispatched"])
+def test_held_recovery_retires_only_predecessor_prepared_without_a_native_order(
+    gated, monkeypatch, reduce_only, fault
+):
+    from dataclasses import replace
+
+    from tests.test_local_native_dispatch import opening_binding
+    from tests.test_local_reduction_claims import target
+
+    risk = gated.risk
+    binding = opening_binding("crashed-before-native")
+    if reduce_only:
+        risk.store.reductions.prepare(
+            closing_client_order_id=binding.client_order_id,
+            target=replace(target(), position_id="PT-7"),
+        )
+        binding = replace(
+            binding,
+            side="SELL",
+            quantity=Decimal("0.005"),
+            quote_quantity=False,
+            reduce_only=True,
+            target="7",
+        )
+    else:
+        reserve(risk, order=binding.client_order_id)
+    dispatch = risk.store._native_dispatch
+    dispatch.prepare(binding=binding, missing_revision=10)
+    if fault == "dispatched":
+        assert dispatch.begin_dispatch(binding.client_order_id)
+
+    risk.lease.close()
+    recovered = risk.make(previous=risk, recover=True)
+    successor = build_gated(recovered, seed_position=False)
+    account_observation = SimpleNamespace(
+        account_source_healthy=True,
+        reconciliation_complete=True,
+        trading_covered_block=100 if fault != "coverage" else 99,
+        source_block=100,
+        account_snapshot_keccak256="0x" + "a" * 64,
+        pending_client_order_ids=(binding.client_order_id,) if fault == "pending" else (),
+    )
+    monkeypatch.setattr(successor.storage, "account_observation", lambda: account_observation)
+    if fault == "cache":
+        successor.cache.order = lambda _: SimpleNamespace()
+    assert successor.port.reconcile_recovery(
+        account_observation,
+        recovered.store.risk_cohort(),
+        lambda _: pytest.fail("a missing Native order cannot create a fill"),
+    ) is (fault is None)
+    state = recovered.store._native_dispatch.load(binding.client_order_id).state
+    assert state == (
+        "not_sent" if fault is None else "dispatched" if fault == "dispatched" else "prepared"
+    )
+    if reduce_only:
+        assert bool(recovered.store.risk_cohort().closings) is (fault is not None)
+        assert snapshot(recovered).filled_exposure == Decimal("500")
+    else:
+        assert snapshot(recovered, binding.client_order_id).reserved_notional == (
+            0 if fault is None else Decimal("500")
+        )
+    assert recovered.blocker.is_frozen()
 
 
 def test_temporary_cash_refusal_compensates_only_the_unsent_prepared_opening(
