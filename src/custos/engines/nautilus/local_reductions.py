@@ -17,6 +17,7 @@ from nautilus_trader.model import ClientId, ClientOrderId, InstrumentId, OrderFi
 
 from custos.core.local_runtime_state import RuntimeLease
 from custos.core.order_nonexecution import (
+    NativeDispatchAcknowledgement,
     NativeDispatchBinding,
     NativeDispatchSnapshot,
     NativeNoFillSettlement,
@@ -26,7 +27,7 @@ from custos.engines.nautilus.account_observation import (
     NativeAccountObservation,
     NativeAccountPosition,
 )
-from custos.engines.nautilus.order_evidence import NativeOrderEvidence
+from custos.engines.nautilus.order_evidence import NativeIntentBinding, NativeOrderEvidence
 from custos.engines.nautilus.runner_safety import NautilusCachedOrderSemantics
 from custos.engines.nautilus.runtime_storage import PapertradeRuntimeStorageProbe
 from custos.local.reservations import LocalReservationStore
@@ -70,6 +71,23 @@ def matches_native_dispatch(native: NativeOrderEvidence, local: NativeDispatchSn
         and value.reduce_only == binding.reduce_only
         and value.target == binding.target
         and value.submission_params_keccak256 == binding.submission_params_keccak256
+    )
+
+
+def _dispatch_binding(
+    observation: NativeOrderEvidence, binding: NativeIntentBinding
+) -> NativeDispatchBinding:
+    return NativeDispatchBinding(
+        client_order_id=observation.client_order_id,
+        native_account_id=observation.account_id,
+        client_id=observation.client_id,
+        instrument_id=binding.instrument_id,
+        side=binding.side,
+        quantity=binding.quantity,
+        quote_quantity=binding.quote_quantity,
+        reduce_only=binding.reduce_only,
+        target=binding.target,
+        submission_params_keccak256=binding.submission_params_keccak256,
     )
 
 
@@ -151,6 +169,7 @@ class LocalPapertradeReductions:
         client_id: str,
         storage_probe: PapertradeRuntimeStorageProbe,
         native_factory: NativeParamsFactory,
+        requires_host_ack: bool = False,
     ) -> None:
         if not isinstance(store, LocalReservationStore):
             raise RuntimeAuthorityError(
@@ -177,6 +196,7 @@ class LocalPapertradeReductions:
         self._dispatch = store.bind_native_dispatch(journal=storage_probe.bindings.journal)
         self._account_id = account_id
         self._client_id = client_id
+        self._requires_host_ack = requires_host_ack
         self._semantics: NautilusCachedOrderSemantics | None = None
         self._risk_supervisor: PapertradeRiskSupervisor | None = None
 
@@ -324,7 +344,31 @@ class LocalPapertradeReductions:
             self.runtime_lease.assert_increase_allowed()
             if self._risk_supervisor is not None:
                 self._risk_supervisor.require_increase_ready()
-        return self._dispatch.begin_dispatch(client_order_id)
+        return self._dispatch.begin_dispatch(client_order_id, requires_ack=self._requires_host_ack)
+
+    def acknowledge_dispatch(self, raw: str) -> bool:
+        with self.runtime_lease.control_action():
+            if not self._requires_host_ack:
+                return False
+            observed = self._storage.verify_dispatch_witness(raw)
+            binding = observed.binding
+            if binding is None or binding.action != (
+                "closePositions" if binding.reduce_only else "openPosition"
+            ):
+                raise RuntimeAuthorityError("dispatch witness names another Native action")
+            if not binding.reduce_only:
+                self.runtime_lease.assert_increase_allowed()
+            self._dispatch.acknowledge(
+                NativeDispatchAcknowledgement(
+                    binding=_dispatch_binding(observed, binding),
+                    journal_id=observed.journal.store_id,
+                    journal_revision=observed.journal.sequence,
+                    intent_id=binding.intent_id,
+                    command_keccak256=binding.command_keccak256,
+                    deadline=binding.deadline,
+                )
+            )
+        return True
 
     def mark_not_sent(self, client_order_id: str) -> None:
         self._dispatch.withdraw_unsent(client_order_id)
@@ -345,18 +389,6 @@ class LocalPapertradeReductions:
                     raise RuntimeAuthorityError(
                         "Native no-fill observation has no consistent intent"
                     )
-                original = NativeDispatchBinding(
-                    client_order_id=client_order_id,
-                    native_account_id=observed.account_id,
-                    client_id=observed.client_id,
-                    instrument_id=binding.instrument_id,
-                    side=binding.side,
-                    quantity=binding.quantity,
-                    quote_quantity=binding.quote_quantity,
-                    reduce_only=binding.reduce_only,
-                    target=binding.target,
-                    submission_params_keccak256=binding.submission_params_keccak256,
-                )
                 digest = hashlib.sha256(
                     json.dumps(
                         {"schema_version": 1, **asdict(proof)},
@@ -368,7 +400,7 @@ class LocalPapertradeReductions:
                 ).hexdigest()
                 self._dispatch.settle_no_fill(
                     NativeNoFillSettlement(
-                        binding=original,
+                        binding=_dispatch_binding(observed, binding),
                         journal_id=observed.journal.store_id,
                         journal_revision=observed.journal.sequence,
                         sealed_at_revision=proof.sealed_at_revision,
@@ -430,7 +462,7 @@ class LocalPapertradeReductions:
                     changed = self.reconcile_no_fill(identifier) or changed
                 elif (
                     observed.kind == "missing"
-                    and marker.state == "prepared"
+                    and marker.state in {"prepared", "dispatched"}
                     and marker.process_generation < self.runtime_lease.fence.process_generation
                     and identifier not in account.pending_client_order_ids
                     and self._bound_semantics().cached_order(ClientOrderId(identifier)) is None
@@ -442,10 +474,18 @@ class LocalPapertradeReductions:
                     ):
                         break
                     try:
-                        self._dispatch.recover_prepared(identifier, journal=observed.journal)
+                        if marker.state == "prepared":
+                            self._dispatch.recover_prepared(identifier, journal=observed.journal)
+                            changed = True
+                        else:
+                            changed = (
+                                self._dispatch.recover_unacknowledged(
+                                    identifier, journal=observed.journal
+                                )
+                                or changed
+                            )
                     except RuntimeRiskPending:
                         break
-                    changed = True
                 elif (
                     observed.kind == "filled"
                     and marker.state == "dispatched"

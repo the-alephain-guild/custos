@@ -103,6 +103,27 @@ class NativeDispatchBinding:
 
 
 @dataclass(frozen=True)
+class NativeDispatchAcknowledgement:
+    binding: NativeDispatchBinding
+    journal_id: UUID
+    journal_revision: int
+    intent_id: str
+    command_keccak256: str
+    deadline: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.binding, NativeDispatchBinding):
+            raise RuntimeAuthorityError(
+                "native acknowledgement requires original dispatch semantics"
+            )
+        _journal(self.journal_id)
+        _revision(self.journal_revision)
+        _revision(self.deadline)
+        _digest(self.intent_id, prefix=True)
+        _digest(self.command_keccak256, prefix=True)
+
+
+@dataclass(frozen=True)
 class NativeNoFillSettlement:
     binding: NativeDispatchBinding
     journal_id: UUID

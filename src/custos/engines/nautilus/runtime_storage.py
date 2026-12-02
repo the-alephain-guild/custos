@@ -138,6 +138,29 @@ class PapertradeRuntimeStorageProbe:
                     "held native order evidence cannot be verified"
                 ) from None
 
+    def verify_dispatch_witness(self, raw: str) -> NativeOrderEvidence:
+        identifier = decode_document(raw, maximum_bytes=16384).get("client_order_id")
+        if not isinstance(identifier, str):
+            raise RuntimeStorageUnavailable("dispatch witness lacks a client order ID")
+        observed = order_evidence(
+            raw,
+            owner=self._owner,
+            path=self._journal,
+            account_id=self._account_id,
+            client_id=self._client_id,
+            client_order_id=identifier,
+        )
+        current = self.order_evidence(identifier)
+        if (
+            observed.kind != "unproven"
+            or current.kind != "unproven"
+            or current.binding != observed.binding
+            or current.journal.store_id != observed.journal.store_id
+            or current.journal.sequence < observed.journal.sequence
+        ):
+            raise RuntimeStorageUnavailable("dispatch witness differs from the held Native journal")
+        return observed
+
     def account_observation(self) -> NativeAccountObservation:
         self._require_process()
         with self._lock:

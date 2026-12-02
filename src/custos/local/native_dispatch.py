@@ -13,6 +13,7 @@ from uuid import UUID
 from custos.core.execution_risk_events import RiskMutationRecord, _token
 from custos.core.local_runtime_state import BoundRuntimeStore, RuntimeStoreIdentity
 from custos.core.order_nonexecution import (
+    NativeDispatchAcknowledgement,
     NativeDispatchBinding,
     NativeDispatchSnapshot,
     NativeNoFillSettlement,
@@ -212,7 +213,45 @@ class LocalNativeDispatch:
             NativeDispatchSnapshot, self._mutate("native_prepare", identifier, request, change)
         )
 
-    def begin_dispatch(self, identifier: str) -> bool:
+    @staticmethod
+    def _send_event_id(operation: str, identifier: str) -> str:
+        return operation + ":" + hashlib.sha256(identifier.encode()).hexdigest()
+
+    def _find_send_event(
+        self, connection: sqlite3.Connection, operation: str, identifier: str
+    ) -> RiskMutationRecord | None:
+        return self._ledger._events._find_risk(
+            connection,
+            run_id=self._ledger.identity.run_id,
+            event_id=self._send_event_id(operation, identifier),
+        )
+
+    def _append_send_event(
+        self, connection: sqlite3.Connection, identifier: str, record: RiskMutationRecord
+    ) -> None:
+        self._ledger._events._append_risk(
+            connection,
+            lease=self._ledger._lease,
+            identity=self._ledger.identity,
+            event_id=self._send_event_id(record.operation, identifier),
+            risk=record,
+        )
+
+    @staticmethod
+    def _armed_record(current: NativeDispatchSnapshot) -> RiskMutationRecord:
+        return RiskMutationRecord(
+            "native_send_armed",
+            {
+                "client_order_id": current.binding.client_order_id,
+                "input_digest": hashlib.sha256(current.binding.document().encode()).hexdigest(),
+                "journal_id": str(current.journal_id),
+                "process_generation": str(current.process_generation),
+                "permit_digest": current.permit_digest,
+            },
+            {"state": "dispatched"},
+        )
+
+    def begin_dispatch(self, identifier: str, *, requires_ack: bool = False) -> bool:
         def change(connection: sqlite3.Connection) -> bool:
             current = self._current(connection, identifier)
             if (
@@ -236,9 +275,70 @@ class LocalNativeDispatch:
                 "UPDATE local_native_dispatch SET state='dispatched' WHERE account_scope=? AND client_order_id=?",
                 (self._ledger.identity.account_scope, identifier),
             )
+            if requires_ack:
+                self._append_send_event(connection, identifier, self._armed_record(current))
             return True
 
         return cast(bool, self._mutate("native_dispatch", identifier, {}, change))
+
+    def acknowledge(self, evidence: NativeDispatchAcknowledgement) -> None:
+        identifier = evidence.binding.client_order_id
+        with self._ledger.transaction() as connection:
+            try:
+                current = self._current(connection, identifier)
+            except _Refused as error:
+                raise RuntimeAuthorityError(error.code) from error
+            armed = self._armed_record(current)
+            if (
+                current.state != "dispatched"
+                or current.process_generation != self._ledger._lease.fence.process_generation
+                or current.binding != evidence.binding
+                or current.journal_id != evidence.journal_id
+                or evidence.journal_revision <= current.missing_revision
+                or self._find_send_event(connection, "native_send_armed", identifier) != armed
+            ):
+                raise RuntimeAuthorityError(
+                    "Native send acknowledgement conflicts with the current dispatch"
+                )
+            if current.binding.reduce_only:
+                try:
+                    self._reductions._exit_current()
+                    claim = self._reductions._current(connection, identifier)
+                except _Refused as error:
+                    raise RuntimeAuthorityError(error.code) from error
+                if (
+                    claim.state != "dispatching"
+                    or claim.process_generation != current.process_generation
+                ):
+                    raise RuntimeAuthorityError(
+                        "Native send acknowledgement lost its closing claim"
+                    )
+            elif self._ledger._blocker.is_frozen():
+                raise RuntimeAuthorityError("Native opening acknowledgement is frozen")
+            request = {
+                **armed.request,
+                "intent_id": evidence.intent_id,
+                "command_keccak256": evidence.command_keccak256,
+                "intent_deadline": str(evidence.deadline),
+            }
+            prior = self._find_send_event(connection, "native_send_ack", identifier)
+            if prior is not None:
+                saved = dict(prior.request)
+                revision = int(saved.pop("observed_revision", "0") or "0")
+                if (
+                    saved != request
+                    or not current.missing_revision < revision <= evidence.journal_revision
+                    or prior.operation != "native_send_ack"
+                    or prior.outcome != {"state": "dispatched"}
+                ):
+                    raise RuntimeAuthorityError("Native send acknowledgement identity changed")
+                return
+            record = RiskMutationRecord(
+                "native_send_ack",
+                {**request, "observed_revision": str(evidence.journal_revision)},
+                {"state": "dispatched"},
+            )
+            self._append_send_event(connection, identifier, record)
 
     def _require_no_fill(
         self, connection: sqlite3.Connection, current: NativeDispatchSnapshot
@@ -305,6 +405,12 @@ class LocalNativeDispatch:
             claim = self._reductions._current(connection, identifier)
             if claim.state != "prepared" or claim.process_generation != current.process_generation:
                 raise _Refused("local_native_unsent_claim_may_have_been_sent")
+        return self._mark_unsent(connection, current)
+
+    def _mark_unsent(
+        self, connection: sqlite3.Connection, current: NativeDispatchSnapshot
+    ) -> NativeDispatchSnapshot:
+        identifier = current.binding.client_order_id
         self._release(connection, current, proven=False)
         connection.execute(
             "UPDATE local_native_dispatch SET state='not_sent' WHERE account_scope=? AND client_order_id=?",
@@ -321,6 +427,19 @@ class LocalNativeDispatch:
 
         return cast(NativeDispatchSnapshot, self._mutate("native_not_sent", identifier, {}, change))
 
+    def _require_predecessor_journal(
+        self, current: NativeDispatchSnapshot, journal: RuntimeStoreIdentity
+    ) -> None:
+        lease = self._ledger._lease
+        if (
+            current.process_generation >= lease.fence.process_generation
+            or current.journal_id != journal.store_id
+            or journal.sequence < current.missing_revision
+        ):
+            raise _Refused("local_native_prepared_recovery_conflict")
+        if journal.sequence < lease.observed_journal_sequence:
+            raise _Refused("local_native_prepared_recovery_stale", retryable=True)
+
     def recover_prepared(
         self, identifier: str, *, journal: RuntimeStoreIdentity
     ) -> NativeDispatchSnapshot:
@@ -334,20 +453,51 @@ class LocalNativeDispatch:
 
         def change(connection: sqlite3.Connection) -> NativeDispatchSnapshot:
             current = self._current(connection, identifier)
-            lease = self._ledger._lease
-            if (
-                current.process_generation >= lease.fence.process_generation
-                or current.journal_id != journal.store_id
-                or journal.sequence < current.missing_revision
-            ):
-                raise _Refused("local_native_prepared_recovery_conflict")
-            if journal.sequence < lease.observed_journal_sequence:
-                raise _Refused("local_native_prepared_recovery_stale", retryable=True)
+            self._require_predecessor_journal(current, journal)
             return self._withdraw_prepared(connection, current)
 
         return cast(
             NativeDispatchSnapshot, self._mutate("native_not_sent", identifier, request, change)
         )
+
+    def recover_unacknowledged(self, identifier: str, *, journal: RuntimeStoreIdentity) -> bool:
+        """Recover an old armed dispatch for which the host never committed acknowledgement."""
+        _revision(journal.sequence)
+        with self._ledger.transaction() as connection:
+            current = self._current(connection, identifier)
+            if (
+                current.state != "dispatched"
+                or self._find_send_event(connection, "native_send_armed", identifier)
+                != self._armed_record(current)
+                or self._find_send_event(connection, "native_send_ack", identifier) is not None
+            ):
+                return False
+            try:
+                self._require_predecessor_journal(current, journal)
+                self._require_no_fill(connection, current)
+                if current.binding.reduce_only:
+                    claim = self._reductions._current(connection, identifier)
+                    if (
+                        claim.process_generation != current.process_generation
+                        or claim.state not in {"dispatching", "unknown"}
+                    ):
+                        raise _Refused("local_native_unsent_claim_conflict")
+            except _Refused as error:
+                if error.retryable:
+                    raise RuntimeRiskPending(error.code) from error
+                raise RuntimeAuthorityError(error.code) from error
+            self._mark_unsent(connection, current)
+            record = RiskMutationRecord(
+                "native_not_sent",
+                {
+                    **self._armed_record(current).request,
+                    "observed_revision": str(journal.sequence),
+                    "proof_source": "predecessor_unacknowledged",
+                },
+                {"state": "not_sent"},
+            )
+            self._append_send_event(connection, identifier, record)
+            return True
 
     def settle_no_fill(self, evidence: NativeNoFillSettlement) -> NativeDispatchSnapshot:
         if not isinstance(evidence, NativeNoFillSettlement):

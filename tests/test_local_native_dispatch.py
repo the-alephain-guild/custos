@@ -419,6 +419,86 @@ def test_recovery_releases_only_a_predecessor_prepared_on_the_held_journal(nativ
     assert risk.blocker.is_frozen()
 
 
+def send_witness(risk):
+    api = importlib.import_module("custos.core.order_nonexecution")
+    return api.NativeDispatchAcknowledgement(
+        binding=opening_binding(),
+        journal_id=risk.bindings.journal.store_id,
+        journal_revision=11,
+        intent_id="0x" + "22" * 32,
+        command_keccak256="0x" + "33" * 32,
+        deadline=1_800_000_000,
+    )
+
+
+@pytest.mark.parametrize("receipt", ["not_required", "absent", "committed"])
+def test_recover_dispatched_only_after_an_armed_gate_without_its_receipt(native_risk, receipt):
+    risk = native_risk
+    prepare_native(risk)
+    assert risk.dispatch.begin_dispatch("entry", requires_ack=receipt != "not_required")
+    evidence = send_witness(risk)
+    if receipt == "committed":
+        risk.dispatch.acknowledge(evidence)
+    risk.bindings.journal.path.write_text(f"{risk.bindings.journal.store_id}:12")
+    risk.lease.close()
+    successor = risk.make(previous=risk, recover=True)
+    successor.store.bind_reductions(account_id="PAPERTRADE-001", client_id="PAPERTRADE")
+    dispatch = successor.store.bind_native_dispatch(journal=successor.bindings.journal)
+    with pytest.raises(RuntimeAuthorityError):
+        dispatch.acknowledge(evidence)
+    result = dispatch.recover_unacknowledged(
+        "entry", journal=RuntimeStoreIdentity(evidence.journal_id, 12)
+    )
+    assert result is (receipt == "absent")
+    assert snapshot(successor).reserved_notional == (0 if result else Decimal("500"))
+    assert dispatch.load("entry").state == ("not_sent" if result else "dispatched")
+    assert successor.blocker.is_frozen()
+
+
+def test_acknowledgement_is_persisted_once_and_the_intent_cannot_change(native_risk):
+    risk = native_risk
+    prepare_native(risk)
+    assert risk.dispatch.begin_dispatch("entry", requires_ack=True)
+    evidence = send_witness(risk)
+    risk.dispatch.acknowledge(evidence)
+    risk.dispatch.acknowledge(replace(evidence, journal_revision=12))
+    with pytest.raises(RuntimeAuthorityError):
+        risk.dispatch.acknowledge(replace(evidence, intent_id="0x" + "99" * 32))
+    receipts = [
+        record.risk
+        for record in risk.events.risk_events(risk.manifest.run_id)
+        if record.risk.operation == "native_send_ack"
+    ]
+    assert len(receipts) == 1
+    assert receipts[0].request["intent_id"] == evidence.intent_id
+    assert receipts[0].request["observed_revision"] == "11"
+    assert snapshot(risk).reserved_notional == Decimal("500")
+
+
+def test_acknowledgement_fails_if_durable_write_fails(native_risk, monkeypatch):
+    import sqlite3
+
+    risk = native_risk
+    prepare_native(risk)
+    assert risk.dispatch.begin_dispatch("entry", requires_ack=True)
+    append = risk.events._append_risk
+
+    def fail_ack(*args, **kwargs):
+        if kwargs["risk"].operation == "native_send_ack":
+            raise sqlite3.OperationalError("injected receipt write failure")
+        return append(*args, **kwargs)
+
+    monkeypatch.setattr(risk.events, "_append_risk", fail_ack)
+    with pytest.raises(RuntimeStorageUnavailable):
+        risk.dispatch.acknowledge(send_witness(risk))
+    assert all(
+        event.risk.operation != "native_send_ack"
+        for event in risk.events.risk_events(risk.manifest.run_id)
+    )
+    assert snapshot(risk).reserved_notional == Decimal("500")
+    assert risk.blocker.is_frozen()
+
+
 def test_no_fill_audit_failure_rolls_back_capacity_and_dispatch_settlement(
     native_risk, monkeypatch
 ):

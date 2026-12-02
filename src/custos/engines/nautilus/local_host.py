@@ -383,6 +383,7 @@ async def run_local_papertrade(
     session_key: SecretStr | None = None,
 ) -> bool:
     """Hold the original stores through authenticated startup, risk control and shutdown."""
+    from nautilus_trader.adapters import papertrade
     from nautilus_trader.adapters.papertrade import (
         PapertradeDataClientConfig,
         PapertradeDataClientFactory,
@@ -446,6 +447,22 @@ async def run_local_papertrade(
     blocker.require_account_observation()
     blocker.set_observation_valid_until_ns(0)
     startup = None
+    port: LocalPapertradeReductions | None = None
+
+    def acknowledge_dispatch(raw: str) -> bool:
+        if port is None:
+            return False
+        try:
+            return port.acknowledge_dispatch(raw)
+        except Exception as error:
+            blocker.freeze()
+            _log.warning("local_native_dispatch_ack_failed", error_type=type(error).__name__)
+            return False
+
+    gate_factory = getattr(papertrade, "PapertradeDispatchGate", None)
+    acknowledged_dispatch = (
+        {} if gate_factory is None else {"dispatch_gate": gate_factory(acknowledge_dispatch)}
+    )
     with ExitStack() as lifetime:
         with registry.account_guard(identity) as guard:
             authorization, recovering = authenticator.prepare_run(
@@ -518,6 +535,7 @@ async def run_local_papertrade(
                 risk_increase_until=window.risk_increase_until if recovering else stop_by,
                 exit_until=window.exit_until,
                 risk_blocker=blocker,
+                **acknowledged_dispatch,
                 **execution_endpoints,
                 **journal_args,
             )
@@ -589,6 +607,7 @@ async def run_local_papertrade(
             client_id="PAPERTRADE",
             storage_probe=storage,
             native_factory=factory,
+            requires_host_ack=bool(acknowledged_dispatch),
         )
         semantics = NautilusCachedOrderSemantics(cache)
         limits = manifest.limits

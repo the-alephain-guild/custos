@@ -167,7 +167,7 @@ def native_fill(*, account=ACCOUNT, trade="close-trade-7", venue="venue-7"):
     )
 
 
-def build_gated(risk, *, seed_position=True):
+def build_gated(risk, *, seed_position=True, requires_ack=False):
     if seed_position:
         reserve(risk)
         digest = hashlib.sha256(b"opening-trade").hexdigest()
@@ -221,6 +221,7 @@ def build_gated(risk, *, seed_position=True):
         client_id="PAPERTRADE",
         storage_probe=storage,
         native_factory=FixtureNativeFactory,
+        requires_host_ack=requires_ack,
     )
     breaker = FallbackBreaker(FallbackBreakerConfig(Decimal("2000"), Decimal("10")))
     boundary = RunnerReservationBoundary(
@@ -299,7 +300,9 @@ def test_recovery_imports_only_a_close_matching_the_held_intent(gated, monkeypat
 
 
 @pytest.mark.parametrize("reduce_only", [False, True])
-@pytest.mark.parametrize("fault", [None, "pending", "cache", "coverage", "dispatched"])
+@pytest.mark.parametrize(
+    "fault", [None, "pending", "cache", "coverage", "dispatched", "unacknowledged"]
+)
 def test_held_recovery_retires_only_predecessor_prepared_without_a_native_order(
     gated, monkeypatch, reduce_only, fault
 ):
@@ -327,8 +330,10 @@ def test_held_recovery_retires_only_predecessor_prepared_without_a_native_order(
         reserve(risk, order=binding.client_order_id)
     dispatch = risk.store._native_dispatch
     dispatch.prepare(binding=binding, missing_revision=10)
-    if fault == "dispatched":
-        assert dispatch.begin_dispatch(binding.client_order_id)
+    if fault in {"dispatched", "unacknowledged"}:
+        assert dispatch.begin_dispatch(
+            binding.client_order_id, requires_ack=fault == "unacknowledged"
+        )
 
     risk.lease.close()
     recovered = risk.make(previous=risk, recover=True)
@@ -344,23 +349,66 @@ def test_held_recovery_retires_only_predecessor_prepared_without_a_native_order(
     monkeypatch.setattr(successor.storage, "account_observation", lambda: account_observation)
     if fault == "cache":
         successor.cache.order = lambda _: SimpleNamespace()
-    assert successor.port.reconcile_recovery(
-        account_observation,
-        recovered.store.risk_cohort(),
-        lambda _: pytest.fail("a missing Native order cannot create a fill"),
-    ) is (fault is None)
+    released = fault in {None, "unacknowledged"}
+    assert (
+        successor.port.reconcile_recovery(
+            account_observation,
+            recovered.store.risk_cohort(),
+            lambda _: pytest.fail("a missing Native order cannot create a fill"),
+        )
+        is released
+    )
     state = recovered.store._native_dispatch.load(binding.client_order_id).state
     assert state == (
-        "not_sent" if fault is None else "dispatched" if fault == "dispatched" else "prepared"
+        "not_sent" if released else "dispatched" if fault == "dispatched" else "prepared"
     )
     if reduce_only:
-        assert bool(recovered.store.risk_cohort().closings) is (fault is not None)
+        assert bool(recovered.store.risk_cohort().closings) is not released
         assert snapshot(recovered).filled_exposure == Decimal("500")
     else:
         assert snapshot(recovered, binding.client_order_id).reserved_notional == (
-            0 if fault is None else Decimal("500")
+            0 if released else Decimal("500")
         )
     assert recovered.blocker.is_frozen()
+
+
+@pytest.mark.parametrize("change", [None, "intent", "route", "future_revision", "absent"])
+def test_native_callback_confirms_only_the_original_held_prepared_intent(local_risk, change):
+    from tests.test_local_native_dispatch import opening_binding
+
+    runtime = build_gated(local_risk, requires_ack=True)
+    identifier = "ack-entry"
+    reserve(local_risk, order=identifier)
+    local_risk.store._native_dispatch.prepare(
+        binding=opening_binding(identifier), missing_revision=10
+    )
+    assert runtime.port.begin_dispatch(identifier)
+    native = runtime.native_journal
+    native.prove_no_fill(identifier)
+    evidence = native.orders[identifier]
+    evidence["kind"] = "unproven"
+    del evidence["proof"]
+    witness = json.loads(native.order_evidence_json(identifier))
+    if change == "intent":
+        witness["binding"]["intent_id"] = "0x" + "ee" * 32
+    elif change == "route":
+        witness["account_id"] = "PAPERTRADE-OTHER"
+    elif change == "future_revision":
+        witness["journal"]["revision"] += 1
+    elif change == "absent":
+        del native.orders[identifier]
+    if change is None:
+        assert runtime.port.acknowledge_dispatch(json.dumps(witness)) is True
+    else:
+        with pytest.raises((RuntimeAuthorityError, ValueError)):
+            runtime.port.acknowledge_dispatch(json.dumps(witness))
+    receipts = [
+        event
+        for event in local_risk.events.risk_events(local_risk.manifest.run_id)
+        if event.risk.operation == "native_send_ack"
+    ]
+    assert len(receipts) == (1 if change is None else 0)
+    assert snapshot(local_risk, identifier).reserved_notional == Decimal("500")
 
 
 def test_temporary_cash_refusal_compensates_only_the_unsent_prepared_opening(
