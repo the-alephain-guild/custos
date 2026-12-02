@@ -6,15 +6,21 @@ upstream, along with its exact-byte command schema, its golden and the producer
 receipt. Publishing a schema for the runner's local view would invite a
 producer to build against that view instead of the signed original.
 
-Custos consumes only the two signed, runner-scoped command events:
+Custos consumes these signed, runner-scoped command events:
 
 - `DeploymentSpecReadyForRunner.<runner_id>.<deployment_instance_id>`;
-- `DeploymentInstanceDesiredStateChanged.<runner_id>.<deployment_instance_id>`.
+- `DeploymentInstanceDesiredStateChanged.<runner_id>.<deployment_instance_id>`
+- `PapertradeOpeningObservationStart.<runner_id>.<deployment_instance_id>`
 
 `CrucibleRunnerDeploymentCommandV1` verifies the exact subject, signed event
 bytes, canonical digest, tenant, runner, instance, spec and generation. The
 canonical payload contains one typed `execution_config`; it contains no source
 path, artifact path, `code_hash` or generic `parameters` fallback.
+
+Initial LIVE Papertrade uses `PapertradeOpeningObservationStart`, signed for
+generation 1 with the running spec and matching issue time. The verified event
+type and payload must survive durable command recovery. The held Host starts
+with its Native execution hold engaged while it collects opening observations.
 
 That type name keeps a legacy spelling. It is the symbol in the source and in
 the pinned authority assets, so it is reproduced verbatim here — a tidier name

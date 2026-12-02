@@ -70,12 +70,21 @@ async def signed_process_store(database: Path, options: dict):
             lifecycle_state=options.get("lifecycle_state", "running"),
             deployment_spec_digest=canonical_deployment_spec_digest(spec),
         )
+        event_type = options.get("event_type", "DeploymentSpecReadyForRunner")
+        if "event_type" not in options and (
+            mode == "live"
+            and execution["connector"] == "papertrade"
+            and payload["lifecycle_state"] == "running"
+        ):
+            event_type = "PapertradeOpeningObservationStart"
+        if event_type == "PapertradeOpeningObservationStart":
+            event["actor_assertion_jti"] = options.get("actor_assertion_jti")
         event.update(
             tenant_id=tenant,
             aggregate_id=instance,
             aggregate_version=generation,
             event_plane={"kind": "mode", "trading_mode": mode},
-            event_type=f"DeploymentSpecReadyForRunner.{runner}.{instance}",
+            event_type=f"{event_type}.{runner}.{instance}",
         )
 
     raw, _ = _signed_command_fixture(mutate_event=mutate)

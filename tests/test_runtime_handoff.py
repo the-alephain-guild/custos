@@ -683,11 +683,48 @@ async def test_signed_papertrade_command_matches_committed_host_after_registry_r
     from custos.engines.nautilus import platform_account_identity
 
     reopened, owner, committed, store, verified = signed_handoff_target
+    desired = await store.load_durable_desired_command(verified.command.deployment_instance_id)
+    assert (
+        verified.command.is_papertrade_opening_start and desired.command.is_papertrade_opening_start
+    )
     monkeypatch.setattr(platform_account_identity, "load_production_service_identity", object)
     monkeypatch.setattr(platform_account_identity, "open_production_registry", lambda _: reopened)
     await platform_account_identity.verify_production_papertrade_opening(store, verified)
     assert reopened.read_handoff_commit(owner) == committed
     assert reopened.observe(owner).lock_state == "free"
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"event_type": "DeploymentSpecReadyForRunner"},
+        {"event_type": "DeploymentInstanceDesiredStateChanged"},
+        {"event_type": "PapertradeOpeningObservationStart", "lifecycle_state": "stopped"},
+        {"generation": 2},
+        {"actor_assertion_jti": str(uuid4())},
+        {"connector": "sodex", "event_type": "PapertradeOpeningObservationStart"},
+    ],
+)
+async def test_papertrade_observation_start_is_bound_to_the_signed_initial_command(
+    tmp_path, overrides
+):
+    from custos.core.runner_command_intake import CommandVerificationError
+    from tests.integration.platform_process_fence_worker import signed_process_store
+
+    owner = account()
+    options = {
+        "connector": "papertrade",
+        "trading_mode": "live",
+        "venue": {
+            "chain_id": owner.chain_id,
+            "exchange": owner.exchange,
+            "wallet_address": owner.wallet_address,
+        },
+        **overrides,
+    }
+    with pytest.raises(CommandVerificationError, match="opening observation start authority"):
+        await signed_process_store(tmp_path / "rejected.sqlite3", options)
+    assert not (tmp_path / "rejected.sqlite3").exists()
 
 
 async def test_papertrade_cannot_refuse_an_opening_release_without_held_cash(signed_handoff_target):

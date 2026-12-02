@@ -29,10 +29,12 @@ __all__ = ["CrucibleRunnerDeploymentCommandV1"]
 _SIGNATURE_PROFILE = "crucible-domain-event-v1-exact-bytes"
 _EVENT_ENCODING = "application/json;base64url"
 _SUBJECT_PREFIX = "crucible.runner.command.v1"
+_PAPERTRADE_OPENING_START = "PapertradeOpeningObservationStart"
 _EVENT_TYPE_PREFIXES = frozenset(
     {
         "DeploymentSpecReadyForRunner",
         "DeploymentInstanceDesiredStateChanged",
+        _PAPERTRADE_OPENING_START,
     }
 )
 _COMMAND_FINGERPRINT_DOMAIN = b"CRUCIBLE-RUNNER-COMMAND-FINGERPRINT-V1\0"
@@ -119,6 +121,17 @@ class CrucibleRunnerDeploymentCommandV1(BaseModel):
     @property
     def command_fingerprint(self) -> str:
         return self._command_fingerprint
+
+    @property
+    def is_papertrade_opening_start(self) -> bool:
+        if not self._exact_signed_event_bytes:
+            return False
+        event = _strict_json_object(self._exact_signed_event_bytes, "event_document")
+        return (
+            event.get("event_type")
+            == f"{_PAPERTRADE_OPENING_START}.{self.runner_id}.{self.deployment_instance_id}"
+            and event.get("payload") == self.model_dump(mode="json")
+        )
 
     @property
     def strategy_id(self) -> UUID:
@@ -285,6 +298,23 @@ class CrucibleRunnerDeploymentCommandV1(BaseModel):
             or event["aggregate_version"] != command.generation
         ):
             raise ValueError("event authority differs from command authority")
+        observation_start = parts[0] == _PAPERTRADE_OPENING_START
+        execution = command.deployment_spec.get("execution_config")
+        papertrade_running = (
+            command.mode == "live"
+            and command.lifecycle_state == "running"
+            and isinstance(execution, dict)
+            and execution.get("connector") == "papertrade"
+        )
+        if observation_start != papertrade_running or (
+            observation_start
+            and (
+                command.generation != 1
+                or event["actor_assertion_jti"] is not None
+                or command.issued_at != event["occurred_at"]
+            )
+        ):
+            raise ValueError("Papertrade opening observation start authority differs")
 
         fingerprint = hashlib.sha256(
             _framed(_COMMAND_FINGERPRINT_DOMAIN, subject, event_bytes)

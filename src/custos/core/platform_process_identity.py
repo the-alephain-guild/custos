@@ -194,12 +194,15 @@ class PlatformProcessContext:
         ):
             raise PlatformFenceError("platform_desired_not_running")
         command = desired.command
+        spec = command.to_runtime_spec().model_dump(mode="json")
+        if spec["connector"] == "papertrade" and not command.is_papertrade_opening_start:
+            raise PlatformFenceError("platform_desired_invalid")
         return cls(
             command.tenant_id,
             command.runner_id,
             EngineLifecycleAuthority.from_verified_command(desired),
             desired.command_fingerprint,
-            canonical_platform_bytes(command.to_runtime_spec().model_dump(mode="json")),
+            canonical_platform_bytes(spec),
         )
 
 

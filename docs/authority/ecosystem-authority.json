@@ -37,7 +37,8 @@
   ],
   "command_events": [
     "DeploymentSpecReadyForRunner.<runner_id>.<deployment_instance_id>",
-    "DeploymentInstanceDesiredStateChanged.<runner_id>.<deployment_instance_id>"
+    "DeploymentInstanceDesiredStateChanged.<runner_id>.<deployment_instance_id>",
+    "PapertradeOpeningObservationStart.<runner_id>.<deployment_instance_id>"
   ],
   "fact_kind": "RunnerDeploymentLifecycleFact.v1",
   "fact_capability_projector": "deployment_lifecycle",
