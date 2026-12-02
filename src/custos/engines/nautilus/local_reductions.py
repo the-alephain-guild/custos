@@ -73,6 +73,75 @@ def matches_native_dispatch(native: NativeOrderEvidence, local: NativeDispatchSn
     )
 
 
+def papertrade_reconciled_fill(
+    observed: NativeOrderEvidence,
+    account: NativeAccountObservation,
+    semantics: NautilusCachedOrderSemantics,
+    *,
+    leverage: int,
+) -> OrderFilled | None:
+    """Join the journal, Native cached fill, and the reconciled venue account."""
+    binding = observed.binding
+    if observed.kind != "filled" or binding is None:
+        return None
+    cached = semantics.cached_order(ClientOrderId(observed.client_order_id))
+    if (
+        cached is None
+        or cached.status != OrderStatus.FILLED
+        or str(cached.venue_order_id) != binding.intent_id
+    ):
+        return None
+    fills = [event for event in cached.events() if isinstance(event, OrderFilled)]
+    if len(fills) != 1:
+        return None
+    event = fills[0]
+    if (
+        str(event.account_id) != observed.account_id
+        or str(event.client_order_id) != observed.client_order_id
+        or str(event.venue_order_id) != binding.intent_id
+        or str(event.instrument_id) != binding.instrument_id
+        or str(event.order_side) != binding.side
+        or event.last_qty != cached.filled_qty
+        or event.ts_event > account.source_timestamp * 10**9
+    ):
+        return None
+    position_id = str(event.position_id)
+    if binding.reduce_only:
+        if (
+            position_id != f"PT-{binding.target}"
+            or any(position.position_id == position_id for position in account.positions)
+            or event.last_qty.as_decimal() != binding.quantity
+            or re.fullmatch(r"PTC-[0-9a-f]{32}", str(event.trade_id)) is None
+        ):
+            return None
+        return event
+    for position in account.positions:
+        if position.position_id != position_id:
+            continue
+        source = f"papertrade:O:{position_id.removeprefix('PT-')}:".encode()
+        trade_id = "PTO-" + keccak.new(data=source, digest_bits=256).hexdigest()[:32]
+        collateral_value = Fraction(position.margin_raw * position.leverage, 10**18)
+        if (
+            position.opening_intent_id == binding.intent_id
+            and position.instrument_id == binding.instrument_id
+            and position.is_long == (binding.side == "BUY")
+            and position.leverage == leverage
+            and str(event.trade_id) == trade_id
+            and event.ts_event == position.opened_at_ms * 10**6
+            and Fraction(event.last_px.as_decimal())
+            == Fraction(position.entry_price_raw, position.price_scale_raw)
+            and Fraction(binding.quantity) == collateral_value
+            and Fraction(semantics.fill_notional(event)) == collateral_value
+            and papertrade_position_size_matches(
+                position,
+                event.last_qty.as_decimal(),
+                semantics.canonical_cache.instrument(event.instrument_id),
+            )
+        ):
+            return event
+    return None
+
+
 class LocalPapertradeReductions:
     def __init__(
         self,
@@ -319,65 +388,12 @@ class LocalPapertradeReductions:
     def _recovered_fill(
         self, observed: NativeOrderEvidence, account: NativeAccountObservation
     ) -> OrderFilled | None:
-        binding = observed.binding
-        assert binding is not None
-        semantics = self._bound_semantics()
-        cached = semantics.cached_order(ClientOrderId(observed.client_order_id))
-        if (
-            cached is None
-            or cached.status != OrderStatus.FILLED
-            or str(cached.venue_order_id) != binding.intent_id
-        ):
-            return None
-        fills = [event for event in cached.events() if isinstance(event, OrderFilled)]
-        if len(fills) != 1:
-            return None
-        event = fills[0]
-        if (
-            str(event.account_id) != observed.account_id
-            or str(event.client_order_id) != observed.client_order_id
-            or str(event.venue_order_id) != binding.intent_id
-            or str(event.instrument_id) != binding.instrument_id
-            or str(event.order_side) != binding.side
-            or event.last_qty != cached.filled_qty
-            or event.ts_event > account.source_timestamp * 10**9
-        ):
-            return None
-        position_id = str(event.position_id)
-        if binding.reduce_only:
-            if (
-                position_id != f"PT-{binding.target}"
-                or any(position.position_id == position_id for position in account.positions)
-                or event.last_qty.as_decimal() != binding.quantity
-                or re.fullmatch(r"PTC-[0-9a-f]{32}", str(event.trade_id)) is None
-            ):
-                return None
-            return event
-        for position in account.positions:
-            if position.position_id != position_id:
-                continue
-            source = f"papertrade:O:{position_id.removeprefix('PT-')}:".encode()
-            trade_id = "PTO-" + keccak.new(data=source, digest_bits=256).hexdigest()[:32]
-            collateral_value = Fraction(position.margin_raw * position.leverage, 10**18)
-            if (
-                position.opening_intent_id == binding.intent_id
-                and position.instrument_id == binding.instrument_id
-                and position.is_long == (binding.side == "BUY")
-                and position.leverage == self._store.authorization.manifest.limits.leverage
-                and str(event.trade_id) == trade_id
-                and event.ts_event == position.opened_at_ms * 10**6
-                and Fraction(event.last_px.as_decimal())
-                == Fraction(position.entry_price_raw, position.price_scale_raw)
-                and Fraction(binding.quantity) == collateral_value
-                and Fraction(semantics.fill_notional(event)) == collateral_value
-                and papertrade_position_size_matches(
-                    position,
-                    event.last_qty.as_decimal(),
-                    semantics.canonical_cache.instrument(event.instrument_id),
-                )
-            ):
-                return event
-        return None
+        return papertrade_reconciled_fill(
+            observed,
+            account,
+            self._bound_semantics(),
+            leverage=self._store.authorization.manifest.limits.leverage,
+        )
 
     def reconcile_recovery(
         self,

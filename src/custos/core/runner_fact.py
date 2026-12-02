@@ -8978,6 +8978,61 @@ class RunnerStateStore:
     ) -> OrderReservationSnapshot:
         return self._load_order_reservation(deployment_instance_id, client_order_id)
 
+    def unsettled_order_reservations_sync(
+        self, deployment_instance_id: UUID
+    ) -> tuple[OrderReservationSnapshot, ...]:
+        """Read the original instance's reservations that still carry reserved exposure."""
+        instance = _uuid(deployment_instance_id, "deployment_instance_id")
+        with self._outbox.scoped_connection(instance=instance) as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM order_reservation
+                WHERE deployment_instance_id = ? AND reserved_notional <> '0'
+                ORDER BY client_order_id
+                """,
+                (instance,),
+            ).fetchall()
+        return tuple(
+            self._reservation_snapshot(row)
+            for row in rows
+            if Decimal(row["reserved_notional"]) != 0
+        )
+
+    def papertrade_stop_position_is_booked_sync(
+        self,
+        deployment_instance_id: UUID,
+        *,
+        position_id: str,
+        instrument_id: str,
+        side: str,
+        quantity: Decimal,
+    ) -> bool:
+        """Check a single live venue position against its durable opening lots."""
+        instance = _uuid(deployment_instance_id, "deployment_instance_id")
+        with self._outbox.scoped_connection(instance=instance) as connection:
+            rows = connection.execute(
+                """
+                SELECT lot.instrument_id, lot.side, reservation.filled_quantity
+                FROM runner_position_exposure_lot AS lot
+                JOIN order_reservation AS reservation USING(deployment_instance_id, client_order_id)
+                WHERE lot.deployment_instance_id = ? AND lot.position_id = ?
+                """,
+                (instance, position_id),
+            ).fetchall()
+        booked = Decimal(0)
+        for row in rows:
+            part = Decimal(row["filled_quantity"])
+            if part == 0:
+                continue
+            if (
+                not part.is_finite()
+                or part < 0
+                or (row["instrument_id"], row["side"]) != (instrument_id, side)
+            ):
+                return False
+            booked += part
+        return quantity > 0 and booked == quantity
+
     def has_order_reservation_sync(
         self,
         deployment_instance_id: UUID,

@@ -416,6 +416,7 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
         platform_opening_gate=PlatformOpeningGate(state, authority),
     )
     recover_stop = stop_fixture == "recover"
+    late_open_fill = recover_stop and os.environ.get("PLAN43_NATIVE_LATE_OPEN_FILL") == "1"
 
     from custos.core.credential_resolver import VaultRunnerCredentialResolverV1
 
@@ -1272,40 +1273,63 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                     ):
                         await host.stop_at_signed_boundary(other_stop)
             else:
-                with scenario.lock:
-                    scenario.open()
-                    scenario.wallet["openPositions"][0][5:7] = [str(100 * 10**18), 5]
-                    scenario.wallet["balance"] = str(900 * 10**18)
-                    scenario.wallet["locked"] = str(100 * 10**18)
-                    scenario.wallet["funds"]["availableBalance"] = scenario.wallet["balance"]
-                await _until(lambda: runtime.cache.positions_open(), runtime.task)
-                assert [str(position.id) for position in runtime.cache.positions_open()] == [
-                    "PT-9001"
-                ]
-                with boundary.dispatch_control():
-                    held.require_fresh_risk_observation(policy_id, False, cache=runtime.cache)
-                with state._outbox._connect() as connection:
-                    (risk_lot,) = connection.execute(
-                        "SELECT * FROM runner_position_exposure_lot WHERE position_id='PT-9001'"
-                    ).fetchall()
-                    connection.execute(
-                        "DELETE FROM runner_position_exposure_lot WHERE position_id='PT-9001'"
+
+                def publish_open_fill():
+                    with scenario.lock:
+                        scenario.open()
+                        scenario.wallet["openPositions"][0][5:7] = [str(100 * 10**18), 5]
+                        scenario.wallet["balance"] = str(900 * 10**18)
+                        scenario.wallet["locked"] = str(100 * 10**18)
+                        scenario.wallet["funds"]["availableBalance"] = scenario.wallet["balance"]
+
+                if late_open_fill:
+                    original = state.load_order_reservation_sync(
+                        authority.deployment_instance_id, str(opening_order.client_order_id)
                     )
-                try:
-                    unowned = buy()
-                    assert strategy.submit_order(unowned, client_id=ClientId("PAPERTRADE")) is False
-                    assert (
-                        runtime.cache.order(unowned.client_order_id) is None
-                        and len(scenario.posts) == 1
-                    )
-                finally:
-                    with state._outbox._connect() as connection:
-                        connection.execute(
-                            "INSERT INTO runner_position_exposure_lot VALUES(?,?,?,?,?,?)",
-                            tuple(risk_lot),
+                    assert original.reserved_notional == 500 and original.filled_quantity == 0
+                    assert not runtime.cache.positions_open()
+                    missing_order = "plan43-reserved-before-native-dispatch"
+                    with boundary.dispatch_control():
+                        missing_reservation = state.reserve_order_notional_sync(
+                            event_id="fixture-reservation-before-dispatch",
+                            deployment_instance_id=authority.deployment_instance_id,
+                            client_order_id=missing_order,
+                            policy_id=policy_id,
+                            requested_notional=Decimal(50),
                         )
-                with pytest.raises(RuntimeAuthorityError, match="requires its signed STOP"):
-                    await host.stop(instance)
+                else:
+                    publish_open_fill()
+                    await _until(lambda: runtime.cache.positions_open(), runtime.task)
+                    assert [str(position.id) for position in runtime.cache.positions_open()] == [
+                        "PT-9001"
+                    ]
+                    with boundary.dispatch_control():
+                        held.require_fresh_risk_observation(policy_id, False, cache=runtime.cache)
+                    with state._outbox._connect() as connection:
+                        (risk_lot,) = connection.execute(
+                            "SELECT * FROM runner_position_exposure_lot WHERE position_id='PT-9001'"
+                        ).fetchall()
+                        connection.execute(
+                            "DELETE FROM runner_position_exposure_lot WHERE position_id='PT-9001'"
+                        )
+                    try:
+                        unowned = buy()
+                        assert (
+                            strategy.submit_order(unowned, client_id=ClientId("PAPERTRADE"))
+                            is False
+                        )
+                        assert (
+                            runtime.cache.order(unowned.client_order_id) is None
+                            and len(scenario.posts) == 1
+                        )
+                    finally:
+                        with state._outbox._connect() as connection:
+                            connection.execute(
+                                "INSERT INTO runner_position_exposure_lot VALUES(?,?,?,?,?,?)",
+                                tuple(risk_lot),
+                            )
+                    with pytest.raises(RuntimeAuthorityError, match="requires its signed STOP"):
+                        await host.stop(instance)
                 assert not runtime.task.done() and len(scenario.posts) == 1
                 supervisor, stop, stop_wire = await receive_stop()
                 if recover_stop:
@@ -1323,6 +1347,8 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                     held = None
                     strategy = None
                     gc.collect()
+                    if late_open_fill:
+                        publish_open_fill()
                     revoked = _verified_policy(
                         policy_key,
                         revision=2,
@@ -1351,6 +1377,13 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                     )
                     assert crashed["strategy_id"] == original_native_strategy
                     assert len(scenario.posts) == 1
+                    if late_open_fill:
+                        assert (
+                            state.load_order_reservation_sync(
+                                authority.deployment_instance_id, str(opening_order.client_order_id)
+                            )
+                            == original
+                        )
                     stop_coordinator = command_coordinator(supervisor)
                     await _recover_durable_commands(
                         state_store=state, command_runtime=stop_coordinator, capability=capability
@@ -1400,6 +1433,25 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                             and str(event.strategy_id) == original_native_strategy
                             for event in restored_order.events()
                         )
+                    if late_open_fill:
+                        booked = state.load_order_reservation_sync(
+                            authority.deployment_instance_id, str(opening_order.client_order_id)
+                        )
+                        assert booked.policy_id == original.policy_id
+                        assert booked.reserved_notional == 0 and booked.filled_exposure == 500
+                        (fill,) = [
+                            event
+                            for event in restored_order.events()
+                            if type(event).__name__ == "OrderFilled"
+                        ]
+                        with recovered._lease.papertrade_stop_action(stop):
+                            host._runner_safety_boundaries[instance].on_order_event(fill)
+                        assert (
+                            state.load_order_reservation_sync(
+                                authority.deployment_instance_id, str(opening_order.client_order_id)
+                            )
+                            == booked
+                        )
                     assert (
                         len(scenario.posts) == 2
                         and scenario.posts[-1]["action"] == "closePositions"
@@ -1411,6 +1463,39 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                         scenario.history[0]["marginRaw"] = str(100 * 10**18)
                         scenario.history[0]["leverage"] = 5
                         scenario.receipt_ready = True
+                    if late_open_fill:
+                        await _until(
+                            lambda: (
+                                not stop_runtime.cache.positions_open()
+                                and not recovered._read_account().positions
+                                and state.load_order_reservation_sync(
+                                    authority.deployment_instance_id,
+                                    str(opening_order.client_order_id),
+                                ).filled_exposure
+                                == 0
+                            ),
+                            stop_runtime.task,
+                        )
+                        assert handoff.observe(account).lock_state == "held" and not stopping.done()
+                        assert (
+                            await state.load_engine_lifecycle_state(stop)
+                        ).desired_status == "recorded"
+                        assert (
+                            state.load_order_reservation_sync(
+                                authority.deployment_instance_id, missing_order
+                            )
+                            == missing_reservation
+                        )
+                        # Remove the deliberately stranded fixture reservation only
+                        # after checking that STOP neither blocks the separate close
+                        # nor releases the unknown reservation by itself.
+                        with recovered._lease.papertrade_stop_action(stop):
+                            state.release_order_reservation_sync(
+                                event_id="fixture-cleanup-stranded-reservation",
+                                deployment_instance_id=authority.deployment_instance_id,
+                                client_order_id=missing_order,
+                                reason="canceled",
+                            )
                     await asyncio.wait_for(stopping, timeout=18)
                     if recover_stop:
                         assert (
@@ -1422,6 +1507,11 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                             authority.deployment_instance_id, str(opening_order.client_order_id)
                         )
                         assert reservation.filled_exposure == reservation.reserved_notional == 0
+                        if late_open_fill:
+                            print(
+                                "Recovered opening booked once; other booked risk drained while an unknown reservation stayed held",
+                                flush=True,
+                            )
                         print(
                             "After SIGKILL, Host recovered the original journal under signed STOP and flattened",
                             flush=True,

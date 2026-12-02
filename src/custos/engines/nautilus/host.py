@@ -2381,11 +2381,15 @@ class NtTradingNodeHost:
                 if verified_stop is None:
                     held_papertrade.require_flat_stop(cache=runtime.cache)
                 else:
+                    boundary = self._runner_safety_boundaries.get(deployment_instance_id)
                     await held_papertrade.drain_signed_stop(
                         verified_stop,
                         cache=runtime.cache,
                         timeout_secs=policy.confirmation_timeout_secs,
                         flatten=policy.position_policy == "flatten",
+                        record_order_event=boundary.on_order_event
+                        if boundary is not None
+                        else None,
                     )
         except BaseException:
             self._stopping.discard(deployment_instance_id)

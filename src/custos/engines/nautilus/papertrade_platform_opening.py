@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Protocol, cast
@@ -55,14 +56,18 @@ from custos.engines.nautilus.local_host import (
     papertrade_stop_cutoff,
     wait_for_native_stop,
 )
-from custos.engines.nautilus.local_reductions import papertrade_position_size_matches
-from custos.engines.nautilus.order_evidence import decode_document, journal_identity
+from custos.engines.nautilus.local_reductions import (
+    papertrade_position_size_matches,
+    papertrade_reconciled_fill,
+)
+from custos.engines.nautilus.order_evidence import decode_document, journal_identity, order_evidence
 from custos.engines.nautilus.production_handoff import _observe_chain, check_opening_observation
 from custos.engines.nautilus.production_preflight import (
     _build_papertrade_account_node,
     _sessions,
     read_papertrade_observation,
 )
+from custos.engines.nautilus.runner_safety import NautilusCachedOrderSemantics
 from custos.engines.nautilus.runtime_storage import NativeJournalProbe
 from custos.engines.nautilus.strategy_trading_scope import require_authorized_trading_scope
 from custos.local.production_vault import session_address
@@ -712,7 +717,13 @@ class PapertradeClosedOpening:
             raise RuntimeAuthorityError("a nonflat Papertrade node requires its signed STOP")
 
     async def drain_signed_stop(
-        self, verified, *, cache, timeout_secs: float, flatten: bool
+        self,
+        verified,
+        *,
+        cache,
+        timeout_secs: float,
+        flatten: bool,
+        record_order_event: Callable[[Any], None] | None = None,
     ) -> None:
         """Drain only the original account. Preserve its lease on an unproved exit."""
         from nautilus_trader.model import AccountId, ClientId
@@ -720,12 +731,17 @@ class PapertradeClosedOpening:
 
         if not self._execution_released or self._strategy is None or self._risk_blocker is None:
             raise RuntimeAuthorityError("Papertrade STOP has no released original Native node")
+        if self._stop_recovery and record_order_event is None:
+            raise RuntimeAuthorityError(
+                "Papertrade STOP recovery requires its original risk ledger"
+            )
         with self._lease.papertrade_stop_action(verified):
             self._risk_blocker.freeze()
         task = self.running_task
         account_id = AccountId(_ACCOUNT_ID)
         client_id = ClientId(_CLIENT_ID)
         window = self._prepared[-1]
+        leverage = verified.command.to_runtime_spec().leverage if self._stop_recovery else None
         deadline = time.monotonic() + min(timeout_secs, window.exit_until - time.time())
         while not task.done() and time.monotonic() < deadline:
             try:
@@ -743,7 +759,29 @@ class PapertradeClosedOpening:
                     break
                 positions = list(cache.positions_open(account_id=account_id))
                 orders = self._stop_orders(cache, account_id)
-                if self._stop_is_flat(source, positions, orders):
+                pending = ()
+                closable = None
+                if self._stop_recovery:
+                    instance = self._authority.deployment_instance_id
+                    pending = self._store.unsettled_order_reservations_sync(instance)
+                    # A settlement made below must commit before that position can
+                    # close. Unknown reservations must not block other booked lots.
+                    closable = {
+                        str(position.id)
+                        for position in positions
+                        if self._store.papertrade_stop_position_is_booked_sync(
+                            instance,
+                            position_id=str(position.id),
+                            instrument_id=str(position.instrument_id),
+                            side="buy" if position.is_long else "sell",
+                            quantity=position.quantity.as_decimal(),
+                        )
+                    }
+                    if pending:
+                        self._reconcile_recovered_openings(
+                            source, cache, pending, record_order_event, leverage=leverage
+                        )
+                if not pending and self._stop_is_flat(source, positions, orders):
                     return
                 if (source.positions or positions) and not flatten:
                     raise RuntimeAuthorityError("signed Papertrade STOP lacks a flatten policy")
@@ -766,11 +804,67 @@ class PapertradeClosedOpening:
                     and not source.pending_client_order_ids
                     and not source.venue_operation_intent_ids
                 ):
-                    self._close_reconciled_positions(source, positions, cache, client_id)
+                    self._close_reconciled_positions(
+                        source, positions, cache, client_id, closable=closable
+                    )
             await asyncio.sleep(0.2)
-        if self._stop_cancellations and not task.done() and time.time() < window.exit_until:
+        if (
+            (self._stop_recovery or self._stop_cancellations)
+            and not task.done()
+            and time.time() < window.exit_until
+        ):
             raise RuntimeStopEvidencePending(window.exit_until)
         raise RuntimeAuthorityError("signed Papertrade STOP could not confirm a flat account")
+
+    def _reconcile_recovered_openings(
+        self, source, cache, pending, record_order_event, *, leverage
+    ) -> None:
+        """Settle pending pre-crash openings under the signed STOP's SQLite writer."""
+        instance = self._authority.deployment_instance_id
+        account, path, probe, _, _ = self._prepared
+        semantics = NautilusCachedOrderSemantics(cache)
+        for reservation in pending:
+            key = reservation.client_order_id
+            try:
+                observed = order_evidence(
+                    probe.order_evidence_json(key),
+                    owner=f"{account.chain_id}:{account.exchange}:{account.wallet_address}:{_ACCOUNT_ID}",
+                    path=path,
+                    account_id=_ACCOUNT_ID,
+                    client_id=_CLIENT_ID,
+                    client_order_id=key,
+                )
+            except (ValueError, RuntimeError):
+                continue
+            self._lease.require_papertrade_journal(observed.journal)
+            binding = observed.binding
+            if binding is None or binding.action != "openPosition" or binding.reduce_only:
+                continue
+            current = self._read_account()
+            if (
+                not self._account_source_ready(current)
+                or current.account_snapshot_keccak256 != source.account_snapshot_keccak256
+                or not 0 <= time.time() - current.source_timestamp <= _MAXIMUM_ACCOUNT_AGE
+            ):
+                return
+            if observed.kind == "proven_no_fill" and (
+                key not in current.pending_client_order_ids
+                and binding.intent_id not in current.venue_operation_intent_ids
+                and all(p.opening_intent_id != binding.intent_id for p in current.positions)
+            ):
+                self._store.release_order_reservation_sync(
+                    event_id=f"papertrade-stop-no-fill:{instance}:{observed.journal.store_id}:{binding.command_keccak256}",
+                    deployment_instance_id=instance,
+                    client_order_id=key,
+                    reason="canceled",
+                )
+            elif observed.kind == "filled":
+                event = papertrade_reconciled_fill(observed, current, semantics, leverage=leverage)
+                if (
+                    event is not None
+                    and str(event.strategy_id) == self._lease.papertrade_native_strategy_id
+                ):
+                    record_order_event(event)
 
     @staticmethod
     def _stop_orders(cache, account_id):
@@ -784,7 +878,9 @@ class PapertradeClosedOpening:
             }.values()
         )
 
-    def _close_reconciled_positions(self, source, positions, cache, client_id) -> None:
+    def _close_reconciled_positions(
+        self, source, positions, cache, client_id, *, closable=None
+    ) -> None:
         from nautilus_trader.model import OrderSide, TimeInForce
         from nautilus_trader.trading import Strategy
 
@@ -796,6 +892,7 @@ class PapertradeClosedOpening:
             observed = truth[key]
             if (
                 key in self._stop_closes
+                or (closable is not None and key not in closable)
                 or observed.is_long != position.is_long
                 or observed.instrument_id != str(position.instrument_id)
                 or not papertrade_position_size_matches(
