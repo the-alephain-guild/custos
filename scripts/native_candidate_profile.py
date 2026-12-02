@@ -8,6 +8,7 @@ _ENGINES = {
     "released-sodex3-v1": "2.0.0rc5+sodex.3",
     "native-capture-darwin7-v1": "2.0.0rc5+papertrade.7",
     "native-papertrade-darwin8-v1": "2.0.0rc5+papertrade.8",
+    "native-papertrade-darwin9-v1": "2.0.0rc5+papertrade.9",
 }
 _DEFINITIONS = (
     "packages/custos-strategy-toolkit/src/custos_toolkit/contracts/engine_profile.py",
