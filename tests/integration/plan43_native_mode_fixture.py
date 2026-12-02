@@ -517,6 +517,8 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
         flow.append("strategy")
         return actual
 
+    stop_coordinator = None
+    stop_subscription = None
     try:
         provider = ActivatedStrategyProviderV1(load_strategy(), load_strategy)
         artifact = SimpleNamespace(
@@ -914,20 +916,83 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                     await host.stop(instance)
                 assert not scenario.cancellations and handoff.observe(account).lock_state == "held"
                 supervisor, stop = await receive_stop()
-                stopping = asyncio.create_task(
-                    supervisor.apply_non_running(
-                        delivery_id="plan43-cancel-signed-stop-fixture", verified=stop
+                if covered_cancel:
+                    from nats.js.api import ConsumerConfig, DeliverPolicy
+
+                    from custos.core.runner_command_intake import (
+                        CommandDeliveryPolicy,
+                        CommandIntakeCoordinator,
                     )
-                )
+                    from custos.core.runner_command_runtime import (
+                        RunnerCommandRuntimeCoordinator,
+                        RunnerCommandRuntimeStatus,
+                    )
+                    from custos.core.runner_control_consumer import JetStreamCommandDelivery
+
+                    policy = CommandDeliveryPolicy(
+                        max_deliver=2,
+                        quarantine_after_deliveries=2,
+                        backoff_seconds=(0.1,),
+                        in_progress_interval_seconds=0.01,
+                    )
+                    stop_coordinator = RunnerCommandRuntimeCoordinator(
+                        intake=CommandIntakeCoordinator(
+                            authenticator=auth, durability=state, policy=policy
+                        ),
+                        durability=state,
+                        release_resolver=None,
+                        artifact_runtime=None,
+                        entry_point_loader=None,
+                        credential_resolver=None,
+                        engine_lifecycle=supervisor,
+                        delivery_policy=policy,
+                        capability_binding=lambda _: None,
+                    )
+                    stop_subscription = await js.pull_subscribe(
+                        cfg["startup_subject"],
+                        stream="PLAN43_LIVE_OPENING_FIXTURE",
+                        config=ConsumerConfig(deliver_policy=DeliverPolicy.LAST, max_deliver=2),
+                    )
+                    (message,) = await stop_subscription.fetch(1, timeout=4)
+                    assert (
+                        auth.verify(
+                            subject=message.subject, signed_envelope_bytes=message.data
+                        ).command_fingerprint
+                        == stop.command_fingerprint
+                    )
+                    stopping = asyncio.create_task(
+                        stop_coordinator.process(JetStreamCommandDelivery(message))
+                    )
+                else:
+                    stopping = asyncio.create_task(
+                        supervisor.apply_non_running(
+                            delivery_id="plan43-cancel-signed-stop-fixture", verified=stop
+                        )
+                    )
                 try:
                     await _until(lambda: scenario.cancellations or stopping.done(), runtime.task)
                     if stopping.done():
                         await stopping
                     assert scenario.cancellations == [pending_intent]
-                    with pytest.raises(
-                        RuntimeAuthorityError, match="could not confirm a flat account"
-                    ):
-                        await asyncio.wait_for(stopping, timeout=9)
+                    if covered_cancel:
+                        decision = await asyncio.wait_for(stopping, timeout=9)
+                        assert (
+                            decision.status
+                            == RunnerCommandRuntimeStatus.DEFERRED_AWAITING_STOP_EVIDENCE
+                        )
+                        assert stop_coordinator.recovery_in_progress(
+                            stop.command.deployment_instance_id
+                        )
+                        await nc.flush()
+                        assert (await stop_subscription.consumer_info()).num_ack_pending == 0
+                        assert (
+                            await state.load_engine_lifecycle_state(stop)
+                        ).desired_status == "recorded"
+                    else:
+                        with pytest.raises(
+                            RuntimeAuthorityError, match="could not confirm a flat account"
+                        ):
+                            await asyncio.wait_for(stopping, timeout=9)
                     assert handoff.observe(account).lock_state == "held" and not runtime.task.done()
                     reserved = state.load_order_reservation_sync(
                         authority.deployment_instance_id, str(opening_order.client_order_id)
@@ -937,14 +1002,21 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                         scenario.advance()
                         scenario.wallet["operations"] = []
                         scenario.wallet["intentOutcomes"] = [[pending_intent, "cancelled"]]
-                    # The fixed engine reports the cancel, but its journal has not
-                    # sealed proof of no fill. Neither report is a flat receipt.
-                    with pytest.raises(
-                        RuntimeAuthorityError, match="could not confirm a flat account"
-                    ):
-                        await supervisor.apply_non_running(
-                            delivery_id="plan43-cancel-signed-stop-fixture", verified=stop
+                        early_block = scenario.wallet["indexedThroughBlock"]
+                    if covered_cancel:
+                        await _until(
+                            lambda: held._read_account().source_block >= early_block,
+                            runtime.task,
                         )
+                    else:
+                        # The fixed engine reports the cancel, but its journal has not
+                        # sealed proof of no fill. Neither report is a flat receipt.
+                        with pytest.raises(
+                            RuntimeAuthorityError, match="could not confirm a flat account"
+                        ):
+                            await supervisor.apply_non_running(
+                                delivery_id="plan43-cancel-signed-stop-fixture", verified=stop
+                            )
                     assert scenario.cancellations == [pending_intent]
                     assert (
                         str(opening_order.client_order_id)
@@ -1011,16 +1083,17 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                                 time=lambda: covered_at + 0.1, monotonic=time.monotonic
                             ),
                         )
-                        await supervisor.apply_non_running(
-                            delivery_id="plan43-cancel-signed-stop-fixture", verified=stop
-                        )
+                        await asyncio.wait_for(stop_coordinator.recoveries_settled(), timeout=10)
+                    assert (
+                        await state.load_engine_lifecycle_state(stop)
+                    ).desired_status == "applied"
                     assert scenario.cancellations == [pending_intent] and runtime.task.done()
                     released = state.load_order_reservation_sync(
                         authority.deployment_instance_id, str(opening_order.client_order_id)
                     )
                     assert released.state == "released" and released.reserved_notional == 0
                     print(
-                        "Covered Native cancellation stopped the original node and released its lock",
+                        "Background signed STOP applied after covered Native cancellation and released its lock",
                         flush=True,
                     )
                 else:
@@ -1156,6 +1229,10 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
             assert tuple(owner) == (str(lease.owner_id), lease.process_epoch)
 
     finally:
+        if stop_coordinator is not None:
+            await stop_coordinator.close_recoveries()
+        if stop_subscription is not None:
+            await stop_subscription.unsubscribe()
         await host.close()
         material.quarantine.destroy()
         registry.close()
