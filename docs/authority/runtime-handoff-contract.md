@@ -289,6 +289,16 @@ lease. Later observations cannot regress from the prior accepted boundary.
 If a continuing observation fails, the host stops and joins that Native
 task before it can dispose the node or release the account.
 
+The measured .8 platform host uses the durable signed specification and
+installs the RunnerFact bridge and opening order gate before it mounts the
+activated strategy. Startup registers the same Native task, hold and lease
+as the active runtime. Engine readiness requires strategy warmup and the
+normal connectivity, reconciliation and portfolio checks. The opening
+order gate and Native hold remain closed while account-level release is
+pending. A stop in this phase joins the existing task without dispatching
+venue mutations, then checkpoints and disposes it before returning the lease.
+Disposal failure keeps the account locked for a later cleanup attempt.
+
 The platform Host verifies the resolved vault credential against the
 signed scope and exact Papertrade wallet under that lock. It derives the
 public session address and rejects reuse from any source process

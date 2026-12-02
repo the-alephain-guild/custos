@@ -24,7 +24,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from inspect import isawaitable
 from pathlib import Path
-from typing import Any, Never
+from typing import Any
 from uuid import UUID
 
 from custos.core.engine_protocol import (
@@ -44,6 +44,7 @@ from custos.core.engine_protocol import (
     StopBoundaryValuation,
 )
 from custos.core.log import get_logger
+from custos.core.native_runtime_bundle import PAPERTRADE_HOLD_PROFILE_ID
 from custos.core.okx_ledger_binding import (
     LedgerCredentialResolver,
     OkxLedgerObservationOwner,
@@ -242,7 +243,7 @@ def _deployment_identity(spec: dict, authority: EngineLifecycleAuthority) -> _De
         spec_id=str(authority.deployment_spec_id),
         trading_mode=authority.trading_mode,
         connector=connector,
-        venue=venue_for_connector(connector),
+        venue="PAPERTRADE" if connector == "papertrade" else venue_for_connector(connector),
         pairs=pairs,
         # Derived here rather than at each use: the guards read it at startup and the
         # facts carry it, and a deployment that settles in no single currency has no
@@ -250,6 +251,8 @@ def _deployment_identity(spec: dict, authority: EngineLifecycleAuthority) -> _De
         settlement_currency=(
             _sodex_settlement_currency(spec)
             if connector.startswith("sodex")
+            else "USDC"
+            if connector == "papertrade"
             else settlement_currency_for_pairs(pairs)
         ),
     )
@@ -681,6 +684,7 @@ class NtTradingNodeHost:
         self._platform_process_fence = platform_process_fence
         self._platform_process_leases: dict[str, PlatformProcessLease] = {}
         self._papertrade_opening: tuple[str, PapertradeClosedOpening] | None = None
+        self._papertrade_runtimes: dict[str, PapertradeClosedOpening] = {}
         self._platform_start_lock = asyncio.Lock()
         # Decimal equity high-water mark per instance so get_engine_status can
         # report drawdown percentage over time. Never a float (red line 0.4).
@@ -811,6 +815,20 @@ class NtTradingNodeHost:
         self._observation_sinks = (order, position)
 
     def supports_venue(self, venue: str, mode: str) -> bool:
+        if venue.lower() == "papertrade":
+            from custos_toolkit.contracts.engine_profile import ENGINE_PROFILE_ID
+
+            return (
+                mode.lower() == "live"
+                and ENGINE_PROFILE_ID == PAPERTRADE_HOLD_PROFILE_ID
+                and self._platform_process_fence is not None
+                and self._native_runtime_artifact_identity is not None
+                and self._venue_proxy is None
+                and self._runner_fact_emitter is not None
+                and self._capability_receipt is not None
+                and self._runner_safety_boundary_factory is not None
+                and bool(self._tenant_id and self._runner_id)
+            )
         return venue.lower() in _VENUES_BY_MODE.get(mode.lower(), frozenset())
 
     def _claim_execution_account_partition(self, spec: dict, identity: _DeploymentIdentity) -> None:
@@ -1222,7 +1240,9 @@ class NtTradingNodeHost:
 
     async def _prepare_papertrade_opening(
         self, spec: dict, credential: dict, artifact: ActivatedEngineArtifactV1
-    ) -> Never:
+    ) -> str:
+        from custos_toolkit.contracts.engine_profile import ENGINE_PROFILE_ID
+
         fence = self._platform_process_fence
         if fence is None:
             raise EngineDependencyUnavailable(
@@ -1234,6 +1254,11 @@ class NtTradingNodeHost:
                 "Papertrade opening observation does not support a venue proxy",
             )
         authority = EngineLifecycleAuthority.from_spec(spec)
+        mount = ENGINE_PROFILE_ID == PAPERTRADE_HOLD_PROFILE_ID
+        if mount and not self.supports_venue("papertrade", authority.trading_mode):
+            raise EngineDependencyUnavailable(
+                "held Papertrade startup requires the measured Native runtime and signed bridges"
+            )
         async with self._platform_start_lock:
             instance = str(authority.deployment_instance_id)
             self._require_the_only_node(instance)
@@ -1241,6 +1266,8 @@ class NtTradingNodeHost:
                 opening = await fence.open_papertrade_preparation(authority)
                 self._papertrade_opening = (instance, opening)
                 try:
+                    if mount:
+                        return await self._deploy_held_papertrade(opening, credential, artifact)
                     opening.prepare(credential, artifact=artifact)
                     try:
                         witness = (await opening.observe()).flat
@@ -1256,7 +1283,12 @@ class NtTradingNodeHost:
                         finalized_block=witness.finalized_block,
                     )
                 finally:
-                    self._close_papertrade_opening()
+                    if self._papertrade_opening == (instance, opening):
+                        opening.request_stop()
+                        try:
+                            await opening.wait_for_stop()
+                        finally:
+                            self._close_papertrade_opening()
             except PapertradeTargetCredentialInvalid as error:
                 raise EngineDeploymentRefused(
                     "papertrade_target_session_invalid",
@@ -1277,11 +1309,84 @@ class NtTradingNodeHost:
                 "Papertrade requires signed opening observation support"
             )
 
+    async def _deploy_held_papertrade(
+        self,
+        opening: PapertradeClosedOpening,
+        credential: dict,
+        artifact: ActivatedEngineArtifactV1,
+    ) -> str:
+        node, strategy, lease, context = opening.prepare(
+            credential, artifact=artifact, retain_execution_hold=True
+        )
+        if (
+            context.tenant_id != self._tenant_id
+            or str(context.runner_id) != self._runner_id
+            or self._capability_receipt.runner_id != context.runner_id
+        ):
+            raise EngineDeploymentRefused(
+                "papertrade_runner_scope_mismatch",
+                "the signed Papertrade account belongs to another runner scope",
+            )
+        spec, authority = context.spec, context.authority
+        identity = _deployment_identity(spec, authority)
+        shutdown_policy = _shutdown_policy_from_spec(spec)
+        boundary = await self._build_runner_safety_boundary(spec)
+        if (
+            not isinstance(boundary, RunnerReservationBoundary)
+            or boundary.platform_opening_gate is None
+        ):
+            raise EngineDependencyUnavailable("Papertrade requires its durable opening order gate")
+        if not callable(getattr(strategy, "is_ready", None)):
+            raise EngineDeploymentRefused(
+                "papertrade_strategy_readiness_missing",
+                "the Papertrade strategy must expose its warmup readiness",
+            )
+        instance = identity.instance_id
+        self._claim_execution_account_partition(spec, identity)
+        boundary.platform_opening_gate.bind_process_lease(lease)
+        cache, handle, portfolio = node.cache, node.handle(), node.portfolio
+        fact_context = self._build_runner_fact_context(
+            spec, credential, identity, runtime_strategy=strategy
+        )
+        self._attach_runtime_bridges(
+            instance, strategy, cache, fact_context, boundary, source_authority=authority
+        )
+        opening.mount(strategy)
+        try:
+            witness = (await opening.observe(keep_running=True)).flat
+        except (ValueError, OSError) as error:
+            raise EngineDependencyUnavailable(
+                "Papertrade opening venue evidence could not be verified"
+            ) from error
+
+        task = opening.running_task
+        self._retire_opening_observation(instance)
+        self._runner_fact_contexts[instance] = fact_context
+        self._runner_safety_boundaries[instance] = boundary
+        self._platform_process_leases[instance] = lease
+        self._papertrade_runtimes[instance] = opening
+        self._lifecycle_authorities[instance] = authority
+        self._settlement_currencies[instance] = identity.settlement_currency
+        self._shutdown_policies[instance] = shutdown_policy
+        self._active_nodes[instance] = _NodeRuntime(
+            node, task, handle, cache, portfolio, (strategy,), True
+        )
+        task.add_done_callback(functools.partial(self._on_node_task_done, instance))
+        self._papertrade_opening = None
+        _log.info(
+            "papertrade_held_strategy_started",
+            deployment_instance_id=instance,
+            native_block=witness.native_block,
+        )
+        return instance
+
     def _close_papertrade_opening(self) -> None:
         if self._papertrade_opening is not None:
-            _, opening = self._papertrade_opening
+            instance, opening = self._papertrade_opening
             opening.close()
             self._papertrade_opening = None
+            self._execution_account_partitions.pop(instance, None)
+            self._event_forwarding_failures.pop(instance, None)
 
     async def _deploy(
         self,
@@ -1826,7 +1931,7 @@ class NtTradingNodeHost:
         if currency not in SUPPORTED_CURRENCIES:
             raise RuntimeError(f"settlement currency {currency!r} is outside RunnerFact v1")
         provider = None
-        if identity.trading_mode in {"testnet", "live"}:
+        if identity.trading_mode in {"testnet", "live"} and identity.connector != "papertrade":
             factory = self._venue_function(
                 _venue_module_for(identity.connector), "venue_ledger_source"
             )
@@ -2137,11 +2242,13 @@ class NtTradingNodeHost:
             _ShutdownPolicy(position_policy="preserve", confirmation_timeout_secs=30.0),
         )
         currency = self._settlement_currencies.get(deployment_instance_id)
+        held_papertrade = self._papertrade_runtimes.get(deployment_instance_id)
         self._stopping.add(deployment_instance_id)
         try:
             # Before the node is asked to stop, while the strategy is still Running
             # and therefore still receiving the events these bridges depend on.
-            await self._apply_shutdown_policy(deployment_instance_id, runtime, policy)
+            if held_papertrade is None:
+                await self._apply_shutdown_policy(deployment_instance_id, runtime, policy)
         except BaseException:
             self._stopping.discard(deployment_instance_id)
             raise
@@ -2151,7 +2258,10 @@ class NtTradingNodeHost:
             # The handle is how a hosted run is stopped: run_async owns the node, so
             # calling stop on the node itself would be refused. Awaiting the task is
             # what waits for the shutdown sequence to finish.
-            runtime.handle.stop()
+            if held_papertrade is not None:
+                held_papertrade.request_stop()
+            else:
+                runtime.handle.stop()
             await asyncio.wait_for(asyncio.shield(task), timeout=self._stop_timeout_secs)
         except asyncio.CancelledError:
             if task.done():
@@ -2327,6 +2437,13 @@ class NtTradingNodeHost:
         _log.info("nt_stop_completed", deployment_instance_id=deployment_instance_id)
 
     def _dispose_and_release_node(self, deployment_instance_id: str, node: object) -> None:
+        opening = self._papertrade_runtimes.get(deployment_instance_id)
+        if opening is not None:
+            opening.close()
+            self._papertrade_runtimes.pop(deployment_instance_id)
+            self._platform_process_leases.pop(deployment_instance_id)
+            self._release_execution_account_partition(deployment_instance_id)
+            return
         disposed = self._dispose_node(deployment_instance_id, node)
         if not disposed and deployment_instance_id in self._platform_process_leases:
             raise RuntimeError("platform account ownership is held until node disposal succeeds")
@@ -2657,12 +2774,12 @@ class NtTradingNodeHost:
         *,
         timeout_secs: float,
     ) -> EngineReadyReceipt:
-        if authority.trading_mode == "live":
+        instance_id = str(authority.deployment_instance_id)
+        if authority.trading_mode == "live" and instance_id not in self._papertrade_runtimes:
             raise RuntimeError(
                 "live readiness remains fail closed until engine supervision is complete"
             )
         deadline = asyncio.get_running_loop().time() + timeout_secs
-        instance_id = str(authority.deployment_instance_id)
         while asyncio.get_running_loop().time() < deadline:
             if self._lifecycle_authorities.get(instance_id) != authority:
                 raise RuntimeError("engine readiness authority differs from deployed instance")
@@ -2756,7 +2873,11 @@ class NtTradingNodeHost:
                 node_running and (reconciliation_enabled or not reconciliation_required)
             ),
             strategy_accepting_lifecycle=bool(strategies)
-            and all(strategy.is_running for strategy in strategies),
+            and all(strategy.is_running for strategy in strategies)
+            and (
+                str(authority.deployment_instance_id) not in self._papertrade_runtimes
+                or all(strategy.is_ready() for strategy in strategies)
+            ),
             mandatory_capabilities_active=(
                 authority.trading_mode in {"sandbox", "testnet"}
                 or (
@@ -2811,6 +2932,8 @@ class NtTradingNodeHost:
 
     async def close(self) -> None:
         instances = dict.fromkeys((*self._active_nodes, *self._okx_ledger_slots))
+        if self._papertrade_opening is not None:
+            instances[self._papertrade_opening[0]] = None
         for deployment_instance_id in instances:
             await self.stop(deployment_instance_id)
 

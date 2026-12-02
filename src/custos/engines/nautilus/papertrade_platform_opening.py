@@ -108,12 +108,25 @@ class _ExecutionWindow:
 _PreparedOpening = tuple[RuntimeAccountIdentity, Path, NativeJournalProbe, str, _ExecutionWindow]
 
 
+def _new_native_execution_hold() -> object:
+    try:
+        from nautilus_trader.adapters.papertrade import PapertradeExecutionHold
+    except ImportError as error:
+        raise EngineDeploymentRefused(
+            "papertrade_native_execution_hold_unavailable",
+            "the selected Papertrade build has no Native execution hold",
+        ) from error
+    return PapertradeExecutionHold()
+
+
 def _build_native_node(
     account: RuntimeAccountIdentity,
     journal: PlatformPapertradeJournal,
     secret: str,
     leverage: int,
     window: _ExecutionWindow,
+    *,
+    execution_hold: object | None = None,
 ):
     from custos_toolkit.contracts.engine_profile import ENGINE_PROFILE_ID
     from nautilus_trader.adapters.papertrade import (
@@ -124,14 +137,9 @@ def _build_native_node(
 
     hold_options = {}
     if ENGINE_PROFILE_ID == PAPERTRADE_HOLD_PROFILE_ID:
-        try:
-            from nautilus_trader.adapters.papertrade import PapertradeExecutionHold
-        except ImportError as error:
-            raise EngineDeploymentRefused(
-                "papertrade_native_execution_hold_unavailable",
-                "the selected Papertrade build has no Native execution hold",
-            ) from error
-        hold_options["execution_hold"] = PapertradeExecutionHold()
+        hold_options["execution_hold"] = (
+            _new_native_execution_hold() if execution_hold is None else execution_hold
+        )
     blocker = PapertradeRiskBlocker()
     blocker.require_account_observation()
     blocker.set_observation_valid_until_ns(0)
@@ -215,7 +223,7 @@ def _papertrade_instrument_ids(spec: dict) -> tuple[str, ...]:
     return instruments
 
 
-def _require_papertrade_strategy(artifact: ActivatedEngineArtifactV1, spec: dict) -> None:
+def _require_papertrade_strategy(artifact: ActivatedEngineArtifactV1, spec: dict) -> object:
     from nautilus_trader.model import OmsType
 
     if not isinstance(artifact.activation_id, str) or not artifact.activation_id.strip():
@@ -244,6 +252,7 @@ def _require_papertrade_strategy(artifact: ActivatedEngineArtifactV1, spec: dict
             "papertrade_strategy_position_routing_invalid",
             "Papertrade requires per-position HEDGING in the constructed strategy",
         )
+    return strategy
 
 
 class PapertradeClosedOpening:
@@ -263,6 +272,7 @@ class PapertradeClosedOpening:
         self._account_lock: HandoffAccountLease | None = None
         self._lease: PlatformProcessLease | None = None
         self._node: Any = None
+        self._execution_hold: object | None = None
         self._prepared: _PreparedOpening | None = None
         self._handle: Any = None
         self._running: asyncio.Task | None = None
@@ -271,8 +281,16 @@ class PapertradeClosedOpening:
         self._last_opening_flat: HandoffFlatWitness | None = None
 
     def prepare(
-        self, credential: dict[str, object], *, artifact: ActivatedEngineArtifactV1
-    ) -> None:
+        self,
+        credential: dict[str, object],
+        *,
+        artifact: ActivatedEngineArtifactV1,
+        retain_execution_hold: bool = False,
+    ) -> tuple[Any, object, PlatformProcessLease, PlatformProcessContext]:
+        from custos_toolkit.contracts.engine_profile import ENGINE_PROFILE_ID
+
+        if retain_execution_hold and ENGINE_PROFILE_ID != PAPERTRADE_HOLD_PROFILE_ID:
+            raise RuntimeAuthorityError("Papertrade strategy startup requires the Native hold")
         if self._account_lock is not None:
             raise PlatformFenceError("platform_owner_still_held")
         context = self._store.platform_process_snapshot(self._authority).context
@@ -295,7 +313,11 @@ class PapertradeClosedOpening:
                     "Papertrade target session was used by the source"
                 )
             window = _ExecutionWindow.from_context(context)
-            _require_papertrade_strategy(artifact, context.spec)
+            strategy = _require_papertrade_strategy(artifact, context.spec)
+            hold_options = {}
+            if retain_execution_hold:
+                self._execution_hold = _new_native_execution_hold()
+                hold_options["execution_hold"] = self._execution_hold
             journal = self._platform.prepare_papertrade_journal(
                 self._store, context, self._account_lock, target_session
             )
@@ -305,6 +327,7 @@ class PapertradeClosedOpening:
                 cast(str, credential["api_secret"]),
                 context.spec["leverage"],
                 window,
+                **hold_options,
             )
             probe = _native_journal_probe(self._node)
             observed = _read_journal_identity(probe, account, journal.path)
@@ -316,6 +339,7 @@ class PapertradeClosedOpening:
             )
             self._lease.bind_papertrade_journal(journal, observed)
             self._prepared = account, journal.path, probe, target_session, window
+            return self._node, strategy, self._lease, context
         except BaseException:
             self.close()
             raise
@@ -328,6 +352,24 @@ class PapertradeClosedOpening:
     async def wait_for_stop(self) -> None:
         if self._running is not None:
             await wait_for_native_stop(self._running, lambda _: None)
+
+    @property
+    def running_task(self) -> asyncio.Task:
+        if self._running is None or self._running.done() or self._execution_hold is None:
+            raise RuntimeAuthorityError("Papertrade has no running node with a retained hold")
+        return self._running
+
+    def mount(self, strategy: object) -> None:
+        if (
+            self._node is None
+            or self._lease is None
+            or self._execution_hold is None
+            or self._running is not None
+            or self._stop_requested
+        ):
+            raise RuntimeAuthorityError("Papertrade strategy mount requires its current held node")
+        self._lease.assert_current()
+        self._node.add_strategy(strategy)
 
     async def observe(self, *, keep_running: bool = False) -> PapertradeOpeningObservation:
         """Read current flat and old-session evidence on the same held Native node."""
@@ -457,6 +499,7 @@ class PapertradeClosedOpening:
         self._handle = None
         self._prepared = None
         self._running = None
+        self._execution_hold = None
         self._last_opening_flat = None
         if self._lease is not None:
             self._lease.close()

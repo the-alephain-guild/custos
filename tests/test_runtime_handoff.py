@@ -1378,6 +1378,8 @@ def _assert_forked_checkpoint_refuses(lease, observed):
         "same_running_node_stale_at_checkpoint",
         "same_running_node_expired_at_checkpoint",
         "legacy_keep_running",
+        "platform_deploy_mounted",
+        "platform_mount_dispose_failure",
     ],
 )
 async def test_held_papertrade_observation_drains_before_releasing_lock(
@@ -1475,11 +1477,16 @@ async def test_held_papertrade_observation_drains_before_releasing_lock(
         chain_time = 208 if case == "same_running_node_regression" and read_tasks else 209
         return FinalizedSessionObservation(109, "0x" + "e" * 64, chain_time, True, expiry)
 
-    def build(account, journal, secret, leverage, window):
+    mounted = []
+    permit_dispose = asyncio.Event()
+
+    def build(account, journal, secret, leverage, window, *, execution_hold=None):
         assert account == owner
         assert handoff.observe(owner).lock_state == "held"
         assert secret == papertrade_platform_credential["api_secret"]
         assert (window.risk_increase_until, window.exit_until) == (212, 8000)
+        if case.startswith("platform_"):
+            assert execution_hold is hold
         journal.path.touch(mode=0o600)
 
         async def run():
@@ -1494,6 +1501,8 @@ async def test_held_papertrade_observation_drains_before_releasing_lock(
         def dispose():
             assert events == (["exited"] if began.is_set() else [])
             assert handoff.observe(owner).lock_state == "held"
+            if case == "platform_mount_dispose_failure" and not permit_dispose.is_set():
+                raise RuntimeError("fixture disposal failed")
             events.append("disposed")
 
         snapshot = {
@@ -1509,6 +1518,9 @@ async def test_held_papertrade_observation_drains_before_releasing_lock(
             handle=lambda: SimpleNamespace(stop=stopping.set),
             dispose=dispose,
             test_probe=probe,
+            cache=object(),
+            portfolio=object(),
+            add_strategy=mounted.append,
         )
 
     async def read(probe, running, account, journal, age, *, expected_session):
@@ -1535,6 +1547,101 @@ async def test_held_papertrade_observation_drains_before_releasing_lock(
     monkeypatch.setattr(opening, "_native_journal_probe", lambda node: node.test_probe)
     monkeypatch.setattr(opening, "read_papertrade_observation", read)
     monkeypatch.setattr(fence, "open_papertrade_preparation", open_preparation)
+    if case.startswith("platform_"):
+        from decimal import Decimal
+        from unittest.mock import AsyncMock
+
+        from custos_toolkit.contracts import engine_profile
+
+        from custos.core.execution_reservation_store import (
+            PlatformOpeningGate,
+            PlatformReservationStore,
+        )
+        from custos.core.fallback_breaker import FallbackBreaker, FallbackBreakerConfig
+        from custos.core.order_reservation_boundary import RunnerReservationBoundary
+        from custos.engines.nautilus.native_opening_inventory import NativeRuntimeArtifactIdentity
+        from tests.test_nt_trading_node_host import _FactCapabilityReceipt, _FactEmitterStub
+
+        monkeypatch.setattr(engine_profile, "ENGINE_PROFILE_ID", opening.PAPERTRADE_HOLD_PROFILE_ID)
+        hold = object()
+        monkeypatch.setattr(opening, "_new_native_execution_hold", lambda: hold, raising=False)
+        strategy = papertrade_platform_artifact.create_strategy()
+        strategy.is_ready = lambda: True
+        papertrade_platform_artifact.create_strategy = lambda: strategy
+        capability = _FactCapabilityReceipt()
+        capability.runner_id = verified.command.runner_id
+        policy_id = uuid4()
+        boundary = RunnerReservationBoundary(
+            store=PlatformReservationStore(
+                store, deployment_instance_id=authority.deployment_instance_id
+            ),
+            runtime_id=authority.deployment_instance_id,
+            policy_id=policy_id,
+            fallback_breaker=FallbackBreaker(
+                FallbackBreakerConfig(Decimal("2000"), Decimal("3"), policy_id=policy_id)
+            ),
+            trading_mode="live",
+            platform_opening_gate=PlatformOpeningGate(store, authority),
+        )
+        host = NtTradingNodeHost(
+            tenant_id=verified.command.tenant_id,
+            runner_id=str(verified.command.runner_id),
+            runner_fact_emitter=_FactEmitterStub(),
+            capability_receipt=capability,
+            runner_safety_boundary_factory=lambda spec: boundary,
+            platform_process_fence=fence,
+            native_runtime_artifact_identity=NativeRuntimeArtifactIdentity("a" * 64, "0.64.0"),
+        )
+        attached = []
+
+        def attach(instance, strategy, cache, facts, safety, **kwargs):
+            assert not mounted and not began.is_set()
+            assert safety is boundary and facts[0].venue == "PAPERTRADE"
+            assert facts[0].currency == "USDC" and facts[1] is None
+            assert store.load_opening_gate_state_sync(authority) == "awaiting_release"
+            attached.append(strategy)
+
+        monkeypatch.setattr(host, "_attach_runtime_bridges", attach)
+        monkeypatch.setattr(host, "_apply_shutdown_policy", AsyncMock())
+        monkeypatch.setattr(host, "_value_stop_boundary", lambda *args: (None, None))
+        monkeypatch.setattr(host, "_position_dust_rows", lambda *args: [])
+        instance = str(authority.deployment_instance_id)
+        try:
+            assert host.supports_venue("papertrade", "live")
+            assert not host.supports_venue("papertrade", "sandbox")
+            command = verified.command.to_runtime_spec().model_dump(mode="python")
+            # This is outside EngineLifecycleAuthority, so use the stored signed value.
+            command["strategy_id"] = str(uuid4())
+            assert (
+                await host.deploy(
+                    command, papertrade_platform_credential, papertrade_platform_artifact
+                )
+                == instance
+            )
+            assert attached == mounted and len(mounted) == 1
+            assert began.is_set() and not stopping.is_set()
+            assert handoff.observe(owner).lock_state == "held"
+            runtime = host._active_nodes[instance]
+            assert runtime.task is read_tasks[0]
+            assert str(host.runner_fact_deployments()[0].authority.strategy_id) == str(
+                verified.command.to_runtime_spec().strategy_id
+            )
+            assert store.load_opening_gate_state_sync(authority) == "awaiting_release"
+            if case == "platform_mount_dispose_failure":
+                allow_exit.set()
+                with pytest.raises(RuntimeError, match="fixture disposal failed"):
+                    await host.stop(instance)
+                assert runtime.task.done()
+                assert host._active_nodes[instance] is runtime
+                assert handoff.observe(owner).lock_state == "held"
+        finally:
+            permit_dispose.set()
+            allow_exit.set()
+            await host.stop(instance)
+            registry.close()
+        assert events == ["exited", "disposed"]
+        assert handoff.observe(owner).lock_state == "free"
+        return
     if case.startswith("same_running_node") or case == "legacy_keep_running":
         from custos_toolkit.contracts import engine_profile
 
