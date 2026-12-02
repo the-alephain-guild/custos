@@ -2245,6 +2245,16 @@ class NtTradingNodeHost:
         if runtime is None:
             if deployment_instance_id in self._platform_process_leases:
                 raise RuntimeError("platform account ownership remains held after startup cleanup")
+            if (
+                verified_stop is not None
+                and self._state_store is not None
+                and await asyncio.to_thread(
+                    self._state_store.papertrade_stop_requires_recovery, verified_stop
+                )
+            ):
+                raise EngineDependencyUnavailable(
+                    "Papertrade STOP requires original journal recovery"
+                )
             # Idempotent: stopping an unknown / already-stopped spec is a no-op.
             _log.info(
                 "nt_stop_noop_unknown_instance",

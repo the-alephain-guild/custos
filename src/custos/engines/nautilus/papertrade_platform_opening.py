@@ -36,6 +36,7 @@ from custos.core.runtime_authority import (
     RuntimeAccountOccupied,
     RuntimeAuthorityError,
     RuntimeRiskPending,
+    RuntimeStopEvidencePending,
 )
 from custos.core.runtime_handoff_flat import (
     OPENING_OBSERVATION_MAX_AGE_SECONDS,
@@ -644,6 +645,8 @@ class PapertradeClosedOpening:
                 ):
                     self._close_reconciled_positions(source, positions, cache, client_id)
             await asyncio.sleep(0.2)
+        if self._stop_cancellations and not task.done() and time.time() < window.exit_until:
+            raise RuntimeStopEvidencePending(window.exit_until)
         raise RuntimeAuthorityError("signed Papertrade STOP could not confirm a flat account")
 
     @staticmethod

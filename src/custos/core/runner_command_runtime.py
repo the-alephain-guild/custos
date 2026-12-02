@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -47,6 +48,7 @@ from custos.core.runner_command_intake import (
     VerifiedRunnerCommand,
 )
 from custos.core.runner_fact import RunnerFactContractError, RunnerStateSupersededError
+from custos.core.runtime_authority import RuntimeStopEvidencePending
 
 logger = logging.getLogger(__name__)
 _slog = get_logger("custos.runner_command_runtime")
@@ -107,6 +109,7 @@ class RunnerCommandRuntimeStatus(StrEnum):
     # runner cannot sign for the instance until it restarts with a capability
     # that binds it, and then recovers and reports it.
     DEFERRED_AWAITING_BINDING = "deferred_awaiting_binding"
+    DEFERRED_AWAITING_STOP_EVIDENCE = "deferred_awaiting_stop_evidence"
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,6 +217,14 @@ class RunnerCommandRuntimeCoordinator:
                         verified=verified,
                     ),
                 )
+        except RuntimeStopEvidencePending:
+            self.schedule_recovery(verified)
+            await delivery.ack()
+            return RunnerCommandRuntimeResult(
+                status=RunnerCommandRuntimeStatus.DEFERRED_AWAITING_STOP_EVIDENCE,
+                intake=intake,
+                reason_code="papertrade_stop_evidence_pending",
+            )
         except Exception as error:  # noqa: BLE001 - classified below, never swallowed
             failure = _classify_failure(error)
             if failure.kind is _FailureKind.REFUSED:
@@ -376,6 +387,13 @@ class RunnerCommandRuntimeCoordinator:
 
         if isinstance(error, RunnerStateSupersededError | RunnerFactContractError):
             return None
+        if isinstance(error, RuntimeStopEvidencePending):
+            remaining = error.retry_until - time.time()
+            if remaining <= 0:
+                return None
+            # The ordinary delivery backoff can exceed the signed exit reserve
+            # for a position that fills shortly before the opening deadline.
+            return min(remaining, self._policy.backoff_for(attempt), 1.0)
         failure = _classify_failure(error)
         if failure.kind not in _MAY_PASS:
             return None

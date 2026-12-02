@@ -9795,6 +9795,50 @@ class RunnerStateStore:
         ) as error:
             raise PlatformFenceError("platform_desired_invalid") from error
 
+    def papertrade_stop_requires_recovery(self, verified) -> bool:
+        """A previously confirmed opening can leave live intent after process exit."""
+        command = verified.command
+        instance = command.deployment_instance_id
+        if (
+            command.trading_mode != "live"
+            or command.lifecycle_state != "stopped"
+            or command.to_runtime_spec().connector != "papertrade"
+        ):
+            return False
+        with self._outbox._connect() as connection:
+            connection.execute("BEGIN")
+            desired = self._platform_verified_desired(connection, instance)
+            if (
+                desired.command_fingerprint != verified.command_fingerprint
+                or desired.command.exact_signed_event_bytes != command.exact_signed_event_bytes
+            ):
+                raise RunnerStateSupersededError("Papertrade STOP is no longer current")
+            status = connection.execute(
+                "SELECT desired_status FROM desired_deployments WHERE deployment_instance_id=?",
+                (str(instance),),
+            ).fetchone()
+            if status["desired_status"] == "applied":
+                return False
+            confirmed = connection.execute(
+                """
+                SELECT a.signed_fact_batch
+                FROM runner_opening_acknowledgements AS a
+                JOIN runner_opening_confirmations AS c USING(release_id)
+                WHERE a.instance_id=? AND a.generation<?
+                """,
+                (str(instance), command.generation),
+            )
+            for row in confirmed:
+                batch = json.loads(row["signed_fact_batch"])
+                if (
+                    batch["tenant_id"] == command.tenant_id
+                    and batch["runner_id"] == str(command.runner_id)
+                    and batch["deployment_spec_id"] == str(command.deployment_spec_id)
+                    and batch["deployment_spec_digest"] == command.deployment_spec_digest
+                ):
+                    return True
+        return False
+
     def papertrade_stop_snapshot_on(
         self, connection, original, verified
     ) -> PlatformProcessSnapshot:

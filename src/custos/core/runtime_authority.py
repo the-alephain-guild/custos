@@ -21,6 +21,14 @@ class RuntimeAccountOccupied(RuntimeAuthorityError):
     """Another process holds the account's canonical lock."""
 
 
+class RuntimeStopEvidencePending(RuntimeAuthorityError):
+    """A held account is waiting for terminal execution evidence."""
+
+    def __init__(self, retry_until: int) -> None:
+        super().__init__("signed Papertrade STOP could not confirm a flat account")
+        self.retry_until = retry_until
+
+
 class RuntimeFenceStale(RuntimeAuthorityError):
     """An action belongs to an old or retired process owner."""
 

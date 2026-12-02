@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import dataclass
 from types import SimpleNamespace
 from uuid import UUID
@@ -22,6 +23,7 @@ from custos.core.runner_command_runtime import (
     RunnerCommandRuntimeCoordinator,
     RunnerCommandRuntimeStatus,
 )
+from custos.core.runtime_authority import RuntimeStopEvidencePending
 
 
 class _RuntimeSpec:
@@ -197,8 +199,9 @@ def _coordinator(
     intake=None,
     development_artifact_runtime=None,
     lifecycle=None,
+    delivery_policy=None,
 ):
-    policy = CommandDeliveryPolicy(in_progress_interval_seconds=0.01)
+    policy = delivery_policy or CommandDeliveryPolicy(in_progress_interval_seconds=0.01)
     return RunnerCommandRuntimeCoordinator(
         intake=intake or _Intake(),
         durability=_Durability(events),
@@ -468,4 +471,47 @@ async def test_non_running_command_skips_artifact_resolution_and_activation() ->
     assert result.activation_id is None
     assert result.ready_receipt is None
     assert events == ["apply_non_running"]
+    assert delivery.events == ["ack"]
+
+
+@pytest.mark.asyncio
+async def test_held_stop_waits_for_evidence_past_the_broker_delivery_budget() -> None:
+    events: list[str] = []
+    policy = CommandDeliveryPolicy(
+        max_deliver=2,
+        quarantine_after_deliveries=2,
+        in_progress_interval_seconds=0.002,
+        backoff_seconds=(0.01,),
+    )
+    verified = SimpleNamespace(
+        command=SimpleNamespace(
+            deployment_instance_id=UUID(int=2),
+            generation=2,
+            trading_mode="live",
+            lifecycle_state="stopped",
+        ),
+        command_fingerprint="c" * 64,
+    )
+
+    class Lifecycle(_Lifecycle):
+        async def apply_non_running(self, **kwargs):
+            assert kwargs["verified"] is verified
+            self.events.append("apply_non_running")
+            if len(self.events) <= 4:
+                raise RuntimeStopEvidencePending(int(time.time()) + 60)
+
+    coordinator = _coordinator(
+        events,
+        _Resolver(AssertionError("release resolution must not run")),
+        intake=_Intake(verified=verified),
+        lifecycle=Lifecycle(events),
+        delivery_policy=policy,
+    )
+    delivery = _Delivery()
+    result = await coordinator.process(delivery)
+    assert result.status is RunnerCommandRuntimeStatus.DEFERRED_AWAITING_STOP_EVIDENCE
+    assert delivery.events == ["ack"]
+    assert coordinator.recovery_in_progress(verified.command.deployment_instance_id)
+    await asyncio.wait_for(coordinator.recoveries_settled(), timeout=2)
+    assert events == ["apply_non_running"] * 5
     assert delivery.events == ["ack"]
