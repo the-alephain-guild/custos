@@ -16,7 +16,10 @@ from custos.core.runner_fact import RunnerFactOutbox
 from tests.test_runner_fact_store import _runner_fact_store, _verified_command
 
 
-def test_papertrade_journal_upgrade_preserves_the_host_marker_and_old_store_binding(tmp_path):
+@pytest.mark.parametrize("prior_version", [1, 2])
+def test_papertrade_journal_upgrade_preserves_the_host_marker_and_old_store_binding(
+    tmp_path, prior_version
+):
     from custos.core.platform_process_fence import PlatformProcessRegistry, _registry_guards
 
     outbox, store = _runner_fact_store(tmp_path / "runner.sqlite3")
@@ -30,10 +33,27 @@ def test_papertrade_journal_upgrade_preserves_the_host_marker_and_old_store_bind
     retained = marker.read_bytes()
     device_inode = marker.stat().st_dev, marker.stat().st_ino
     with sqlite3.connect(database) as connection:
-        connection.execute("DROP TABLE platform_papertrade_journals")
+        connection.execute("DROP TABLE platform_papertrade_native_strategies")
+        legacy_journal = None
+        if prior_version == 1:
+            connection.execute("DROP TABLE platform_papertrade_journals")
+        else:
+            legacy_journal = (
+                str(uuid4()),
+                str(outbox.platform_storage_snapshot().store_id),
+                b"fixture",
+                "0x" + "3" * 40,
+                str(uuid4()),
+                5,
+                7,
+                11,
+            )
+            connection.execute(
+                "INSERT INTO platform_papertrade_journals VALUES(?,?,?,?,?,?,?,?)", legacy_journal
+            )
         connection.execute("DROP TRIGGER platform_registry_meta_guard_update")
-        connection.execute("UPDATE platform_registry_meta SET schema_version=1")
-        connection.execute(_registry_guards(1)["platform_registry_meta_guard_update"])
+        connection.execute("UPDATE platform_registry_meta SET schema_version=?", (prior_version,))
+        connection.execute(_registry_guards(prior_version)["platform_registry_meta_guard_update"])
         row = connection.execute("SELECT * FROM platform_store_bindings").fetchone()
 
     upgraded = PlatformProcessRegistry.open_registered(binding)
@@ -43,16 +63,21 @@ def test_papertrade_journal_upgrade_preserves_the_host_marker_and_old_store_bind
         with sqlite3.connect(database) as connection:
             assert connection.execute(
                 "SELECT schema_version FROM platform_registry_meta"
-            ).fetchone() == (2,)
+            ).fetchone() == (3,)
             assert connection.execute("SELECT * FROM platform_store_bindings").fetchone() == row
-            assert connection.execute(
-                "SELECT count(*) FROM platform_papertrade_journals"
-            ).fetchone() == (0,)
+            assert (
+                connection.execute("SELECT * FROM platform_papertrade_journals").fetchone()
+                == legacy_journal
+            )
+            assert (
+                connection.execute("SELECT * FROM platform_papertrade_native_strategies").fetchone()
+                is None
+            )
         assert str(outbox.platform_storage_snapshot().store_id) == row[0]
     finally:
         upgraded.close()
     with sqlite3.connect(database) as connection:
-        connection.execute("DROP TABLE platform_papertrade_journals")
+        connection.execute("DROP TABLE platform_papertrade_native_strategies")
     with pytest.raises(PlatformFenceError, match="platform_registry_schema_differs"):
         PlatformProcessRegistry.open_registered(binding)
 

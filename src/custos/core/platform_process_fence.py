@@ -12,7 +12,7 @@ import sys
 import threading
 import tomllib
 from contextlib import ExitStack, contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -42,7 +42,7 @@ if TYPE_CHECKING:
 _DESCRIPTORS: set[int] = set()
 _DESCRIPTOR_GUARD = threading.RLock()
 _MAX_EPOCH = 2**63 - 1
-_REGISTRY_SCHEMA_VERSION = 2
+_REGISTRY_SCHEMA_VERSION = 3
 _REGISTRY_DDL = """
 CREATE TABLE platform_registry_meta(registry_id TEXT NOT NULL,host_scope_id TEXT NOT NULL,schema_version INTEGER NOT NULL);
 CREATE TABLE platform_registry_files(name TEXT PRIMARY KEY,device INTEGER NOT NULL,inode INTEGER NOT NULL);
@@ -63,6 +63,11 @@ CREATE TABLE platform_papertrade_journals(
        (journal_id IS NOT NULL AND typeof(device)='integer' AND typeof(inode)='integer'
         AND typeof(revision)='integer' AND revision>0)));
 """
+_STRATEGY_DDL = """
+CREATE TABLE platform_papertrade_native_strategies(
+ journal_id TEXT PRIMARY KEY NOT NULL REFERENCES platform_papertrade_journals(journal_id),
+ strategy_id TEXT NOT NULL CHECK(typeof(strategy_id)='text' AND length(strategy_id)>0));
+"""
 
 
 def _registry_guards(version: int = _REGISTRY_SCHEMA_VERSION) -> dict[str, str]:
@@ -76,6 +81,8 @@ def _registry_guards(version: int = _REGISTRY_SCHEMA_VERSION) -> dict[str, str]:
     )
     if version >= 2:
         tables += ("platform_papertrade_journals",)
+    if version >= 3:
+        tables += ("platform_papertrade_native_strategies",)
     for table in tables:
         name = table + "_no_delete"
         guards[name] = (
@@ -88,6 +95,7 @@ def _registry_guards(version: int = _REGISTRY_SCHEMA_VERSION) -> dict[str, str]:
             "platform_alias_heads": "digest",
             "platform_registry_files": "name",
             "platform_papertrade_journals": "instance_id",
+            "platform_papertrade_native_strategies": "journal_id",
         }.get(table)
         condition = "1" if key is None else f"{key}=NEW.{key}"
         guards[name] = (
@@ -108,6 +116,8 @@ def _registry_guards(version: int = _REGISTRY_SCHEMA_VERSION) -> dict[str, str]:
             "OR NEW.device IS NOT OLD.device OR NEW.inode IS NOT OLD.inode "
             "OR typeof(NEW.revision)<>'integer' OR NEW.revision<OLD.revision))"
         )
+    if version >= 3:
+        updates["platform_papertrade_native_strategies"] = "1"
     for table, condition in updates.items():
         name = table + "_guard_update"
         guards[name] = (
@@ -118,11 +128,19 @@ def _registry_guards(version: int = _REGISTRY_SCHEMA_VERSION) -> dict[str, str]:
 
 def _validate_registry_schema(connection) -> int:
     versions = connection.execute("SELECT schema_version FROM platform_registry_meta").fetchall()
-    if len(versions) != 1 or type(versions[0][0]) is not int or versions[0][0] not in (1, 2):
+    if (
+        len(versions) != 1
+        or type(versions[0][0]) is not int
+        or not 1 <= versions[0][0] <= _REGISTRY_SCHEMA_VERSION
+    ):
         raise PlatformFenceError("platform_registry_schema_differs")
     version = versions[0][0]
     expected = {}
-    schema = _REGISTRY_DDL + (_JOURNAL_DDL if version >= 2 else "")
+    schema = (
+        _REGISTRY_DDL
+        + (_JOURNAL_DDL if version >= 2 else "")
+        + (_STRATEGY_DDL if version >= 3 else "")
+    )
     for statement in schema.split(";"):
         if statement.strip():
             expected[statement.split()[2].split("(")[0]] = " ".join(statement.split())
@@ -147,6 +165,7 @@ class PlatformPapertradeJournal:
     journal_id: UUID | None
     file_identity: tuple[int, int] | None
     minimum_revision: int
+    native_strategy_id: str | None = None
 
     @property
     def native_open_args(self) -> dict[str, str | int]:
@@ -157,6 +176,15 @@ class PlatformPapertradeJournal:
             "expected_journal_id": str(self.journal_id),
             "minimum_journal_revision": self.minimum_revision,
         }
+
+
+def _checked_native_strategy_id(value: str) -> str:
+    if type(value) is not str or not value.strip() or not value.isascii() or "\0" in value:
+        raise PlatformFenceError("platform_storage_identity_invalid")
+    name, _, tag = value.rpartition("-")
+    if value != "EXTERNAL" and not (name and tag):
+        raise PlatformFenceError("platform_storage_identity_invalid")
+    return value
 
 
 def _fork_child() -> None:
@@ -310,7 +338,7 @@ class PlatformProcessRegistry:
         try:
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("PRAGMA synchronous=FULL")
-            connection.executescript(_REGISTRY_DDL + _JOURNAL_DDL)
+            connection.executescript(_REGISTRY_DDL + _JOURNAL_DDL + _STRATEGY_DDL)
             for statement in _registry_guards().values():
                 connection.execute(statement)
             connection.execute(
@@ -515,6 +543,7 @@ class PlatformProcessRegistry:
         connection.row_factory = sqlite3.Row
         try:
             connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("PRAGMA foreign_keys=ON")
             connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             _validate_registry_schema(connection)
             yield connection
@@ -528,11 +557,15 @@ class PlatformProcessRegistry:
 
     def _upgrade_schema(self) -> None:
         with self._transaction() as connection:
-            if _validate_registry_schema(connection) == _REGISTRY_SCHEMA_VERSION:
+            version = _validate_registry_schema(connection)
+            if version == _REGISTRY_SCHEMA_VERSION:
                 return
-            connection.execute(_JOURNAL_DDL)
+            if version < 2:
+                connection.execute(_JOURNAL_DDL)
+            connection.execute(_STRATEGY_DDL)
+            present_guards = _registry_guards(version)
             for name, statement in _registry_guards().items():
-                if name.startswith("platform_papertrade_journals_"):
+                if name not in present_guards:
                     connection.execute(statement)
             # The marker describes the host identity format, which is unchanged.
             # Only this transaction changes the guarded database schema version.
@@ -591,7 +624,13 @@ class PlatformProcessRegistry:
         instance = str(context.authority.deployment_instance_id)
         path = self.binding.authority_root / f"papertrade-{instance}.redb"
         saved = connection.execute(
-            "SELECT * FROM platform_papertrade_journals WHERE instance_id=?", (instance,)
+            """
+            SELECT journal.*, native.strategy_id AS native_strategy_id
+            FROM platform_papertrade_journals AS journal
+            LEFT JOIN platform_papertrade_native_strategies AS native USING(journal_id)
+            WHERE journal.instance_id=?
+            """,
+            (instance,),
         ).fetchone()
         if saved is None or (
             saved["store_id"],
@@ -617,8 +656,16 @@ class PlatformProcessRegistry:
             raise PlatformFenceError("platform_storage_identity_invalid") from error
         if str(journal_id) != saved["journal_id"] or journal_id.int == 0:
             raise PlatformFenceError("platform_storage_identity_invalid")
+        strategy_id = saved["native_strategy_id"]
+        if strategy_id is not None:
+            strategy_id = _checked_native_strategy_id(strategy_id)
         return PlatformPapertradeJournal(
-            path, session_address, journal_id, identity, saved["revision"]
+            path,
+            session_address,
+            journal_id,
+            identity,
+            saved["revision"],
+            strategy_id,
         )
 
     def register_store(self, store) -> None:
@@ -1266,6 +1313,44 @@ class PlatformProcessLease:
                 saved = self._record_papertrade_journal(connection, stored, observed)
             self._papertrade_journal = saved
 
+    @property
+    def papertrade_native_strategy_id(self) -> str | None:
+        self._require_open()
+        with self._state_lock:
+            self._require_open()
+            journal = self._papertrade_journal
+            if journal is None:
+                raise PlatformFenceError("platform_storage_unregistered")
+            return journal.native_strategy_id
+
+    def bind_papertrade_native_strategy(self, strategy_id: str) -> None:
+        """Remember the ID assigned by Native before opening the hold."""
+        strategy_id = _checked_native_strategy_id(strategy_id)
+        snapshot = self._current_snapshot()
+        with self._state_lock:
+            expected = self._papertrade_journal
+            if expected is None or expected.journal_id is None:
+                raise PlatformFenceError("platform_storage_unregistered")
+            with self._registry._transaction() as connection:
+                self._assert_snapshot(connection, snapshot)
+                stored = self._registry._load_papertrade_journal(
+                    connection,
+                    self._account.context,
+                    snapshot.storage.store_id,
+                    expected.session_address,
+                )
+                if stored != expected or (
+                    stored.native_strategy_id is not None
+                    and stored.native_strategy_id != strategy_id
+                ):
+                    raise PlatformFenceError("platform_storage_binding_differs")
+                if stored.native_strategy_id is None:
+                    connection.execute(
+                        "INSERT INTO platform_papertrade_native_strategies VALUES(?,?)",
+                        (str(stored.journal_id), strategy_id),
+                    )
+            self._papertrade_journal = replace(stored, native_strategy_id=strategy_id)
+
     def checkpoint_papertrade_journal(self, observed: RuntimeStoreIdentity) -> None:
         """Retain the Native watermark even when STOP supersedes the desired state."""
         self._require_open()
@@ -1326,8 +1411,11 @@ class PlatformProcessLease:
                 str(self.authority.deployment_instance_id),
             ),
         )
-        return PlatformPapertradeJournal(
-            expected.path, expected.session_address, observed.store_id, identity, observed.sequence
+        return replace(
+            expected,
+            journal_id=observed.store_id,
+            file_identity=identity,
+            minimum_revision=observed.sequence,
         )
 
     def checkpoint(self) -> None:

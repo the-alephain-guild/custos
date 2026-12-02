@@ -1309,6 +1309,8 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                 assert not runtime.task.done() and len(scenario.posts) == 1
                 supervisor, stop, stop_wire = await receive_stop()
                 if recover_stop:
+                    original_native_strategy = str(strategy.strategy_id)
+                    assert lease.papertrade_native_strategy_id == original_native_strategy
                     runtime.handle.stop()
                     await asyncio.wait_for(asyncio.shield(runtime.task), timeout=5)
                     assert host.node_holder() is None
@@ -1347,6 +1349,7 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                     assert state.papertrade_stop_recovery_snapshot(stop).current_owner_id == UUID(
                         crashed["owner_id"]
                     )
+                    assert crashed["strategy_id"] == original_native_strategy
                     assert len(scenario.posts) == 1
                     stop_coordinator = command_coordinator(supervisor)
                     await _recover_durable_commands(
@@ -1379,12 +1382,24 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                             == lease._papertrade_journal.path
                         )
                         assert type(recovered._strategy).__name__ == "RecoveryStrategy"
+                        assert str(recovered._strategy.strategy_id) == original_native_strategy
                         assert flow.count("strategy") == 1 and len(native_holds) == 2
                         with pytest.raises(
                             PlatformFenceError, match="platform_desired_not_running"
                         ):
                             recovered._lease.assert_current()
                     await _until(lambda: scenario.ids.get("closePositions"), stop_runtime.task)
+                    if recover_stop:
+                        # Native applies startup reconciliation before dispatching
+                        # Python callbacks. Check the actual cached execution event.
+                        restored_order = stop_runtime.cache.order(opening_order.client_order_id)
+                        assert restored_order.status == OrderStatus.FILLED
+                        assert any(
+                            type(event).__name__ == "OrderUpdated"
+                            and event.client_order_id == opening_order.client_order_id
+                            and str(event.strategy_id) == original_native_strategy
+                            for event in restored_order.events()
+                        )
                     assert (
                         len(scenario.posts) == 2
                         and scenario.posts[-1]["action"] == "closePositions"

@@ -291,6 +291,12 @@ def _require_papertrade_strategy(artifact: ActivatedEngineArtifactV1, spec: dict
     return strategy
 
 
+def _registered_native_strategy_id(strategy: object) -> str:
+    from nautilus_trader.trading import Strategy
+
+    return str(Strategy.strategy_id.__get__(strategy, Strategy))
+
+
 class PapertradeClosedOpening:
     """Keep the original lock through build, native proof and disposal."""
 
@@ -397,7 +403,7 @@ class PapertradeClosedOpening:
     ) -> tuple[Any, Any, PlatformProcessLease]:
         """Reopen the registered journal with a frozen Native execution client."""
         from custos_toolkit.contracts.engine_profile import ENGINE_PROFILE_ID
-        from nautilus_trader.model import InstrumentId, OmsType
+        from nautilus_trader.model import InstrumentId, OmsType, StrategyId
         from nautilus_trader.trading import Strategy, StrategyConfig
 
         if (
@@ -443,9 +449,15 @@ class PapertradeClosedOpening:
             observed = _read_journal_identity(probe, account, journal.path)
             self._lease.checkpoint_papertrade_journal(observed)
             self._prepared = account, journal.path, probe, target_session, window
+            native_id = (
+                StrategyId(journal.native_strategy_id)
+                if journal.native_strategy_id is not None
+                else None
+            )
             self._strategy = RecoveryStrategy(
                 StrategyConfig(
-                    order_id_tag="STOP",
+                    strategy_id=native_id,
+                    order_id_tag="STOP" if native_id is None else None,
                     oms_type=OmsType.HEDGING,
                     use_uuid_client_order_ids=True,
                     use_hyphens_in_client_order_ids=False,
@@ -472,6 +484,12 @@ class PapertradeClosedOpening:
         ):
             raise RuntimeAuthorityError("Papertrade STOP recovery is not prepared")
         self._node.add_strategy(self._strategy)
+        expected_strategy = self._lease.papertrade_native_strategy_id
+        if (
+            expected_strategy is not None
+            and _registered_native_strategy_id(self._strategy) != expected_strategy
+        ):
+            raise PlatformFenceError("platform_storage_binding_differs")
         self._handle = self._node.handle()
         with self._lease.papertrade_stop_action(verified):
             self._prepared[-1].require_exit_time()
@@ -535,6 +553,7 @@ class PapertradeClosedOpening:
             raise RuntimeAuthorityError("Papertrade strategy mount requires its current held node")
         self._lease.assert_current()
         self._node.add_strategy(strategy)
+        self._lease.bind_papertrade_native_strategy(_registered_native_strategy_id(strategy))
         self._strategy = strategy
 
     def _read_account(self) -> NativeAccountObservation:

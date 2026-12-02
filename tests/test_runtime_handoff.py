@@ -1324,6 +1324,7 @@ async def test_signed_papertrade_reopens_only_the_registered_journal(
     try:
         first.prepare(papertrade_platform_credential, artifact=papertrade_platform_artifact)
         assert store.load_opening_gate_state_sync(authority) == "awaiting_release"
+        first._lease.bind_papertrade_native_strategy("Fixture-010")
         revision = 6
     finally:
         first.close()
@@ -1351,6 +1352,12 @@ async def test_signed_papertrade_reopens_only_the_registered_journal(
             assert len(calls) == 2
             assert calls[1].path == path
             assert store.load_opening_gate_state_sync(authority) == "awaiting_release"
+            assert second._lease.papertrade_native_strategy_id == "Fixture-010"
+            second._lease.bind_papertrade_native_strategy("Fixture-010")
+            with pytest.raises(PlatformFenceError, match="platform_storage_binding_differs"):
+                second._lease.bind_papertrade_native_strategy("Changed-010")
+            with pytest.raises(PlatformFenceError, match="platform_storage_identity_invalid"):
+                second._lease.bind_papertrade_native_strategy("MissingTag")
             _assert_forked_lease_refuses(second._lease, RuntimeStoreIdentity(journal_id, revision))
             context = store.platform_process_snapshot(authority).context
             await signed_process_store(
@@ -1388,6 +1395,10 @@ async def test_signed_papertrade_reopens_only_the_registered_journal(
             assert connection.execute(
                 "SELECT revision FROM platform_papertrade_journals"
             ).fetchone() == (7,)
+            with pytest.raises(sqlite3.IntegrityError, match="history is immutable"):
+                connection.execute(
+                    "UPDATE platform_papertrade_native_strategies SET strategy_id='Changed-010'"
+                )
 
 
 def _assert_forked_lease_refuses(lease, observed):
@@ -1410,10 +1421,14 @@ def _assert_forked_lease_refuses(lease, observed):
         with lease.papertrade_stop_action(None):
             raise AssertionError("forked lease admitted signed STOP")
 
+    def read_strategy_id():
+        return lease.papertrade_native_strategy_id
+
     for lock, operation in (
         (lease._registry._mutex, checkpoint),
         (lease._state_lock, checkpoint),
         (lease._state_lock, signed_stop),
+        (lease._state_lock, read_strategy_id),
     ):
         ready, release = threading.Event(), threading.Event()
         worker = threading.Thread(target=hold, args=(lock, ready, release))
@@ -1669,6 +1684,7 @@ async def test_held_papertrade_observation_drains_before_releasing_lock(
         monkeypatch.setattr(opening, "_new_native_risk_blocker", lambda: blocker)
         strategy = papertrade_platform_artifact.create_strategy()
         strategy.is_ready = lambda: True
+        monkeypatch.setattr(opening, "_registered_native_strategy_id", lambda _: "Fixture-000")
         papertrade_platform_artifact.create_strategy = lambda: strategy
         capability = _FactCapabilityReceipt()
         capability.runner_id = verified.command.runner_id

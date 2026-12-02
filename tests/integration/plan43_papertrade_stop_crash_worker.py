@@ -76,7 +76,7 @@ async def run():
         origin=origin, rpc_url=origin + "rpc", reference_info_url=origin + "reference"
     )
     opening = PapertradeClosedOpening(registry, state, handoff, context.authority)
-    node, _, lease = opening.prepare_stop_recovery(
+    node, strategy, lease = opening.prepare_stop_recovery(
         verified,
         context,
         {
@@ -102,7 +102,13 @@ async def run():
                     ready = root / "recovery-owner-ready.json"
                     pending = ready.with_suffix(".tmp")
                     pending.write_text(
-                        json.dumps({"owner_id": str(lease.owner_id), "epoch": lease.process_epoch})
+                        json.dumps(
+                            {
+                                "owner_id": str(lease.owner_id),
+                                "epoch": lease.process_epoch,
+                                "strategy_id": str(strategy.strategy_id),
+                            }
+                        )
                     )
                     pending.replace(ready)
                     break
