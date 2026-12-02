@@ -15,7 +15,7 @@ from custos.core.engine_protocol import (
     EngineLifecycleAuthority,
 )
 from custos.core.local_runtime_state import RuntimeAuthorityRegistry, RuntimeStoreIdentity
-from custos.core.native_runtime_bundle import PAPERTRADE_HOLD_PROFILE_ID
+from custos.core.native_runtime_bundle import PAPERTRADE_HOLD_PROFILES
 from custos.core.platform_process_fence import (
     PlatformPapertradeJournal,
     PlatformProcessLease,
@@ -162,7 +162,7 @@ def _build_native_node(
     from nautilus_trader.model import AccountId
 
     hold_options = {}
-    if ENGINE_PROFILE_ID == PAPERTRADE_HOLD_PROFILE_ID:
+    if ENGINE_PROFILE_ID in PAPERTRADE_HOLD_PROFILES:
         hold_options["execution_hold"] = (
             _new_native_execution_hold() if execution_hold is None else execution_hold
         )
@@ -321,7 +321,7 @@ class PapertradeClosedOpening:
     ) -> tuple[Any, object, PlatformProcessLease, PlatformProcessContext]:
         from custos_toolkit.contracts.engine_profile import ENGINE_PROFILE_ID
 
-        if retain_execution_hold and ENGINE_PROFILE_ID != PAPERTRADE_HOLD_PROFILE_ID:
+        if retain_execution_hold and ENGINE_PROFILE_ID not in PAPERTRADE_HOLD_PROFILES:
             raise RuntimeAuthorityError("Papertrade strategy startup requires the Native hold")
         if self._account_lock is not None:
             raise PlatformFenceError("platform_owner_still_held")
@@ -700,7 +700,7 @@ class PapertradeClosedOpening:
         """Read current flat and old-session evidence on the same held Native node."""
         from custos_toolkit.contracts.engine_profile import ENGINE_PROFILE_ID
 
-        if keep_running and ENGINE_PROFILE_ID != PAPERTRADE_HOLD_PROFILE_ID:
+        if keep_running and ENGINE_PROFILE_ID not in PAPERTRADE_HOLD_PROFILES:
             raise RuntimeAuthorityError(
                 "continuing Papertrade observation requires the Native hold"
             )

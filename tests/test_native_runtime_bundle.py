@@ -354,6 +354,7 @@ def test_papertrade_cash_scope_requires_exact_measurement_before_daemon_start(mo
     manifest = {"runner_fact_contracts": {"risk": {"opening_inventory": inventory}}}
     subject.require_papertrade_cash_measurement(manifest, None)
     inventory["complete_models"] = ["papertrade-account-state-v1"]
+    inventory["runtime_artifact_digests"] = [actual.artifact_digest]
     monkeypatch.setattr(engine_profile, "ENGINE_PROFILE_ID", subject.PROFILE_ID)
     with pytest.raises(subject.NativeRuntimeBundleError, match="measured Native wheel"):
         subject.require_papertrade_cash_measurement(manifest, actual)
@@ -362,6 +363,9 @@ def test_papertrade_cash_scope_requires_exact_measurement_before_daemon_start(mo
         with pytest.raises(subject.NativeRuntimeBundleError, match="measured Native wheel"):
             subject.require_papertrade_cash_measurement(manifest, measured)
     subject.require_papertrade_cash_measurement(manifest, actual)
+    inventory["runtime_artifact_digests"] = ["0" * 64]
+    with pytest.raises(subject.NativeRuntimeBundleError, match="measured Native wheel"):
+        subject.require_papertrade_cash_measurement(manifest, actual)
 
 
 def test_candidate_build_identity_cannot_cross_the_independent_and_platform_profiles():

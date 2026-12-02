@@ -552,14 +552,14 @@ from custos_strategy_publisher.model import ENGINE_VERSION as PUBLISHER_ENGINE_V
 from custos_strategy_publisher.engine_profile import ENGINE_PROFILE_ID as PUBLISHER_PROFILE_ID
 from pydantic import TypeAdapter,ValidationError
 from custos_toolkit.contracts.engine_profile import EngineVersion
-from custos.core.native_runtime_bundle import _installed_descriptor
+from custos.core.native_runtime_bundle import PAPERTRADE_HOLD_PROFILES,_installed_descriptor
 descriptor = _installed_descriptor()
 assert descriptor['source_commit']==sys.argv[3]
 assert descriptor['engine']['artifact_sha256']==descriptors['nautilus-trader']['sha256']
 assert descriptor['profile_id']==sys.argv[2]
 assert ENGINE_VERSION==PUBLISHER_ENGINE_VERSION==descriptors['nautilus-trader']['version']
 assert ENGINE_PROFILE_ID==PUBLISHER_PROFILE_ID==sys.argv[2]
-if ENGINE_PROFILE_ID == 'native-papertrade-darwin8-v1':
+if ENGINE_PROFILE_ID in PAPERTRADE_HOLD_PROFILES:
     from nautilus_trader.adapters.papertrade import PapertradeExecutionHold
     try: PapertradeExecutionHold().release()
     except ValueError as error:

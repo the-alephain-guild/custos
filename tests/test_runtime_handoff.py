@@ -11,6 +11,7 @@ import pytest
 
 from custos.core.engine_protocol import EngineLifecycleAuthority
 from custos.core.local_runtime_state import RuntimeAuthorityRegistry
+from custos.core.native_runtime_bundle import PAPERTRADE_HOLD_PROFILE_ID
 from custos.core.platform_process_identity import PlatformProcessContext, canonical_platform_bytes
 from custos.core.runtime_authority import (
     RuntimeAccountOccupied,
@@ -1661,7 +1662,7 @@ async def test_held_papertrade_observation_drains_before_releasing_lock(
         from custos.engines.nautilus.native_opening_inventory import NativeRuntimeArtifactIdentity
         from tests.test_nt_trading_node_host import _FactCapabilityReceipt, _FactEmitterStub
 
-        monkeypatch.setattr(engine_profile, "ENGINE_PROFILE_ID", opening.PAPERTRADE_HOLD_PROFILE_ID)
+        monkeypatch.setattr(engine_profile, "ENGINE_PROFILE_ID", PAPERTRADE_HOLD_PROFILE_ID)
         hold = object()
         blocker = SimpleNamespace(freeze=lambda: None)
         monkeypatch.setattr(opening, "_new_native_execution_hold", lambda: hold, raising=False)
@@ -1843,7 +1844,7 @@ async def test_held_papertrade_observation_drains_before_releasing_lock(
             (
                 "native-capture-darwin7-v1"
                 if case == "legacy_keep_running"
-                else opening.PAPERTRADE_HOLD_PROFILE_ID
+                else PAPERTRADE_HOLD_PROFILE_ID
             ),
         )
         pending = await open_preparation(authority)

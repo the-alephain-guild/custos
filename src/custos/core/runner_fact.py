@@ -44,10 +44,7 @@ from custos.contracts.crucible_runner_safety_policy import (
 )
 from custos.core.engine_protocol import EngineLifecycleAuthority, EngineStopBoundary
 from custos.core.log import get_logger
-from custos.core.native_runtime_bundle import (
-    PAPERTRADE_HOLD_ENGINE_VERSION,
-    PAPERTRADE_HOLD_WHEEL_SHA256,
-)
+from custos.core.native_runtime_bundle import PAPERTRADE_HOLD_RUNTIME_DIGESTS
 from custos.core.opening_observation import ObservabilityFactPlan
 from custos.core.platform_process_identity import (
     PLATFORM_STATE_TABLES,
@@ -613,7 +610,6 @@ QUALIFIED_PAPERTRADE_CASH_INVENTORY: Final[Mapping[str, object]] = {
     "source_models": ["unavailable", "sodex_public_account_v1", "papertrade-account-state-v1"],
     "capture_apis": ["sodex_public_get_v1", "papertrade-account-observation-v1"],
     "mapping_revisions": ["papertrade_usdc_raw18_v1"],
-    "runtime_artifact_digests": [PAPERTRADE_HOLD_WHEEL_SHA256],
     "complete_models": ["papertrade-account-state-v1"],
 }
 
@@ -625,8 +621,12 @@ def _known_qualified_opening_contract(manifest: Mapping[str, Any]) -> bool:
     version = runtime.get("engine_version")
     if version == "2.0.0rc5+papertrade.7":
         qualified, release, route = QUALIFIED_NATIVE_CENSUS_INVENTORY, None, None
-    elif version == PAPERTRADE_HOLD_ENGINE_VERSION:
-        qualified, release, route = QUALIFIED_PAPERTRADE_CASH_INVENTORY, "v1", "risk"
+    elif isinstance(version, str) and version in PAPERTRADE_HOLD_RUNTIME_DIGESTS:
+        qualified = {
+            **QUALIFIED_PAPERTRADE_CASH_INVENTORY,
+            "runtime_artifact_digests": [PAPERTRADE_HOLD_RUNTIME_DIGESTS[version]],
+        }
+        release, route = "v1", "risk"
     else:
         return False
 

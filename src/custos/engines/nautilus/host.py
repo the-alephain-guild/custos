@@ -45,7 +45,7 @@ from custos.core.engine_protocol import (
     StopBoundaryValuation,
 )
 from custos.core.log import get_logger
-from custos.core.native_runtime_bundle import PAPERTRADE_HOLD_PROFILE_ID
+from custos.core.native_runtime_bundle import PAPERTRADE_HOLD_PROFILES
 from custos.core.okx_ledger_binding import (
     LedgerCredentialResolver,
     OkxLedgerObservationOwner,
@@ -824,7 +824,7 @@ class NtTradingNodeHost:
 
             return (
                 mode.lower() == "live"
-                and ENGINE_PROFILE_ID == PAPERTRADE_HOLD_PROFILE_ID
+                and ENGINE_PROFILE_ID in PAPERTRADE_HOLD_PROFILES
                 and self._platform_process_fence is not None
                 and self._native_runtime_artifact_identity is not None
                 and self._venue_proxy is None
@@ -1258,7 +1258,7 @@ class NtTradingNodeHost:
                 "Papertrade opening observation does not support a venue proxy",
             )
         authority = EngineLifecycleAuthority.from_spec(spec)
-        mount = ENGINE_PROFILE_ID == PAPERTRADE_HOLD_PROFILE_ID
+        mount = ENGINE_PROFILE_ID in PAPERTRADE_HOLD_PROFILES
         if mount and not self.supports_venue("papertrade", authority.trading_mode):
             raise EngineDependencyUnavailable(
                 "held Papertrade startup requires the measured Native runtime and signed bridges"

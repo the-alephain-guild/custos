@@ -21,10 +21,16 @@ PROFILE_ID = "native-capture-darwin7-v1"
 PAPERTRADE_HOLD_PROFILE_ID = "native-papertrade-darwin8-v1"
 PAPERTRADE_HOLD_ENGINE_VERSION = "2.0.0rc5+papertrade.8"
 PAPERTRADE_HOLD_WHEEL_SHA256 = "f1faba6cc7936757485e59f498f1dcd97617f2fdbb864797583a529083b7cc67"
+PAPERTRADE_HOLD_PROFILES = MappingProxyType(
+    {PAPERTRADE_HOLD_PROFILE_ID: (PAPERTRADE_HOLD_ENGINE_VERSION, PAPERTRADE_HOLD_WHEEL_SHA256)}
+)
+PAPERTRADE_HOLD_RUNTIME_DIGESTS = MappingProxyType(
+    {version: digest for version, digest in PAPERTRADE_HOLD_PROFILES.values()}
+)
 NATIVE_CANDIDATE_PROFILES = MappingProxyType(
     {
         PROFILE_ID: ("2.0.0rc5+papertrade.7", "dev"),
-        PAPERTRADE_HOLD_PROFILE_ID: (PAPERTRADE_HOLD_ENGINE_VERSION, "release"),
+        **{key: (version, "release") for key, (version, _) in PAPERTRADE_HOLD_PROFILES.items()},
     }
 )
 DESCRIPTOR_RESOURCE = "_native_build_descriptor_v1.json"
@@ -42,10 +48,12 @@ def require_papertrade_cash_measurement(
     inventory = (
         manifest.get("runner_fact_contracts", {}).get("risk", {}).get("opening_inventory", {})
     )
+    profile = PAPERTRADE_HOLD_PROFILES.get(ENGINE_PROFILE_ID)
     if "papertrade-account-state-v1" in inventory.get("complete_models", ()) and (
-        ENGINE_PROFILE_ID != PAPERTRADE_HOLD_PROFILE_ID
+        profile is None
         or measured is None
-        or measured.artifact_digest != PAPERTRADE_HOLD_WHEEL_SHA256
+        or measured.artifact_digest != profile[1]
+        or inventory.get("runtime_artifact_digests") != [profile[1]]
     ):
         raise NativeRuntimeBundleError("Papertrade opening cash requires its measured Native wheel")
 
