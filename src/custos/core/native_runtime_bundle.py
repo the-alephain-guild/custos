@@ -17,10 +17,11 @@ if TYPE_CHECKING:
     from custos.engines.nautilus.native_opening_inventory import NativeRuntimeArtifactIdentity
 
 PROFILE_ID = "native-capture-darwin7-v1"
+PAPERTRADE_HOLD_PROFILE_ID = "native-papertrade-darwin8-v1"
 NATIVE_CANDIDATE_PROFILES = MappingProxyType(
     {
         PROFILE_ID: ("2.0.0rc5+papertrade.7", "dev"),
-        "native-papertrade-darwin8-v1": ("2.0.0rc5+papertrade.8", "release"),
+        PAPERTRADE_HOLD_PROFILE_ID: ("2.0.0rc5+papertrade.8", "release"),
     }
 )
 DESCRIPTOR_RESOURCE = "_native_build_descriptor_v1.json"

@@ -14,6 +14,7 @@ from custos.core.engine_protocol import (
     EngineLifecycleAuthority,
 )
 from custos.core.local_runtime_state import RuntimeAuthorityRegistry, RuntimeStoreIdentity
+from custos.core.native_runtime_bundle import PAPERTRADE_HOLD_PROFILE_ID
 from custos.core.platform_process_fence import (
     PlatformPapertradeJournal,
     PlatformProcessLease,
@@ -110,12 +111,23 @@ def _build_native_node(
     leverage: int,
     window: _ExecutionWindow,
 ):
+    from custos_toolkit.contracts.engine_profile import ENGINE_PROFILE_ID
     from nautilus_trader.adapters.papertrade import (
         PapertradeExecutionClientConfig,
         PapertradeRiskBlocker,
     )
     from nautilus_trader.model import AccountId
 
+    hold_options = {}
+    if ENGINE_PROFILE_ID == PAPERTRADE_HOLD_PROFILE_ID:
+        try:
+            from nautilus_trader.adapters.papertrade import PapertradeExecutionHold
+        except ImportError as error:
+            raise EngineDeploymentRefused(
+                "papertrade_native_execution_hold_unavailable",
+                "the selected Papertrade build has no Native execution hold",
+            ) from error
+        hold_options["execution_hold"] = PapertradeExecutionHold()
     blocker = PapertradeRiskBlocker()
     blocker.require_account_observation()
     blocker.set_observation_valid_until_ns(0)
@@ -129,6 +141,7 @@ def _build_native_node(
         risk_increase_until=window.risk_increase_until,
         exit_until=window.exit_until,
         risk_blocker=blocker,
+        **hold_options,
         **journal.native_open_args,
     )
     return _build_papertrade_account_node(config, "CUSTOS-PAPERTRADE-OPENING")

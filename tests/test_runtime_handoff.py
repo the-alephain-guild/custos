@@ -816,6 +816,66 @@ async def test_host_rejects_mismatched_papertrade_strategy_before_creating_journ
         platform.close()
 
 
+@pytest.mark.parametrize("selected", ["independent", "platform", "platform_missing_hold"])
+def test_papertrade_opening_injects_the_build_selected_native_hold(monkeypatch, tmp_path, selected):
+    import sys
+
+    from custos_toolkit.contracts import engine_profile
+
+    from custos.core.engine_protocol import EngineDeploymentRefused
+    from custos.core.platform_process_fence import PlatformPapertradeJournal
+    from custos.engines.nautilus import papertrade_platform_opening as opening
+
+    pytest.importorskip("nautilus_trader.model")
+    seen = []
+
+    class Blocker:
+        def require_account_observation(self):
+            seen.append("require_account")
+
+        def set_observation_valid_until_ns(self, expiry):
+            assert expiry == 0
+            seen.append("initially_closed")
+
+    class Hold:
+        def release(self):
+            pytest.fail("opening observation released the Native hold")
+
+    adapter = SimpleNamespace(
+        PapertradeExecutionClientConfig=lambda *args, **kwargs: kwargs,
+        PapertradeRiskBlocker=Blocker,
+    )
+    if selected == "platform":
+        adapter.PapertradeExecutionHold = Hold
+    monkeypatch.setitem(sys.modules, "nautilus_trader.adapters.papertrade", adapter)
+    monkeypatch.setattr(
+        engine_profile,
+        "ENGINE_PROFILE_ID",
+        (
+            "native-capture-darwin7-v1"
+            if selected == "independent"
+            else "native-papertrade-darwin8-v1"
+        ),
+    )
+    monkeypatch.setattr(opening, "_build_papertrade_account_node", lambda config, name: config)
+    journal = PlatformPapertradeJournal(
+        tmp_path / "papertrade.redb", "0x" + "0" * 40, None, None, 0
+    )
+    args = (account(), journal, "fixture", 5, opening._ExecutionWindow(5000, 7000))
+    if selected == "platform_missing_hold":
+        with pytest.raises(EngineDeploymentRefused) as error:
+            opening._build_native_node(*args)
+        assert error.value.reason_code == "papertrade_native_execution_hold_unavailable"
+        return
+    first, second = opening._build_native_node(*args), opening._build_native_node(*args)
+    assert seen == ["require_account", "initially_closed"] * 2
+    if selected == "independent":
+        assert "execution_hold" not in first and "execution_hold" not in second
+    else:
+        assert type(first["execution_hold"]) is type(second["execution_hold"]) is Hold
+        assert first["execution_hold"] is not second["execution_hold"]
+
+
 @pytest.mark.asyncio
 async def test_platform_process_owns_the_original_lock_until_it_closes(
     signed_handoff_target, papertrade_process_account, tmp_path

@@ -277,6 +277,12 @@ after cancellation or a stop request. The platform opening gate remains
 closed throughout preparation and observation. The local operator's
 read-only commands use a separate signerless Native configuration.
 
+The `native-papertrade-darwin8-v1` build also injects a fresh
+`PapertradeExecutionHold` into each platform opening client. A missing
+Native hold refuses construction. No opening observation releases the hold.
+The native hold blocks new signed execution intents and retained submissions,
+including closes and cancellations, independently of risk increase checks.
+
 The platform Host verifies the resolved vault credential against the
 signed scope and exact Papertrade wallet under that lock. It derives the
 public session address and rejects reuse from any source process
