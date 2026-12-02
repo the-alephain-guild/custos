@@ -76,14 +76,39 @@ _DailyHandler, DAY_MS = daily_module._DailyHandler, daily_module.DAY_MS
 
 class _WarmupExecutionHandler(_ExecutionHandler, _DailyHandler):
     def do_POST(self):
+        scenario = self.server.scenario
         if self.path.startswith("/intents/") and self.path.endswith("/cancel"):
             self.rfile.read(int(self.headers["Content-Length"]))
             intent = self.path.removeprefix("/intents/").removesuffix("/cancel")
-            scenario = self.server.scenario
             with scenario.lock:
                 assert intent == scenario.ids["openPosition"]
                 scenario.cancellations.append(intent)
             self.reply({"intentId": intent, "action": "openPosition", "state": "cancelled"})
+            return
+        with scenario.lock:
+            block = scenario.cancel_coverage_block
+        if self.path == "/rpc" and block is not None:
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if request["method"] == "eth_getBlockByNumber":
+                assert int(request["params"][0], 16) == block[0]
+                result = {
+                    "number": hex(block[0]),
+                    "timestamp": hex(block[1]),
+                    "hash": "0x" + "32" * 32,
+                }
+            else:
+                assert request["method"] == "eth_getLogs"
+                query = request["params"][0]
+                with scenario.lock:
+                    scenario.cancel_scans.append(
+                        (
+                            int(query["fromBlock"], 16),
+                            int(query["toBlock"], 16),
+                            tuple(query["topics"][3]),
+                        )
+                    )
+                result = []
+            self.reply({"jsonrpc": "2.0", "id": request["id"], "result": result})
             return
         super().do_POST()
 
@@ -93,6 +118,8 @@ def execution_source():
     server = _ExecutionServer(("127.0.0.1", 0), _WarmupExecutionHandler)
     server.scenario = _Scenario()
     server.scenario.cancellations = []
+    server.scenario.cancel_coverage_block = None
+    server.scenario.cancel_scans = []
     server.wallet = server.scenario.wallet
     server.trading = server.scenario.trading
     server.history_requests = []
@@ -132,13 +159,25 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
     from tests.test_local_runtime_state import probe, stores
     from tests.test_runtime_authority import account as fixture_account
 
-    assert nautilus_trader.__version__ == "2.0.0rc5+papertrade.8"
+    stop_fixture = os.environ.get("PLAN43_NATIVE_STOP_FIXTURE")
+    expected_profile = (
+        "native-papertrade-darwin9-v1"
+        if stop_fixture == "cancel-covered"
+        else "native-papertrade-darwin8-v1"
+    )
+    recipe_path = (
+        Path(__file__).resolve().parents[2]
+        / "packaging/runtime-profiles"
+        / f"{expected_profile}.json"
+    )
+    recipe = json.loads(recipe_path.read_bytes())
+    assert nautilus_trader.__version__ == recipe["engine"]["version"]
     native_archive = Path(os.environ["PLAN43_NATIVE_WHEEL"])
     native_archive_sha = hashlib.sha256(native_archive.read_bytes()).hexdigest()
-    assert native_archive_sha == "f1faba6cc7936757485e59f498f1dcd97617f2fdbb864797583a529083b7cc67"
-    assert ENGINE_PROFILE_ID == "native-papertrade-darwin8-v1"
+    assert native_archive_sha == recipe["engine"]["artifact_sha256"]
+    assert ENGINE_PROFILE_ID == expected_profile
     for package in ("custos-strategy-toolkit", "custos-strategy-toolkit-nautilus"):
-        assert version(package) == "0.1.0.dev20261202+nt.papertrade.8"
+        assert version(package) == recipe["versions"][package]
     cfg = json.loads(os.environ["PLAN43_MODE_NATIVE_FIXTURE"])
     endpoint = urlsplit(cfg["url"])
     assert endpoint.scheme == "nats"
@@ -339,9 +378,9 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
     )
     monkeypatch.setattr(opening.time, "time", real_time)
     origin, scenario = execution_source
-    stop_fixture = os.environ.get("PLAN43_NATIVE_STOP_FIXTURE")
-    signed_stop = stop_fixture in {"1", "cancel"}
-    cancel_pending = stop_fixture == "cancel"
+    covered_cancel = stop_fixture == "cancel-covered"
+    cancel_pending = covered_cancel or stop_fixture == "cancel"
+    signed_stop = stop_fixture == "1" or cancel_pending
     stop_before_release = stop_fixture == "held"
     target = session_address(papertrade_platform_credential["api_secret"])
     expiry = (
@@ -908,10 +947,6 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                         )
                     assert scenario.cancellations == [pending_intent]
                     assert (
-                        runtime.cache.order(opening_order.client_order_id).status
-                        == OrderStatus.CANCELED
-                    )
-                    assert (
                         str(opening_order.client_order_id)
                         in held._read_account().pending_client_order_ids
                     )
@@ -919,18 +954,125 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                     reservation = state.load_order_reservation_sync(
                         authority.deployment_instance_id, str(opening_order.client_order_id)
                     )
-                    assert reservation.state == "released" and reservation.reserved_notional == 0
+                    if covered_cancel:
+                        assert (
+                            reservation.state == "reserved" and reservation.reserved_notional == 500
+                        )
+                    else:
+                        assert (
+                            runtime.cache.order(opening_order.client_order_id).status
+                            == OrderStatus.CANCELED
+                        )
+                        assert (
+                            reservation.state == "released" and reservation.reserved_notional == 0
+                        )
                 finally:
                     if not stopping.done():
                         stopping.cancel()
                         await asyncio.gather(stopping, return_exceptions=True)
-                print(
-                    "Signed STOP canceled the original open and retained the lock without journal proof",
-                    flush=True,
-                )
-                # Tear down the isolated fixture after recording the retained lock.
-                runtime.handle.stop()
-                await asyncio.wait_for(asyncio.shield(runtime.task), timeout=5)
+                if covered_cancel:
+                    signed_deadline = int(scenario.posts[0]["signed"]["deadline"])
+                    covered_at = signed_deadline + 1
+                    probe = held._prepared[2]
+                    with scenario.lock:
+                        scenario.advance()
+                        scenario.wallet["indexedThroughTimestamp"] = covered_at
+                        scenario.cancel_coverage_block = (
+                            scenario.wallet["indexedThroughBlock"],
+                            covered_at,
+                        )
+
+                    def covered_order():
+                        evidence = json.loads(
+                            probe.order_evidence_json(str(opening_order.client_order_id))
+                        )
+                        return evidence if evidence["kind"] == "proven_no_fill" else None
+
+                    await _until(covered_order, runtime.task)
+                    proof = covered_order()["proof"]["source"]
+                    assert proof["kind"] == "canceled_with_coverage"
+                    assert proof["coverage"]["deadline"] == signed_deadline
+                    assert proof["coverage"]["block_timestamp"] == covered_at
+                    block = scenario.cancel_coverage_block[0]
+                    assert proof["coverage"]["coverage_block"] == block
+                    assert proof["coverage"]["account_block"] == block
+                    assert proof["coverage"]["scanned_through"] >= block
+                    assert any(
+                        start <= block <= finish and pending_intent in intents
+                        for start, finish, intents in scenario.cancel_scans
+                    )
+                    # After Native has sealed its proof, the Host wall clock follows
+                    # the isolated venue timeline. The monotonic clock stays real.
+                    with monkeypatch.context() as time_scope:
+                        time_scope.setattr(
+                            opening,
+                            "time",
+                            SimpleNamespace(
+                                time=lambda: covered_at + 0.1, monotonic=time.monotonic
+                            ),
+                        )
+                        await supervisor.apply_non_running(
+                            delivery_id="plan43-cancel-signed-stop-fixture", verified=stop
+                        )
+                    assert scenario.cancellations == [pending_intent] and runtime.task.done()
+                    released = state.load_order_reservation_sync(
+                        authority.deployment_instance_id, str(opening_order.client_order_id)
+                    )
+                    assert released.state == "released" and released.reserved_notional == 0
+                    print(
+                        "Covered Native cancellation stopped the original node and released its lock",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        "Signed STOP canceled the original open and retained the lock without journal proof",
+                        flush=True,
+                    )
+                    # Tear down the isolated fixture after recording the retained lock.
+                    runtime.handle.stop()
+                    await asyncio.wait_for(asyncio.shield(runtime.task), timeout=5)
+                    from custos.core.engine_protocol import EngineDependencyUnavailable
+
+                    recovery = state.papertrade_stop_recovery_snapshot(stop)
+                    assert recovery is not None
+                    assert recovery.context.binding_bytes == lease._account.context.binding_bytes
+                    assert recovery.current_owner_id == lease.owner_id
+                    with pytest.raises(
+                        EngineDependencyUnavailable, match="requires original journal recovery"
+                    ):
+                        await host.stop_at_signed_boundary(stop)
+                    from custos.contracts.crucible_runner_command import (
+                        canonical_deployment_spec_digest,
+                    )
+
+                    changed_stop = json.loads(stop.command.exact_signed_event_bytes)
+                    replacement = changed_stop["payload"]
+                    replacement["generation"] += 1
+                    changed_stop["aggregate_version"] = replacement["generation"]
+                    changed_stop["event_id"] = str(uuid4())
+                    replacement["deployment_spec"]["execution_config"]["log_level"] = "DEBUG"
+                    replacement["deployment_spec_digest"] = canonical_deployment_spec_digest(
+                        replacement["deployment_spec"]
+                    )
+                    stop_subject = cfg["startup_subject"]
+                    other_stop = auth.verify(
+                        subject=stop_subject,
+                        signed_envelope_bytes=signed(
+                            stop_subject,
+                            changed_stop,
+                            Ed25519PrivateKey.from_private_bytes(bytes([88]) * 32),
+                            "plan43-live-opening-fixture",
+                        ),
+                    )
+                    await state.record_desired_command(
+                        command=other_stop.command,
+                        command_fingerprint=other_stop.command_fingerprint,
+                        verification_receipt=other_stop.verification_receipt,
+                    )
+                    with pytest.raises(
+                        PlatformFenceError, match="platform_storage_binding_differs"
+                    ):
+                        await host.stop_at_signed_boundary(other_stop)
             else:
                 with scenario.lock:
                     scenario.open()
