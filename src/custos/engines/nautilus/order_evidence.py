@@ -11,6 +11,7 @@ from typing import Literal, cast
 from uuid import UUID
 
 from custos.core.local_runtime_state import RuntimeStoreIdentity
+from custos.core.order_nonexecution import NativeNoFillSource
 
 
 @dataclass(frozen=True)
@@ -29,7 +30,7 @@ class NativeIntentBinding:
 
 
 @dataclass(frozen=True)
-class NativeExpiryCoverage:
+class NativeTerminalCoverage:
     deadline: int
     coverage_block: int
     scanned_through: int
@@ -45,8 +46,8 @@ class NativeNoFillProof:
     journal_id: UUID
     command_keccak256: str
     sealed_at_revision: int
-    source: Literal["never_submitted", "expired_with_coverage"]
-    coverage: NativeExpiryCoverage | None
+    source: NativeNoFillSource
+    coverage: NativeTerminalCoverage | None
 
 
 @dataclass(frozen=True)
@@ -183,7 +184,7 @@ def _binding(value: object) -> NativeIntentBinding:
     )
 
 
-def _coverage(value: object, *, deadline: int) -> NativeExpiryCoverage:
+def _coverage(value: object, *, deadline: int, canceled: bool) -> NativeTerminalCoverage:
     fields = _fields(
         value,
         {
@@ -197,7 +198,7 @@ def _coverage(value: object, *, deadline: int) -> NativeExpiryCoverage:
             "account_snapshot_keccak256",
         },
     )
-    result = NativeExpiryCoverage(
+    result = NativeTerminalCoverage(
         deadline=_uint(fields["deadline"]),
         coverage_block=_uint(fields["coverage_block"]),
         scanned_through=_uint(fields["scanned_through"]),
@@ -211,12 +212,13 @@ def _coverage(value: object, *, deadline: int) -> NativeExpiryCoverage:
         result.deadline != deadline
         or result.scanned_through < result.coverage_block
         or result.account_block < result.coverage_block
+        or (canceled and result.account_block != result.coverage_block)
         or result.block_timestamp <= deadline
         or result.account_timestamp < result.block_timestamp
         or result.account_revision == 0
         or result.account_timestamp > (2**64 - 1) // 1_000_000_000
     ):
-        raise ValueError("incomplete Native expiry coverage")
+        raise ValueError("incomplete Native terminal coverage")
     return result
 
 
@@ -238,19 +240,22 @@ def _proof(
     source = fields["source"]
     if type(source) is not dict:
         raise ValueError("invalid Native proof source")
-    if source.get("kind") == "never_submitted":
+    kind = source.get("kind")
+    if kind == "never_submitted":
         _fields(source, {"kind"})
         coverage = None
-    elif source.get("kind") == "expired_with_coverage":
+    elif kind in ("expired_with_coverage", "canceled_with_coverage"):
         source = _fields(source, {"kind", "coverage"})
-        coverage = _coverage(source["coverage"], deadline=binding.deadline)
+        coverage = _coverage(
+            source["coverage"], deadline=binding.deadline, canceled=kind == "canceled_with_coverage"
+        )
     else:
         raise ValueError("unsupported Native proof source")
     return NativeNoFillProof(
         identity,
         digest,
         revision,
-        cast(Literal["never_submitted", "expired_with_coverage"], source["kind"]),
+        cast(NativeNoFillSource, kind),
         coverage,
     )
 

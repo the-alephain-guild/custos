@@ -75,11 +75,14 @@ def expired(document):
     }
 
 
-@pytest.mark.parametrize("source", ["never_submitted", "expired_with_coverage"])
+@pytest.mark.parametrize(
+    "source", ["never_submitted", "expired_with_coverage", "canceled_with_coverage"]
+)
 def test_reads_immutable_bound_no_fill_evidence_from_the_held_probe(evidence, source):
     reader, _, document, calls = evidence
-    if source == "expired_with_coverage":
+    if source != "never_submitted":
         expired(document)
+        document["proof"]["source"]["kind"] = source
     observed = reader.order_evidence("close-7")
     assert observed.kind == "proven_no_fill"
     assert observed.binding.quantity == Decimal("0.005")
@@ -171,6 +174,16 @@ def test_refuses_ambiguous_cross_owner_or_conflicting_proof(evidence, path, valu
 def test_expiry_requires_complete_strictly_past_deadline_coverage(evidence, field, value):
     reader, _, document, _ = evidence
     expired(document)
+    document["proof"]["source"]["coverage"][field] = value
+    with pytest.raises(RuntimeStorageUnavailable):
+        reader.order_evidence("close-7")
+
+
+@pytest.mark.parametrize("field,value", [("block_timestamp", 100), ("account_block", 51)])
+def test_cancel_proof_requires_past_deadline_and_the_full_account_block(evidence, field, value):
+    reader, _, document, _ = evidence
+    expired(document)
+    document["proof"]["source"]["kind"] = "canceled_with_coverage"
     document["proof"]["source"]["coverage"][field] = value
     with pytest.raises(RuntimeStorageUnavailable):
         reader.order_evidence("close-7")

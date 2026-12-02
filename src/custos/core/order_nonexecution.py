@@ -12,6 +12,8 @@ from uuid import UUID
 from custos.core.execution_risk_events import _token
 from custos.core.runtime_authority import RuntimeAuthorityError
 
+NativeNoFillSource = Literal["never_submitted", "expired_with_coverage", "canceled_with_coverage"]
+
 
 def _digest(value: str, *, prefix: bool) -> None:
     pattern = r"0x[0-9a-f]{64}" if prefix else r"[0-9a-f]{64}"
@@ -109,7 +111,7 @@ class NativeNoFillSettlement:
     intent_id: str
     command_keccak256: str
     proof_digest: str
-    source: Literal["never_submitted", "expired_with_coverage"]
+    source: NativeNoFillSource
 
     def __post_init__(self) -> None:
         if not isinstance(self.binding, NativeDispatchBinding):
@@ -124,7 +126,11 @@ class NativeNoFillSettlement:
         _digest(self.intent_id, prefix=True)
         _digest(self.command_keccak256, prefix=True)
         _digest(self.proof_digest, prefix=False)
-        if self.source not in {"never_submitted", "expired_with_coverage"}:
+        if self.source not in {
+            "never_submitted",
+            "expired_with_coverage",
+            "canceled_with_coverage",
+        }:
             raise RuntimeAuthorityError("native proof source is unsupported")
 
     def identity_document(self) -> str:
