@@ -249,6 +249,8 @@ async def _observe_chain(
     minimum_block: int,
     minimum_timestamp: int,
     maximum_age: int,
+    *,
+    target_session: str | None = None,
 ) -> FinalizedSessionObservation:
     return await asyncio.to_thread(
         observe_old_sessions_on_chain,
@@ -257,6 +259,7 @@ async def _observe_chain(
         minimum_block=minimum_block,
         minimum_timestamp=minimum_timestamp,
         maximum_age=maximum_age,
+        target_session=target_session,
     )
 
 

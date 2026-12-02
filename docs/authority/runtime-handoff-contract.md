@@ -242,7 +242,18 @@ beyond the original stop. A replaced block at the same finalized height,
 regressing coverage or a reappearing old session refuses the observation.
 The host joins the Native run before disposal and lock release, including
 after cancellation or a stop request. The platform opening gate remains
-closed pending support for the signed observation.
+closed throughout preparation and observation.
+
+The platform Host also verifies the resolved vault credential against the
+signed scope and exact Papertrade wallet under that lock. It derives only
+the public session address and rejects reuse of a session from any source
+process generation. The same finalized block must show the new session
+registered and unexpired. The fresh venue index must agree on the exact
+expiry, which is checked again after the observation node stops. These are
+opening prerequisites. Trading still requires the actual Native signer,
+its separate exit window and the signed opening release. The operator's
+read-only export attests source-session and flat-account facts under the
+original local permit.
 
 ### Sign the committed host receipt with the enrolled Runner
 

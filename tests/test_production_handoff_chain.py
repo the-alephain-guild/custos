@@ -11,6 +11,7 @@ from custos.core.runtime_authority import PAPERTRADE_CHAIN_ID, PAPERTRADE_EXCHAN
 _WALLET = "0x" + "1" * 40
 _OLD = "0x" + "2" * 40
 _ROTATED = "0x" + "3" * 40
+_TARGET = "0x" + "5" * 40
 _BLOCK_HASH = "0x" + "4" * 64
 _ZERO = "0x" + "0" * 128
 
@@ -31,6 +32,10 @@ _ZERO = "0x" + "0" * 128
         "different_manager",
         "bad_expiry",
         "truncated",
+        "target_registered",
+        "target_missing",
+        "target_expired",
+        "target_is_old",
     ],
 )
 def test_finalized_chain_checks_pinned_deployment_and_all_old_sessions(monkeypatch, fault):
@@ -44,6 +49,13 @@ def test_finalized_chain_checks_pinned_deployment_and_all_old_sessions(monkeypat
 
     calls = []
     block_ref = {"blockHash": _BLOCK_HASH, "requireCanonical": True}
+    target = (
+        _OLD
+        if fault == "target_is_old"
+        else _TARGET
+        if fault and fault.startswith("target_")
+        else None
+    )
 
     def rpc(requests):
         results = []
@@ -86,6 +98,10 @@ def test_finalized_chain_checks_pinned_deployment_and_all_old_sessions(monkeypat
                     assert call["to"] == chain._SESSION_MANAGER
                     assert call["data"].startswith("0x96ade1f9" + _WALLET[2:].rjust(64, "0"))
                     address = call["data"][-40:]
+                    if address == _TARGET[2:]:
+                        expiry = {"target_registered": 1200, "target_expired": 1004}.get(fault, 0)
+                        results.append("0x" + f"{expiry:064x}" + "0" * 64)
+                        continue
                     assert address in (_OLD[2:], _ROTATED[2:])
                     value = {
                         "registered": "0x" + f"{2:064x}" + "0" * 64,
@@ -101,32 +117,38 @@ def test_finalized_chain_checks_pinned_deployment_and_all_old_sessions(monkeypat
     account = SimpleNamespace(
         chain_id=PAPERTRADE_CHAIN_ID, exchange=PAPERTRADE_EXCHANGE, wallet_address=_WALLET
     )
-    with_fault = fault not in (None, "registered", "address_remaining")
+    with_fault = fault not in (None, "registered", "address_remaining", "target_registered")
 
     def inspect():
+        target_options = {"target_session": target} if target is not None else {}
         return chain.observe_old_sessions_on_chain(
             account,
             addresses={_OLD, _ROTATED},
             minimum_block=101,
             minimum_timestamp=1001,
             maximum_age=15,
+            **target_options,
         )
 
     if with_fault:
         with pytest.raises(ValueError, match="handoff"):
             inspect()
+        if fault == "target_is_old":
+            assert not calls
     else:
         proof = inspect()
         assert proof.finalized_block == 101
         assert proof.finalized_block_hash == _BLOCK_HASH
         assert proof.finalized_timestamp == 1002
-        assert proof.old_sessions_absent is (fault is None)
+        assert proof.old_sessions_absent is (fault in (None, "target_registered"))
+        expected_expiry = 1200 if target else None
+        assert proof.target_session_expiry == expected_expiry
         manager_calls = [
             params[0]["data"][-40:]
             for method, params in calls
             if method == "eth_call" and params[0]["to"] == chain._SESSION_MANAGER
         ]
-        assert manager_calls == [_OLD[2:], _ROTATED[2:]]
+        assert manager_calls == [_OLD[2:], _ROTATED[2:]] + ([_TARGET[2:]] if target else [])
 
 
 @pytest.mark.parametrize("fault", [None, "reorder", "duplicate", "error", "redirect"])

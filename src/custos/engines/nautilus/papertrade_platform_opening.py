@@ -15,6 +15,7 @@ from custos.core.platform_process_fence import PlatformProcessLease, PlatformPro
 from custos.core.platform_process_identity import (
     PlatformAccountAliases,
     PlatformFenceError,
+    PlatformProcessContext,
     canonical_platform_bytes,
     papertrade_opening_account,
     signed_account_aliases,
@@ -31,10 +32,12 @@ from custos.engines.nautilus.local_host import _require_direct_connection, wait_
 from custos.engines.nautilus.order_evidence import decode_document, journal_identity
 from custos.engines.nautilus.production_handoff import _observe_chain, check_opening_observation
 from custos.engines.nautilus.production_preflight import (
+    _sessions,
     build_readonly_papertrade_node,
     read_papertrade_observation,
 )
 from custos.engines.nautilus.runtime_storage import NativeJournalProbe
+from custos.local.production_vault import session_address
 
 _ACCOUNT_ID = "PAPERTRADE-001"
 _CLIENT_ID = "PAPERTRADE"
@@ -52,6 +55,33 @@ def _native_journal_probe(node):
     from nautilus_trader.model import ClientId
 
     return node.journal_identity_probe(ClientId(_CLIENT_ID), require_sole_execution_client=True)
+
+
+class PapertradeTargetCredentialInvalid(ValueError):
+    """The resolved local credential cannot represent this signed target."""
+
+
+def _target_session_address(
+    context: PlatformProcessContext, account: RuntimeAccountIdentity, credential: dict[str, object]
+) -> str:
+    wallet, secret = credential.get("api_key"), credential.get("api_secret")
+    scope = context.spec.get("credential_scope")
+    if (
+        not isinstance(wallet, str)
+        or wallet.lower() != account.wallet_address
+        or not isinstance(secret, str)
+        or not isinstance(scope, dict)
+        or not isinstance(scope.get("scope_digest"), str)
+        or credential.get("scope_digest") != scope["scope_digest"]
+        or credential.get("permission_scope") != "trade_no_withdraw"
+    ):
+        raise PapertradeTargetCredentialInvalid("Papertrade target credential scope differs")
+    try:
+        return session_address(secret)
+    except ValueError:
+        raise PapertradeTargetCredentialInvalid(
+            "Papertrade target session key is invalid"
+        ) from None
 
 
 class PapertradeClosedOpening:
@@ -72,12 +102,12 @@ class PapertradeClosedOpening:
         self._lease: PlatformProcessLease | None = None
         self._scratch: TemporaryDirectory | None = None
         self._node: Any = None
-        self._prepared: tuple[RuntimeAccountIdentity, Path, NativeJournalProbe] | None = None
+        self._prepared: tuple[RuntimeAccountIdentity, Path, NativeJournalProbe, str] | None = None
         self._handle: Any = None
         self._running: asyncio.Task | None = None
         self._stop_requested = False
 
-    def prepare(self) -> None:
+    def prepare(self, credential: dict[str, object]) -> None:
         if self._account_lock is not None:
             raise PlatformFenceError("platform_owner_still_held")
         context = self._store.platform_process_snapshot(self._authority).context
@@ -93,6 +123,12 @@ class PapertradeClosedOpening:
             raise PlatformFenceError("platform_handoff_account_unavailable") from error
 
         try:
+            target_session = _target_session_address(context, account, credential)
+            source = self._handoff.read_handoff_source(account)
+            if any(witness.session_address == target_session for witness in source.sessions):
+                raise PapertradeTargetCredentialInvalid(
+                    "Papertrade target session was used by the source"
+                )
             self._scratch = TemporaryDirectory(
                 prefix=".papertrade-opening-", dir=self._handoff.root
             )
@@ -116,7 +152,7 @@ class PapertradeClosedOpening:
             self._lease = self._platform.claim_closed(
                 self._store, native_account, held_handoff=self._account_lock
             )
-            self._prepared = account, journal, probe
+            self._prepared = account, journal, probe, target_session
         except BaseException:
             self.close()
             raise
@@ -136,7 +172,7 @@ class PapertradeClosedOpening:
         if lease is None or prepared is None or self._running is not None:
             raise RuntimeAuthorityError("Papertrade opening observation requires a prepared node")
         _require_direct_connection()
-        account, journal, probe = prepared
+        account, journal, probe, target_session = prepared
         lease.assert_current()
         source = self._handoff.read_handoff_source(account)
         committed = self._handoff.read_handoff_commit(account, expected_source=source)
@@ -148,6 +184,7 @@ class PapertradeClosedOpening:
             committed.flat.finalized_block,
             committed.flat.finalized_timestamp,
             _MAXIMUM_ACCOUNT_AGE,
+            target_session=target_session,
         )
         if not chain.old_sessions_absent:
             raise RuntimeAuthorityError("Papertrade opening found a previous session on chain")
@@ -169,6 +206,11 @@ class PapertradeClosedOpening:
                 chain,
                 maximum_age=_MAXIMUM_ACCOUNT_AGE,
             )
+            session_expiry = chain.target_session_expiry
+            if session_expiry is None or _sessions(public).get(target_session) != session_expiry:
+                raise RuntimeAuthorityError(
+                    "Papertrade target session registration differs from chain"
+                )
         finally:
             if not running.done():
                 self._handle.stop()
@@ -176,7 +218,10 @@ class PapertradeClosedOpening:
         if self._stop_requested:
             raise RuntimeAuthorityError("Papertrade opening was stopped during observation")
         lease.assert_current()
-        witness.require_fresh(now=time.time(), maximum_age=_MAXIMUM_ACCOUNT_AGE)
+        now = time.time()
+        witness.require_fresh(now=now, maximum_age=_MAXIMUM_ACCOUNT_AGE)
+        if session_expiry <= now:
+            raise RuntimeAuthorityError("Papertrade target session expired during observation")
         return witness
 
     def close(self) -> None:

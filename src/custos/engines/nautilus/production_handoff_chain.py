@@ -1,4 +1,4 @@
-"""Read old Papertrade session registrations at a canonical finalized block."""
+"""Read Papertrade session registrations at a canonical finalized block."""
 
 from __future__ import annotations
 
@@ -33,6 +33,7 @@ class FinalizedSessionObservation:
     finalized_block_hash: str
     finalized_timestamp: int
     old_sessions_absent: bool
+    target_session_expiry: int | None = None
 
 
 def _rpc(requests: list[tuple[str, list[object]]]) -> list[object]:
@@ -133,9 +134,16 @@ def observe_old_sessions_on_chain(
     minimum_block: int,
     minimum_timestamp: int,
     maximum_age: int,
+    target_session: str | None = None,
 ) -> FinalizedSessionObservation:
     if not addresses:
         raise ValueError("handoff chain requires the original session history")
+    normalized = {_address_word(address) for address in addresses}
+    target = _address_word(target_session) if target_session is not None else None
+    if target is not None:
+        if target in normalized or int(target, 16) == 0:
+            raise ValueError("handoff chain target session must be new and nonzero")
+        normalized.add(target)
     chain, head = _rpc([("eth_chainId", []), ("eth_getBlockByNumber", ["finalized", False])])
     if _quantity(chain) != PAPERTRADE_CHAIN_ID or not isinstance(head, dict):
         raise ValueError("handoff chain returned an unexpected finalized deployment")
@@ -151,8 +159,10 @@ def observe_old_sessions_on_chain(
 
     wallet_word = _address_word(account.wallet_address)
     absent = True
-    normalized = sorted({_address_word(address) for address in addresses})
-    for start in range(0, len(normalized), 32):
+    target_expiry = None
+    ordered = sorted(normalized)
+    for start in range(0, len(ordered), 32):
+        chunk = ordered[start : start + 32]
         results = _rpc(
             [
                 (
@@ -162,15 +172,20 @@ def observe_old_sessions_on_chain(
                         block_ref,
                     ],
                 )
-                for address in normalized[start : start + 32]
+                for address in chunk
             ]
         )
-        for result in results:
+        for address, result in zip(chunk, results, strict=True):
             registration = _hex_bytes(result, 64)
             if any(registration[:24]) or any(registration[32:44]):
                 raise ValueError("handoff chain returned an invalid session registration")
-            if any(registration):
+            if address == target:
+                target_expiry = int.from_bytes(registration[24:32], "big")
+            elif any(registration):
                 absent = False
-    if not 0 <= time.time() - timestamp <= maximum_age:
+    now = time.time()
+    if not 0 <= now - timestamp <= maximum_age:
         raise ValueError("handoff chain finalized block expired during observation")
-    return FinalizedSessionObservation(block, block_hash, timestamp, absent)
+    if target is not None and (target_expiry is None or target_expiry <= now):
+        raise ValueError("handoff chain target session is missing or expired")
+    return FinalizedSessionObservation(block, block_hash, timestamp, absent, target_expiry)

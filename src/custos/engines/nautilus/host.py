@@ -88,7 +88,10 @@ from custos.engines.nautilus.opening_inventory import (
     InventoryUnavailable,
     OpeningAccountInventory,
 )
-from custos.engines.nautilus.papertrade_platform_opening import PapertradeClosedOpening
+from custos.engines.nautilus.papertrade_platform_opening import (
+    PapertradeClosedOpening,
+    PapertradeTargetCredentialInvalid,
+)
 from custos.engines.nautilus.platform_account_identity import PlatformExecutionProcessFence
 from custos.engines.nautilus.portfolio_snapshot import (
     NautilusPortfolioSnapshot,
@@ -1214,7 +1217,7 @@ class NtTradingNodeHost:
         artifact: ActivatedEngineArtifactV1,
     ) -> str:
         if spec.get("connector") == "papertrade":
-            return await self._prepare_papertrade_opening(spec)
+            return await self._prepare_papertrade_opening(spec, credential)
         instance = str(spec.get("deployment_instance_id"))
         ledger_slot = self._okx_ledger_slots.get(instance)
         ledger_owner = None
@@ -1260,7 +1263,7 @@ class NtTradingNodeHost:
             safe_error = _safe_okx_deployment_error(exc, resolved.credential)
         raise safe_error from None
 
-    async def _prepare_papertrade_opening(self, spec: dict) -> Never:
+    async def _prepare_papertrade_opening(self, spec: dict, credential: dict) -> Never:
         fence = self._platform_process_fence
         if fence is None:
             raise EngineDependencyUnavailable(
@@ -1279,7 +1282,7 @@ class NtTradingNodeHost:
                 opening = await fence.open_papertrade_preparation(authority)
                 self._papertrade_opening = (instance, opening)
                 try:
-                    opening.prepare()
+                    opening.prepare(credential)
                     try:
                         witness = await opening.observe()
                     except (ValueError, OSError) as error:
@@ -1295,6 +1298,11 @@ class NtTradingNodeHost:
                     )
                 finally:
                     self._close_papertrade_opening()
+            except PapertradeTargetCredentialInvalid as error:
+                raise EngineDeploymentRefused(
+                    "papertrade_target_session_invalid",
+                    "registered Papertrade target credential does not match",
+                ) from error
             except PlatformFenceError as error:
                 if error.reason_code in {
                     "platform_account_occupied",
