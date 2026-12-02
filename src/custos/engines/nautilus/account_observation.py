@@ -63,6 +63,18 @@ class NativeAccountObservation:
     pending_client_order_ids: tuple[str, ...]
 
 
+def native_account_stamp(source: NativeAccountObservation) -> tuple[object, ...]:
+    """The account checkpoint attached to its Native cache event."""
+    return (
+        str(source.journal.store_id),
+        source.checkpoint_revision,
+        source.account_snapshot_keccak256,
+        source.account_material_keccak256,
+        str(source.source_epoch),
+        source.source_timestamp * 10**9,
+    )
+
+
 def _raw(value: object, *, positive: bool = False) -> int:
     if type(value) is not str or len(value) > 78 or re.fullmatch(r"0|[1-9][0-9]*", value) is None:
         raise ValueError("invalid canonical Native account raw integer")

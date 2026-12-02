@@ -173,6 +173,8 @@ class RunnerReservationBoundary:
         ):
             raise ExecutionControlUnavailable("opening gate belongs to another runtime")
         self.platform_opening_gate = platform_opening_gate
+        self._platform_risk_observation: Callable[[UUID, bool], None] | None = None
+        self._freeze_platform_risk: Callable[[], None] | None = None
         if isinstance(reduction_claims, str):
             if reduction_claims != "platform_memory" or (
                 control_guard is not None and control_guard.fence.control_source == "local"
@@ -211,6 +213,16 @@ class RunnerReservationBoundary:
             self._semantics = semantics
         elif self._semantics is None:
             self._semantics = semantics
+
+    def bind_platform_risk_observation(
+        self, observe: Callable[[UUID, bool], None], *, freeze: Callable[[], None]
+    ) -> None:
+        if self.platform_opening_gate is None or self._platform_risk_observation is not None:
+            raise ExecutionControlUnavailable(
+                "platform risk observation requires one signed runtime"
+            )
+        self._platform_risk_observation = observe
+        self._freeze_platform_risk = freeze
 
     @property
     def uses_durable_reductions(self) -> bool:
@@ -315,6 +327,36 @@ class RunnerReservationBoundary:
         return all(
             self._durable_reductions.begin_dispatch(item.client_order_id) for item in reservations
         )
+
+    @property
+    def has_platform_risk_observation(self) -> bool:
+        return self._platform_risk_observation is not None
+
+    def defer_platform_order_dispatch(self, dispatch: Callable[[], None]) -> None:
+        self._platform_risk_observation(self._policy_id, False)
+        self.platform_opening_gate.defer_dispatch_until_commit(dispatch)
+
+    def arm_committed_platform_order(
+        self, order: Any, reservations: tuple[_Reservation, ...]
+    ) -> None:
+        self.assert_opening_released()
+        self._require_risk_increasing_allowed()
+        (reservation,) = reservations
+        current = self._store.load_order_reservation_sync(
+            self._runtime_id, reservation.client_order_id
+        )
+        if (
+            current.state != "reserved"
+            or current.policy_id != self._policy_id
+            or current.client_order_id != str(order.client_order_id)
+            or current.reserved_notional != self._require_semantics().order_notional(order)
+        ):
+            raise RuntimeAuthorityError("Papertrade dispatch requires its committed reservation")
+        self._platform_risk_observation(self._policy_id, True)
+
+    def freeze_uncertain_platform_dispatch(self) -> None:
+        self._freeze_platform_risk()
+        self._fallback_breaker.fail_closed("runner_platform_dispatch_uncertain")
 
     def dispatch_failed(self, reservations: tuple[_Reservation, ...], *, command_id: Any) -> None:
         if self._durable_reductions is None:

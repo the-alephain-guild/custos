@@ -1166,6 +1166,20 @@ class PlatformProcessLease:
                 saved = self._record_papertrade_journal(connection, stored, observed)
             self._papertrade_journal = saved
 
+    def require_papertrade_journal(self, observed: RuntimeStoreIdentity) -> None:
+        self._require_open()
+        with self._state_lock:
+            self._require_open()
+            expected = self._papertrade_journal
+            if (
+                expected is None
+                or observed.store_id != expected.journal_id
+                or _papertrade_journal_file(expected.path) != expected.file_identity
+            ):
+                raise PlatformFenceError("platform_storage_binding_differs")
+            if observed.sequence < expected.minimum_revision:
+                raise PlatformFenceError("platform_storage_continuity_regressed")
+
     def _record_papertrade_journal(
         self, connection, expected: PlatformPapertradeJournal, observed: RuntimeStoreIdentity
     ) -> PlatformPapertradeJournal:

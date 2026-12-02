@@ -7,6 +7,7 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Protocol, cast
+from uuid import UUID
 
 from custos.core.engine_protocol import (
     ActivatedEngineArtifactV1,
@@ -34,13 +35,19 @@ from custos.core.runtime_authority import (
     RuntimeAccountIdentity,
     RuntimeAccountOccupied,
     RuntimeAuthorityError,
+    RuntimeRiskPending,
 )
 from custos.core.runtime_handoff_flat import (
     OPENING_OBSERVATION_MAX_AGE_SECONDS,
     HandoffFlatWitness,
     PapertradeOpeningObservation,
 )
-from custos.engines.nautilus.account_observation import account_observation
+from custos.engines.nautilus.account_observation import (
+    NativeAccountObservation,
+    account_observation,
+    native_account_stamp,
+    require_account_progress,
+)
 from custos.engines.nautilus.local_host import (
     _require_direct_connection,
     papertrade_stop_cutoff,
@@ -128,6 +135,8 @@ def _new_native_execution_hold() -> _NativeExecutionHold:
 class _NativeRiskBlocker(Protocol):
     def require_account_observation(self) -> None: ...
     def set_observation_valid_until_ns(self, until_ns: int) -> None: ...
+    def set_account_observation_valid_until_ns(self, digest: str, until_ns: int) -> None: ...
+    def is_frozen(self) -> bool: ...
     def freeze(self) -> None: ...
 
 
@@ -291,6 +300,7 @@ class PapertradeClosedOpening:
         self._execution_hold: _NativeExecutionHold | None = None
         self._execution_released = False
         self._risk_blocker: _NativeRiskBlocker | None = None
+        self._last_risk_observation: NativeAccountObservation | None = None
         self._strategy: Any = None
         self._stop_cancellations: set[str] = set()
         self._stop_closes: set[str] = set()
@@ -391,8 +401,13 @@ class PapertradeClosedOpening:
 
     def request_stop(self) -> None:
         self._stop_requested = True
+        self.freeze_risk_increase()
         if self._running is not None and not self._running.done():
             self._handle.stop()
+
+    def freeze_risk_increase(self) -> None:
+        if self._risk_blocker is not None:
+            self._risk_blocker.freeze()
 
     async def wait_for_stop(self) -> None:
         if self._running is not None:
@@ -417,27 +432,127 @@ class PapertradeClosedOpening:
         self._node.add_strategy(strategy)
         self._strategy = strategy
 
-    def _stop_observation(self):
-        account, journal, probe, target_session, window = self._prepared
-        source = account_observation(
+    def _read_account(self) -> NativeAccountObservation:
+        account, journal, probe, _, _ = self._prepared
+        return account_observation(
             probe.account_observation_json(),
             owner=f"{account.chain_id}:{account.exchange}:{account.wallet_address}:{_ACCOUNT_ID}",
             path=journal,
             account_id=_ACCOUNT_ID,
             client_id=_CLIENT_ID,
         )
-        if (
-            not source.account_source_healthy
-            or not source.reconciliation_complete
-            or source.trading_covered_block < source.source_block
-            or not 0 <= time.time() - source.source_timestamp <= _MAXIMUM_ACCOUNT_AGE
-            or source.session_key_address != target_session
-            or source.session_key_expiry_raw is None
-            or source.session_key_expiry_raw <= window.exit_until
+
+    def _account_source_ready(self, source: NativeAccountObservation) -> bool:
+        _, _, _, target_session, window = self._prepared
+        return (
+            source.account_source_healthy
+            and source.reconciliation_complete
+            and source.trading_covered_block >= source.source_block
+            and source.session_key_address == target_session
+            and source.session_key_expiry_raw is not None
+            and source.session_key_expiry_raw > window.exit_until
+        )
+
+    def _stop_observation(self):
+        source = self._read_account()
+        if not self._account_source_ready(source) or not (
+            0 <= time.time() - source.source_timestamp <= _MAXIMUM_ACCOUNT_AGE
         ):
             raise RuntimeAuthorityError("Papertrade STOP awaits a fresh reconciled account")
         self._lease.checkpoint_papertrade_journal(source.journal)
         return source
+
+    def require_fresh_risk_observation(self, policy_id: UUID, arm: bool, *, cache) -> None:
+        """Bind the current account digest to a signed risk-increasing dispatch."""
+        from custos.engines.nautilus.local_risk_cache import cache_risk_frame
+
+        blocker = self._risk_blocker
+        if (
+            blocker is None
+            or not self._execution_released
+            or self._stop_requested
+            or self._running is None
+            or self._running.done()
+            or blocker.is_frozen()
+        ):
+            raise RuntimeRiskPending("Papertrade Native risk increase is closed")
+        blocker.set_observation_valid_until_ns(0)
+        try:
+            source = self._read_account()
+            self._lease.require_papertrade_journal(source.journal)
+            frame = cache_risk_frame(cache, account_id=_ACCOUNT_ID, instrument_ids=())
+            if not self._account_source_ready(source) or any(
+                (
+                    source.pending_client_order_ids,
+                    source.venue_operation_intent_ids,
+                    source.queued_raw,
+                    source.queue_node_count,
+                    source.consumable_debt_raw,
+                )
+            ):
+                raise RuntimeRiskPending("Papertrade has no resolved Native account observation")
+            if frame.account_stamp != native_account_stamp(
+                source
+            ) or not self._risk_positions_match(source, frame.positions, cache):
+                raise RuntimeRiskPending("Papertrade cache and Native account do not agree")
+            previous = self._last_risk_observation
+            if previous is not None:
+                if source.journal.sequence < previous.journal.sequence:
+                    raise RuntimeRiskPending("Papertrade Native journal regressed")
+                require_account_progress(previous, source)
+        except RuntimeRiskPending:
+            raise
+        except (OSError, ValueError, RuntimeError) as error:
+            raise RuntimeRiskPending(
+                "Papertrade Native account observation is unavailable"
+            ) from error
+        policy_until = self._store.papertrade_risk_policy_deadline_ns(
+            self._authority,
+            policy_id,
+            {
+                position.position_id: (
+                    position.instrument_id,
+                    "buy" if position.is_long else "sell",
+                    position.quantity,
+                )
+                for position in frame.positions
+            },
+        )
+        observed_ns = source.source_timestamp * 10**9
+        until_ns = min(
+            observed_ns + _MAXIMUM_ACCOUNT_AGE * 10**9,
+            policy_until,
+            self.risk_increase_until * 10**9,
+        )
+        if not observed_ns <= time.time_ns() < until_ns:
+            raise RuntimeRiskPending("Papertrade Native account observation is stale")
+        if arm:
+            blocker.set_account_observation_valid_until_ns(
+                source.account_snapshot_keccak256, until_ns
+            )
+            self._last_risk_observation = source
+
+    @staticmethod
+    def _risk_positions_match(source: NativeAccountObservation, rows, cache) -> bool:
+        from nautilus_trader.model import InstrumentId
+
+        positions = {row.position_id: row for row in rows}
+        if set(positions) != {row.position_id for row in source.positions}:
+            return False
+        for row in source.positions:
+            position = positions[row.position_id]
+            if (
+                row.use_debt
+                or position.instrument_id != row.instrument_id
+                or position.is_long != row.is_long
+                or not papertrade_position_size_matches(
+                    row,
+                    position.quantity,
+                    cache.instrument(InstrumentId.from_str(row.instrument_id)),
+                )
+            ):
+                return False
+        return True
 
     @staticmethod
     def _stop_is_flat(source, positions, orders) -> bool:

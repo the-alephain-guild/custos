@@ -77,6 +77,9 @@ class PlatformOpeningGate:
     def defer_refusal(self, callback: Callable[[], None]) -> bool:
         return self._store.defer_opening_control_callback(callback)
 
+    def defer_dispatch_until_commit(self, callback: Callable[[], None]) -> None:
+        self._store.defer_opening_dispatch_until_commit(self.authority, callback)
+
     async def current_observation_desired(self):
         current = await self._store.load_durable_desired_command(
             self.authority.deployment_instance_id

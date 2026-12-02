@@ -394,9 +394,18 @@ the one-shot release with the current signed desired command and original
 process lease. A newer STOP retires the previous opening authority.
 
 The released node uses ordinary risk observations and retires its flat-only
-opening read. A replacement process requires its own recovery proof. The
-separate Native account freshness control remains closed until the running
-risk supervisor supplies a valid observation.
+opening read. A replacement process requires its own recovery proof.
+
+A Papertrade risk increase rechecks the original Native account, its cache
+checkpoint, and the signed risk ledger covering its current positions. The
+runner first commits the order reservation. Its owner loop then checks the
+current opening authorization, policy, reservation and account again before
+binding Native submission to that account digest. The deadline is bounded by
+the source observation, the effective risk policy and the signed execution
+window. A changed digest or expired deadline denies the Native send.
+Account data that is stale, unreconciled or inconsistent with the risk
+ledger cannot authorize an increase. Signed STOP and reduction keep their
+existing exit checks.
 
 ### Local operator ingress
 

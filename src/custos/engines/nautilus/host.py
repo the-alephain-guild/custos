@@ -1349,6 +1349,10 @@ class NtTradingNodeHost:
         self._claim_execution_account_partition(spec, identity)
         boundary.platform_opening_gate.bind_process_lease(lease)
         cache, handle, portfolio = node.cache, node.handle(), node.portfolio
+        boundary.bind_platform_risk_observation(
+            functools.partial(opening.require_fresh_risk_observation, cache=cache),
+            freeze=opening.freeze_risk_increase,
+        )
         fact_context = self._build_runner_fact_context(
             spec, credential, identity, runtime_strategy=strategy
         )
@@ -3490,6 +3494,9 @@ class NtTradingNodeHost:
                 reason=reason,
             )
             return
+        papertrade = self._papertrade_runtimes.get(deployment_instance_id)
+        if papertrade is not None:
+            papertrade.freeze_risk_increase()
         # Before reading the positions, and regardless of what they say: the breaker's
         # freeze only stops new submissions, and an order the venue has already
         # accepted is past that gate. Whether a position is open right now says

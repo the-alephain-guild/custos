@@ -1663,7 +1663,7 @@ async def test_held_papertrade_observation_drains_before_releasing_lock(
 
         monkeypatch.setattr(engine_profile, "ENGINE_PROFILE_ID", opening.PAPERTRADE_HOLD_PROFILE_ID)
         hold = object()
-        blocker = object()
+        blocker = SimpleNamespace(freeze=lambda: None)
         monkeypatch.setattr(opening, "_new_native_execution_hold", lambda: hold, raising=False)
         monkeypatch.setattr(opening, "_new_native_risk_blocker", lambda: blocker)
         strategy = papertrade_platform_artifact.create_strategy()

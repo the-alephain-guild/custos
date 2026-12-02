@@ -6,10 +6,11 @@ import ipaddress
 import json
 import math
 import os
+import sqlite3
 import threading
 import time
 from dataclasses import replace
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from importlib import import_module
 from importlib.metadata import version
@@ -282,7 +283,25 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
     from custos.engines.nautilus.native_opening_inventory import NativeRuntimeArtifactIdentity
 
     emitter = RunnerFactEmitter(state._outbox, state._identity, lambda: None)
-    policy_id = uuid4()
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from custos.core.utc_time import render_utc
+    from tests.test_runner_policy_runtime import _verified_policy
+
+    policy_time = datetime.now(UTC).replace(microsecond=0)
+    verified_policy = _verified_policy(
+        Ed25519PrivateKey.from_private_bytes(bytes([89]) * 32),
+        tenant_id=verified.command.tenant_id,
+        runner_id=verified.command.runner_id,
+        trading_mode="live",
+        settlement_currency="USDC",
+        max_order="500",
+        max_total="2000",
+        effective_at=render_utc(policy_time - timedelta(minutes=1)),
+        expires_at=render_utc(policy_time + timedelta(hours=1)),
+    )
+    await state.record_verified_runner_safety_policy(verified_policy)
+    policy_id = verified_policy.policy.policy_id
     boundary = RunnerReservationBoundary(
         store=PlatformReservationStore(
             state, deployment_instance_id=authority.deployment_instance_id
@@ -329,13 +348,11 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
     execution_config = adapter.PapertradeExecutionClientConfig
     data_config = adapter.PapertradeDataClientConfig
     native_holds = []
-    native_blockers = []
 
     def captured_configuration(*args, **kwargs):
         hold = kwargs["execution_hold"]
         assert type(hold) is adapter.PapertradeExecutionHold
         native_holds.append(hold)
-        native_blockers.append(kwargs["risk_blocker"])
         return execution_config(*args, origin=origin, rpc_url=origin + "rpc", **kwargs)
 
     monkeypatch.setattr(adapter, "PapertradeExecutionClientConfig", captured_configuration)
@@ -528,11 +545,7 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
             == "recorded"
         )
 
-        async def refresh_after(timestamp):
-            cutoff = datetime.fromisoformat(timestamp).timestamp()
-            delay = math.ceil(cutoff) + 1 - real_time()
-            if delay > 0:
-                await asyncio.sleep(delay)
+        async def advance_account():
             with scenario.lock:
                 scenario.advance()
                 next_block = scenario.wallet["indexedThroughBlock"]
@@ -548,6 +561,13 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                     return False
 
             await _until(advanced, runtime.task)
+
+        async def refresh_after(timestamp):
+            cutoff = datetime.fromisoformat(timestamp).timestamp()
+            delay = math.ceil(cutoff) + 1 - real_time()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            await advance_account()
             await collect()
             return await host.runner_fact_opening_bundle(instance, deployment.currency)
 
@@ -589,8 +609,6 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
             assert not await host.release_confirmed_papertrade(awaiting_confirmation, auth)
             assert not host._papertrade_runtimes[instance].execution_released
         await publish_one(2)
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
         from custos.core.runner_command_intake import VerifiedOpeningConfirmation
         from custos.core.runner_fact import RunnerStateAuthorityError
         from tests.test_runner_opening_release_command import signed
@@ -749,33 +767,78 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
             )
         if signed_stop:
             from nautilus_trader.model import (
+                AccountId,
                 ClientId,
                 InstrumentId,
                 OrderSide,
                 Quantity,
                 TimeInForce,
             )
-            from nautilus_trader.trading import Strategy
 
             from custos.core.runtime_authority import RuntimeAuthorityError
 
             assert release_native and endpoint.hostname in {"127.0.0.1", "localhost"}
-            # Seed one actual fill on the loopback relayer. This override is
-            # confined to the fixture; production risk refresh is separate.
-            blocker = native_blockers[0]
-            blocker.set_account_observation_valid_until_ns(
-                fresh.inventory["native_capture"]["native_account_snapshot_keccak256"],
-                time.time_ns() + 10**10,
+
+            def buy():
+                return strategy.order_factory.market(
+                    InstrumentId.from_str("BTC-USD-PERP.PAPERTRADE"),
+                    OrderSide.BUY,
+                    Quantity.from_str("500"),
+                    quote_quantity=True,
+                    time_in_force=TimeInForce.GTC,
+                )
+
+            held = host._papertrade_runtimes[instance]
+            expiry = held._read_account().source_timestamp + opening._MAXIMUM_ACCOUNT_AGE
+            await asyncio.sleep(max(0, expiry - real_time() + 0.05))
+            stale_order = buy()
+            assert strategy.submit_order(stale_order, client_id=ClientId("PAPERTRADE")) is False
+            assert runtime.cache.order(stale_order.client_order_id) is None and not scenario.posts
+            await advance_account()
+            await _until(
+                lambda: (
+                    runtime.cache.account(AccountId("PAPERTRADE-001")).last_event.ts_event
+                    >= scenario.wallet["indexedThroughTimestamp"] * 10**9
+                ),
+                runtime.task,
             )
-            opening_order = strategy.order_factory.market(
-                InstrumentId.from_str("BTC-USD-PERP.PAPERTRADE"),
-                OrderSide.BUY,
-                Quantity.from_str("500"),
-                quote_quantity=True,
-                time_in_force=TimeInForce.GTC,
+            rolled_back = buy()
+            connect = state._outbox._connect
+
+            class FailReservationCommit:
+                def __init__(self, connection):
+                    self._connection = connection
+
+                def __getattr__(self, name):
+                    return getattr(self._connection, name)
+
+                def commit(self):
+                    row = self._connection.execute(
+                        "SELECT state FROM order_reservation WHERE client_order_id=?",
+                        (str(rolled_back.client_order_id),),
+                    ).fetchone()
+                    if row is not None and row["state"] == "reserved":
+                        raise sqlite3.OperationalError(
+                            "injected Papertrade reservation commit failure"
+                        )
+                    return self._connection.commit()
+
+            with monkeypatch.context() as fault:
+                fault.setattr(state._outbox, "_connect", lambda: FailReservationCommit(connect()))
+                with pytest.raises(sqlite3.OperationalError, match="reservation commit failure"):
+                    strategy.submit_order(rolled_back, client_id=ClientId("PAPERTRADE"))
+            await asyncio.sleep(0.15)
+            assert not state.has_order_reservation_sync(
+                authority.deployment_instance_id, str(rolled_back.client_order_id)
             )
-            Strategy.submit_order(strategy, opening_order, client_id=ClientId("PAPERTRADE"))
+            assert runtime.cache.order(rolled_back.client_order_id) is None and not scenario.posts
+            opening_order = buy()
+            assert strategy.submit_order(opening_order, client_id=ClientId("PAPERTRADE")) is True
             await _until(lambda: scenario.ids.get("openPosition"), runtime.task)
+            print(
+                "The signed risk boundary rejected stale cash and admitted a reconciled Native order",
+                flush=True,
+            )
             assert scenario.posts[0]["signed"]["size"] == str(100 * 10**18)
             assert scenario.posts[0]["signed"]["leverage"] == "5"
             with scenario.lock:
@@ -786,6 +849,28 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                 scenario.wallet["funds"]["availableBalance"] = scenario.wallet["balance"]
             await _until(lambda: runtime.cache.positions_open(), runtime.task)
             assert [str(position.id) for position in runtime.cache.positions_open()] == ["PT-9001"]
+            with boundary.dispatch_control():
+                held.require_fresh_risk_observation(policy_id, False, cache=runtime.cache)
+            with state._outbox._connect() as connection:
+                (risk_lot,) = connection.execute(
+                    "SELECT * FROM runner_position_exposure_lot WHERE position_id='PT-9001'"
+                ).fetchall()
+                connection.execute(
+                    "DELETE FROM runner_position_exposure_lot WHERE position_id='PT-9001'"
+                )
+            try:
+                unowned = buy()
+                assert strategy.submit_order(unowned, client_id=ClientId("PAPERTRADE")) is False
+                assert (
+                    runtime.cache.order(unowned.client_order_id) is None
+                    and len(scenario.posts) == 1
+                )
+            finally:
+                with state._outbox._connect() as connection:
+                    connection.execute(
+                        "INSERT INTO runner_position_exposure_lot VALUES(?,?,?,?,?,?)",
+                        tuple(risk_lot),
+                    )
             with pytest.raises(RuntimeAuthorityError, match="requires its signed STOP"):
                 await host.stop(instance)
             assert not runtime.task.done() and len(scenario.posts) == 1

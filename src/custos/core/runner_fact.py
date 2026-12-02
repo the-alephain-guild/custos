@@ -3126,6 +3126,7 @@ class _OpeningControlContext(threading.local):
         self.connection: sqlite3.Connection | None = None
         self.scope: tuple | None = None
         self.after_release: list[Callable[[], None]] = []
+        self.after_commit: list[Callable[[], None]] = []
 
 
 def _ledger_authority_copy(authority: RunnerFactAuthority) -> RunnerFactAuthority:
@@ -6253,10 +6254,13 @@ class RunnerStateStore:
             authority.trading_mode,
         )
         control.after_release = []
+        control.after_commit = []
+        committed = False
         try:
             connection.execute("BEGIN IMMEDIATE")
             yield connection
             connection.commit()
+            committed = True
         except RunnerPostTradeRiskBreach:
             if commit_risk_breach:
                 connection.commit()
@@ -6269,9 +6273,14 @@ class RunnerStateStore:
         finally:
             connection.close()
             callbacks = control.after_release
+            committed_callbacks = control.after_commit
             control.connection = None
             control.scope = None
             control.after_release = []
+            control.after_commit = []
+            if committed:
+                for callback in committed_callbacks:
+                    callback()
             for callback in callbacks:
                 callback()
 
@@ -6296,6 +6305,18 @@ class RunnerStateStore:
             return False
         control.after_release.append(callback)
         return True
+
+    def defer_opening_dispatch_until_commit(
+        self, authority: EngineLifecycleAuthority, callback: Callable[[], None]
+    ) -> None:
+        control = self._outbox._opening_control
+        with self._outbox.scoped_connection(
+            instance=authority.deployment_instance_id
+        ) as connection:
+            if connection is not control.connection or not connection.in_transaction:
+                raise RunnerStateAuthorityError("dispatch requires a pending signed transaction")
+            self._opening_gate_state(connection, authority)
+            control.after_commit.append(callback)
 
     def _opening_gate_state(
         self,
@@ -7816,6 +7837,53 @@ class RunnerStateStore:
             fingerprint=str(row["fingerprint"]),
             verified_event_bytes_sha256=str(row["verified_event_bytes_digest"]),
         )
+
+    def papertrade_risk_policy_deadline_ns(
+        self,
+        authority: EngineLifecycleAuthority,
+        policy_id: UUID,
+        positions: Mapping[str, tuple[str, str, Decimal]],
+    ) -> int:
+        """Check the Native position book against the current signed policy ledger."""
+        instance = str(authority.deployment_instance_id)
+        control = self._outbox._opening_control
+        if control.connection is None or not control.connection.in_transaction:
+            raise RunnerStateAuthorityError("Papertrade risk requires current dispatch control")
+        with self._outbox.scoped_connection(instance=instance) as connection:
+            self._opening_gate_state(connection, authority)
+            policy = self._reservation_policy(
+                connection, str(policy_id), deployment_instance_id=instance
+            )
+            self._require_runner_risk_unlatched(connection, policy)
+            rows = connection.execute(
+                """
+                SELECT lot.position_id, lot.instrument_id, lot.side, reservation.filled_quantity
+                FROM order_reservation AS reservation
+                LEFT JOIN runner_position_exposure_lot AS lot
+                  ON lot.deployment_instance_id = reservation.deployment_instance_id
+                 AND lot.client_order_id = reservation.client_order_id
+                WHERE reservation.deployment_instance_id = ?
+                  AND reservation.filled_quantity != '0'
+                """,
+                (instance,),
+            )
+            quantities = dict.fromkeys(positions, Decimal(0))
+            for row in rows:
+                position = positions.get(row["position_id"])
+                quantity = Decimal(row["filled_quantity"])
+                if not quantity:
+                    continue
+                if (
+                    position is None
+                    or position[:2] != (row["instrument_id"], row["side"])
+                    or not quantity.is_finite()
+                    or quantity < 0
+                ):
+                    raise RunnerStateAuthorityError("Papertrade position has no matching risk lot")
+                quantities[row["position_id"]] += quantity
+            if any(quantities[key] != position[2] for key, position in positions.items()):
+                raise RunnerStateAuthorityError("Papertrade risk lots differ from Native positions")
+            return int(policy["expires_at_ns"])
 
     async def reserve_order_notional(
         self,

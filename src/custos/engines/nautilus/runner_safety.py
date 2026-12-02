@@ -34,11 +34,12 @@ import hashlib
 import json
 import math
 import re
+from asyncio import get_running_loop
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
-from functools import wraps
+from functools import partial, wraps
 from typing import Any
 from uuid import uuid4
 
@@ -683,6 +684,13 @@ class RunnerSafetyOrderGate:
             intent = _SubmitIntent(order, args, kwargs)
             reservations = self._boundary.before_submit_order(intent)
             self._boundary.assert_control_current()
+            if reservations and self._boundary.has_platform_risk_observation:
+                loop = get_running_loop()
+                dispatch = partial(
+                    self._submit_committed_platform_order, submit, intent, reservations
+                )
+                self._boundary.defer_platform_order_dispatch(partial(loop.call_soon, dispatch))
+                return True
             if not self._boundary.before_dispatch(reservations):
                 self._refuse((order,), "custos_local_close_already_dispatched")
                 return False
@@ -696,6 +704,12 @@ class RunnerSafetyOrderGate:
             self._refuse((order,), self._reservation_refusal_reason(exc), exc=exc)
             return False
         except Exception as exc:  # noqa: BLE001 - every refusal reason is reported below
+            if reservations and self._boundary.has_platform_risk_observation:
+                self._compensate(
+                    lambda: self._boundary.rollback_submit(
+                        reservations, command_id=runner_command_id(intent)
+                    )
+                )
             self._refuse((order,), self._reservation_refusal_reason(exc), exc=exc)
             return False
         try:
@@ -708,6 +722,25 @@ class RunnerSafetyOrderGate:
                 )
             )
             raise
+
+    def _submit_committed_platform_order(self, submit, intent, reservations) -> None:
+        entered_submit = False
+        try:
+            with self._boundary.dispatch_control():
+                self._boundary.arm_committed_platform_order(intent.order, reservations)
+                entered_submit = True
+                submit(intent.order, *intent.dispatch_args, **intent.dispatch_kwargs)
+        except Exception as exc:  # noqa: BLE001 - dispatch may have left the process
+            if entered_submit:
+                self._boundary.freeze_uncertain_platform_dispatch()
+                _log.error("runner_platform_dispatch_uncertain", error_type=type(exc).__name__)
+                return
+            self._compensate(
+                lambda: self._boundary.rollback_submit(
+                    reservations, command_id=runner_command_id(intent)
+                )
+            )
+            self._refuse((intent.order,), self._reservation_refusal_reason(exc), exc=exc)
 
     @_serialized_dispatch
     def submit_order_list(

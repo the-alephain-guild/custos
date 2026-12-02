@@ -10,7 +10,10 @@ from typing import Literal
 from custos.core.local_runtime_state import RuntimeLease
 from custos.core.loss_math import adverse_collateral_pnl
 from custos.core.runtime_authority import RuntimeAuthorityError, RuntimeStorageUnavailable
-from custos.engines.nautilus.account_observation import NativeAccountObservation
+from custos.engines.nautilus.account_observation import (
+    NativeAccountObservation,
+    native_account_stamp,
+)
 from custos.engines.nautilus.local_reductions import (
     LocalPapertradeReductions,
     matches_native_dispatch,
@@ -34,17 +37,6 @@ FaultReason = Literal["account", "marks", "cohort"]
 class PapertradeRiskSample:
     observation: CashRiskObservation
     fault: FaultReason | None
-
-
-def _stamp(source: NativeAccountObservation) -> tuple[object, ...]:
-    return (
-        str(source.journal.store_id),
-        source.checkpoint_revision,
-        source.account_snapshot_keccak256,
-        source.account_material_keccak256,
-        str(source.source_epoch),
-        source.source_timestamp * 10**9,
-    )
 
 
 def _same_account(first: NativeAccountObservation, second: NativeAccountObservation) -> bool:
@@ -105,7 +97,9 @@ class PapertradeRiskSource:
     def _costs(
         self, source: NativeAccountObservation, frame: CacheRiskFrame, cohort: LocalRiskCohort
     ) -> tuple[bool, set[str]]:
-        ready = source.reconciliation_complete and frame.account_stamp == _stamp(source)
+        ready = source.reconciliation_complete and frame.account_stamp == native_account_stamp(
+            source
+        )
         pending: set[str] = set()
         positions = {row.position_id: row for row in source.positions}
         cached = {row.position_id: row for row in frame.positions}
