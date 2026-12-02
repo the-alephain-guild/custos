@@ -60,6 +60,28 @@ def _strategy_registration_scope() -> AbstractContextManager[None]:
     return strategy_registration_scope()
 
 
+def configure_papertrade_position_routing(config: object) -> object:
+    """Select the venue's native per-position routing before constructing a strategy."""
+    from custos_toolkit.config import ConfigWrapper
+
+    if type(config) is not ConfigWrapper or config.trading.get("connector") != "papertrade":
+        raise ValueError("strategy must supply a Papertrade toolkit configuration")
+    raw = dict(config.raw)
+    trading = raw.get("trading")
+    if not isinstance(trading, dict):
+        raise ValueError("Papertrade strategy has no execution configuration")
+    raw["trading"] = {**trading, "position_mode": "HEDGE"}
+    return ConfigWrapper(raw)
+
+
+def _configure_platform_live_position_routing(config: object) -> object:
+    from custos_toolkit.config import ConfigWrapper
+
+    if type(config) is ConfigWrapper and config.trading.get("connector") == "papertrade":
+        return configure_papertrade_position_routing(config)
+    return config
+
+
 class NautilusRuntimeEntryPointLoaderV1:
     """Load one verified adapter without any source-path compatibility fallback.
 
@@ -87,6 +109,11 @@ class NautilusRuntimeEntryPointLoaderV1:
             entry_point=entry_point,
             effective_config=effective_config,
             execution_context=execution_context,
+            configure=(
+                _configure_platform_live_position_routing
+                if execution_context.trading_mode == "live"
+                else None
+            ),
         )
 
     def load_local(
@@ -286,4 +313,5 @@ class NautilusRuntimeEntryPointLoaderV1:
 __all__ = [
     "NautilusRuntimeEntryPointError",
     "NautilusRuntimeEntryPointLoaderV1",
+    "configure_papertrade_position_routing",
 ]

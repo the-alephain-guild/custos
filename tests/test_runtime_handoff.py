@@ -653,6 +653,8 @@ async def signed_handoff_target(commitment_material, tmp_path, request):
         {
             "connector": "papertrade",
             "trading_mode": "live",
+            "pairs": ["BTC-USD-PERP"],
+            "leverage": 5,
             "tenant_id": prepared.tenant_id,
             "runner_id": str(prepared.target_runner_id),
             "instance_id": str(handoff.target_run_id),
@@ -714,6 +716,106 @@ def papertrade_platform_credential(signed_handoff_target):
     }
 
 
+@pytest.fixture
+def papertrade_platform_artifact(signed_handoff_target):
+    OmsType = pytest.importorskip("nautilus_trader.model").OmsType
+
+    _, _, _, _, verified = signed_handoff_target
+    scope = verified.command.to_runtime_spec()
+    strategy_config = SimpleNamespace(
+        trading=SimpleNamespace(
+            connector=scope.connector, pairs=scope.pairs, leverage=scope.leverage
+        ),
+        external_order_instrument_ids=[f"{pair}.PAPERTRADE" for pair in scope.pairs],
+        oms_type=OmsType.HEDGING,
+    )
+    return SimpleNamespace(
+        activation_id="papertrade-test-activation",
+        create_strategy=lambda: SimpleNamespace(config=strategy_config),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", ["claims", "pairs", "leverage", "fractional_leverage", "oms", "raw_oms", "activation"]
+)
+async def test_host_rejects_mismatched_papertrade_strategy_before_creating_journal(
+    signed_handoff_target,
+    papertrade_platform_credential,
+    papertrade_platform_artifact,
+    tmp_path,
+    monkeypatch,
+    case,
+):
+    from nautilus_trader.model import OmsType
+
+    from custos.core.engine_protocol import EngineDeploymentRefused
+    from custos.core.platform_process_fence import PlatformProcessRegistry
+    from custos.engines.nautilus import papertrade_platform_opening as opening
+    from custos.engines.nautilus.host import NtTradingNodeHost
+    from custos.engines.nautilus.platform_account_identity import PlatformExecutionProcessFence
+
+    handoff, owner, _, store, verified = signed_handoff_target
+    authority = EngineLifecycleAuthority.from_verified_command(verified)
+    platform = PlatformProcessRegistry.initialize(tmp_path / "platform", host_scope_id=uuid4())
+    platform.register_store(store)
+    fence = PlatformExecutionProcessFence(platform, store)
+    built = []
+    strategy = papertrade_platform_artifact.create_strategy()
+    reason = "strategy_trading_scope_mismatch"
+    if case == "claims":
+        strategy.config.external_order_instrument_ids = ["ETH-USD-PERP.PAPERTRADE"]
+    elif case == "pairs":
+        strategy.config.trading.pairs = ["ETH-USD-PERP"]
+    elif case == "leverage":
+        strategy.config.trading.leverage = 2
+    elif case == "fractional_leverage":
+        strategy.config.trading.leverage = 5.5
+    elif case in {"oms", "raw_oms"}:
+        strategy.config.oms_type = OmsType.NETTING if case == "oms" else int(OmsType.HEDGING)
+        reason = "papertrade_strategy_position_routing_invalid"
+    else:
+        papertrade_platform_artifact.activation_id = ""
+        reason = "strategy_activation_missing"
+
+    def create_strategy():
+        assert handoff.observe(owner).lock_state == "held"
+        return strategy
+
+    papertrade_platform_artifact.create_strategy = create_strategy
+
+    async def open_preparation(actual_authority):
+        assert actual_authority == authority
+        return opening.PapertradeClosedOpening(platform, store, handoff, authority)
+
+    def build(*_args):
+        built.append(True)
+        raise AssertionError("mismatched strategy reached Native construction")
+
+    monkeypatch.setattr(fence, "open_papertrade_preparation", open_preparation)
+    monkeypatch.setattr(opening, "_build_native_node", build)
+    command = verified.command.to_runtime_spec().model_dump(mode="python")
+    if case in {"pairs", "claims"}:
+        command["pairs"] = ["ETH-USD-PERP"]
+    elif case == "leverage":
+        command["leverage"] = 2
+    try:
+        host = NtTradingNodeHost(platform_process_fence=fence)
+        with pytest.raises(EngineDeploymentRefused) as refusal:
+            await host.deploy(
+                command,
+                papertrade_platform_credential,
+                papertrade_platform_artifact,
+            )
+        assert refusal.value.reason_code == reason
+        assert not tuple((tmp_path / "platform").glob("papertrade-*.redb"))
+        assert built == []
+        assert store.platform_process_snapshot(authority).current_owner_id is None
+        assert handoff.observe(owner).lock_state == "free"
+    finally:
+        platform.close()
+
+
 @pytest.mark.asyncio
 async def test_platform_process_owns_the_original_lock_until_it_closes(
     signed_handoff_target, papertrade_process_account, tmp_path
@@ -767,6 +869,7 @@ async def test_platform_process_owns_the_original_lock_until_it_closes(
 async def test_papertrade_native_probe_precedes_platform_binding(
     signed_handoff_target,
     papertrade_platform_credential,
+    papertrade_platform_artifact,
     tmp_path,
     monkeypatch,
     same_wallet,
@@ -819,19 +922,23 @@ async def test_papertrade_native_probe_precedes_platform_binding(
     prepared = opening.PapertradeClosedOpening(registry, store, handoff, authority)
     try:
         if same_wallet:
-            prepared.prepare(papertrade_platform_credential)
+            prepared.prepare(papertrade_platform_credential, artifact=papertrade_platform_artifact)
             assert store.load_opening_gate_state_sync(authority) == "awaiting_release"
             assert store.platform_process_snapshot(authority).current_owner_id is not None
             assert handoff.observe(owner).lock_state == "held"
             assert events == ["build", "probe"]
         elif not dispose_blocked:
             with pytest.raises(PlatformFenceError, match="platform_adapter_identity_differs"):
-                prepared.prepare(papertrade_platform_credential)
+                prepared.prepare(
+                    papertrade_platform_credential, artifact=papertrade_platform_artifact
+                )
             assert store.platform_process_snapshot(authority).current_owner_id is None
             assert handoff.observe(owner).lock_state == "free"
         else:
             with pytest.raises(RuntimeError, match="injected disposal failure"):
-                prepared.prepare(papertrade_platform_credential)
+                prepared.prepare(
+                    papertrade_platform_credential, artifact=papertrade_platform_artifact
+                )
             assert store.platform_process_snapshot(authority).current_owner_id is None
             assert handoff.observe(owner).lock_state == "held"
     finally:
@@ -845,7 +952,12 @@ async def test_papertrade_native_probe_precedes_platform_binding(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("same_wallet", [True, False])
 async def test_fixed_papertrade_node_is_checked_by_the_host_before_start(
-    signed_handoff_target, papertrade_platform_credential, tmp_path, monkeypatch, same_wallet
+    signed_handoff_target,
+    papertrade_platform_credential,
+    papertrade_platform_artifact,
+    tmp_path,
+    monkeypatch,
+    same_wallet,
 ):
     pytest.importorskip("nautilus_trader.adapters.papertrade")
     import nautilus_trader
@@ -885,10 +997,10 @@ async def test_fixed_papertrade_node_is_checked_by_the_host_before_start(
     command = verified.command.to_runtime_spec().model_dump(mode="python")
     if same_wallet:
         with pytest.raises(EngineDependencyUnavailable, match="signed opening observation"):
-            await host.deploy(command, papertrade_platform_credential, object())
+            await host.deploy(command, papertrade_platform_credential, papertrade_platform_artifact)
     else:
         with pytest.raises(EngineDeploymentRefused) as refusal:
-            await host.deploy(command, papertrade_platform_credential, object())
+            await host.deploy(command, papertrade_platform_credential, papertrade_platform_artifact)
         assert refusal.value.reason_code == "platform_adapter_identity_differs"
     snapshot = store.platform_process_snapshot(authority)
     assert (snapshot.current_owner_id is not None) == same_wallet
@@ -911,7 +1023,11 @@ async def test_fixed_papertrade_node_is_checked_by_the_host_before_start(
     indirect=True,
 )
 async def test_signed_platform_window_fails_before_native_build(
-    signed_handoff_target, papertrade_platform_credential, tmp_path, monkeypatch
+    signed_handoff_target,
+    papertrade_platform_credential,
+    papertrade_platform_artifact,
+    tmp_path,
+    monkeypatch,
 ):
     from custos.core.engine_protocol import EngineDeploymentRefused
     from custos.core.platform_process_fence import PlatformProcessRegistry
@@ -929,7 +1045,7 @@ async def test_signed_platform_window_fails_before_native_build(
     monkeypatch.setattr(opening, "_build_native_node", refuse_build)
     try:
         with pytest.raises(EngineDeploymentRefused, match="execution window") as refusal:
-            prepared.prepare(papertrade_platform_credential)
+            prepared.prepare(papertrade_platform_credential, artifact=papertrade_platform_artifact)
         assert refusal.value.reason_code == "papertrade_execution_window_invalid"
         assert handoff.observe(owner).lock_state == "free"
         assert store.platform_process_snapshot(authority).current_owner_id is None
@@ -940,7 +1056,11 @@ async def test_signed_platform_window_fails_before_native_build(
 
 @pytest.mark.asyncio
 async def test_platform_native_never_starts_if_session_does_not_cover_exit(
-    signed_handoff_target, papertrade_platform_credential, tmp_path, monkeypatch
+    signed_handoff_target,
+    papertrade_platform_credential,
+    papertrade_platform_artifact,
+    tmp_path,
+    monkeypatch,
 ):
     import json
 
@@ -980,7 +1100,7 @@ async def test_platform_native_never_starts_if_session_does_not_cover_exit(
     monkeypatch.setattr(opening, "_build_native_node", build)
     monkeypatch.setattr(opening, "_native_journal_probe", lambda node: node.probe)
     try:
-        prepared.prepare(papertrade_platform_credential)
+        prepared.prepare(papertrade_platform_credential, artifact=papertrade_platform_artifact)
         with pytest.raises(RuntimeAuthorityError, match="cover the signed exit deadline"):
             await prepared.observe()
         assert handoff.observe(owner).lock_state == "held"
@@ -996,7 +1116,12 @@ async def test_platform_native_never_starts_if_session_does_not_cover_exit(
     "case", ["recover", "missing", "replacement", "uuid", "rollback", "session"]
 )
 async def test_signed_papertrade_reopens_only_the_registered_journal(
-    signed_handoff_target, papertrade_platform_credential, tmp_path, monkeypatch, case
+    signed_handoff_target,
+    papertrade_platform_credential,
+    papertrade_platform_artifact,
+    tmp_path,
+    monkeypatch,
+    case,
 ):
     import json
 
@@ -1049,7 +1174,7 @@ async def test_signed_papertrade_reopens_only_the_registered_journal(
     monkeypatch.setattr(opening, "_native_journal_probe", lambda node: node.probe)
     first = opening.PapertradeClosedOpening(registry, store, handoff, authority)
     try:
-        first.prepare(papertrade_platform_credential)
+        first.prepare(papertrade_platform_credential, artifact=papertrade_platform_artifact)
         assert store.load_opening_gate_state_sync(authority) == "awaiting_release"
         revision = 6
     finally:
@@ -1073,7 +1198,7 @@ async def test_signed_papertrade_reopens_only_the_registered_journal(
     second = opening.PapertradeClosedOpening(reopened, store, handoff, authority)
     try:
         if case == "recover":
-            second.prepare(credential)
+            second.prepare(credential, artifact=papertrade_platform_artifact)
             assert handoff.observe(owner).lock_state == "held"
             assert len(calls) == 2
             assert calls[1].path == path
@@ -1106,7 +1231,7 @@ async def test_signed_papertrade_reopens_only_the_registered_journal(
                 "session": "platform_storage_binding_differs",
             }[case]
             with pytest.raises(PlatformFenceError, match=expected):
-                second.prepare(credential)
+                second.prepare(credential, artifact=papertrade_platform_artifact)
             assert len(calls) == (2 if case in {"uuid", "rollback"} else 1)
     finally:
         second.close()
@@ -1191,7 +1316,13 @@ def _assert_forked_checkpoint_refuses(lease, observed):
     ],
 )
 async def test_held_papertrade_observation_drains_before_releasing_lock(
-    signed_handoff_target, papertrade_platform_credential, flat_wallet, tmp_path, monkeypatch, case
+    signed_handoff_target,
+    papertrade_platform_credential,
+    papertrade_platform_artifact,
+    flat_wallet,
+    tmp_path,
+    monkeypatch,
+    case,
 ):
     import json
 
@@ -1336,7 +1467,9 @@ async def test_held_papertrade_observation_drains_before_releasing_lock(
     monkeypatch.setattr(fence, "open_papertrade_preparation", open_preparation)
     host = NtTradingNodeHost(platform_process_fence=fence)
     command = verified.command.to_runtime_spec().model_dump(mode="python")
-    deployment = asyncio.create_task(host.deploy(command, papertrade_platform_credential, object()))
+    deployment = asyncio.create_task(
+        host.deploy(command, papertrade_platform_credential, papertrade_platform_artifact)
+    )
     stopped = None
     try:
         await asyncio.wait_for(read_started.wait(), 5)
@@ -1376,7 +1509,12 @@ async def test_held_papertrade_observation_drains_before_releasing_lock(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fault", ["wallet", "scope", "permission", "key", "old_session"])
 async def test_platform_target_credential_is_verified_before_build(
-    signed_handoff_target, papertrade_platform_credential, tmp_path, monkeypatch, fault
+    signed_handoff_target,
+    papertrade_platform_credential,
+    papertrade_platform_artifact,
+    tmp_path,
+    monkeypatch,
+    fault,
 ):
     from custos.core.engine_protocol import EngineDeploymentRefused
     from custos.core.platform_process_fence import PlatformProcessRegistry
@@ -1418,7 +1556,7 @@ async def test_platform_target_credential_is_verified_before_build(
     spec = verified.command.to_runtime_spec().model_dump(mode="python")
     try:
         with pytest.raises(EngineDeploymentRefused) as refusal:
-            await host.deploy(spec, credential, object())
+            await host.deploy(spec, credential, papertrade_platform_artifact)
         assert refusal.value.reason_code == "papertrade_target_session_invalid"
         assert handoff.observe(owner).lock_state == "free"
         assert store.platform_process_snapshot(authority).current_owner_id is None

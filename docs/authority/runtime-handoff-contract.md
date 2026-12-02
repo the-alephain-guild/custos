@@ -256,6 +256,13 @@ Before starting the node, the current finalized
 block must prove the original sessions are absent and the target session
 expires strictly after the signed exit deadline.
 
+Before creating an execution journal, the host verifies the activated
+strategy against the signed desired deployment under the original account
+lock. The connector, native instrument IDs and leverage must match exactly,
+and the constructed strategy must use HEDGING to preserve venue position IDs.
+The platform loader applies the same Papertrade toolkit position-routing
+configuration as the independent host before constructing the strategy.
+
 The host runs that same signer-bearing node for an opening observation.
 The native risk blocker requires account evidence and starts with zero
 validity. The node only hosts account and market clients during this phase.

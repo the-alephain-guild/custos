@@ -72,6 +72,38 @@ class Runtime:
     assert strategy == ("verified-strategy", {"period": 20, "generation": 1})
 
 
+@pytest.mark.parametrize(
+    ("connector", "mode", "expected"),
+    [
+        ("papertrade", "live", "HEDGE"),
+        ("papertrade", "sandbox", "ONEWAY"),
+        ("sodex_perpetual", "live", "ONEWAY"),
+    ],
+)
+def test_platform_papertrade_uses_hedge_routing_before_strategy_construction(
+    tmp_path,
+    connector,
+    mode,
+    expected,
+):
+    package = tmp_path / "papertrade_routing_probe.py"
+    package.write_text(
+        "from custos_toolkit.config import ConfigWrapper\n"
+        "class Runtime:\n"
+        "    def build_config(self, config, context):\n"
+        "        return ConfigWrapper({'trading': {'connector': config['connector'],"
+        " 'position_mode': 'ONEWAY'}})\n"
+        "    def build_strategy(self, config): return config.trading['position_mode']\n"
+    )
+    strategy = NautilusRuntimeEntryPointLoaderV1().load(
+        activation_root=tmp_path,
+        entry_point="papertrade_routing_probe:Runtime",
+        effective_config=deep_freeze_json({"connector": connector}),
+        execution_context=_context().model_copy(update={"trading_mode": mode}),
+    )
+    assert strategy == expected
+
+
 def test_loader_replaces_module_cached_from_another_activation(tmp_path: Path) -> None:
     outside = tmp_path / "outside"
     outside.mkdir()

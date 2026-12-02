@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import SecretStr
 
@@ -30,23 +30,12 @@ from custos.core.runtime_authority import RuntimeAccountIdentity, RuntimeStorage
 from custos.core.runtime_handoff import SourceSessionWitness, SourceStopWitness
 from custos.core.toolkit_identity import RuntimeToolkitSnapshot
 from custos.engines.nautilus.account_observation import NativeAccountObservation
-from custos.engines.nautilus.local_papertrade_orders import PapertradeOrderRouting
-from custos.engines.nautilus.local_reductions import (
-    LocalPapertradeReductions,
-    papertrade_position_size_matches,
-)
-from custos.engines.nautilus.local_risk_observation import PapertradeRiskSource
-from custos.engines.nautilus.local_risk_supervisor import PapertradeRiskSupervisor
 from custos.engines.nautilus.order_evidence import decode_document
 from custos.engines.nautilus.production_startup import ProductionStartup, prepare_production_startup
-from custos.engines.nautilus.runner_safety import (
-    NautilusCachedOrderSemantics,
-    RunnerSafetyOrderGate,
-    install_order_gate,
-)
 from custos.engines.nautilus.runtime_loader import (
     LocalStrategyActivation,
     NautilusRuntimeEntryPointLoaderV1,
+    configure_papertrade_position_routing,
 )
 from custos.engines.nautilus.runtime_storage import PapertradeRuntimeStorageProbe
 from custos.engines.nautilus.strategy_event_forwarding import StrategyEventForwarder
@@ -62,6 +51,9 @@ from custos.local.production_identity import (
 from custos.local.production_vault import read_production_session
 from custos.local.reservations import LocalReservationStore
 from custos.local.risk_cohort import LocalRiskCohort
+
+if TYPE_CHECKING:
+    from custos.engines.nautilus.local_risk_supervisor import PapertradeRiskSupervisor
 
 _log = get_logger("custos.local_host")
 _POLL = 0.1
@@ -149,19 +141,6 @@ def papertrade_stop_cutoff(increase_until: int, exit_until: int, confirm_seconds
     return min(increase_until, exit_until - _NATIVE_SIGNATURE_SECONDS - confirm_seconds - 1)
 
 
-def _configure_position_routing(config: object) -> object:
-    from custos_toolkit.config import ConfigWrapper
-
-    if type(config) is not ConfigWrapper or config.trading.get("connector") != "papertrade":
-        raise ValueError("local strategy must supply a Papertrade toolkit configuration")
-    raw = dict(config.raw)
-    trading = raw.get("trading")
-    if not isinstance(trading, dict):
-        raise ValueError("local Papertrade strategy has no execution configuration")
-    raw["trading"] = {**trading, "position_mode": "HEDGE"}
-    return ConfigWrapper(raw)
-
-
 async def _flatten(
     *,
     node_task: asyncio.Task,
@@ -175,6 +154,8 @@ async def _flatten(
     reconcile_recovery: Callable[[NativeAccountObservation, LocalRiskCohort], bool] | None = None,
 ) -> NativeAccountObservation | None:
     from nautilus_trader.model import ClientId, OrderSide, TimeInForce
+
+    from custos.engines.nautilus.local_reductions import papertrade_position_size_matches
 
     manifest = store.authorization.manifest
     deadline = min(
@@ -413,6 +394,16 @@ async def run_local_papertrade(
     from nautilus_trader.live import LiveExecutionEngineConfig, LiveNode
     from nautilus_trader.model import AccountId, ClientId, OmsType, TraderId
 
+    from custos.engines.nautilus.local_papertrade_orders import PapertradeOrderRouting
+    from custos.engines.nautilus.local_reductions import LocalPapertradeReductions
+    from custos.engines.nautilus.local_risk_observation import PapertradeRiskSource
+    from custos.engines.nautilus.local_risk_supervisor import PapertradeRiskSupervisor
+    from custos.engines.nautilus.runner_safety import (
+        NautilusCachedOrderSemantics,
+        RunnerSafetyOrderGate,
+        install_order_gate,
+    )
+
     sink = emit
 
     def emit(status: str) -> None:
@@ -583,7 +574,7 @@ async def run_local_papertrade(
             effective_config_bytes=effective_config,
             activation_parent=root / "activated",
             limits=ArchiveLimitsV1(),
-            configure=_configure_position_routing,
+            configure=configure_papertrade_position_routing,
         )
         strategy = activation.strategy
         if strategy.config.oms_type != OmsType.HEDGING:

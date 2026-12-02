@@ -44,6 +44,9 @@ async def signed_process_store(database: Path, options: dict):
             spec["credential_scope"]["scope_id"] = options["scope_id"]
         execution = spec["execution_config"]
         execution["connector"] = options.get("connector", execution["connector"])
+        for field in ("pairs", "leverage"):
+            if field in options:
+                execution[field] = options[field]
         if "venue" in options:
             execution["nautilus_config"] = {"venue": options["venue"]}
         elif mode != "sandbox":

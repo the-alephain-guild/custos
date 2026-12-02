@@ -8,7 +8,11 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, cast
 
-from custos.core.engine_protocol import EngineDeploymentRefused, EngineLifecycleAuthority
+from custos.core.engine_protocol import (
+    ActivatedEngineArtifactV1,
+    EngineDeploymentRefused,
+    EngineLifecycleAuthority,
+)
 from custos.core.local_runtime_state import RuntimeAuthorityRegistry, RuntimeStoreIdentity
 from custos.core.platform_process_fence import (
     PlatformPapertradeJournal,
@@ -47,6 +51,7 @@ from custos.engines.nautilus.production_preflight import (
     read_papertrade_observation,
 )
 from custos.engines.nautilus.runtime_storage import NativeJournalProbe
+from custos.engines.nautilus.strategy_trading_scope import require_authorized_trading_scope
 from custos.local.production_vault import session_address
 
 _ACCOUNT_ID = "PAPERTRADE-001"
@@ -175,6 +180,55 @@ def _target_session_address(
         ) from None
 
 
+def _papertrade_instrument_ids(spec: dict) -> tuple[str, ...]:
+    from custos_toolkit_nautilus.adapter.utils import instrument_id_str
+
+    try:
+        instruments = tuple(instrument_id_str(pair, "papertrade") for pair in spec["pairs"])
+    except ValueError as error:
+        raise EngineDeploymentRefused(
+            "papertrade_strategy_instrument_invalid",
+            "signed Papertrade pairs must use native perpetual symbols",
+        ) from error
+    if len(instruments) != len(set(instruments)):
+        raise EngineDeploymentRefused(
+            "papertrade_strategy_instrument_invalid",
+            "signed Papertrade pairs must be unique",
+        )
+    return instruments
+
+
+def _require_papertrade_strategy(artifact: ActivatedEngineArtifactV1, spec: dict) -> None:
+    from nautilus_trader.model import OmsType
+
+    if not isinstance(artifact.activation_id, str) or not artifact.activation_id.strip():
+        raise EngineDeploymentRefused(
+            "strategy_activation_missing",
+            "verified artifact activation identity is required",
+        )
+    strategy = artifact.create_strategy()
+    require_authorized_trading_scope(strategy, spec, _papertrade_instrument_ids)
+    config = getattr(strategy, "config", None)
+    trading = config.trading
+    pairs = getattr(trading, "pairs", None)
+    if (
+        not isinstance(pairs, (list, tuple))
+        or any(type(pair) is not str for pair in pairs)
+        or sorted(pairs) != sorted(spec["pairs"])
+        or type(trading.leverage) is not int
+    ):
+        raise EngineDeploymentRefused(
+            "strategy_trading_scope_mismatch",
+            "Papertrade strategy must declare the signed pairs and integer leverage",
+        )
+    oms_type = getattr(config, "oms_type", None)
+    if type(oms_type) is not OmsType or oms_type != OmsType.HEDGING:
+        raise EngineDeploymentRefused(
+            "papertrade_strategy_position_routing_invalid",
+            "Papertrade requires per-position HEDGING in the constructed strategy",
+        )
+
+
 class PapertradeClosedOpening:
     """Keep the original lock through build, native proof and disposal."""
 
@@ -199,7 +253,9 @@ class PapertradeClosedOpening:
         self._running: asyncio.Task | None = None
         self._stop_requested = False
 
-    def prepare(self, credential: dict[str, object]) -> None:
+    def prepare(
+        self, credential: dict[str, object], *, artifact: ActivatedEngineArtifactV1
+    ) -> None:
         if self._account_lock is not None:
             raise PlatformFenceError("platform_owner_still_held")
         context = self._store.platform_process_snapshot(self._authority).context
@@ -222,6 +278,7 @@ class PapertradeClosedOpening:
                     "Papertrade target session was used by the source"
                 )
             window = _ExecutionWindow.from_context(context)
+            _require_papertrade_strategy(artifact, context.spec)
             journal = self._platform.prepare_papertrade_journal(
                 self._store, context, self._account_lock, target_session
             )

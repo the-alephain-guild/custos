@@ -100,6 +100,7 @@ from custos.engines.nautilus.portfolio_snapshot import (
 from custos.engines.nautilus.settlement import settlement_currency_for_pairs
 from custos.engines.nautilus.sodex_opening_inventory import SodexOpeningInventoryCollector
 from custos.engines.nautilus.strategy_event_forwarding import StrategyEventForwarder
+from custos.engines.nautilus.strategy_trading_scope import require_authorized_trading_scope
 from custos.engines.nautilus.venues import (
     venue_for_connector,
     venue_module_name_for,
@@ -188,50 +189,6 @@ def _venue_dust_counts_as_flat(venue: str) -> bool:
     from importlib import import_module
 
     return import_module(f"custos.engines.nautilus.{module_name}").dust_counts_as_flat() is True
-
-
-def _require_authorized_trading_scope(strategy: object, spec: dict, venue) -> None:
-    """Refuse a strategy whose trading scope differs from the deployment's.
-
-    The exchange clients are built from the deployment's connector, pairs and
-    leverage; the strategy trades what its own config declares. A strategy on
-    other instruments subscribes to something the clients never loaded and sits
-    idle while the deployment looks healthy, so the two must agree before the
-    node is built. The deployment's scope has one source, the strategy's
-    declared one; a trading section in the signed strategy config would be a
-    second, and is refused as such.
-    """
-    strategy_config = spec.get("strategy_config") or {}
-    if isinstance(strategy_config, dict) and "trading" in strategy_config:
-        raise EngineDeploymentRefused(
-            "signed_strategy_config_overrides_trading",
-            "the signed strategy config may not carry a trading section; the "
-            "strategy's declared trading scope is the only source",
-        )
-    config = getattr(strategy, "config", None)
-    trading = getattr(config, "trading", None)
-    claimed = getattr(config, "external_order_instrument_ids", None)
-    if trading is None or claimed is None:
-        raise EngineDeploymentRefused(
-            "strategy_trading_scope_undeclared",
-            "the strategy does not declare the connector, instruments and leverage it trades",
-        )
-    declared = (
-        str(trading.connector),
-        tuple(sorted(str(instrument) for instrument in claimed)),
-        int(trading.leverage),
-    )
-    authorized = (
-        str(spec["connector"]),
-        tuple(sorted(venue.build_instrument_id_strings(spec))),
-        int(spec["leverage"]),
-    )
-    if declared != authorized:
-        raise EngineDeploymentRefused(
-            "strategy_trading_scope_mismatch",
-            "strategy trades connector={} instruments={} leverage={}; deployment "
-            "authorizes connector={} instruments={} leverage={}".format(*declared, *authorized),
-        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1217,7 +1174,7 @@ class NtTradingNodeHost:
         artifact: ActivatedEngineArtifactV1,
     ) -> str:
         if spec.get("connector") == "papertrade":
-            return await self._prepare_papertrade_opening(spec, credential)
+            return await self._prepare_papertrade_opening(spec, credential, artifact)
         instance = str(spec.get("deployment_instance_id"))
         ledger_slot = self._okx_ledger_slots.get(instance)
         ledger_owner = None
@@ -1263,7 +1220,9 @@ class NtTradingNodeHost:
             safe_error = _safe_okx_deployment_error(exc, resolved.credential)
         raise safe_error from None
 
-    async def _prepare_papertrade_opening(self, spec: dict, credential: dict) -> Never:
+    async def _prepare_papertrade_opening(
+        self, spec: dict, credential: dict, artifact: ActivatedEngineArtifactV1
+    ) -> Never:
         fence = self._platform_process_fence
         if fence is None:
             raise EngineDependencyUnavailable(
@@ -1282,7 +1241,7 @@ class NtTradingNodeHost:
                 opening = await fence.open_papertrade_preparation(authority)
                 self._papertrade_opening = (instance, opening)
                 try:
-                    opening.prepare(credential)
+                    opening.prepare(credential, artifact=artifact)
                     try:
                         witness = (await opening.observe()).flat
                     except (ValueError, OSError) as error:
@@ -1357,7 +1316,7 @@ class NtTradingNodeHost:
         strategy = create_strategy() if callable(create_strategy) else artifact.strategy
 
         venue = _venue_module_for(identity.connector)
-        _require_authorized_trading_scope(strategy, spec, venue)
+        require_authorized_trading_scope(strategy, spec, venue.build_instrument_id_strings)
         # Refuse before anything reaches the venue: an account check that went out
         # directly would already be the connection the proxy was named to prevent.
         data_config_for_mode = self._venue_function(venue, "build_data_client_config_for_mode")
