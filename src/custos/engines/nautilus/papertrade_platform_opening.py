@@ -6,7 +6,7 @@ import asyncio
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 from custos.core.engine_protocol import (
     ActivatedEngineArtifactV1,
@@ -108,7 +108,11 @@ class _ExecutionWindow:
 _PreparedOpening = tuple[RuntimeAccountIdentity, Path, NativeJournalProbe, str, _ExecutionWindow]
 
 
-def _new_native_execution_hold() -> object:
+class _NativeExecutionHold(Protocol):
+    def release(self) -> None: ...
+
+
+def _new_native_execution_hold() -> _NativeExecutionHold:
     try:
         from nautilus_trader.adapters.papertrade import PapertradeExecutionHold
     except ImportError as error:
@@ -272,7 +276,8 @@ class PapertradeClosedOpening:
         self._account_lock: HandoffAccountLease | None = None
         self._lease: PlatformProcessLease | None = None
         self._node: Any = None
-        self._execution_hold: object | None = None
+        self._execution_hold: _NativeExecutionHold | None = None
+        self._execution_released = False
         self._prepared: _PreparedOpening | None = None
         self._handle: Any = None
         self._running: asyncio.Task | None = None
@@ -344,6 +349,28 @@ class PapertradeClosedOpening:
             self.close()
             raise
 
+    @property
+    def execution_released(self) -> bool:
+        return self._execution_released
+
+    def _release_execution_hold(self, lease: PlatformProcessLease, task: asyncio.Task) -> None:
+        if (
+            self._lease is not lease
+            or self._prepared is None
+            or self._running is not task
+            or task.done()
+            or self._stop_requested
+            or self._observation_lock.locked()
+            or self._execution_hold is None
+            or self._execution_released
+        ):
+            raise RuntimeAuthorityError(
+                "Papertrade release requires its original held running node"
+            )
+        self._prepared[-1].require_time()
+        self._execution_hold.release()
+        self._execution_released = True
+
     def request_stop(self) -> None:
         self._stop_requested = True
         if self._running is not None and not self._running.done():
@@ -384,6 +411,7 @@ class PapertradeClosedOpening:
             if (
                 lease is None
                 or prepared is None
+                or self._execution_released
                 or (running is not None and (not keep_running or running.done()))
             ):
                 raise RuntimeAuthorityError(

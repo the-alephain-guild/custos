@@ -117,8 +117,7 @@ def _verified_ack(identity, row):
 
 def record_confirmation(store, verified, signed_envelope):
     """Retain MODE's confirmation for the original local ACK and process owner."""
-    from custos.core.runner_fact import RunnerStateAuthorityError, _sha256_hex
-    from custos.core.utc_time import render_utc_nanos, utc_timestamp_key
+    from custos.core.runner_fact import RunnerStateAuthorityError
 
     receipt = verified.confirmation
     event = json.loads(verified.exact_signed_event_bytes)
@@ -136,59 +135,7 @@ def record_confirmation(store, verified, signed_envelope):
                 raise RunnerStateAuthorityError("opening confirmation identity differs")
             return "replayed"
 
-        desired = store._decode_durable_desired_command(
-            connection.execute(
-                "SELECT * FROM desired_deployments WHERE deployment_instance_id=?",
-                (receipt.deployment_instance_id,),
-            ).fetchone(),
-            UUID(receipt.deployment_instance_id),
-        )
-        command = desired.command
-        if command.lifecycle_state != "running" or not command.is_papertrade_opening_start:
-            raise RunnerStateAuthorityError(
-                "opening confirmation requires the held desired command"
-            )
-        venue = command.deployment_spec["execution_config"]["nautilus_config"]["venue"]
-        risk_until = venue.get("execution_window", {}).get("risk_increase_until")
-        if (
-            type(risk_until) is not int
-            or not 0 < risk_until <= (2**64 - 1) // 10**9
-            or receipt.expires_at != render_utc_nanos(risk_until * 10**9)
-            or utc_timestamp_key(render_utc_nanos(time.time_ns()))
-            >= utc_timestamp_key(receipt.expires_at)
-        ):
-            raise RunnerStateAuthorityError("opening confirmation differs from the signed window")
-
-        ack = connection.execute(
-            "SELECT * FROM runner_opening_acknowledgements WHERE release_id=?",
-            (receipt.release_id,),
-        ).fetchone()
-        if ack is None or ack["command_fingerprint"] != desired.command_fingerprint:
-            raise RunnerStateAuthorityError("opening confirmation has no current local ACK")
-        _, payload = _verified_ack(store._identity, ack)
-        batch = json.loads(payload)
-        (fact,) = batch["facts"]
-        scope = (
-            "tenant_id",
-            "trading_mode",
-            "runner_id",
-            "deployment_instance_id",
-            "deployment_spec_id",
-            "deployment_spec_digest",
-            "generation",
-        )
-        if (
-            any(getattr(receipt, field) != batch[field] for field in scope)
-            or receipt.startup_event_id != json.loads(command.exact_signed_event_bytes)["event_id"]
-            or receipt.release_command_event_id != fact["release_command_event_id"]
-            or receipt.basis_version_digest != fact["basis_version_digest"]
-            or receipt.ack_event_id != fact["event_id"]
-            or receipt.ack_batch_id != batch["batch_id"]
-            or receipt.ack_envelope_digest != _sha256_hex(payload)
-            or utc_timestamp_key(receipt.confirmed_at) < utc_timestamp_key(batch["emitted_at"])
-        ):
-            raise RunnerStateAuthorityError("opening confirmation differs from the exact local ACK")
-
+        desired, _ = _require_confirmation_ack(store, connection, receipt)
         permission = connection.execute(
             "SELECT p.owner_id,p.process_epoch FROM runner_opening_permissions p "
             "JOIN platform_process_heads h ON h.instance_id=p.instance_id AND h.owner_id=p.owner_id "
@@ -216,6 +163,114 @@ def record_confirmation(store, verified, signed_envelope):
             ),
         )
         return "recorded"
+
+
+def _require_confirmation_ack(store, connection, receipt):
+    from custos.core.runner_fact import RunnerStateAuthorityError, _sha256_hex
+    from custos.core.utc_time import render_utc_nanos, utc_timestamp_key
+
+    desired = store._decode_durable_desired_command(
+        connection.execute(
+            "SELECT * FROM desired_deployments WHERE deployment_instance_id=?",
+            (receipt.deployment_instance_id,),
+        ).fetchone(),
+        UUID(receipt.deployment_instance_id),
+    )
+    command = desired.command
+    if command.lifecycle_state != "running" or not command.is_papertrade_opening_start:
+        raise RunnerStateAuthorityError("opening confirmation requires the held desired command")
+    venue = command.deployment_spec["execution_config"]["nautilus_config"]["venue"]
+    risk_until = venue.get("execution_window", {}).get("risk_increase_until")
+    if (
+        type(risk_until) is not int
+        or not 0 < risk_until <= (2**64 - 1) // 10**9
+        or receipt.expires_at != render_utc_nanos(risk_until * 10**9)
+        or utc_timestamp_key(render_utc_nanos(time.time_ns()))
+        >= utc_timestamp_key(receipt.expires_at)
+    ):
+        raise RunnerStateAuthorityError("opening confirmation differs from the signed window")
+
+    ack = connection.execute(
+        "SELECT * FROM runner_opening_acknowledgements WHERE release_id=?",
+        (receipt.release_id,),
+    ).fetchone()
+    if ack is None or ack["command_fingerprint"] != desired.command_fingerprint:
+        raise RunnerStateAuthorityError("opening confirmation has no current local ACK")
+    _, payload = _verified_ack(store._identity, ack)
+    batch = json.loads(payload)
+    (fact,) = batch["facts"]
+    scope = (
+        "tenant_id",
+        "trading_mode",
+        "runner_id",
+        "deployment_instance_id",
+        "deployment_spec_id",
+        "deployment_spec_digest",
+        "generation",
+    )
+    if (
+        any(getattr(receipt, field) != batch[field] for field in scope)
+        or receipt.startup_event_id != json.loads(command.exact_signed_event_bytes)["event_id"]
+        or receipt.release_command_event_id != fact["release_command_event_id"]
+        or receipt.basis_version_digest != fact["basis_version_digest"]
+        or receipt.ack_event_id != fact["event_id"]
+        or receipt.ack_batch_id != batch["batch_id"]
+        or receipt.ack_envelope_digest != _sha256_hex(payload)
+        or utc_timestamp_key(receipt.confirmed_at) < utc_timestamp_key(batch["emitted_at"])
+    ):
+        raise RunnerStateAuthorityError("opening confirmation differs from the exact local ACK")
+    return desired, ack
+
+
+def require_native_confirmation(store, connection, lease, observation, authenticator):
+    """Read the signed confirmation for this already held Native lease only."""
+    from custos.core.runner_command_intake import VerifiedOpeningConfirmation
+    from custos.core.runner_fact import RunnerStateAuthorityError
+    from custos.core.utc_time import utc_timestamp_key
+
+    rows = connection.execute(
+        "SELECT c.* FROM runner_opening_confirmations c "
+        "JOIN runner_opening_permissions p USING(release_id) "
+        "WHERE p.instance_id=? AND p.generation=? AND p.owner_id=? AND p.process_epoch=? "
+        "AND c.owner_id=p.owner_id AND c.process_epoch=p.process_epoch",
+        (
+            str(lease.authority.deployment_instance_id),
+            lease.authority.generation,
+            str(lease.owner_id),
+            lease.process_epoch,
+        ),
+    ).fetchall()
+    if not rows:
+        return False
+    if len(rows) != 1:
+        raise RunnerStateAuthorityError("the held node has ambiguous MODE confirmations")
+    row = rows[0]
+    verified = authenticator.verify_opening_control(
+        subject=row["exact_subject"], signed_envelope_bytes=bytes(row["signed_envelope"])
+    )
+    if (
+        not isinstance(verified, VerifiedOpeningConfirmation)
+        or verified.confirmation.release_id != row["release_id"]
+        or verified.exact_signed_event_bytes != bytes(row["exact_event_bytes"])
+        or json.loads(verified.exact_signed_event_bytes)["event_id"] != row["event_id"]
+    ):
+        raise RunnerStateAuthorityError("retained MODE confirmation differs from its signed bytes")
+    desired, ack = _require_confirmation_ack(store, connection, verified.confirmation)
+    inventory = observation.inventory
+    original = json.loads(ack["observation"])
+    if (
+        desired.command_fingerprint != observation.token.command_fingerprint
+        or observation.native is None
+        or inventory["native_capture"]["kind"] != "papertrade_flat"
+        or inventory["native_capture"]["native_journal_id"]
+        != original["native_capture"]["native_journal_id"]
+        or inventory["equity_binding"]["amount"] != original["equity_binding"]["amount"]
+        or utc_timestamp_key(inventory["equity_binding"]["observed_at"])
+        < utc_timestamp_key(verified.confirmation.confirmed_at)
+    ):
+        raise RunnerStateAuthorityError("opening confirmation requires fresh matching held cash")
+    lease.require_observed_account(inventory)
+    return True
 
 
 def _require_observation(store, desired, observation, manifest, *, initial=True):

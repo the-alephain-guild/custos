@@ -2251,7 +2251,7 @@ class NtTradingNodeHost:
         try:
             # Before the node is asked to stop, while the strategy is still Running
             # and therefore still receiving the events these bridges depend on.
-            if held_papertrade is None:
+            if held_papertrade is None or held_papertrade.execution_released:
                 await self._apply_shutdown_policy(deployment_instance_id, runtime, policy)
         except BaseException:
             self._stopping.discard(deployment_instance_id)
@@ -3031,6 +3031,53 @@ class NtTradingNodeHost:
             raise RunnerFactObservationRetired("opening process changed during lease verification")
         return lease
 
+    async def release_confirmed_papertrade(self, observation, authenticator) -> bool:
+        """Apply the MODE confirmation to this live Native handle under its original lease."""
+        from custos.core.opening_release_state import require_native_confirmation
+
+        authority = observation.authority
+        instance = str(authority.deployment_instance_id)
+        opening = self._papertrade_runtimes.get(instance)
+        runtime = self._active_nodes.get(instance)
+        if opening is None or runtime is None or opening.execution_released:
+            return False
+        if self._state_store is None or observation.native is None:
+            raise RunnerFactObservationRetired(
+                "Papertrade release requires a fresh held observation"
+            )
+
+        owner = await self.runner_fact_opening_observation_owner(authority, observation.token)
+        lease = owner.process_lease
+        if (
+            lease._store is not self._state_store
+            or self._papertrade_runtimes.get(instance) is not opening
+            or self._active_nodes.get(instance) is not runtime
+            or instance in self._stopping
+            or instance in self._opening_fact_reads
+        ):
+            raise RunnerFactObservationRetired("Papertrade release source changed")
+        try:
+            with (
+                self._state_store.opening_control_action(lease.authority) as connection,
+                owner.hold(lease.authority),
+            ):
+                owner.require_inventory(observation.inventory)
+                if not require_native_confirmation(
+                    self._state_store, connection, lease, observation, authenticator
+                ):
+                    return False
+                if (
+                    self._state_store._opening_gate_state(connection, lease.authority, lease)
+                    != "released"
+                ):
+                    raise RunnerFactObservationRetired("Papertrade opening permission is absent")
+                owner.assert_current()
+                opening._release_execution_hold(lease, runtime.task)
+        finally:
+            if opening.execution_released:
+                self._retire_opening_observation(instance)
+        return True
+
     def _opening_fact_read_finished(self, instance: str, task: asyncio.Task) -> None:
         entry = self._opening_fact_reads.get(instance)
         runtime = self._active_nodes.get(instance)
@@ -3072,6 +3119,13 @@ class NtTradingNodeHost:
         papertrade = self._papertrade_runtimes.get(deployment_instance_id)
         native_artifact = self._native_runtime_artifact_identity
         if papertrade is not None:
+            if papertrade.execution_released:
+                trading_gate = await asyncio.to_thread(gate.current_trading_gate)
+                if await self.runner_fact_observation_token(deployment.authority) != token:
+                    return unavailable("observation_retired")
+                return trading_gate, unavailable_opening_inventory(
+                    deployment.authority, connector, "provider_unsupported"
+                )
             if native_artifact is None:
                 return unavailable("provider_unsupported")
             try:

@@ -295,6 +295,7 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
         platform_opening_gate=PlatformOpeningGate(state, authority),
     )
     host = NtTradingNodeHost(
+        state_store=state,
         tenant_id=verified.command.tenant_id,
         runner_id=str(verified.command.runner_id),
         runner_fact_emitter=emitter,
@@ -511,32 +512,35 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
             )
             == "recorded"
         )
-        issued = datetime.fromisoformat(release.command.issued_at).timestamp()
-        delay = math.ceil(issued) + 1 - real_time()
-        if delay > 0:
-            await asyncio.sleep(delay)
-        with scenario.lock:
-            scenario.advance()
-            next_block = scenario.wallet["indexedThroughBlock"]
-        held = host._papertrade_runtimes[instance]
-        probe = held._prepared[2]
 
-        def advanced():
-            try:
-                return json.loads(probe.account_observation_json())["source_block"] >= next_block
-            except ValueError:
-                return False
+        async def refresh_after(timestamp):
+            cutoff = datetime.fromisoformat(timestamp).timestamp()
+            delay = math.ceil(cutoff) + 1 - real_time()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            with scenario.lock:
+                scenario.advance()
+                next_block = scenario.wallet["indexedThroughBlock"]
+            held = host._papertrade_runtimes[instance]
+            probe = held._prepared[2]
 
-        await _until(advanced, runtime.task)
-        await collect()
-        observation = await host.runner_fact_opening_bundle(instance, deployment.currency)
+            def advanced():
+                try:
+                    return (
+                        json.loads(probe.account_observation_json())["source_block"] >= next_block
+                    )
+                except ValueError:
+                    return False
+
+            await _until(advanced, runtime.task)
+            await collect()
+            return await host.runner_fact_opening_bundle(instance, deployment.currency)
+
+        observation = await refresh_after(release.command.issued_at)
         assert observation.native is not None
         assert observation.token == token and host._active_nodes[instance] is runtime
         renewed = observation.inventory["native_capture"]
-        assert (
-            renewed["native_block"] >= next_block
-            and renewed["native_block"] > first_capture["native_block"]
-        )
+        assert renewed["native_block"] > first_capture["native_block"]
         assert renewed["native_journal_id"] == first_capture["native_journal_id"]
         await observe_pending_opening_release(
             deployment,
@@ -558,6 +562,9 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                 release.command.release_id,
             )
         assert scenario.posts == [] and len(native_holds) == 1 and not runtime.task.done()
+        release_native = os.environ.get("PLAN43_NATIVE_RELEASE_FIXTURE") == "1"
+        if release_native:
+            assert not await host.release_confirmed_papertrade(observation, auth)
         await publish_one(2)
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -613,6 +620,27 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
             "Same Native node and journal committed its signed MODE ACK and obtained NATS PubAck",
             flush=True,
         )
+        if release_native:
+            with pytest.raises(RunnerStateAuthorityError, match="fresh matching held cash"):
+                await host.release_confirmed_papertrade(observation, auth)
+            fresh = await refresh_after(accepted.confirmation.confirmed_at)
+            from custos.core.runner_fact_producer import RunnerFactObservationRetired
+
+            with monkeypatch.context() as foreign_store:
+                foreign_store.setattr(host, "_state_store", object())
+                with pytest.raises(RunnerFactObservationRetired, match="release source changed"):
+                    await host.release_confirmed_papertrade(fresh, auth)
+            assert await host.release_confirmed_papertrade(fresh, auth)
+            assert not await host.release_confirmed_papertrade(fresh, auth)
+            assert host._active_nodes[instance] is runtime and not runtime.task.done()
+            assert host._platform_process_leases[instance] is lease
+            assert host._papertrade_runtimes[instance].execution_released
+            with pytest.raises(ValueError, match="unreleased"):
+                native_holds[0].release()
+            gate, inventory = await host.runner_fact_opening_snapshot(instance)
+            assert gate == "released" and not inventory["inventory_complete"]
+            assert instance not in host._opening_fact_reads
+            print("MODE-confirmed fresh cash released the original Native hold once", flush=True)
         await host.stop(instance)
         assert host.node_holder() is None and runtime.task.done()
         assert handoff.observe(account).lock_state == "free"
