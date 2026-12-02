@@ -388,7 +388,7 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
     manifest_sha = hashlib.sha256(
         (materials / "strategy-manifest-v1.json").read_bytes()
     ).hexdigest()
-    assert ref.manifest_sha256 == manifest_sha
+    assert cmd.artifact_source.snapshot.manifest_digest == ref.manifest_sha256 == manifest_sha
     effective = Path(os.environ["PLAN43_FIXED_EFFECTIVE_CONFIG"]).read_bytes()
     effective_digest = hashlib.sha256(effective).hexdigest()
     assert effective_digest == os.environ["PLAN43_FIXED_EFFECTIVE_CONFIG_SHA256"]
