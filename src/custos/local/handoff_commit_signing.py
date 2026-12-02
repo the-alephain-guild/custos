@@ -5,24 +5,34 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+from dataclasses import asdict
 from datetime import UTC, datetime
 
 from custos_toolkit.contracts.strategy_execution import canonical_json_bytes
 
 from custos.core.machine_credential_vault import MachineCredential
 from custos.core.runtime_handoff_commit import HandoffCommitReceipt
+from custos.core.runtime_handoff_flat import (
+    OPENING_OBSERVATION_MAX_AGE_SECONDS,
+    HandoffFlatWitness,
+)
 
 _SIGNATURE_DOMAIN = b"CUSTOS-RUNTIME-HANDOFF-COMMIT-V1\x00"
+_OPENING_DOMAIN = b"CUSTOS-RUNTIME-HANDOFF-OPENING-OBSERVATION-V1\x00"
 
 
-def sign_handoff_commit(
-    receipt: HandoffCommitReceipt, machine: MachineCredential, *, issued_at_unix: int
-) -> bytes:
+def _assert_host_signer(receipt: HandoffCommitReceipt, machine: MachineCredential) -> None:
     if (
         receipt.prepared.tenant_id != machine.tenant_id
         or receipt.prepared.target_runner_id != machine.runner_id
     ):
         raise ValueError("machine credential does not name the committed tenant and target runner")
+
+
+def sign_handoff_commit(
+    receipt: HandoffCommitReceipt, machine: MachineCredential, *, issued_at_unix: int
+) -> bytes:
+    _assert_host_signer(receipt, machine)
     if type(issued_at_unix) is not int or issued_at_unix < receipt.committed_at_unix:
         raise ValueError("handoff attestation cannot predate the ownership commit")
     machine.assert_active(now=datetime.fromtimestamp(issued_at_unix, UTC))
@@ -40,12 +50,74 @@ def sign_handoff_commit(
             "receipt_sha256": hashlib.sha256(original).hexdigest(),
         }
     )
-    message = _SIGNATURE_DOMAIN + len(document).to_bytes(8, "big") + document
+    return _sign_envelope(
+        document, machine, _SIGNATURE_DOMAIN, "custos-runtime-handoff-commit-v1-exact-bytes"
+    )
+
+
+def sign_opening_observation(
+    receipt: HandoffCommitReceipt,
+    witness: HandoffFlatWitness,
+    machine: MachineCredential,
+    *,
+    issued_at_unix: int,
+    maximum_age: int,
+) -> bytes:
+    _assert_host_signer(receipt, machine)
+    if type(issued_at_unix) is not int or issued_at_unix < receipt.committed_at_unix:
+        raise ValueError("opening attestation cannot predate the ownership commit")
+    if type(maximum_age) is not int or not 0 < maximum_age <= OPENING_OBSERVATION_MAX_AGE_SECONDS:
+        raise ValueError("opening attestation requires a bounded observation lifetime")
+    machine.assert_active(now=datetime.fromtimestamp(issued_at_unix, UTC))
+    witness.require_not_behind(receipt.flat)
+    witness.require_fresh(now=issued_at_unix, maximum_age=maximum_age)
+    expires_at_unix = min(
+        min(witness.native_timestamp, witness.public_timestamp, witness.finalized_timestamp)
+        + maximum_age,
+        int(machine.credential_valid_until.timestamp()),
+    )
+    if expires_at_unix <= issued_at_unix:
+        raise ValueError("opening observation has no remaining validity")
+    document = canonical_json_bytes(
+        {
+            "schema_version": "alephain.custos.runtime-handoff-opening-observation.v1",
+            "tenant_id": machine.tenant_id,
+            "runner_id": str(machine.runner_id),
+            "credential_id": str(machine.credential_id),
+            "credential_version": machine.credential_version,
+            "machine_key_id": machine.machine_key_id,
+            "issued_at_unix": issued_at_unix,
+            "expires_at_unix": expires_at_unix,
+            "transfer_id": str(receipt.request.transfer_id),
+            "target_deployment_instance_id": str(receipt.request.target_run_id),
+            "target_authorization_epoch": receipt.target_authorization_epoch,
+            "target_generation": 1,
+            "account_scope": receipt.request.account_scope,
+            "deployment_spec_id": str(receipt.prepared.deployment_spec_id),
+            "deployment_spec_sha256": receipt.prepared.deployment_spec_sha256,
+            "receipt_sha256": hashlib.sha256(
+                receipt.canonical_payload().encode("ascii")
+            ).hexdigest(),
+            "flat": asdict(witness),
+        }
+    )
+    return _sign_envelope(
+        document,
+        machine,
+        _OPENING_DOMAIN,
+        "custos-runtime-handoff-opening-observation-v1-exact-bytes",
+    )
+
+
+def _sign_envelope(
+    document: bytes, machine: MachineCredential, domain: bytes, signature_profile: str
+) -> bytes:
+    message = domain + len(document).to_bytes(8, "big") + document
     signature = machine.private_key.sign(message)
     return canonical_json_bytes(
         {
             "schema_version": 1,
-            "signature_profile": "custos-runtime-handoff-commit-v1-exact-bytes",
+            "signature_profile": signature_profile,
             "document_encoding": "application/json;base64url",
             "document_bytes": base64.urlsafe_b64encode(document).decode("ascii").rstrip("="),
             "document_sha256": hashlib.sha256(document).hexdigest(),

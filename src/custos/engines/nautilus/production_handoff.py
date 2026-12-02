@@ -15,7 +15,10 @@ from custos.core.runtime_handoff import (
     SourceStopWitness,
 )
 from custos.core.runtime_handoff_commit import HandoffPreparedIdentity
-from custos.core.runtime_handoff_flat import HandoffFlatWitness
+from custos.core.runtime_handoff_flat import (
+    OPENING_OBSERVATION_MAX_AGE_SECONDS,
+    HandoffFlatWitness,
+)
 from custos.engines.nautilus.account_observation import NativeAccountObservation
 from custos.engines.nautilus.local_host import _account_from_factory, _require_direct_connection
 from custos.engines.nautilus.native_runtime_artifact import measure_native_runtime_archive
@@ -32,7 +35,7 @@ from custos.engines.nautilus.production_preflight import (
     observe_readonly_account,
 )
 from custos.local.authorization import SignedLocalRunPermitV1
-from custos.local.handoff_commit_signing import sign_handoff_commit
+from custos.local.handoff_commit_signing import sign_handoff_commit, sign_opening_observation
 from custos.local.manifest import LocalRunManifestV1, parse_canonical_document, parse_local_manifest
 from custos.local.prepared_handoff import PlatformHandoffTrustV1, verify_prepared_handoff_receipt
 from custos.local.production_identity import (
@@ -179,6 +182,67 @@ def export_signed_handoff_commit(
     return sign_handoff_commit(receipt, machine, issued_at_unix=time.time_ns() // 1_000_000_000)
 
 
+async def export_signed_opening_observation(
+    profile: ProductionIdentity,
+    *,
+    manifest_bytes: bytes,
+    permit_bytes: bytes,
+    trust_bytes: bytes,
+) -> bytes:
+    """Obtain evidence without requiring the still-held platform startup command."""
+    from nautilus_trader.adapters.papertrade import PapertradeExecutionClientFactory
+
+    _require_direct_connection()
+    measure_installed_python_wheel(profile.runner, "custos-runner", "custos")
+    trust = parse_canonical_document(trust_bytes, PlatformHandoffTrustV1)
+    manifest = parse_local_manifest(manifest_bytes)
+    account = _account_from_factory(PapertradeExecutionClientFactory(), manifest.account)
+    registry = open_production_registry(profile)
+    maximum_age = min(
+        OPENING_OBSERVATION_MAX_AGE_SECONDS, manifest.data_policy.max_account_age_seconds
+    )
+    with registry.account_guard(account, require_registered=True) as guard:
+        checkpoint = guard.prepare_handoff()
+        source, committed = checkpoint.source, checkpoint.committed
+        _require_original_permit(source, manifest, permit_bytes)
+        if committed is None:
+            raise ValueError("handoff ownership has not been committed")
+        if (
+            committed.prepared.tenant_id != trust.tenant_id
+            or committed.prepared.target_runner_id != trust.runner_id
+        ):
+            raise ValueError("handoff ownership does not name the pinned platform runner")
+        engine = profile.nautilus
+        await measure_native_runtime_archive(
+            system_path(engine.path),
+            archive_sha256=engine.sha256,
+            distribution_version=engine.version,
+        )
+        chain = await _observe_chain(
+            account,
+            source,
+            committed.flat.finalized_block,
+            committed.flat.finalized_timestamp,
+            maximum_age,
+        )
+        if not chain.old_sessions_absent:
+            raise ValueError("Papertrade opening found a previous session on chain")
+        native, public = await observe_readonly_account(account, maximum_age, quiet_stdout=True)
+        witness = check_opening_observation(
+            source, committed.flat, native, public, chain, maximum_age=maximum_age
+        )
+        machine = read_production_handoff_principal(profile)
+        guard.require_current_handoff(checkpoint)
+        witness.require_fresh(now=time.time(), maximum_age=maximum_age)
+        return sign_opening_observation(
+            committed,
+            witness,
+            machine,
+            issued_at_unix=time.time_ns() // 1_000_000_000,
+            maximum_age=maximum_age,
+        )
+
+
 async def _observe_chain(
     account: RuntimeAccountIdentity,
     source: HandoffSourceEvidence,
@@ -210,6 +274,26 @@ def _flat_witness(
         finalized_block_hash=chain.finalized_block_hash,
         finalized_timestamp=chain.finalized_timestamp,
     )
+
+
+def check_opening_observation(
+    source: HandoffSourceEvidence,
+    previous: HandoffFlatWitness,
+    native: NativeAccountObservation,
+    public: dict[str, object],
+    chain: FinalizedSessionObservation,
+    *,
+    maximum_age: int,
+) -> HandoffFlatWitness:
+    report = check_handoff_venue_observation(
+        source.stop, source.sessions, native, public, maximum_age=maximum_age, now=time.time()
+    )
+    if report["old_sessions_absent_from_venue"] is not True or not chain.old_sessions_absent:
+        raise ValueError("Papertrade opening found a previous session")
+    witness = _flat_witness(native, public, chain)
+    witness.require_source(source)
+    witness.require_not_behind(previous)
+    return witness
 
 
 async def commit_production_handoff(

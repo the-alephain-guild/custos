@@ -19,6 +19,8 @@ from custos.core.runtime_handoff import (
     handoff_schema_version,
 )
 
+OPENING_OBSERVATION_MAX_AGE_SECONDS = 15
+
 
 @dataclass(frozen=True)
 class HandoffFlatWitness:

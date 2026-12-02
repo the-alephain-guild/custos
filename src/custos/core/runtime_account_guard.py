@@ -234,6 +234,14 @@ class RuntimeAccountGuard:
         )
         return self._handoff
 
+    def require_current_handoff(self, checkpoint: PreparedHandoffCommit) -> None:
+        self._require_preparing()
+        if checkpoint is not self._handoff:
+            raise RuntimeFenceStale("prepared handoff belongs to another guard")
+        current = self._registry._prepare_handoff_commit_locked(self._account, self._descriptor)
+        if current != checkpoint:
+            raise RuntimeFenceStale("handoff source changed during observation")
+
     def verify_platform_handoff_opening(
         self, context: PlatformProcessContext
     ) -> HandoffCommitReceipt:

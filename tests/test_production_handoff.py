@@ -571,6 +571,9 @@ async def test_ownership_commit_holds_original_lock_for_both_venue_reads(
                 profile, **(inputs | {"receipt_bytes": receipt_bytes + b"\n"})
             )
         _check_signed_commit_export(profile, inputs, registry, owner, trust, now, monkeypatch)
+        await _check_signed_opening_export(
+            profile, inputs, registry, owner, trust, now, flat_wallet, monkeypatch
+        )
     assert registry.read(owner) == before
     assert registry.observe(owner).lock_state == "free"
 
@@ -644,6 +647,153 @@ def _check_signed_commit_export(profile, inputs, registry, owner, trust, now, mo
     monkeypatch.setattr(handoff.time, "time_ns", lambda: (now + 1) * 10**9)
     with pytest.raises(MachineCredentialError, match="expired"):
         handoff.export_signed_handoff_commit(profile, **args)
+
+
+async def _check_signed_opening_export(
+    profile, inputs, registry, owner, trust, now, wallet, monkeypatch
+):
+    from datetime import UTC, datetime
+
+    from cryptography.exceptions import InvalidSignature
+
+    from custos.core.machine_credential_vault import MachineCredential, generate_machine_identity
+    from custos.engines.nautilus import production_handoff as handoff
+    from custos.engines.nautilus.production_handoff_chain import FinalizedSessionObservation
+
+    source = registry.read_handoff_source(owner)
+    receipt = registry.read_handoff_commit(owner, expected_source=source)
+    key, key_id = generate_machine_identity()
+    machine = MachineCredential(
+        tenant_id=trust.tenant_id,
+        runner_id=trust.runner_id,
+        credential_id=uuid4(),
+        credential_version=3,
+        credential_valid_until=datetime.fromtimestamp(now + 3, UTC),
+        machine_key_id=key_id,
+        machine_credential="rkc1.test-machine-opening",
+        private_key_bytes=key.private_bytes_raw(),
+    )
+    calls = []
+
+    def assert_held():
+        assert registry.observe(owner).lock_state == "held"
+        assert registry.read_handoff_commit(owner) == receipt
+
+    async def measure(*_, **__):
+        assert_held()
+        calls.append("verified_artifact")
+
+    async def chain(account, actual_source, block, stamp, age):
+        assert_held()
+        assert (account, actual_source, block, stamp, age) == (
+            owner,
+            source,
+            receipt.flat.finalized_block,
+            receipt.flat.finalized_timestamp,
+            15,
+        )
+        calls.append("read_chain")
+        return FinalizedSessionObservation(111, "0x" + "d" * 64, now - 1, True)
+
+    async def read(account, age, *, quiet_stdout):
+        assert_held()
+        assert (account, age, quiet_stdout) == (owner, 15, True)
+        calls.append("read_account")
+        public = dict(wallet, indexedThroughBlock=113, indexedThroughTimestamp=now)
+        native = SimpleNamespace(
+            account_source_healthy=True,
+            reconciliation_complete=True,
+            source_block=112,
+            trading_covered_block=113,
+            source_timestamp=now,
+            session_key_address=None,
+            positions=(),
+            pending_client_order_ids=(),
+            venue_operation_intent_ids=(),
+            locked_raw=0,
+            queued_raw=0,
+            queue_node_count=0,
+            consumable_debt_raw=0,
+            account_material_keccak256=handoff.flat_public_account_digest(public),
+        )
+        return native, public
+
+    def load_machine(_):
+        assert_held()
+        calls.append("opened_machine_vault")
+        return machine
+
+    monkeypatch.setattr(handoff.time, "time_ns", lambda: now * 10**9)
+    monkeypatch.setattr(handoff, "measure_native_runtime_archive", measure)
+    monkeypatch.setattr(handoff, "_observe_chain", chain)
+    monkeypatch.setattr(handoff, "observe_readonly_account", read)
+    monkeypatch.setattr(handoff, "read_production_handoff_principal", load_machine)
+    args = {name: inputs[name] for name in ("manifest_bytes", "permit_bytes", "trust_bytes")}
+    before = registry.path.read_bytes()
+    payload = await handoff.export_signed_opening_observation(profile, **args)
+    assert registry.observe(owner).lock_state == "free"
+    assert registry.path.read_bytes() == before
+    assert calls == ["verified_artifact", "read_chain", "read_account", "opened_machine_vault"]
+
+    envelope = json.loads(payload)
+    assert canonical_json_bytes(envelope) == payload
+    assert (
+        envelope["signature_profile"] == "custos-runtime-handoff-opening-observation-v1-exact-bytes"
+    )
+    encoded = envelope["document_bytes"]
+    document_bytes = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+    assert hashlib.sha256(document_bytes).hexdigest() == envelope["document_sha256"]
+    signature = base64.urlsafe_b64decode(envelope["signature"] + "==")
+    framed = len(document_bytes).to_bytes(8, "big") + document_bytes
+    key.public_key().verify(
+        signature, b"CUSTOS-RUNTIME-HANDOFF-OPENING-OBSERVATION-V1\x00" + framed
+    )
+    with pytest.raises(InvalidSignature):
+        key.public_key().verify(signature, b"CUSTOS-RUNTIME-HANDOFF-COMMIT-V1\x00" + framed)
+    document = json.loads(document_bytes)
+    assert (
+        document["receipt_sha256"]
+        == hashlib.sha256(receipt.canonical_payload().encode()).hexdigest()
+    )
+    assert document["transfer_id"] == str(receipt.request.transfer_id)
+    assert document["target_deployment_instance_id"] == str(receipt.request.target_run_id)
+    assert document["deployment_spec_sha256"] == receipt.prepared.deployment_spec_sha256
+    assert document["target_authorization_epoch"] == receipt.target_authorization_epoch
+    assert document["target_generation"] == 1
+    assert document["expires_at_unix"] == now + 3
+    assert document["flat"]["finalized_block"] == 111
+    assert machine.machine_credential.encode() not in payload + document_bytes
+
+    def stale_machine_read(_):
+        assert_held()
+        monkeypatch.setattr(handoff.time, "time", lambda: now + 15)
+        return machine
+
+    with monkeypatch.context() as patch:
+        patch.setattr(handoff, "read_production_handoff_principal", stale_machine_read)
+        with pytest.raises(ValueError, match="expired before recording"):
+            await handoff.export_signed_opening_observation(profile, **args)
+    monkeypatch.setattr(handoff.time, "time", lambda: now)
+    assert registry.observe(owner).lock_state == "free"
+
+    lock = registry.root / f"{owner.scope_digest}.lock"
+    original = lock.with_suffix(".original")
+
+    def substitute_lock(_):
+        assert_held()
+        lock.rename(original)
+        lock.touch(mode=0o600)
+        return machine
+
+    with monkeypatch.context() as patch:
+        patch.setattr(handoff, "read_production_handoff_principal", substitute_lock)
+        try:
+            with pytest.raises(ValueError, match="lock path no longer names"):
+                await handoff.export_signed_opening_observation(profile, **args)
+        finally:
+            original.replace(lock)
+    assert registry.observe(owner).lock_state == "free"
+    assert registry.path.read_bytes() == before
 
 
 def test_production_handoff_vault_decrypts_the_existing_enrollment_layout(tmp_path, monkeypatch):
@@ -732,3 +882,92 @@ def test_committed_handoff_export_cli_uses_managed_files(monkeypatch, capsys):
         == 0
     )
     assert capsys.readouterr().out == '{"committed":"signed fixture"}'
+
+
+def test_opening_observation_cli_exports_only_the_signed_bytes(monkeypatch, capsys):
+    from custos.cli.subcommands import main
+    from custos.engines.nautilus import production_handoff
+    from custos.local import production_identity
+
+    profile = SimpleNamespace(management_private_key=Path("/manager.pem"))
+    checked = []
+    monkeypatch.setattr(production_identity, "load_production_service_identity", lambda: profile)
+    monkeypatch.setattr(production_identity, "read_system_file", lambda path: path.name.encode())
+    monkeypatch.setattr(production_identity, "require_inaccessible_signer", checked.append)
+
+    async def export(identity, *, manifest_bytes, permit_bytes, trust_bytes):
+        assert identity is profile and checked == [profile.management_private_key]
+        assert (manifest_bytes, permit_bytes, trust_bytes) == (
+            b"manifest",
+            b"permit",
+            b"platform-handoff-trust.json",
+        )
+        return b'{"observation":"signed fixture"}'
+
+    monkeypatch.setattr(
+        production_handoff, "export_signed_opening_observation", export, raising=False
+    )
+    args = [
+        "local",
+        "production-handoff-export-opening",
+        "--run-manifest",
+        "/manifest",
+        "--permit",
+        "/permit",
+    ]
+    assert main(args) == 0
+    assert capsys.readouterr().out == '{"observation":"signed fixture"}'
+
+
+def test_fixed_native_opening_export_stdout_is_not_mixed_with_native_logs():
+    import subprocess
+    import sys
+
+    native = pytest.importorskip("nautilus_trader")
+    if native.__version__ != "2.0.0rc5+papertrade.7":
+        pytest.skip("fixed Papertrade Native candidate is required")
+    root = Path(__file__).resolve().parents[1]
+    program = r"""
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+
+from custos.cli.subcommands import main
+from custos.core.runtime_authority import PAPERTRADE_CHAIN_ID, PAPERTRADE_EXCHANGE, RuntimeAccountIdentity
+from custos.engines.nautilus.production_preflight import build_readonly_papertrade_node
+
+async def export(*args, **kwargs):
+    account = RuntimeAccountIdentity(
+        "papertrade", "live", PAPERTRADE_CHAIN_ID, PAPERTRADE_EXCHANGE,
+        "0x" + "1" * 40,
+    )
+    with TemporaryDirectory() as directory:
+        node = build_readonly_papertrade_node(
+            account, Path(directory).resolve() / "fixture.redb",
+            build_id="opening-stdout-fixture", quiet_stdout=True,
+        )
+        node.dispose()
+    return b'{"signed_fixture":"only"}'
+
+base = "custos.local.production_identity."
+with (
+    patch(base + "load_production_service_identity", return_value=SimpleNamespace(management_private_key=Path("/fixture"))),
+    patch(base + "require_inaccessible_signer"),
+    patch(base + "read_system_file", return_value=b"fixture"),
+    patch("custos.engines.nautilus.production_handoff.export_signed_opening_observation", export),
+):
+    raise SystemExit(main([
+        "local", "production-handoff-export-opening", "--run-manifest", "/manifest", "--permit", "/permit",
+    ]))
+"""
+    completed = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", program, str(root / "src")],
+        capture_output=True,
+        timeout=20,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout == b'{"signed_fixture":"only"}'

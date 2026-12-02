@@ -103,6 +103,13 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     commit_export.add_argument("--run-manifest", type=Path, required=True)
     commit_export.add_argument("--permit", type=Path, required=True)
     commit_export.set_defaults(handler=_production_handoff_export_commit)
+    opening_export = actions.add_parser(
+        "production-handoff-export-opening",
+        help="Read and sign fresh opening evidence for the committed target.",
+    )
+    opening_export.add_argument("--run-manifest", type=Path, required=True)
+    opening_export.add_argument("--permit", type=Path, required=True)
+    opening_export.set_defaults(handler=_production_handoff_export_opening)
     for name, help_text, handler in (
         (
             "production-preflight",
@@ -510,6 +517,31 @@ def _production_handoff_export_commit(args: argparse.Namespace) -> int:
         )
     except (OSError, ValueError, RuntimeError, ImportError, KeyError) as error:
         print(f"local handoff commit export refused: {type(error).__name__}", file=sys.stderr)
+        return 1
+    sys.stdout.buffer.write(envelope)
+    return 0
+
+
+async def _production_handoff_export_opening(args: argparse.Namespace) -> int:
+    from custos.engines.nautilus.production_handoff import export_signed_opening_observation
+    from custos.local.prepared_handoff import PRODUCTION_HANDOFF_TRUST
+    from custos.local.production_identity import (
+        load_production_service_identity,
+        read_system_file,
+        require_inaccessible_signer,
+    )
+
+    try:
+        profile = load_production_service_identity()
+        require_inaccessible_signer(profile.management_private_key)
+        envelope = await export_signed_opening_observation(
+            profile,
+            manifest_bytes=read_system_file(args.run_manifest),
+            permit_bytes=read_system_file(args.permit),
+            trust_bytes=read_system_file(PRODUCTION_HANDOFF_TRUST),
+        )
+    except (OSError, ValueError, RuntimeError, ImportError, KeyError) as error:
+        print(f"local handoff opening export refused: {type(error).__name__}", file=sys.stderr)
         return 1
     sys.stdout.buffer.write(envelope)
     return 0

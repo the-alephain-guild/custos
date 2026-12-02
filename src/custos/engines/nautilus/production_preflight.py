@@ -243,7 +243,7 @@ def _public_tip(wallet: dict[str, object], *, maximum_age: int, now: float) -> i
 
 
 def build_readonly_papertrade_node(
-    account: RuntimeAccountIdentity, journal: Path, *, build_id: str
+    account: RuntimeAccountIdentity, journal: Path, *, build_id: str, quiet_stdout: bool = False
 ):
     from nautilus_trader.adapters.papertrade import (
         PapertradeDataClientConfig,
@@ -251,7 +251,7 @@ def build_readonly_papertrade_node(
         PapertradeExecutionClientConfig,
         PapertradeExecutionClientFactory,
     )
-    from nautilus_trader.common import Environment
+    from nautilus_trader.common import Environment, LoggerConfig, LogLevel
     from nautilus_trader.live import LiveExecutionEngineConfig, LiveNode
     from nautilus_trader.model import AccountId, TraderId
 
@@ -263,9 +263,11 @@ def build_readonly_papertrade_node(
         read_only=True,
         journal_mode="initialize_new",
     )
+    builder = LiveNode.builder("CUSTOS-READONLY", TraderId("CUSTOS-001"), Environment.LIVE)
+    if quiet_stdout:
+        builder = builder.with_logging(LoggerConfig(stdout_level=LogLevel.OFF))
     return (
-        LiveNode.builder("CUSTOS-READONLY", TraderId("CUSTOS-001"), Environment.LIVE)
-        .with_timeout_connection(13)
+        builder.with_timeout_connection(13)
         .with_timeout_reconciliation(12)
         .with_timeout_disconnection_secs(4)
         .with_delay_post_stop_secs(0)
@@ -316,12 +318,16 @@ async def read_papertrade_observation(
 async def observe_readonly_account(
     account: RuntimeAccountIdentity,
     max_age_seconds: int,
+    *,
+    quiet_stdout: bool = False,
 ) -> tuple[NativeAccountObservation, dict[str, object]]:
     from nautilus_trader.model import ClientId
 
     with TemporaryDirectory(prefix="custos-readonly-papertrade-") as temporary:
         journal = Path(temporary).resolve() / "observation.redb"
-        node = build_readonly_papertrade_node(account, journal, build_id="custos-plan43-readonly")
+        node = build_readonly_papertrade_node(
+            account, journal, build_id="custos-plan43-readonly", quiet_stdout=quiet_stdout
+        )
         try:
             native = node.journal_identity_probe(
                 ClientId(_CLIENT_ID), require_sole_execution_client=True
@@ -333,8 +339,10 @@ async def observe_readonly_account(
                     native, running, account, journal, max_age_seconds
                 )
             finally:
-                handle.stop()
-                await wait_for_native_stop(running, lambda status: None)
+                try:
+                    handle.stop()
+                finally:
+                    await wait_for_native_stop(running, lambda status: None)
         finally:
             node.dispose()
 

@@ -26,14 +26,10 @@ from custos.core.runtime_authority import (
     RuntimeAccountOccupied,
     RuntimeAuthorityError,
 )
-from custos.core.runtime_handoff_flat import HandoffFlatWitness
+from custos.core.runtime_handoff_flat import OPENING_OBSERVATION_MAX_AGE_SECONDS, HandoffFlatWitness
 from custos.engines.nautilus.local_host import _require_direct_connection, wait_for_native_stop
 from custos.engines.nautilus.order_evidence import decode_document, journal_identity
-from custos.engines.nautilus.production_handoff import (
-    _flat_witness,
-    _observe_chain,
-    check_handoff_venue_observation,
-)
+from custos.engines.nautilus.production_handoff import _observe_chain, check_opening_observation
 from custos.engines.nautilus.production_preflight import (
     build_readonly_papertrade_node,
     read_papertrade_observation,
@@ -43,7 +39,7 @@ from custos.engines.nautilus.runtime_storage import NativeJournalProbe
 _ACCOUNT_ID = "PAPERTRADE-001"
 _CLIENT_ID = "PAPERTRADE"
 # Match the accepted Plan 43 production run's account freshness window.
-_MAXIMUM_ACCOUNT_AGE = 15
+_MAXIMUM_ACCOUNT_AGE = OPENING_OBSERVATION_MAX_AGE_SECONDS
 
 
 def _build_native_node(account: RuntimeAccountIdentity, journal: Path):
@@ -165,19 +161,14 @@ class PapertradeClosedOpening:
             native, public = await read_papertrade_observation(
                 probe, running, account, journal, _MAXIMUM_ACCOUNT_AGE
             )
-            report = check_handoff_venue_observation(
-                source.stop,
-                source.sessions,
+            witness = check_opening_observation(
+                source,
+                committed.flat,
                 native,
                 public,
+                chain,
                 maximum_age=_MAXIMUM_ACCOUNT_AGE,
-                now=time.time(),
             )
-            if report["old_sessions_absent_from_venue"] is not True:
-                raise RuntimeAuthorityError("Papertrade opening found a previous venue session")
-            witness = _flat_witness(native, public, chain)
-            witness.require_source(source)
-            witness.require_not_behind(committed.flat)
         finally:
             if not running.done():
                 self._handle.stop()

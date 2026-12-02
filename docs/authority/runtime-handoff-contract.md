@@ -273,6 +273,39 @@ must validate the current enrolled verification key and credential state
 and bind consumption to the durable receipt digest. Host export grants
 no execution authority.
 
+### Export signed opening observation
+
+`arx-runner local production-handoff-export-opening --run-manifest <path> --permit <path>`
+uses the same protected service, platform trust file, original permit and
+enrolled Runner machine credential. It works while the platform is holding
+the startup command. The service acquires the original registered account
+lock, verifies the committed host receipt and fixed Native installation,
+and rechecks old sessions at a finalized block. It then runs the read-only
+account observation, checks the Native and public views, and verifies the
+original commit and lock again before signing. The command writes the exact
+envelope bytes to stdout on success.
+
+The canonical document type is
+`alephain.custos.runtime-handoff-opening-observation.v1`. The envelope
+uses `custos-runtime-handoff-opening-observation-v1-exact-bytes` and the
+same unpadded base64url encoding and document SHA-256 as the commit
+envelope. Ed25519 signs the ASCII domain
+`CUSTOS-RUNTIME-HANDOFF-OPENING-OBSERVATION-V1`, a zero byte, the unsigned
+64-bit big-endian document byte count and the exact document bytes.
+
+The document carries `tenant_id`, `runner_id`, `credential_id`,
+`credential_version`, `machine_key_id`, `issued_at_unix`,
+`expires_at_unix`, `transfer_id`, `target_deployment_instance_id`,
+`target_authorization_epoch`, `target_generation` set to 1,
+`account_scope`, `deployment_spec_id`, `deployment_spec_sha256`,
+`receipt_sha256` and the combined `flat` witness. Expiry is exclusive.
+It is bounded by the earliest witness timestamp plus the original
+run's freshness window, capped at 15 seconds, and by the local machine
+credential deadline. The owner must independently validate the current
+credential, the exact accepted commit and the target's current eligibility.
+This export leaves the startup command held and grants no order authority.
+The synthetic wire vector is `tests/fixtures/runtime_handoff_opening_observation_v1.json`.
+
 ### Local operator ingress
 
 `arx-runner local authorize-handoff` signs a local-to-platform drain request
