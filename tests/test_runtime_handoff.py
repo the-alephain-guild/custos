@@ -1472,8 +1472,11 @@ async def test_platform_flat_stop_witness_is_atomic_with_the_original_process_re
     import hashlib
     import json
     from contextlib import contextmanager
+    from datetime import UTC, datetime
 
+    from custos.core.engine_protocol import EngineStopBoundary
     from custos.core.platform_process_fence import PlatformProcessRegistry
+    from custos.core.platform_process_identity import PlatformFenceError
     from custos.core.runtime_handoff import SourceSessionWitness, SourceStopWitness
     from custos.engines.nautilus import papertrade_platform_opening as opening
     from tests.integration.platform_process_fence_worker import signed_process_store
@@ -1516,6 +1519,7 @@ async def test_platform_flat_stop_witness_is_atomic_with_the_original_process_re
         papertrade_platform_credential, artifact=papertrade_platform_artifact
     )
     claim_id = lease.owner_id
+    original_context = lease._account.context
     assert registry.read_papertrade_stop_witness(claim_id) is None
     spec = source.command.deployment_spec
     _, stop = await signed_process_store(
@@ -1587,8 +1591,29 @@ async def test_platform_flat_stop_witness_is_atomic_with_the_original_process_re
         assert handoff.observe(owner).lock_state == "free"
         assert disposed == [True]
         witness = registry.read_papertrade_stop_witness(claim_id)
+        with handoff.account_guard(owner, require_registered=True) as guard:
+            with pytest.raises(PlatformFenceError, match="platform_desired_stale"):
+                guard.verify_platform_return_source(registry, store, original_context, stop)
+        now = datetime.now(UTC)
+        boundary = EngineStopBoundary(
+            stop_requested_at=now,
+            node_was_running=True,
+            stopped_gracefully=interruption != "failed_task",
+            run_task_failed=interruption == "failed_task",
+            reaped=True,
+            stop_effective_at=now,
+        )
+        await store.commit_stop_applied_and_enqueue_terminal(
+            delivery_id="platform-return-stop",
+            verified=stop,
+            boundary=boundary,
+            causes=boundary.stop_causes(),
+        )
         if interruption == "failed_task":
             assert witness is None
+            with handoff.account_guard(owner, require_registered=True) as guard:
+                with pytest.raises(PlatformFenceError, match="platform_stop_evidence_unavailable"):
+                    guard.verify_platform_return_source(registry, store, original_context, stop)
         else:
             prior = handoff.read_handoff_commit(owner)
             assert witness.flat == flat and witness.owner_id == claim_id
@@ -1598,6 +1623,26 @@ async def test_platform_flat_stop_witness_is_atomic_with_the_original_process_re
                 witness.handoff_commit_sha256
                 == hashlib.sha256(prior.canonical_payload().encode()).hexdigest()
             )
+            with handoff.account_guard(owner, require_registered=True) as guard:
+                assert (
+                    guard.verify_platform_return_source(registry, store, original_context, stop)
+                    == witness
+                )
+            alias = lease._account.aliases[-1]
+            path = registry.binding.authority_root / "locks" / f"{alias.digest}.lock"
+            backup = path.rename(path.with_suffix(".retained"))
+            path.touch(mode=0o600)
+            try:
+                with handoff.account_guard(owner, require_registered=True) as guard:
+                    with pytest.raises(PlatformFenceError, match="platform_alias_lock_replaced"):
+                        guard.verify_platform_return_source(registry, store, original_context, stop)
+            finally:
+                backup.replace(path)
+            with store._outbox._connect() as connection:
+                connection.execute("UPDATE applied_deployments SET observed_status='quarantined'")
+            with handoff.account_guard(owner, require_registered=True) as guard:
+                with pytest.raises(PlatformFenceError, match="platform_desired_stale"):
+                    guard.verify_platform_return_source(registry, store, original_context, stop)
     finally:
         registry.close()
 

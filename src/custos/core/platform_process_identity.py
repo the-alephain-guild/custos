@@ -185,6 +185,7 @@ PlatformFenceReason = Literal[
     "platform_registry_storage_unavailable",
     "platform_registry_storage_unsafe",
     "platform_registry_unavailable",
+    "platform_stop_evidence_unavailable",
     "platform_storage_binding_differs",
     "platform_storage_continuity_regressed",
     "platform_storage_identity_invalid",

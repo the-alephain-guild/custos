@@ -8,7 +8,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from uuid import UUID
 
 from custos.core.local_runtime_state import (
@@ -28,6 +28,12 @@ from custos.core.runtime_authority import (
 from custos.core.runtime_handoff import HandoffSourceEvidence
 from custos.core.runtime_handoff_commit import HandoffCommitReceipt, HandoffPreparedIdentity
 from custos.core.runtime_handoff_flat import HandoffFlatWitness
+
+if TYPE_CHECKING:
+    from custos.core.platform_papertrade_stop import PlatformPapertradeStopWitness
+    from custos.core.platform_process_fence import PlatformProcessRegistry
+    from custos.core.runner_command_intake import VerifiedRunnerCommand
+    from custos.core.runner_fact import RunnerStateStore
 
 
 @dataclass(frozen=True)
@@ -293,6 +299,20 @@ class RuntimeAccountGuard:
         )
         self._transferred = True
         return lease
+
+    def verify_platform_return_source(
+        self,
+        platform: PlatformProcessRegistry,
+        store: RunnerStateStore,
+        context: PlatformProcessContext,
+        stop: VerifiedRunnerCommand,
+    ) -> PlatformPapertradeStopWitness:
+        """Read the current retired platform source with the original account held."""
+        receipt = self.verify_platform_handoff_opening(context)
+        witness = platform._verify_papertrade_return_source(store, context, stop, receipt)
+        if self.verify_platform_handoff_opening(context) != receipt:
+            raise RuntimeFenceStale("platform handoff changed during source verification")
+        return witness
 
     def commit_handoff(
         self,

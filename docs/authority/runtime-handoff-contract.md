@@ -435,11 +435,14 @@ account lock after that transaction commits. The witness records the retired
 process owner and epoch, the original handoff commit digest, the exact STOP
 fingerprint and generation, and the observed session and journal checkpoint.
 
-The registry exposes this immutable historical witness for use by a future
-return transfer. The return authority must separately verify the terminal
-platform STOP receipt, obtain current venue flatness and confirmed revocation
-of the old platform session, and bind a new approved local run in a new
-ownership commit.
+The registry exposes the immutable historical witness. For a return
+inspection, the account guard also checks that the exact STOP remains the
+current, applied command, that the runner has recorded its terminal outcome,
+and that the process, alias locks, and journal still name the retired source.
+The return transfer also requires current venue flatness, confirmed
+revocation of the old platform session, and a new ownership commit binding an
+approved local run. The ownership commit must recheck the source and venue
+evidence under its transfer fences.
 
 ## Failure, retry and cancellation
 

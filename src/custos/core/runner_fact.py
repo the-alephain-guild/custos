@@ -10316,10 +10316,22 @@ class RunnerStateStore:
         self, connection, original, verified
     ) -> PlatformProcessSnapshot:
         """Preserve the old physical context while proving the current signed STOP."""
+        return self._papertrade_stop_snapshot_on(connection, original, verified, status="recorded")
+
+    def papertrade_applied_stop_snapshot(self, original, verified) -> PlatformProcessSnapshot:
+        """Resolve the physical source of the current, durably applied STOP."""
+        with self._outbox._platform_storage_read() as (connection, _):
+            return self._papertrade_stop_snapshot_on(
+                connection, original, verified, status="applied"
+            )
+
+    def _papertrade_stop_snapshot_on(
+        self, connection, original, verified, *, status: Literal["recorded", "applied"]
+    ) -> PlatformProcessSnapshot:
         authority = original.authority
         instance = authority.deployment_instance_id
         desired = self._platform_verified_desired(connection, instance)
-        status = connection.execute(
+        desired_row = connection.execute(
             "SELECT desired_status FROM desired_deployments WHERE deployment_instance_id=?",
             (str(instance),),
         ).fetchone()
@@ -10339,14 +10351,52 @@ class RunnerStateStore:
             != f"DeploymentInstanceDesiredStateChanged.{command.runner_id}.{instance}"
             or desired.command_fingerprint != verified.command_fingerprint
             or command.exact_signed_event_bytes != verified.command.exact_signed_event_bytes
-            or status["desired_status"] != "recorded"
+            or desired_row["desired_status"] != status
         ):
             raise PlatformFenceError("platform_desired_stale")
         terminal = EngineLifecycleAuthority.from_verified_command(verified)
         if self._opening_gate_state(connection, terminal) != "revoked":
             raise PlatformFenceError("platform_desired_stale")
+        if status == "applied":
+            self._require_papertrade_stop_outcome(connection, desired)
         storage = self._outbox._platform_storage_snapshot_on(connection, self._outbox.path.lstat())
         return self._platform_snapshot_for_context(connection, storage, original)
+
+    @staticmethod
+    def _require_papertrade_stop_outcome(connection, desired) -> None:
+        command = desired.command
+        outcome = connection.execute(
+            """
+            SELECT 1
+            FROM applied_deployments AS applied
+            JOIN runner_stop_terminal AS terminal
+                USING (deployment_instance_id, generation, command_fingerprint)
+            JOIN command_outcomes AS receipt
+                USING (deployment_instance_id, generation, command_fingerprint)
+            LEFT JOIN runner_stop_pending_reap AS pending USING (deployment_instance_id)
+            WHERE applied.deployment_instance_id=?
+              AND applied.generation=? AND applied.command_fingerprint=?
+              AND applied.deployment_spec_id=? AND applied.deployment_spec_digest=?
+              AND applied.observed_status='stopped' AND applied.engine_handle IS NULL
+              AND applied.quarantine_reason IS NULL
+              AND terminal.outcome='applied' AND pending.deployment_instance_id IS NULL
+              AND receipt.tenant_id=? AND receipt.runner_id=? AND receipt.trading_mode='live'
+              AND receipt.exact_subject=? AND receipt.outcome='applied'
+              AND receipt.durable_disposition='ack' AND receipt.lifecycle_batch_id IS NOT NULL
+            """,
+            (
+                str(command.deployment_instance_id),
+                command.generation,
+                desired.command_fingerprint,
+                str(command.deployment_spec_id),
+                command.deployment_spec_digest,
+                command.tenant_id,
+                str(command.runner_id),
+                desired.exact_subject,
+            ),
+        ).fetchone()
+        if outcome is None:
+            raise PlatformFenceError("platform_desired_stale")
 
     def _record_platform_process_binding(
         self, account, registry_id, owner_id, epoch, *, recovery_stop=None

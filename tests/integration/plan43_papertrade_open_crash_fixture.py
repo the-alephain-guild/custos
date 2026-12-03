@@ -456,6 +456,8 @@ async def recover_opening_after_sigkill(execution_source, directory, monkeypatch
         assert retired.stop_generation == stop.command.generation
         assert str(retired.flat.checkpoint.journal_id) == checkpoint["journal_id"]
         assert retired.flat.trading_covered_block >= retired.flat.checkpoint.source_block
+        with handoff.account_guard(account, require_registered=True) as guard:
+            assert guard.verify_platform_return_source(registry, state, context, stop) == retired
         final = state.load_order_reservation_sync(instance, order_id)
         assert final.reserved_notional == final.filled_exposure == 0
         assert final.policy_id == reserved.policy_id

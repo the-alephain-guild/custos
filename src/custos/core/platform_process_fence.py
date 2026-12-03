@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from custos.core.runner_command_intake import VerifiedRunnerCommand
     from custos.core.runtime_account_guard import HandoffAccountLease
     from custos.core.runtime_handoff import SourceStopWitness
+    from custos.core.runtime_handoff_commit import HandoffCommitReceipt
 
 _DESCRIPTORS: set[int] = set()
 _DESCRIPTOR_GUARD = threading.RLock()
@@ -601,25 +602,99 @@ class PlatformProcessRegistry:
     def read_papertrade_stop_witness(self, owner_id: UUID) -> PlatformPapertradeStopWitness | None:
         """Read immutable stop evidence for a process retired by this registry."""
         with self._transaction(write=False) as connection:
-            row = connection.execute(
-                "SELECT stop.witness,stop.witness_sha256,claim.phase,claim.process_epoch,claim.store_id "
-                "FROM platform_papertrade_stop_witnesses stop JOIN platform_process_claims claim USING(owner_id) "
-                "WHERE stop.owner_id=?",
-                (str(owner_id),),
-            ).fetchone()
-            if row is None:
-                return None
-            witness = PlatformPapertradeStopWitness.from_retained(
-                row["witness"], row["witness_sha256"]
+            return self._read_papertrade_stop_witness(connection, owner_id)
+
+    @staticmethod
+    def _read_papertrade_stop_witness(
+        connection: sqlite3.Connection, owner_id: UUID
+    ) -> PlatformPapertradeStopWitness | None:
+        row = connection.execute(
+            "SELECT stop.witness,stop.witness_sha256,claim.phase,claim.process_epoch,claim.store_id "
+            "FROM platform_papertrade_stop_witnesses stop JOIN platform_process_claims claim USING(owner_id) "
+            "WHERE stop.owner_id=?",
+            (str(owner_id),),
+        ).fetchone()
+        if row is None:
+            return None
+        witness = PlatformPapertradeStopWitness.from_retained(row["witness"], row["witness_sha256"])
+        if (
+            row["phase"] != "retired"
+            or witness.owner_id != owner_id
+            or witness.process_epoch != row["process_epoch"]
+            or str(witness.store_id) != row["store_id"]
+        ):
+            raise PlatformFenceError("platform_storage_binding_differs")
+        return witness
+
+    def _verify_papertrade_return_source(
+        self,
+        store,
+        context: PlatformProcessContext,
+        stop: VerifiedRunnerCommand,
+        commit: HandoffCommitReceipt,
+    ) -> PlatformPapertradeStopWitness:
+        self._require_store(store)
+        snapshot = store.papertrade_applied_stop_snapshot(context, stop)
+        owner_id = snapshot.current_owner_id
+        if owner_id is None:
+            raise PlatformFenceError("platform_stop_evidence_unavailable")
+        aliases = signed_account_aliases(context)
+        mirror = next((entry for entry in snapshot.mirrors if entry.owner_id == owner_id), None)
+        if (
+            mirror is None
+            or mirror.context_bytes != context.binding_bytes
+            or mirror.aliases_bytes
+            != canonical_platform_bytes([asdict(alias) for alias in aliases])
+            or mirror.adapter_binding
+            != canonical_platform_bytes(asdict(papertrade_opening_account(context)))
+        ):
+            raise PlatformFenceError("platform_storage_binding_differs")
+        with self._transaction(write=False) as connection:
+            self._check_snapshot(connection, snapshot)
+            witness = self._read_papertrade_stop_witness(connection, owner_id)
+            if witness is None:
+                raise PlatformFenceError("platform_stop_evidence_unavailable")
+            if (
+                witness.deployment_instance_id != context.authority.deployment_instance_id
+                or witness.process_epoch != mirror.process_epoch
+                or witness.store_id != snapshot.storage.store_id
+                or witness.store_sequence > snapshot.storage.mutation_seq
+                or witness.account_scope != commit.request.account_scope
+                or witness.handoff_commit_sha256
+                != hashlib.sha256(commit.canonical_payload().encode()).hexdigest()
+                or witness.stop_fingerprint != stop.command_fingerprint
+                or witness.stop_generation != stop.command.generation
+            ):
+                raise PlatformFenceError("platform_storage_binding_differs")
+            self._require_retired_aliases(connection, aliases, witness)
+            checkpoint = witness.flat.checkpoint
+            journal = self._load_papertrade_journal(
+                connection, context, witness.store_id, checkpoint.session_address
             )
             if (
-                row["phase"] != "retired"
-                or witness.owner_id != owner_id
-                or witness.process_epoch != row["process_epoch"]
-                or str(witness.store_id) != row["store_id"]
+                journal.journal_id != checkpoint.journal_id
+                or journal.minimum_revision < checkpoint.checkpoint_revision
             ):
                 raise PlatformFenceError("platform_storage_binding_differs")
             return witness
+
+    def _require_retired_aliases(self, connection, aliases, witness) -> None:
+        for alias in aliases:
+            name = alias.digest + ".lock"
+            path = self.binding.authority_root / "locks" / name
+            head = connection.execute(
+                "SELECT * FROM platform_alias_heads WHERE digest=?", (alias.digest,)
+            ).fetchone()
+            if (
+                head is None
+                or head["owner_id"] != str(witness.owner_id)
+                or head["process_epoch"] != witness.process_epoch
+                or bytes(head["alias"]) != canonical_platform_bytes(asdict(alias))
+            ):
+                raise PlatformFenceError("platform_owner_stale")
+            _require_private(path, directory=False)
+            if _identity(path.lstat()) != (head["device"], head["inode"]):
+                raise PlatformFenceError("platform_alias_lock_replaced")
 
     def prepare_papertrade_journal(
         self,
