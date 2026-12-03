@@ -4,6 +4,7 @@ import asyncio
 import base64
 import gc
 import hashlib
+import io
 import ipaddress
 import json
 import math
@@ -136,6 +137,30 @@ class _WarmupExecutionHandler(_ExecutionHandler, _DailyHandler):
                 result = []
             self.reply({"jsonrpc": "2.0", "id": request["id"], "result": result})
             return
+        if self.path == "/rpc" and getattr(scenario, "returned_local_active", False):
+            raw = self.rfile.read(int(self.headers["Content-Length"]))
+            request = json.loads(raw)
+            if request["method"] == "eth_getBlockByNumber":
+                with scenario.lock:
+                    stamp = scenario.wallet["indexedThroughTimestamp"]
+                self.reply(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": request["id"],
+                        "result": {
+                            "number": request["params"][0],
+                            "timestamp": hex(stamp),
+                            "hash": "0x" + "a1" * 32,
+                        },
+                    }
+                )
+                return
+            original = self.rfile
+            try:
+                self.rfile = io.BytesIO(raw)
+                return super().do_POST()
+            finally:
+                self.rfile = original
         super().do_POST()
 
 
@@ -399,7 +424,7 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
 
     # The earlier physical handoff and target session are isolated venue fixtures.
     # The committed target identity comes only from the consumed MODE command.
-    registry = RuntimeAuthorityRegistry.initialize(tmp_path / "handoff", identity_probe=probe)
+    registry = RuntimeAuthorityRegistry.initialize(tmp_path / "control", identity_probe=probe)
     with registry.claim(
         account,
         run_id=uuid4(),

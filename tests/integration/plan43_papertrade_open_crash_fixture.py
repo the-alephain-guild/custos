@@ -75,6 +75,10 @@ from custos.local.authorization import (
 )
 from custos.local.manifest import parse_local_manifest
 from custos.local.prepared_handoff import PlatformHandoffTrustV1
+from tests.integration.plan43_returned_local_fixture import (
+    ReturnedLocalCandidate,
+    exercise_returned_local_run,
+)
 from tests.test_local_permit import utc
 from tests.test_local_run_manifest import manifest_document
 from tests.test_local_runtime_state import probe
@@ -116,7 +120,7 @@ async def _kill_opening_process(origin, scenario, directory):
         root = Path(checkpoint["root"])
         assert root.resolve().is_relative_to(temp_root.resolve())
         account = fixture_account(wallet_address=checkpoint["wallet"])
-        handoff = RuntimeAuthorityRegistry.open(root / "handoff", identity_probe=probe)
+        handoff = RuntimeAuthorityRegistry.open(root / "control", identity_probe=probe)
         assert not exited.done() and handoff.observe(account).lock_state == "held"
         with scenario.lock:
             if checkpoint["intent_id"] is None:
@@ -197,18 +201,24 @@ async def _complete_no_fill(scenario, recovered, runtime, stopped, state, checkp
     )
 
 
-def _return_documents(account, committed, retired):
-    manifest = manifest_document()
+def _return_documents(account, committed, retired, candidate):
+    if candidate is None:
+        manifest = manifest_document()
+        materials = Path(os.environ["PLAN43_FIXED_STRATEGY_MATERIALS"])
+        manifest["artifact"] = json.loads(
+            (materials / "strategy-artifact-ref-v1.json").read_bytes()
+        )
+        manifest["entry_point"] = json.loads(
+            (materials / "strategy-manifest-v1.json").read_bytes()
+        )["entry_point"]
+        manifest["release_bom_sha256"] = hashlib.sha256(
+            (materials / "strategy-release-bom-v1.json").read_bytes()
+        ).hexdigest()
+        manifest["effective_config_digest"] = os.environ["PLAN43_FIXED_EFFECTIVE_CONFIG_SHA256"]
+    else:
+        manifest = json.loads((candidate.materials / "run.json").read_bytes())
+        manifest["run_id"] = str(uuid4())
     manifest["account"] = asdict(account)
-    materials = Path(os.environ["PLAN43_FIXED_STRATEGY_MATERIALS"])
-    manifest["artifact"] = json.loads((materials / "strategy-artifact-ref-v1.json").read_bytes())
-    manifest["entry_point"] = json.loads((materials / "strategy-manifest-v1.json").read_bytes())[
-        "entry_point"
-    ]
-    manifest["release_bom_sha256"] = hashlib.sha256(
-        (materials / "strategy-release-bom-v1.json").read_bytes()
-    ).hexdigest()
-    manifest["effective_config_digest"] = os.environ["PLAN43_FIXED_EFFECTIVE_CONFIG_SHA256"]
     manifest_raw = canonical_json_bytes(manifest)
     manifest = parse_local_manifest(manifest_raw)
     operator = Ed25519PrivateKey.generate()
@@ -230,8 +240,8 @@ def _return_documents(account, committed, retired):
         key_id=key_id,
         issued_at_utc=utc(now - timedelta(seconds=1)),
         not_before_utc=utc(now),
-        expires_at_utc=utc(now + timedelta(minutes=10)),
-        exit_until_utc=utc(now + timedelta(minutes=20)),
+        expires_at_utc=utc(now + timedelta(minutes=90 if candidate else 10)),
+        exit_until_utc=utc(now + timedelta(hours=3)),
     )
     permit_raw = sign_local_permit(permit, operator)
     owner = Ed25519PrivateKey.from_private_bytes(bytes([13]) * 32)
@@ -273,6 +283,7 @@ def _return_documents(account, committed, retired):
         "authenticator": authenticator,
         "target_manifest": manifest_raw,
         "target_permit": permit_raw,
+        "operator_public_key": operator.public_key().public_bytes_raw().hex(),
     }
 
 
@@ -318,7 +329,8 @@ async def _verify_return_venue(
         assert maximum_age == 15
         return FinalizedSessionObservation(block, "0x" + "1" * 64, timestamp, True)
 
-    documents = _return_documents(account, committed, retired)
+    candidate = ReturnedLocalCandidate.configured()
+    documents = _return_documents(account, committed, retired, candidate)
     manifest, permit, authorization = (
         handoff.root.parent / name
         for name in ("return-run.json", "return-permit.json", "return-authorization.json")
@@ -401,6 +413,17 @@ async def _verify_return_venue(
         "Returned local ownership was committed after both authorizations and the flat venue check",
         flush=True,
     )
+    if candidate is not None:
+        await exercise_returned_local_run(
+            candidate,
+            origin=origin,
+            scenario=scenario,
+            handoff=handoff,
+            receipt=receipt,
+            manifest=manifest,
+            permit=permit,
+            operator_public_key=documents["operator_public_key"],
+        )
 
 
 async def recover_opening_after_sigkill(execution_source, directory, monkeypatch, native_sha):
