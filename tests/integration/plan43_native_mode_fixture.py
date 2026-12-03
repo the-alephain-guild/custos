@@ -424,58 +424,69 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
 
     # The earlier physical handoff and target session are isolated venue fixtures.
     # The committed target identity comes only from the consumed MODE command.
-    registry = RuntimeAuthorityRegistry.initialize(tmp_path / "control", identity_probe=probe)
-    with registry.claim(
-        account,
-        run_id=uuid4(),
-        permit_digest="a" * 64,
-        expected_authorization_epoch=0,
-        stores=stores(tmp_path / "source"),
-    ) as lease:
-        request = RuntimeHandoffRequest(
-            transfer_id=uuid4(),
-            control_registry_id=registry.registry_id,
-            account_scope=account.scope_digest,
-            source_run_id=lease.fence.run_id,
-            source_control="local",
-            source_epoch=1,
-            target_run_id=cmd.deployment_instance_id,
-            target_control="platform",
-            target_descriptor_sha256="b" * 64,
+    shared_handoff = os.environ.get("PLAN43_NATIVE_HANDOFF_DIRECTORY")
+    if shared_handoff is not None:
+        handoff = RuntimeAuthorityRegistry.open(
+            Path(shared_handoff) / "control", identity_probe=probe
         )
-        selected = session_witness(lease)
-        lease.record_source_session(selected)
-        lease.begin_handoff_drain(request, freeze=lambda: None)
-        lease.retire(
-            handoff_stop=SourceStopWitness(
-                checkpoint=replace(selected, source_block=103, source_timestamp=205),
-                trading_covered_block=104,
+        committed = handoff.read_handoff_commit(account)
+        assert committed.request.target_run_id == cmd.deployment_instance_id
+        assert committed.prepared.deployment_spec_sha256 == cmd.deployment_spec_digest
+    else:
+        registry = RuntimeAuthorityRegistry.initialize(tmp_path / "control", identity_probe=probe)
+        with registry.claim(
+            account,
+            run_id=uuid4(),
+            permit_digest="a" * 64,
+            expected_authorization_epoch=0,
+            stores=stores(tmp_path / "source"),
+        ) as lease:
+            request = RuntimeHandoffRequest(
+                transfer_id=uuid4(),
+                control_registry_id=registry.registry_id,
+                account_scope=account.scope_digest,
+                source_run_id=lease.fence.run_id,
+                source_control="local",
+                source_epoch=1,
+                target_run_id=cmd.deployment_instance_id,
+                target_control="platform",
+                target_descriptor_sha256="b" * 64,
             )
-        )
-    source = registry.read_handoff_source(account)
-    with monkeypatch.context() as journal_clock:
-        journal_clock.setattr("custos.core.local_runtime_state.time.time", lambda: 210)
-        with registry.account_guard(account) as guard:
-            guard.record_verified_flat(
-                source, registry.read(account), flat_witness(), maximum_age=15
+            selected = session_witness(lease)
+            lease.record_source_session(selected)
+            lease.begin_handoff_drain(request, freeze=lambda: None)
+            lease.retire(
+                handoff_stop=SourceStopWitness(
+                    checkpoint=replace(selected, source_block=103, source_timestamp=205),
+                    trading_covered_block=104,
+                )
             )
-        prepared = HandoffPreparedIdentity(
-            tenant_id=cmd.tenant_id,
-            target_runner_id=cmd.runner_id,
-            promotion_id=UUID(cmd.deployment_spec["promotion_id"]),
-            deployment_spec_id=cmd.deployment_spec_id,
-            deployment_spec_sha256=cmd.deployment_spec_digest,
-            review_sha256="2" * 64,
-            source_boundary_sha256=hashlib.sha256(
-                registry.read_handoff_source_boundary(account, source)
-            ).hexdigest(),
-            prepared_receipt_sha256="3" * 64,
-            issued_at_unix=206,
-            expires_at_unix=215,
-        )
-        with registry.account_guard(account) as guard:
-            guard.commit_handoff(guard.prepare_handoff(), prepared, flat_witness(), maximum_age=15)
-    handoff = RuntimeAuthorityRegistry.open(registry.root, identity_probe=probe)
+        source = registry.read_handoff_source(account)
+        with monkeypatch.context() as journal_clock:
+            journal_clock.setattr("custos.core.local_runtime_state.time.time", lambda: 210)
+            with registry.account_guard(account) as guard:
+                guard.record_verified_flat(
+                    source, registry.read(account), flat_witness(), maximum_age=15
+                )
+            prepared = HandoffPreparedIdentity(
+                tenant_id=cmd.tenant_id,
+                target_runner_id=cmd.runner_id,
+                promotion_id=UUID(cmd.deployment_spec["promotion_id"]),
+                deployment_spec_id=cmd.deployment_spec_id,
+                deployment_spec_sha256=cmd.deployment_spec_digest,
+                review_sha256="2" * 64,
+                source_boundary_sha256=hashlib.sha256(
+                    registry.read_handoff_source_boundary(account, source)
+                ).hexdigest(),
+                prepared_receipt_sha256="3" * 64,
+                issued_at_unix=206,
+                expires_at_unix=215,
+            )
+            with registry.account_guard(account) as guard:
+                guard.commit_handoff(
+                    guard.prepare_handoff(), prepared, flat_witness(), maximum_age=15
+                )
+        handoff = RuntimeAuthorityRegistry.open(registry.root, identity_probe=probe)
     papertrade_platform_credential = {
         "api_key": account.wallet_address,
         "api_secret": "0x" + "6" * 64,

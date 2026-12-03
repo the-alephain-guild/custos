@@ -134,7 +134,9 @@ async def exercise_returned_local_run(
     statuses: set[str] = set()
     deploy_root = Path(__file__).resolve().parents[2]
     runtime = candidate.python.parent.parent.resolve(strict=True)
-    env = os.environ | {"PYTHONPATH": os.pathsep.join(map(str, (deploy_root / "src", deploy_root)))}
+    packaged = os.environ.get("PLAN43_RETURN_LOCAL_PACKAGED") == "1"
+    import_paths = (deploy_root,) if packaged else (deploy_root / "src", deploy_root)
+    env = os.environ | {"PYTHONPATH": os.pathsep.join(map(str, import_paths))}
     with _returned_local_venue(scenario) as (opening_balance, prior_history):
         with scenario.lock:
             scenario.advance()
@@ -155,6 +157,7 @@ async def exercise_returned_local_run(
                 "materials": str(candidate.materials),
                 "runtime": str(runtime),
                 "source": str(deploy_root / "src"),
+                "packaged": packaged,
             }
         configuration.write_text(json.dumps(worker_config))
         process = await asyncio.create_subprocess_exec(

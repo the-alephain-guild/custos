@@ -50,9 +50,14 @@ def main(config_path: Path) -> int:
     root = Path(config["state_root"])
     materials = Path(config["materials"])
     expected_runtime = Path(config["runtime"])
+    packaged = config["packaged"]
     assert Path(sys.prefix).resolve() == expected_runtime
     assert Path(nautilus_trader.__file__).resolve().is_relative_to(expected_runtime)
-    assert Path(custos.__file__).resolve().is_relative_to(Path(config["source"]))
+    assert (
+        Path(custos.__file__)
+        .resolve()
+        .is_relative_to(expected_runtime if packaged else Path(config["source"]))
+    )
     identity = json.loads((materials / "runtime-wheel-identity.json").read_bytes())
     for package in ("nautilus", "runner", "toolkit_base", "toolkit_nautilus"):
         identity[package]["path"] = str(materials / "wheels" / Path(identity[package]["path"]).name)
@@ -79,7 +84,7 @@ def main(config_path: Path) -> int:
     strategies = []
 
     def runtime_wheel(spec, distribution, package):
-        if distribution == "custos-runner":
+        if not packaged and distribution == "custos-runner":
             # The current source overlay is used for the runner. Native and
             # both toolkit wheels are measured by the original production code.
             assert spec == profile.runner and package == "custos"

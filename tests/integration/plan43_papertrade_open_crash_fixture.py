@@ -39,6 +39,7 @@ from custos.core.credential_resolver import VaultRunnerCredentialResolverV1
 from custos.core.engine_lifecycle import EngineLifecycleSupervisor
 from custos.core.engine_protocol import EngineLifecycleAuthority
 from custos.core.local_runtime_state import RuntimeAuthorityRegistry
+from custos.core.machine_credential_vault import MachineCredential
 from custos.core.order_reservation_boundary import RunnerReservationBoundary
 from custos.core.platform_process_fence import PlatformProcessRegistry
 from custos.core.platform_process_identity import (
@@ -120,7 +121,9 @@ async def _kill_opening_process(origin, scenario, directory):
         root = Path(checkpoint["root"])
         assert root.resolve().is_relative_to(temp_root.resolve())
         account = fixture_account(wallet_address=checkpoint["wallet"])
-        handoff = RuntimeAuthorityRegistry.open(root / "control", identity_probe=probe)
+        shared_handoff = os.environ.get("PLAN43_NATIVE_HANDOFF_DIRECTORY")
+        control = (Path(shared_handoff) if shared_handoff else root) / "control"
+        handoff = RuntimeAuthorityRegistry.open(control, identity_probe=probe)
         assert not exited.done() and handoff.observe(account).lock_state == "held"
         with scenario.lock:
             if checkpoint["intent_id"] is None:
@@ -201,7 +204,7 @@ async def _complete_no_fill(scenario, recovered, runtime, stopped, state, checkp
     )
 
 
-def _return_documents(account, committed, retired, candidate):
+def _return_documents(account, committed, retired, candidate, *, external_owner=False):
     if candidate is None:
         manifest = manifest_document()
         materials = Path(os.environ["PLAN43_FIXED_STRATEGY_MATERIALS"])
@@ -249,15 +252,31 @@ def _return_documents(account, committed, retired, candidate):
         schema_version=1,
         tenant_id=committed.prepared.tenant_id,
         runner_id=committed.prepared.target_runner_id,
-        key_id="fixture-platform-owner",
+        key_id="test-prepared-receipt" if external_owner else "fixture-platform-owner",
         public_key_hex=owner.public_key().public_bytes_raw().hex(),
     )
     issued = int(now.timestamp())
-    return {
-        "authorization": _owner_envelope(
+    return_transfer_id = str(uuid4())
+    target = {
+        "run_id": str(manifest.run_id),
+        "authorization_epoch": permit.authorization_epoch,
+        "manifest_sha256": manifest.digest,
+        "permit_sha256": hashlib.sha256(permit_raw).hexdigest(),
+    }
+    documents = {
+        "return_transfer_id": return_transfer_id,
+        "target": target,
+        "trust": trust,
+        "authenticator": authenticator,
+        "target_manifest": manifest_raw,
+        "target_permit": permit_raw,
+        "operator_public_key": operator.public_key().public_bytes_raw().hex(),
+    }
+    if not external_owner:
+        documents["authorization"] = _owner_envelope(
             {
                 "schema_version": "alephain.crucible.runtime-handoff-return.v1",
-                "return_transfer_id": str(uuid4()),
+                "return_transfer_id": return_transfer_id,
                 "tenant_id": trust.tenant_id,
                 "runner_id": str(trust.runner_id),
                 "control_registry_id": str(permit.control_registry_id),
@@ -268,23 +287,20 @@ def _return_documents(account, committed, retired, candidate):
                     "handoff_commit_sha256": retired.handoff_commit_sha256,
                     "stop_witness_sha256": hashlib.sha256(retired.canonical_document()).hexdigest(),
                 },
-                "target": {
-                    "run_id": str(manifest.run_id),
-                    "authorization_epoch": permit.authorization_epoch,
-                    "manifest_sha256": manifest.digest,
-                    "permit_sha256": hashlib.sha256(permit_raw).hexdigest(),
-                },
+                "target": target,
                 "issued_at_unix": issued,
                 "expires_at_unix": issued + 90,
             },
             owner,
-        ),
-        "trust": trust,
-        "authenticator": authenticator,
-        "target_manifest": manifest_raw,
-        "target_permit": permit_raw,
-        "operator_public_key": operator.public_key().public_bytes_raw().hex(),
-    }
+        )
+    return documents
+
+
+async def _read_owner_fixture_file(path: Path, *, timeout: int = 20) -> bytes:
+    async with asyncio.timeout(timeout):
+        while not path.exists():
+            await asyncio.sleep(0.025)
+    return path.read_bytes()
 
 
 async def _verify_return_venue(
@@ -294,6 +310,10 @@ async def _verify_return_venue(
     from custos.local import production_identity
     from custos.local.prepared_handoff import PRODUCTION_HANDOFF_TRUST
 
+    shared_handoff = os.environ.get("PLAN43_NATIVE_HANDOFF_DIRECTORY")
+    directory = Path(shared_handoff) if shared_handoff else None
+    if directory is not None:
+        await _read_owner_fixture_file(directory / "return-stop-projected")
     account = papertrade_opening_account(context)
     with handoff.account_guard(account, require_registered=True) as guard:
         retired = guard.verify_platform_return_source(registry, state, context, stop)
@@ -330,14 +350,15 @@ async def _verify_return_venue(
         return FinalizedSessionObservation(block, "0x" + "1" * 64, timestamp, True)
 
     candidate = ReturnedLocalCandidate.configured()
-    documents = _return_documents(account, committed, retired, candidate)
+    documents = _return_documents(
+        account, committed, retired, candidate, external_owner=directory is not None
+    )
     manifest, permit, authorization = (
         handoff.root.parent / name
         for name in ("return-run.json", "return-permit.json", "return-authorization.json")
     )
     manifest.write_bytes(documents["target_manifest"])
     permit.write_bytes(documents["target_permit"])
-    authorization.write_bytes(documents["authorization"])
     protected_trust = documents["trust"].canonical_bytes()
     args = argparse.Namespace(
         run_manifest=manifest, permit=permit, return_authorization=authorization
@@ -390,6 +411,46 @@ async def _verify_return_venue(
             "read_system_file",
             lambda path: protected_trust if path == PRODUCTION_HANDOFF_TRUST else path.read_bytes(),
         )
+        if directory is not None:
+            credential = json.loads(os.environ["PLAN43_MODE_NATIVE_FIXTURE"])["handoff_credential"]
+            machine = MachineCredential(
+                tenant_id=committed.prepared.tenant_id,
+                runner_id=committed.prepared.target_runner_id,
+                credential_id=UUID(credential["credential_id"]),
+                credential_version=credential["credential_version"],
+                credential_valid_until=datetime.now(UTC) + timedelta(minutes=2),
+                machine_key_id=credential["machine_key_id"],
+                machine_credential="rkc1.plan43-isolated-fixture",
+                private_key_bytes=bytes([26]) * 32,
+            )
+            fixture.setattr(
+                production_handoff, "read_production_handoff_principal", lambda _: machine
+            )
+            with handoff.account_guard(account, require_registered=True) as guard:
+                source = await production_handoff.export_signed_platform_return_source(
+                    profile, guard, registry, state, context, stop
+                )
+            request = directory / "return-authorization.request.json"
+            temporary = request.with_suffix(".pending")
+            temporary.write_bytes(
+                canonical_json_bytes(
+                    {
+                        "return_transfer_id": documents["return_transfer_id"],
+                        "source_proof_json": source.decode("ascii"),
+                        "target": documents["target"],
+                    }
+                )
+            )
+            temporary.rename(request)
+            documents["authorization"] = await _read_owner_fixture_file(
+                directory / "return-authorization.response.json", timeout=30
+            )
+            with scenario.lock:
+                scenario.advance()
+                scenario.wallet["indexedThroughTimestamp"] = int(time.time())
+                block = scenario.wallet["indexedThroughBlock"]
+                timestamp = scenario.wallet["indexedThroughTimestamp"]
+        authorization.write_bytes(documents["authorization"])
         assert await local._production_handoff_return_commit(args) == 0
         fixture.setattr(
             PlatformProcessRegistry,
@@ -397,11 +458,12 @@ async def _verify_return_venue(
             lambda **_: pytest.fail("an exact retry must not reopen retired platform state"),
         )
         assert await local._production_handoff_return_commit(args) == 0
-    assert measured_runner == [True, True]
+    assert measured_runner == ([True, True, True] if directory is not None else [True, True])
     doc = production_handoff.read_signed_platform_return_document(
         documents["authorization"], documents["trust"]
     )
     receipt = handoff.read_platform_return(account, doc.return_transfer_id)
+    assert receipt.authorization_sha256 == hashlib.sha256(documents["authorization"]).hexdigest()
     approved = receipt.authorization
     assert approved.target.authorization_epoch == committed.target_authorization_epoch + 1
     assert receipt.source == retired and receipt.flat.finalized_block == block
@@ -707,10 +769,6 @@ async def recover_opening_after_sigkill(execution_source, directory, monkeypatch
         assert retired.flat.trading_covered_block >= retired.flat.checkpoint.source_block
         with handoff.account_guard(account, require_registered=True) as guard:
             assert guard.verify_platform_return_source(registry, state, context, stop) == retired
-        if platform_ten and outcome in {"fill", "attempted"}:
-            await _verify_return_venue(
-                origin, scenario, handoff, registry, state, context, stop, monkeypatch
-            )
         final = state.load_order_reservation_sync(instance, order_id)
         assert final.reserved_notional == final.filled_exposure == 0
         assert final.policy_id == reserved.policy_id
@@ -743,6 +801,10 @@ async def recover_opening_after_sigkill(execution_source, directory, monkeypatch
                 duplicate=bool(ack.duplicate),
             )
         assert await outbox.pending() == []
+        if platform_ten and outcome in {"fill", "attempted"}:
+            await _verify_return_venue(
+                origin, scenario, handoff, registry, state, context, stop, monkeypatch
+            )
         print("Original opening SIGKILL recovered without sending a second opening", flush=True)
     finally:
         await coordinator.close_recoveries()

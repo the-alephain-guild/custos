@@ -6,6 +6,11 @@ runtime=${PLAN43_CANDIDATE_RUNTIME:?fixed Custos runtime virtual environment req
 deps=${PLAN43_FIXTURE_TEST_DEPS:?Python 3.12 test dependencies required}
 export PYTHONPATH="$custos_dir/src:$runtime/lib/python3.12/site-packages:$custos_dir:$deps"
 
+if [ -n "${PLAN43_NATIVE_HANDOFF_STAGE:-}" ]; then
+    exec "$runtime/bin/python" -B -m tests.integration.plan43_handoff_source_fixture \
+        "$PLAN43_NATIVE_HANDOFF_STAGE" "${PLAN43_NATIVE_HANDOFF_DIRECTORY:?handoff directory required}"
+fi
+
 exec env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
     "$runtime/bin/python" -B -c '
 import sys
