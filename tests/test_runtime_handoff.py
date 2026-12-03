@@ -1460,6 +1460,149 @@ async def test_papertrade_predecessor_release_requires_the_original_unacknowledg
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("interruption", [None, "failed_task", "retirement_rollback"])
+async def test_platform_flat_stop_witness_is_atomic_with_the_original_process_retirement(
+    signed_handoff_target,
+    papertrade_platform_credential,
+    papertrade_platform_artifact,
+    monkeypatch,
+    tmp_path,
+    interruption,
+):
+    import hashlib
+    import json
+    from contextlib import contextmanager
+
+    from custos.core.platform_process_fence import PlatformProcessRegistry
+    from custos.core.runtime_handoff import SourceSessionWitness, SourceStopWitness
+    from custos.engines.nautilus import papertrade_platform_opening as opening
+    from tests.integration.platform_process_fence_worker import signed_process_store
+
+    handoff, owner, _, store, source = signed_handoff_target
+    authority = EngineLifecycleAuthority.from_verified_command(source)
+    registry = PlatformProcessRegistry.initialize(
+        tmp_path / "platform-flat-stop", host_scope_id=uuid4()
+    )
+    registry.register_store(store)
+    prepared = opening.PapertradeClosedOpening(registry, store, handoff, authority)
+    journal_id = uuid4()
+    disposed = []
+
+    def build(account, journal, *_args):
+        journal.path.touch(mode=0o600)
+
+        def dispose():
+            assert handoff.observe(owner).lock_state == "held"
+            disposed.append(True)
+
+        return SimpleNamespace(
+            dispose=dispose,
+            journal_probe=SimpleNamespace(
+                snapshot_json=lambda: json.dumps(
+                    {
+                        "schema_version": 1,
+                        "journal_id": str(journal_id),
+                        "revision": 10,
+                        "owner": f"{account.chain_id}:{account.exchange}:{account.wallet_address}:PAPERTRADE-001",
+                        "canonical_path": str(journal.path),
+                    }
+                )
+            ),
+        )
+
+    monkeypatch.setattr(opening, "_build_native_node", build)
+    monkeypatch.setattr(opening, "_native_journal_probe", lambda node: node.journal_probe)
+    _, _, lease, _ = prepared.prepare(
+        papertrade_platform_credential, artifact=papertrade_platform_artifact
+    )
+    claim_id = lease.owner_id
+    assert registry.read_papertrade_stop_witness(claim_id) is None
+    spec = source.command.deployment_spec
+    _, stop = await signed_process_store(
+        tmp_path / "stop-signer-fixture.sqlite3",
+        {
+            "connector": "papertrade",
+            "trading_mode": "live",
+            "tenant_id": source.command.tenant_id,
+            "runner_id": str(source.command.runner_id),
+            "instance_id": str(authority.deployment_instance_id),
+            "generation": 2,
+            "promotion_id": spec["promotion_id"],
+            "scope_id": spec["credential_scope"]["scope_id"],
+            "pairs": ["BTC-USD-PERP"],
+            "leverage": 5,
+            "venue": spec["execution_config"]["nautilus_config"]["venue"],
+            "lifecycle_state": "stopped",
+            "event_type": "DeploymentInstanceDesiredStateChanged",
+        },
+    )
+    await store.record_desired_command(
+        command=stop.command,
+        command_fingerprint=stop.command_fingerprint,
+        verification_receipt=stop.verification_receipt,
+    )
+    flat = SourceStopWitness(
+        SourceSessionWitness(
+            session_address=lease.registered_papertrade_journal.session_address,
+            journal_id=journal_id,
+            checkpoint_revision=8,
+            account_snapshot_keccak256="0x" + "a" * 64,
+            source_block=120,
+            source_timestamp=200,
+        ),
+        trading_covered_block=122,
+    )
+    prepared._witnessed_stop = (stop, flat)
+    prepared._stop_requested = True
+    prepared._running = asyncio.get_running_loop().create_future()
+    if interruption == "failed_task":
+        prepared._running.set_exception(RuntimeError("fixture engine failure"))
+        prepared._running.exception()
+    else:
+        prepared._running.set_result(None)
+    if interruption == "retirement_rollback":
+        transaction = registry._transaction
+
+        @contextmanager
+        def failed_commit(*, write=True):
+            with transaction(write=write) as connection:
+                yield connection
+                if (
+                    write
+                    and connection.execute(
+                        "SELECT 1 FROM platform_papertrade_stop_witnesses WHERE owner_id=?",
+                        (str(claim_id),),
+                    ).fetchone()
+                ):
+                    raise RuntimeError("fixture retirement commit interrupted")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(registry, "_transaction", failed_commit)
+            with pytest.raises(RuntimeError, match="retirement commit interrupted"):
+                prepared.close()
+        assert registry.read_papertrade_stop_witness(claim_id) is None
+        assert handoff.observe(owner).lock_state == "held"
+    prepared.close()
+    try:
+        assert handoff.observe(owner).lock_state == "free"
+        assert disposed == [True]
+        witness = registry.read_papertrade_stop_witness(claim_id)
+        if interruption == "failed_task":
+            assert witness is None
+        else:
+            prior = handoff.read_handoff_commit(owner)
+            assert witness.flat == flat and witness.owner_id == claim_id
+            assert witness.stop_fingerprint == stop.command_fingerprint
+            assert witness.stop_generation == 2
+            assert (
+                witness.handoff_commit_sha256
+                == hashlib.sha256(prior.canonical_payload().encode()).hexdigest()
+            )
+    finally:
+        registry.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "case", ["recover", "missing", "replacement", "uuid", "rollback", "session"]
 )
@@ -1608,6 +1751,7 @@ def _assert_forked_lease_refuses(lease, observed):
     import warnings
 
     from custos.core.platform_process_identity import PlatformFenceError
+    from custos.core.runtime_authority import RuntimeFenceStale
 
     def hold(lock, ready, release):
         with lock:
@@ -1624,11 +1768,15 @@ def _assert_forked_lease_refuses(lease, observed):
     def read_strategy_id():
         return lease.papertrade_native_strategy_id
 
+    def read_handoff_commit():
+        return lease._handoff.require_platform_commit(lease._account.context)
+
     for lock, operation in (
         (lease._registry._mutex, checkpoint),
         (lease._state_lock, checkpoint),
         (lease._state_lock, signed_stop),
         (lease._state_lock, read_strategy_id),
+        (lease._handoff._lock, read_handoff_commit),
     ):
         ready, release = threading.Event(), threading.Event()
         worker = threading.Thread(target=hold, args=(lock, ready, release))
@@ -1646,6 +1794,10 @@ def _assert_forked_lease_refuses(lease, observed):
                     operation()
                 except PlatformFenceError as error:
                     if error.reason_code == "platform_owner_stale":
+                        os.write(write_end, b"refused")
+                        os._exit(0)
+                except RuntimeFenceStale as error:
+                    if str(error) == "handoff account lease belongs to another process":
                         os.write(write_end, b"refused")
                         os._exit(0)
                 os._exit(1)

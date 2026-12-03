@@ -99,6 +99,15 @@ class HandoffAccountLease:
             self.assert_current()
             self._claimed = True
 
+    def require_platform_commit(self, context: PlatformProcessContext) -> HandoffCommitReceipt:
+        """Return the original platform ownership receipt while holding its account."""
+        self._require_process()
+        with self._lock:
+            self.assert_current(context=context)
+            if not self._claimed:
+                raise RuntimeFenceStale("handoff account is not bound to a platform process")
+            return self._receipt
+
     def close(self) -> None:
         self._require_process()
         with self._lock:

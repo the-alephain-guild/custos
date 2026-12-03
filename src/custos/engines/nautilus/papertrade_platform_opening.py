@@ -42,6 +42,7 @@ from custos.core.runtime_authority import (
     RuntimeRiskPending,
     RuntimeStopEvidencePending,
 )
+from custos.core.runtime_handoff import SourceSessionWitness, SourceStopWitness
 from custos.core.runtime_handoff_flat import (
     OPENING_OBSERVATION_MAX_AGE_SECONDS,
     HandoffFlatWitness,
@@ -343,6 +344,7 @@ class PapertradeClosedOpening:
         self._stop_requested = False
         self._native_send_gate: Any = None
         self._native_stop_authority: VerifiedRunnerCommand | None = None
+        self._witnessed_stop: tuple[VerifiedRunnerCommand, SourceStopWitness] | None = None
         self._observation_lock = asyncio.Lock()
         self._last_opening_flat: HandoffFlatWitness | None = None
 
@@ -882,6 +884,7 @@ class PapertradeClosedOpening:
         with self._lease.papertrade_stop_action(verified):
             self._risk_blocker.freeze()
             self._native_stop_authority = verified
+            self._witnessed_stop = None
         task = self.running_task
         account_id = AccountId(_ACCOUNT_ID)
         client_id = ClientId(_CLIENT_ID)
@@ -946,6 +949,20 @@ class PapertradeClosedOpening:
                     and not pending_facts
                     and self._stop_is_flat(source, positions, orders)
                 ):
+                    self._witnessed_stop = (
+                        verified,
+                        SourceStopWitness(
+                            checkpoint=SourceSessionWitness(
+                                session_address=self._prepared[3],
+                                journal_id=source.journal.store_id,
+                                checkpoint_revision=source.checkpoint_revision,
+                                account_snapshot_keccak256=source.account_snapshot_keccak256,
+                                source_block=source.source_block,
+                                source_timestamp=source.source_timestamp,
+                            ),
+                            trading_covered_block=source.trading_covered_block,
+                        ),
+                    )
                     return
                 if (source.positions or positions) and not flatten:
                     raise RuntimeAuthorityError("signed Papertrade STOP lacks a flatten policy")
@@ -1302,16 +1319,26 @@ class PapertradeClosedOpening:
                 )
             self._node.dispose()
             self._node = None
+        if self._lease is not None:
+            if (
+                self._witnessed_stop is not None
+                and self._stop_requested
+                and self._running is not None
+                and not self._running.cancelled()
+                and self._running.exception() is None
+            ):
+                self._lease.close(witnessed_stop=self._witnessed_stop)
+            else:
+                self._lease.close()
+            self._lease = None
+        elif self._account_lock is not None:
+            self._account_lock.close()
         self._handle = None
         self._prepared = None
         self._running = None
         self._execution_hold = None
         self._native_send_gate = None
         self._native_stop_authority = None
+        self._witnessed_stop = None
         self._last_opening_flat = None
-        if self._lease is not None:
-            self._lease.close()
-            self._lease = None
-        elif self._account_lock is not None:
-            self._account_lock.close()
         self._account_lock = None

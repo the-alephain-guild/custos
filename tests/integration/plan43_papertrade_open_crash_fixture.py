@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import json
 import os
@@ -27,6 +28,7 @@ from custos.cli._daemon import (
     _recover_durable_commands,
     _runner_fact_authority,
 )
+from custos.core import platform_process_fence
 from custos.core.credential_resolver import VaultRunnerCredentialResolverV1
 from custos.core.engine_lifecycle import EngineLifecycleSupervisor
 from custos.core.engine_protocol import EngineLifecycleAuthority
@@ -155,13 +157,11 @@ async def _complete_no_fill(scenario, recovered, runtime, stopped, state, checkp
         start <= block <= end and intent in intents for start, end, intents in scenario.cancel_scans
     )
     with monkeypatch.context() as clock:
-        # Keep Native's real deadline check. Advance only the Host's observation
-        # clock after the loopback index has sealed the real journal proof.
-        clock.setattr(
-            opening,
-            "time",
-            SimpleNamespace(time=lambda: covered_at + 0.1, monotonic=time.monotonic),
-        )
+        # Keep Native's real deadline check. Advance the Host and registry clocks
+        # after the loopback index has sealed the real journal proof.
+        observed_time = SimpleNamespace(time=lambda: covered_at + 0.1, monotonic=time.monotonic)
+        clock.setattr(opening, "time", observed_time)
+        clock.setattr(platform_process_fence, "time", observed_time)
         await asyncio.wait_for(stopped, timeout=9)
     with state._outbox._connect() as connection:
         (event_id,) = connection.execute(
@@ -354,6 +354,7 @@ async def recover_opening_after_sigkill(execution_source, directory, monkeypatch
         stopped = asyncio.create_task(coordinator.recoveries_settled())
         runtime = await _until(lambda: host._active_nodes.get(str(instance)), stopped)
         recovered = host._papertrade_runtimes[str(instance)]
+        recovered_owner_id = recovered._lease.owner_id
         assert recovered._lease.process_epoch > checkpoint["owner_epoch"]
         assert str(recovered._lease.owner_id) != checkpoint["owner_id"]
         assert str(recovered._lease._papertrade_journal.journal_id) == checkpoint["journal_id"]
@@ -391,6 +392,7 @@ async def recover_opening_after_sigkill(execution_source, directory, monkeypatch
                 await asyncio.gather(pending_stop, return_exceptions=True)
             if str(instance) in host._active_nodes:
                 host._release_stopped_node(str(instance), runtime)
+            assert registry.read_papertrade_stop_witness(recovered_owner_id) is None
             print(
                 "Cold STOP retained the reservation after a committed attempt without Native proof",
                 flush=True,
@@ -441,6 +443,19 @@ async def recover_opening_after_sigkill(execution_source, directory, monkeypatch
             await asyncio.wait_for(stopped, timeout=18)
         assert (await state.load_engine_lifecycle_state(stop)).desired_status == "applied"
         assert handoff.observe(account).lock_state == "free" and host.node_holder() is None
+        retired = registry.read_papertrade_stop_witness(recovered_owner_id)
+        original_commit = handoff.read_handoff_commit(account)
+        assert retired.deployment_instance_id == instance
+        assert retired.process_epoch > checkpoint["owner_epoch"]
+        assert retired.account_scope == account.scope_digest
+        assert (
+            retired.handoff_commit_sha256
+            == hashlib.sha256(original_commit.canonical_payload().encode()).hexdigest()
+        )
+        assert retired.stop_fingerprint == stop.command_fingerprint
+        assert retired.stop_generation == stop.command.generation
+        assert str(retired.flat.checkpoint.journal_id) == checkpoint["journal_id"]
+        assert retired.flat.trading_covered_block >= retired.flat.checkpoint.source_block
         final = state.load_order_reservation_sync(instance, order_id)
         assert final.reserved_notional == final.filled_exposure == 0
         assert final.policy_id == reserved.policy_id

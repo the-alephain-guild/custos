@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import hashlib
 import json
 import os
 import sqlite3
 import stat
 import sys
 import threading
+import time
 import tomllib
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, replace
@@ -23,10 +25,12 @@ try:
 except ImportError:
     fcntl = None
 
+from custos.core.platform_papertrade_stop import PlatformPapertradeStopWitness
 from custos.core.platform_process_identity import (
     PlatformAccountAliases,
     PlatformAuthorityBinding,
     PlatformFenceError,
+    PlatformProcessSnapshot,
     canonical_platform_bytes,
     papertrade_opening_account,
     signed_account_aliases,
@@ -38,11 +42,12 @@ if TYPE_CHECKING:
     from custos.core.platform_process_identity import PlatformProcessContext
     from custos.core.runner_command_intake import VerifiedRunnerCommand
     from custos.core.runtime_account_guard import HandoffAccountLease
+    from custos.core.runtime_handoff import SourceStopWitness
 
 _DESCRIPTORS: set[int] = set()
 _DESCRIPTOR_GUARD = threading.RLock()
 _MAX_EPOCH = 2**63 - 1
-_REGISTRY_SCHEMA_VERSION = 3
+_REGISTRY_SCHEMA_VERSION = 4
 _REGISTRY_DDL = """
 CREATE TABLE platform_registry_meta(registry_id TEXT NOT NULL,host_scope_id TEXT NOT NULL,schema_version INTEGER NOT NULL);
 CREATE TABLE platform_registry_files(name TEXT PRIMARY KEY,device INTEGER NOT NULL,inode INTEGER NOT NULL);
@@ -68,6 +73,12 @@ CREATE TABLE platform_papertrade_native_strategies(
  journal_id TEXT PRIMARY KEY NOT NULL REFERENCES platform_papertrade_journals(journal_id),
  strategy_id TEXT NOT NULL CHECK(typeof(strategy_id)='text' AND length(strategy_id)>0));
 """
+_STOP_WITNESS_DDL = """
+CREATE TABLE platform_papertrade_stop_witnesses(
+ owner_id TEXT PRIMARY KEY NOT NULL REFERENCES platform_process_claims(owner_id),
+ witness BLOB NOT NULL CHECK(typeof(witness)='blob'),
+ witness_sha256 TEXT NOT NULL CHECK(length(witness_sha256)=64));
+"""
 
 
 def _registry_guards(version: int = _REGISTRY_SCHEMA_VERSION) -> dict[str, str]:
@@ -83,6 +94,8 @@ def _registry_guards(version: int = _REGISTRY_SCHEMA_VERSION) -> dict[str, str]:
         tables += ("platform_papertrade_journals",)
     if version >= 3:
         tables += ("platform_papertrade_native_strategies",)
+    if version >= 4:
+        tables += ("platform_papertrade_stop_witnesses",)
     for table in tables:
         name = table + "_no_delete"
         guards[name] = (
@@ -96,6 +109,7 @@ def _registry_guards(version: int = _REGISTRY_SCHEMA_VERSION) -> dict[str, str]:
             "platform_registry_files": "name",
             "platform_papertrade_journals": "instance_id",
             "platform_papertrade_native_strategies": "journal_id",
+            "platform_papertrade_stop_witnesses": "owner_id",
         }.get(table)
         condition = "1" if key is None else f"{key}=NEW.{key}"
         guards[name] = (
@@ -118,6 +132,8 @@ def _registry_guards(version: int = _REGISTRY_SCHEMA_VERSION) -> dict[str, str]:
         )
     if version >= 3:
         updates["platform_papertrade_native_strategies"] = "1"
+    if version >= 4:
+        updates["platform_papertrade_stop_witnesses"] = "1"
     for table, condition in updates.items():
         name = table + "_guard_update"
         guards[name] = (
@@ -140,6 +156,7 @@ def _validate_registry_schema(connection) -> int:
         _REGISTRY_DDL
         + (_JOURNAL_DDL if version >= 2 else "")
         + (_STRATEGY_DDL if version >= 3 else "")
+        + (_STOP_WITNESS_DDL if version >= 4 else "")
     )
     for statement in schema.split(";"):
         if statement.strip():
@@ -338,7 +355,9 @@ class PlatformProcessRegistry:
         try:
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("PRAGMA synchronous=FULL")
-            connection.executescript(_REGISTRY_DDL + _JOURNAL_DDL + _STRATEGY_DDL)
+            connection.executescript(
+                _REGISTRY_DDL + _JOURNAL_DDL + _STRATEGY_DDL + _STOP_WITNESS_DDL
+            )
             for statement in _registry_guards().values():
                 connection.execute(statement)
             connection.execute(
@@ -562,7 +581,9 @@ class PlatformProcessRegistry:
                 return
             if version < 2:
                 connection.execute(_JOURNAL_DDL)
-            connection.execute(_STRATEGY_DDL)
+            if version < 3:
+                connection.execute(_STRATEGY_DDL)
+            connection.execute(_STOP_WITNESS_DDL)
             present_guards = _registry_guards(version)
             for name, statement in _registry_guards().items():
                 if name not in present_guards:
@@ -576,6 +597,29 @@ class PlatformProcessRegistry:
             )
             connection.execute(_registry_guards()["platform_registry_meta_guard_update"])
             _validate_registry_schema(connection)
+
+    def read_papertrade_stop_witness(self, owner_id: UUID) -> PlatformPapertradeStopWitness | None:
+        """Read immutable stop evidence for a process retired by this registry."""
+        with self._transaction(write=False) as connection:
+            row = connection.execute(
+                "SELECT stop.witness,stop.witness_sha256,claim.phase,claim.process_epoch,claim.store_id "
+                "FROM platform_papertrade_stop_witnesses stop JOIN platform_process_claims claim USING(owner_id) "
+                "WHERE stop.owner_id=?",
+                (str(owner_id),),
+            ).fetchone()
+            if row is None:
+                return None
+            witness = PlatformPapertradeStopWitness.from_retained(
+                row["witness"], row["witness_sha256"]
+            )
+            if (
+                row["phase"] != "retired"
+                or witness.owner_id != owner_id
+                or witness.process_epoch != row["process_epoch"]
+                or str(witness.store_id) != row["store_id"]
+            ):
+                raise PlatformFenceError("platform_storage_binding_differs")
+            return witness
 
     def prepare_papertrade_journal(
         self,
@@ -1444,7 +1488,46 @@ class PlatformProcessLease:
             )
         self._remember(snapshot)
 
-    def retire_closed(self) -> None:
+    def _stopped_papertrade_witness(
+        self, verified: VerifiedRunnerCommand, flat: SourceStopWitness
+    ) -> tuple[PlatformProcessSnapshot, PlatformPapertradeStopWitness]:
+        from custos.core.local_runtime_state import RuntimeStoreIdentity
+
+        context = self._account.context
+        if self._handoff is None:
+            raise PlatformFenceError("platform_handoff_account_unavailable")
+        original = self._handoff.require_platform_commit(context)
+        with self._store._outbox._platform_storage_read() as (connection, _):
+            snapshot = self._store.papertrade_stop_snapshot_on(connection, context, verified)
+        self._require_snapshot_identity(snapshot)
+        journal = self.registered_papertrade_journal
+        selected = flat.checkpoint
+        if (
+            selected.journal_id != journal.journal_id
+            or selected.session_address != journal.session_address
+            or selected.checkpoint_revision > journal.minimum_revision
+        ):
+            raise PlatformFenceError("platform_storage_binding_differs")
+        self.require_papertrade_journal(
+            RuntimeStoreIdentity(selected.journal_id, journal.minimum_revision)
+        )
+        return snapshot, PlatformPapertradeStopWitness(
+            deployment_instance_id=self.authority.deployment_instance_id,
+            owner_id=self.owner_id,
+            process_epoch=self.process_epoch,
+            store_id=snapshot.storage.store_id,
+            store_sequence=snapshot.storage.mutation_seq,
+            account_scope=original.request.account_scope,
+            handoff_commit_sha256=hashlib.sha256(original.canonical_payload().encode()).hexdigest(),
+            stop_fingerprint=verified.command_fingerprint,
+            stop_generation=verified.command.generation,
+            stopped_at_unix=int(time.time()),
+            flat=flat,
+        )
+
+    def _retire_closed(
+        self, stopped: tuple[PlatformProcessSnapshot, PlatformPapertradeStopWitness] | None
+    ) -> None:
         with self._state_lock, self._registry._transaction() as connection:
             self._require_open()
             self._require_registry_claim(connection)
@@ -1455,20 +1538,39 @@ class PlatformProcessLease:
                 ).fetchone()
                 if head is None or tuple(head) != (str(self.owner_id), self.process_epoch):
                     raise PlatformFenceError("platform_owner_stale")
+            if stopped is not None:
+                snapshot, witness = stopped
+                self._assert_snapshot(connection, snapshot)
+                raw = witness.canonical_document()
+                connection.execute(
+                    "INSERT INTO platform_papertrade_stop_witnesses VALUES(?,?,?)",
+                    (str(self.owner_id), raw, hashlib.sha256(raw).hexdigest()),
+                )
+                connection.execute(
+                    "UPDATE platform_store_bindings SET mutation_seq=MAX(mutation_seq,?) WHERE store_id=?",
+                    (witness.store_sequence, str(witness.store_id)),
+                )
             connection.execute(
                 "UPDATE platform_process_claims SET phase='retired' WHERE owner_id=?",
                 (str(self.owner_id),),
             )
 
-    def close(self) -> None:
+    def close(
+        self, *, witnessed_stop: tuple[VerifiedRunnerCommand, SourceStopWitness] | None = None
+    ) -> None:
         if os.getpid() == self._pid and self._closed:
             return
         self._require_open()
+        stopped = (
+            self._stopped_papertrade_witness(*witnessed_stop)
+            if witnessed_stop is not None
+            else None
+        )
         with self._registry._mutex:
             if self._closed:
                 return
             with self._state_lock:
-                self.retire_closed()
+                self._retire_closed(stopped)
                 for _, descriptor in reversed(self._locks):
                     _close(descriptor)
                 if self._handoff is not None:

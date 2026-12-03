@@ -425,6 +425,22 @@ enters the durable drain under the original lease. The confirmed local
 `handoff_draining` status follows the committed record. The durable record
 remains effective even if the inbox file is removed.
 
+### Platform flat-stop evidence for a return transfer
+
+When a signed Papertrade STOP drains the original platform deployment, the
+Host captures a fresh, flat Native account snapshot and its journal coverage
+under the original account lock. The process registry writes the witness in
+the same transaction that retires the process claim. The Host releases the
+account lock after that transaction commits. The witness records the retired
+process owner and epoch, the original handoff commit digest, the exact STOP
+fingerprint and generation, and the observed session and journal checkpoint.
+
+The registry exposes this immutable historical witness for use by a future
+return transfer. The return authority must separately verify the terminal
+platform STOP receipt, obtain current venue flatness and confirmed revocation
+of the old platform session, and bind a new approved local run in a new
+ownership commit.
+
 ## Failure, retry and cancellation
 
 Every operation is bound to transfer UUID and exact payload digest. Same UUID/content retries are idempotent; same UUID/different content is a conflict. Database commit precedes externally visible transfer success. An acknowledgement cannot claim that the target is trading.
