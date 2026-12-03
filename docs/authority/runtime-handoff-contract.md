@@ -513,6 +513,14 @@ platform session's absence on chain and in the public index. It also verifies
 that the new session covers the local exit window and that the held Native
 node reconciles the account before admitting strategy orders.
 
+An opening already admitted by the local Host keeps its existing
+account-bound risk observation for at most one second during the Native
+dispatch acknowledgement. The budget stays pending and refuses new risk
+admissions. A changed account, a changed mark or watermark for an existing
+position, another pending order, a venue operation, or expiry closes the
+bound. The Native client still checks its account snapshot and deadline
+immediately before sending.
+
 ## Failure, retry and cancellation
 
 Every operation is bound to transfer UUID and exact payload digest. Same UUID/content retries are idempotent; same UUID/different content is a conflict. Database commit precedes externally visible transfer success. An acknowledgement cannot claim that the target is trading.

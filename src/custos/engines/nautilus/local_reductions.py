@@ -340,11 +340,23 @@ class LocalPapertradeReductions:
         marker = self._dispatch.load(client_order_id)
         if marker is None:
             raise RuntimeAuthorityError("dispatch requires the original prepared marker")
-        if not marker.binding.reduce_only:
-            self.runtime_lease.assert_increase_allowed()
-            if self._risk_supervisor is not None:
-                self._risk_supervisor.require_increase_ready()
-        return self._dispatch.begin_dispatch(client_order_id, requires_ack=self._requires_host_ack)
+        with self.runtime_lease.control_action():
+            supervisor = self._risk_supervisor
+            if not marker.binding.reduce_only:
+                self.runtime_lease.assert_increase_allowed()
+                if supervisor is not None:
+                    supervisor.require_increase_ready()
+            armed = self._dispatch.begin_dispatch(
+                client_order_id, requires_ack=self._requires_host_ack
+            )
+            if (
+                armed
+                and not marker.binding.reduce_only
+                and self._requires_host_ack
+                and supervisor is not None
+            ):
+                supervisor.admit_native_dispatch(client_order_id)
+            return armed
 
     def acknowledge_dispatch(self, raw: str) -> bool:
         with self.runtime_lease.control_action():

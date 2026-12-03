@@ -3,12 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
 from custos.core.runtime_authority import RuntimeAuthorityError, RuntimeRiskPending
+from custos.engines.nautilus.local_risk_cache import CacheRiskMarket
 from custos.engines.nautilus.local_risk_observation import PapertradeRiskSource
 from custos.local.loss_state import LossBudgetSnapshot, uint
 from custos.local.reservations import LocalReservationStore
+
+_DISPATCH_HANDOFF_NS = 1_000_000_000
+
+
+@dataclass(frozen=True)
+class _AdmittedDispatch:
+    client_order_id: str
+    account_digest: str
+    until_ns: int
+    marks: tuple[CacheRiskMarket, ...]
 
 
 @runtime_checkable
@@ -32,6 +44,8 @@ class PapertradeRiskSupervisor:
         self._blocker = blocker
         self._stopped = self._running = False
         self.audit_unavailable = False
+        self._observation: tuple[str, int, tuple[CacheRiskMarket, ...]] | None = None
+        self._admitted_dispatch: _AdmittedDispatch | None = None
         policy = self._store.authorization.manifest.data_policy
         interval = uint(poll_interval_ms, minimum=1, maximum=1000)
         if interval * 4 > min(policy.max_quote_age_seconds, policy.max_account_age_seconds) * 1000:
@@ -54,7 +68,7 @@ class PapertradeRiskSupervisor:
 
     def _failure(self) -> None:
         try:
-            self._blocker.set_observation_valid_until_ns(0)
+            self._close_observation()
         finally:
             self._blocker.freeze()
         try:
@@ -63,19 +77,49 @@ class PapertradeRiskSupervisor:
             # The Native guard stays closed when the original owner/audit is unavailable.
             self.audit_unavailable = True
 
+    def _close_observation(self) -> None:
+        self._observation = None
+        self._admitted_dispatch = None
+        self._blocker.set_observation_valid_until_ns(0)
+
+    def admit_native_dispatch(self, client_order_id: str) -> None:
+        """Keep the existing account-bound observation briefly for the one armed order."""
+        existing = self._observation
+        if existing is None or self._admitted_dispatch is not None:
+            raise RuntimeRiskPending("Native dispatch has no unused risk observation")
+        digest, until, marks = existing
+        now = self._store.current_time_ns()
+        if now >= until or self._blocker.is_frozen():
+            raise RuntimeRiskPending("Native dispatch risk observation is no longer current")
+        until = min(until, now + _DISPATCH_HANDOFF_NS)
+        self._blocker.set_account_observation_valid_until_ns(digest, until)
+        self._admitted_dispatch = _AdmittedDispatch(client_order_id, digest, until, marks)
+
     def refresh(self) -> LossBudgetSnapshot:
         if self._stopped:
             raise RuntimeAuthorityError("risk supervisor has stopped")
         try:
             with self._source.runtime_lease.control_action():
-                self._blocker.set_observation_valid_until_ns(0)
                 now = self._store.current_time_ns()
+                dispatch = self._admitted_dispatch
+                if dispatch is None or now >= dispatch.until_ns:
+                    self._close_observation()
+                    dispatch = None
                 if now < self._last_clock_ns:
                     state = self._budget.freeze_source(reason="clock")
+                    self._close_observation()
                 else:
                     self._last_clock_ns = now
                     sample = self._source.sample(now_ns=now)
                     observation = sample.observation
+                    if dispatch is not None and (
+                        not sample.local_dispatch_only
+                        or observation.source_digest != dispatch.account_digest
+                        or sample.dispatch_marks != dispatch.marks
+                        or observation.unresolved_intent_ids != (dispatch.client_order_id,)
+                    ):
+                        self._close_observation()
+                        dispatch = None
                     state = self._budget.snapshot()
                     if state.baseline_raw is None and state.state != "latched":
                         if sample.fault:
@@ -99,6 +143,19 @@ class PapertradeRiskSupervisor:
                         self._blocker.set_account_observation_valid_until_ns(
                             observation.source_digest, state.ready_until_ns
                         )
+                        self._observation = (
+                            observation.source_digest,
+                            state.ready_until_ns,
+                            sample.dispatch_marks,
+                        )
+                        self._admitted_dispatch = None
+                    elif not (
+                        dispatch is not None
+                        and state.state == "pending"
+                        and self._store.current_time_ns() < dispatch.until_ns
+                        and not self._blocker.is_frozen()
+                    ):
+                        self._close_observation()
                 if state.state == "latched":
                     self._blocker.freeze()
                 return state
@@ -116,7 +173,7 @@ class PapertradeRiskSupervisor:
     def close(self) -> None:
         self._stopped = True
         try:
-            self._blocker.set_observation_valid_until_ns(0)
+            self._close_observation()
         finally:
             self._blocker.freeze()
 

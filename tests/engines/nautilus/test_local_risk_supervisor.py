@@ -6,11 +6,16 @@ from datetime import timedelta
 
 import pytest
 
-from custos.core.runtime_authority import RuntimeAuthorityError, RuntimeStorageUnavailable
+from custos.core.runtime_authority import (
+    RuntimeAuthorityError,
+    RuntimeRiskPending,
+    RuntimeStorageUnavailable,
+)
 from tests.engines.nautilus.test_local_risk_observation import (
     BTC,
     UNIT,
     quote,
+    seed_position,
     stamp,
 )
 from tests.engines.nautilus.test_local_risk_observation import (
@@ -109,6 +114,60 @@ def test_pending_source_closes_only_increase_then_can_recover(source_context):
     c.native._save_revision()
     c.native.document["pending_client_order_ids"] = []
     assert control.refresh().state == "ready"
+
+
+def test_armed_dispatch_keeps_its_original_bound_and_denies_another_open(source_context):
+    c = source_context
+    control = supervisor(c)
+    ready = control.refresh()
+    control.admit_native_dispatch("armed-opening")
+    bound = c.risk.blocker.until
+    assert 0 < bound < ready.ready_until_ns
+    c.native.revision += 1
+    c.native._save_revision()
+    c.native.document["pending_client_order_ids"] = ["armed-opening"]
+    assert control.refresh().state == "pending"
+    assert c.risk.blocker.until == bound
+    with pytest.raises(RuntimeRiskPending):
+        control.require_increase_ready()
+    assert c.risk.blocker.until == bound
+
+
+@pytest.mark.parametrize("fault", ["other_order", "venue_operation", "source_changed", "expired"])
+def test_dispatch_bound_cannot_cover_a_different_or_expired_account(source_context, fault):
+    c = source_context
+    control = supervisor(c)
+    control.refresh()
+    control.admit_native_dispatch("armed-opening")
+    c.native.revision += 1
+    c.native._save_revision()
+    c.native.document["pending_client_order_ids"] = ["armed-opening"]
+    if fault == "other_order":
+        c.native.document["pending_client_order_ids"].append("another-opening")
+    elif fault == "venue_operation":
+        c.native.document["venue_operation_intent_ids"] = ["0x" + "7" * 64]
+        changed_cash(c, 1000)
+    elif fault == "source_changed":
+        changed_cash(c, 999)
+    else:
+        c.risk.clock[0] += timedelta(seconds=1)
+    assert control.refresh().state == "pending"
+    assert c.risk.blocker.until == 0
+
+
+def test_armed_dispatch_closes_when_an_existing_position_mark_changes(source_context):
+    c = source_context
+    control = supervisor(c)
+    assert control.refresh().state == "ready"
+    seed_position(c)
+    assert control.refresh().state == "ready"
+    control.admit_native_dispatch("armed-opening")
+    c.native.revision += 1
+    c.native._save_revision()
+    c.native.document["pending_client_order_ids"] = ["armed-opening"]
+    c.quotes[BTC] = quote(c, bid="23500.1", ask="23500.1")
+    assert control.refresh().state == "pending"
+    assert c.risk.blocker.until == 0
 
 
 def test_silent_quote_expires_even_without_a_quote_callback(source_context):

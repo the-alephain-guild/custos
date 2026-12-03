@@ -37,6 +37,8 @@ FaultReason = Literal["account", "marks", "cohort"]
 class PapertradeRiskSample:
     observation: CashRiskObservation
     fault: FaultReason | None
+    local_dispatch_only: bool = False
+    dispatch_marks: tuple[CacheRiskMarket, ...] = ()
 
 
 def _same_account(first: NativeAccountObservation, second: NativeAccountObservation) -> bool:
@@ -180,7 +182,7 @@ class PapertradeRiskSource:
             ):
                 continue
             pending.add(identifier)
-        return ready and not pending, pending
+        return ready, pending
 
     def sample(self, *, now_ns: int) -> PapertradeRiskSample:
         uint(now_ns)
@@ -196,9 +198,11 @@ class PapertradeRiskSource:
                 frame = self._cache_frame()
                 cohort = self._port.reservation_store.risk_cohort()
                 ready, pending = self._costs(first, frame, cohort)
-                stable_cache = self._cache_frame().economic_identity() == frame.economic_identity()
+                later_frame = self._cache_frame()
+                stable_cache = later_frame.economic_identity() == frame.economic_identity()
             except CacheRiskUnavailable as exc:
                 frame = CacheRiskFrame(None, (), ())
+                later_frame = frame
                 ready, pending, stable_cache = False, set(), False
                 fault = exc.reason
             latest = self._storage.account_observation()
@@ -222,6 +226,20 @@ class PapertradeRiskSource:
             ):
                 ready = False
                 fault = fault or "account"
+            positioned = {position.instrument_id for position in latest.positions}
+            dispatch_marks = tuple(
+                market for market in frame.markets if market.instrument_id in positioned
+            )
+            later_marks = tuple(
+                market for market in later_frame.markets if market.instrument_id in positioned
+            )
+            local_dispatch_only = (
+                ready
+                and fault is None
+                and bool(pending)
+                and not latest.venue_operation_intent_ids
+                and dispatch_marks == later_marks
+            )
             adverse, mark_times = [], []
             if ready and not pending:
                 try:
@@ -266,4 +284,4 @@ class PapertradeRiskSource:
                 tuple(mark_times),
                 tuple((row.instrument_id, row.ts_event) for row in frame.markets),
             )
-            return PapertradeRiskSample(observation, fault)
+            return PapertradeRiskSample(observation, fault, local_dispatch_only, dispatch_marks)
