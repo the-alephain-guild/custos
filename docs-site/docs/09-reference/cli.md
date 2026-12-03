@@ -310,6 +310,21 @@ The following tables are generated from the actual parser. Defaults are shown wi
 | `--run-manifest` | required | — | — |
 | `--permit` | required | — | — |
 
+### local production-handoff-export-return-source
+
+| Option | Requirement | Default | Choices / repetition |
+|---|---|---|---|
+| `--run-manifest` | required | — | — |
+| `--deployment-instance-id` | required | — | — |
+
+### local production-handoff-return-commit
+
+| Option | Requirement | Default | Choices / repetition |
+|---|---|---|---|
+| `--run-manifest` | required | — | — |
+| `--permit` | required | — | — |
+| `--return-authorization` | required | — | — |
+
 ### local production-preflight
 
 | Option | Requirement | Default | Choices / repetition |

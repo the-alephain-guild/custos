@@ -3220,13 +3220,26 @@ class FrozenLedgerCapture:
 class RunnerFactOutbox:
     """SQLite-backed sequence allocator, event deduper, and durable outbox."""
 
-    def __init__(self, path: Path) -> None:
+    read_only = False
+
+    def __init__(self, path: Path, *, read_only: bool = False) -> None:
+        if read_only and (not path.is_absolute() or path.resolve(strict=True) != path):
+            raise PlatformFenceError("platform_storage_identity_invalid")
         self.path = path.expanduser().resolve()
         self._opening_control = _OpeningControlContext()
+        self.read_only = read_only
+        if read_only:
+            self.platform_storage_snapshot()
+            return
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
+        if self.read_only:
+            connection = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=10)
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA query_only=ON")
+            return connection
         connection = sqlite3.connect(self.path, timeout=10.0)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA journal_mode = WAL")
@@ -3893,15 +3906,20 @@ class RunnerFactOutbox:
 
     @contextmanager
     def _platform_storage_read(self, *, write: bool = False):
+        if write and self.read_only:
+            raise PlatformFenceError("platform_storage_unavailable")
         try:
             before = self.path.lstat()
             if not stat.S_ISREG(before.st_mode):
                 raise PlatformFenceError("platform_storage_identity_invalid")
-            connection = sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True)
+            mode = "ro" if self.read_only else "rw"
+            connection = sqlite3.connect(self.path.as_uri() + f"?mode={mode}", uri=True)
             connection.row_factory = sqlite3.Row
             try:
                 connection.execute("PRAGMA foreign_keys=ON")
-                connection.execute("PRAGMA synchronous=FULL")
+                connection.execute(
+                    "PRAGMA query_only=ON" if self.read_only else "PRAGMA synchronous=FULL"
+                )
                 connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                 snapshot = self._platform_storage_snapshot_on(connection, before)
                 yield connection, snapshot
@@ -5640,20 +5658,32 @@ class RunnerStateStore:
         self,
         *,
         outbox: RunnerFactOutbox,
-        identity: RunnerFactIdentity,
+        identity: RunnerFactIdentity | None,
         tenant_id: str,
         runner_id: UUID,
-        authority_resolver: Callable[[VerifiedRunnerCommand], RunnerFactAuthority],
+        authority_resolver: Callable[[VerifiedRunnerCommand], RunnerFactAuthority] | None,
         terminal_valuation: TerminalValuationSettings | None = None,
     ) -> None:
+        if not outbox.read_only and (identity is None or authority_resolver is None):
+            raise RunnerStateAuthorityError("writable Runner state requires a signing identity")
         self._outbox = outbox
-        self._identity = identity
+        self._signing_identity = identity
         self._tenant_id = _non_empty(tenant_id, "tenant_id")
         self._runner_id = UUID(_uuid(runner_id, "runner_id"))
-        self._authority_resolver = authority_resolver
+        self._authority_resolver = authority_resolver or self._deny_read_only_authority
         # None: the runner's capability does not declare terminal valuation, so a
         # stop commits its lifecycle fact alone, as the consumer expects.
         self._terminal_valuation = terminal_valuation
+
+    @property
+    def _identity(self) -> RunnerFactIdentity:
+        if self._signing_identity is None:
+            raise RunnerStateAuthorityError("read-only Runner state has no signing identity")
+        return self._signing_identity
+
+    @staticmethod
+    def _deny_read_only_authority(_verified: VerifiedRunnerCommand) -> RunnerFactAuthority:
+        raise RunnerStateAuthorityError("read-only Runner state has no command authority")
 
     @property
     def database_path(self) -> Path:
@@ -10324,6 +10354,31 @@ class RunnerStateStore:
             return self._papertrade_stop_snapshot_on(
                 connection, original, verified, status="applied"
             )
+
+    def load_papertrade_return_commands(
+        self, instance: UUID
+    ) -> tuple[PlatformProcessContext, VerifiedRunnerCommand]:
+        """Recover the applied STOP and its original running context from retained authority."""
+        with self._outbox._platform_storage_read() as (connection, _):
+            desired = self._platform_verified_desired(connection, instance)
+            mirror = connection.execute(
+                """
+                SELECT binding.context FROM platform_process_heads AS head
+                JOIN platform_process_bindings AS binding USING(owner_id)
+                WHERE head.instance_id=? AND binding.instance_id=head.instance_id
+                """,
+                (str(instance),),
+            ).fetchone()
+            if mirror is None:
+                raise PlatformFenceError("platform_stop_evidence_unavailable")
+            original = PlatformProcessContext.from_binding_bytes(bytes(mirror["context"]))
+            if original.authority.deployment_instance_id != instance:
+                raise PlatformFenceError("platform_storage_binding_differs")
+            stop = VerifiedRunnerCommand(
+                desired.command, desired.command_fingerprint, desired.verification_receipt
+            )
+            self._papertrade_stop_snapshot_on(connection, original, stop, status="applied")
+            return original, stop
 
     def _papertrade_stop_snapshot_on(
         self, connection, original, verified, *, status: Literal["recorded", "applied"]

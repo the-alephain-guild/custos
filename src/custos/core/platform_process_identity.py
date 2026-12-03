@@ -276,6 +276,24 @@ class PlatformProcessContext:
         )
 
     @classmethod
+    def from_binding_bytes(cls, raw: bytes) -> PlatformProcessContext:
+        try:
+            value = json.loads(raw)
+            spec = value["spec"]
+            context = cls(
+                value["tenant_id"],
+                UUID(value["runner_id"]),
+                EngineLifecycleAuthority.from_spec(spec),
+                value["command_fingerprint"],
+                canonical_platform_bytes(spec),
+            )
+            if context.binding_bytes != raw:
+                raise ValueError("platform process context is not canonical")
+            return context
+        except (KeyError, TypeError, ValueError, AttributeError) as error:
+            raise PlatformFenceError("platform_storage_binding_differs") from error
+
+    @classmethod
     def from_durable_desired(cls, desired) -> PlatformProcessContext:
         from custos.core.runner_fact import DurableDesiredCommand
 

@@ -314,6 +314,98 @@ def test_handoff_export_cli_outputs_the_exact_bytes(monkeypatch, capsys):
     assert capsys.readouterr().out.encode() == boundary
 
 
+def test_platform_return_source_cli_passes_only_protected_scope(monkeypatch, capsys):
+    from custos.cli.subcommands import main
+    from custos.engines.nautilus import production_handoff
+    from custos.local import production_identity
+
+    profile = SimpleNamespace(management_private_key=Path("/management-key"))
+    instance = uuid4()
+    guards = []
+    monkeypatch.setattr(production_identity, "load_production_service_identity", lambda: profile)
+    monkeypatch.setattr(production_identity, "read_system_file", lambda path: path.name.encode())
+    monkeypatch.setattr(production_identity, "require_inaccessible_signer", guards.append)
+
+    async def export(supplied, *, deployment_instance_id, manifest_bytes, trust_bytes):
+        assert supplied is profile and deployment_instance_id == instance
+        assert (manifest_bytes, trust_bytes) == (b"manifest", b"platform-handoff-trust.json")
+        return b'{"signature":"fixture"}'
+
+    monkeypatch.setattr(production_handoff, "export_production_platform_return_source", export)
+    assert (
+        main(
+            [
+                "local",
+                "production-handoff-export-return-source",
+                "--deployment-instance-id",
+                str(instance),
+                "--run-manifest",
+                "/manifest",
+            ]
+        )
+        == 0
+    )
+    assert guards == [profile.management_private_key]
+    assert capsys.readouterr().out.encode() == b'{"signature":"fixture"}'
+
+
+def test_platform_return_commit_cli_reads_the_signed_grant_without_overrides(
+    tmp_path, monkeypatch, capsys
+):
+    from custos.cli.subcommands import main
+    from custos.engines.nautilus import production_handoff
+    from custos.local import production_identity
+
+    profile = SimpleNamespace(management_private_key=Path("/management-key"))
+    grant = tmp_path / "return-authorization.json"
+    grant.write_bytes(b"exact fixture grant")
+    guards = []
+    monkeypatch.setattr(production_identity, "load_production_service_identity", lambda: profile)
+    monkeypatch.setattr(production_identity, "read_system_file", lambda path: path.name.encode())
+    monkeypatch.setattr(production_identity, "require_inaccessible_signer", guards.append)
+
+    async def commit(supplied, *, manifest_bytes, permit_bytes, trust_bytes, authorization_bytes):
+        assert supplied is profile
+        assert (manifest_bytes, permit_bytes, trust_bytes, authorization_bytes) == (
+            b"manifest",
+            b"permit",
+            b"platform-handoff-trust.json",
+            b"exact fixture grant",
+        )
+        return {"status": "platform_return_committed", "execution_enabled": False}
+
+    monkeypatch.setattr(production_handoff, "commit_production_platform_return", commit)
+    assert (
+        main(
+            [
+                "local",
+                "production-handoff-return-commit",
+                "--run-manifest",
+                "/manifest",
+                "--permit",
+                "/permit",
+                "--return-authorization",
+                str(grant),
+            ]
+        )
+        == 0
+    )
+    assert guards == [profile.management_private_key]
+    assert json.loads(capsys.readouterr().out) == {
+        "status": "platform_return_committed",
+        "execution_enabled": False,
+    }
+
+
+def test_read_only_runner_outbox_does_not_initialize_missing_storage(tmp_path):
+    from custos.core.runner_fact import RunnerFactOutbox
+
+    path = tmp_path / "missing" / "runner.sqlite3"
+    with pytest.raises(FileNotFoundError):
+        RunnerFactOutbox(path, read_only=True)
+    assert not path.parent.exists()
+
+
 def test_prepared_handoff_cli_uses_fixed_host_trust_and_original_material(
     tmp_path, monkeypatch, capsys
 ):

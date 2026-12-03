@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import hashlib
 import ipaddress
 import json
 import os
 import signal
+import sqlite3
 import sys
 import time
 from dataclasses import asdict
@@ -275,11 +277,28 @@ def _return_documents(account, committed, retired):
 
 
 async def _verify_return_venue(
-    origin, scenario, guard, registry, state, context, stop, monkeypatch
+    origin, scenario, handoff, registry, state, context, stop, monkeypatch
 ):
-    retired = guard.verify_platform_return_source(registry, state, context, stop)
-    committed = guard.verify_platform_handoff_opening(context)
+    from custos.cli.subcommands import local
+    from custos.local import production_identity
+    from custos.local.prepared_handoff import PRODUCTION_HANDOFF_TRUST
+
     account = papertrade_opening_account(context)
+    with handoff.account_guard(account, require_registered=True) as guard:
+        retired = guard.verify_platform_return_source(registry, state, context, stop)
+        committed = guard.verify_platform_handoff_opening(context)
+    reader = registry.open_papertrade_return_reader(
+        context.authority.deployment_instance_id,
+        tenant_id=context.tenant_id,
+        runner_id=context.runner_id,
+    )
+    loaded_context, loaded_stop = reader.load_papertrade_return_commands(
+        context.authority.deployment_instance_id
+    )
+    assert loaded_context == context and loaded_stop.command_fingerprint == stop.command_fingerprint
+    with reader._outbox._connect() as connection:
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            connection.execute("DELETE FROM desired_deployments")
     with scenario.lock:
         scenario.advance()
         scenario.wallet["indexedThroughTimestamp"] = int(time.time())
@@ -299,25 +318,85 @@ async def _verify_return_venue(
         assert maximum_age == 15
         return FinalizedSessionObservation(block, "0x" + "1" * 64, timestamp, True)
 
-    monkeypatch.setattr(production_preflight, "_public_wallet", public_wallet)
-    monkeypatch.setattr(production_handoff, "observe_old_sessions_on_chain", chain)
     documents = _return_documents(account, committed, retired)
-    receipt = await production_handoff.commit_platform_return(
-        guard, registry, state, context, stop, **documents
+    manifest, permit, authorization = (
+        handoff.root.parent / name
+        for name in ("return-run.json", "return-permit.json", "return-authorization.json")
     )
+    manifest.write_bytes(documents["target_manifest"])
+    permit.write_bytes(documents["target_permit"])
+    authorization.write_bytes(documents["authorization"])
+    protected_trust = documents["trust"].canonical_bytes()
+    args = argparse.Namespace(
+        run_manifest=manifest, permit=permit, return_authorization=authorization
+    )
+    native = SimpleNamespace(path=manifest, sha256="f" * 64, version="fixed-candidate")
+    profile = SimpleNamespace(
+        runner=object(),
+        nautilus=native,
+        management_private_key=object(),
+        authenticator=lambda: documents["authenticator"],
+    )
+
+    async def measured(protected_path, *, archive_sha256, distribution_version):
+        assert (protected_path, archive_sha256, distribution_version) == (
+            native.path,
+            native.sha256,
+            native.version,
+        )
+
+    def load_registry(selected, *, read_only=False):
+        assert selected is profile
+        return RuntimeAuthorityRegistry.open(
+            handoff.root, identity_probe=probe, read_only=read_only
+        )
+
+    measured_runner = []
+
+    def runner_wheel(selected, distribution, package):
+        assert (selected, distribution, package) == (profile.runner, "custos-runner", "custos")
+        measured_runner.append(True)
+
+    with monkeypatch.context() as fixture:
+        fixture.setattr(production_preflight, "_public_wallet", public_wallet)
+        fixture.setattr(production_handoff, "observe_old_sessions_on_chain", chain)
+        fixture.setattr(
+            PlatformProcessRegistry,
+            "open_machine_authority",
+            lambda *, read_only: PlatformProcessRegistry.open_registered(
+                registry.binding, read_only=read_only
+            ),
+        )
+        fixture.setattr(production_handoff, "open_production_registry", load_registry)
+        fixture.setattr(production_handoff, "measure_installed_python_wheel", runner_wheel)
+        fixture.setattr(production_handoff, "measure_native_runtime_archive", measured)
+        fixture.setattr(production_handoff, "system_path", lambda path: path)
+        fixture.setattr(production_identity, "load_production_service_identity", lambda: profile)
+        fixture.setattr(production_identity, "require_inaccessible_signer", lambda _: None)
+        fixture.setattr(
+            production_identity,
+            "read_system_file",
+            lambda path: protected_trust if path == PRODUCTION_HANDOFF_TRUST else path.read_bytes(),
+        )
+        assert await local._production_handoff_return_commit(args) == 0
+        fixture.setattr(
+            PlatformProcessRegistry,
+            "open_machine_authority",
+            lambda **_: pytest.fail("an exact retry must not reopen retired platform state"),
+        )
+        assert await local._production_handoff_return_commit(args) == 0
+    assert measured_runner == [True, True]
+    doc = production_handoff.read_signed_platform_return_document(
+        documents["authorization"], documents["trust"]
+    )
+    receipt = handoff.read_platform_return(account, doc.return_transfer_id)
     approved = receipt.authorization
     assert approved.target.authorization_epoch == committed.target_authorization_epoch + 1
     assert receipt.source == retired and receipt.flat.finalized_block == block
     assert receipt.flat.native_block >= block and receipt.flat.public_block >= block
-    assert guard.read_platform_return(approved.return_transfer_id) == receipt
-    with pytest.raises(ValueError, match="source must be retired"):
-        guard.verify_platform_handoff_opening(context)
-    assert (
-        await production_handoff.commit_platform_return(
-            guard, registry, state, context, stop, **documents
-        )
-        == receipt
-    )
+    with handoff.account_guard(account, require_registered=True) as guard:
+        with pytest.raises(ValueError, match="source must be retired"):
+            guard.verify_platform_handoff_opening(context)
     print(
         "Returned local ownership was committed after both authorizations and the flat venue check",
         flush=True,
@@ -605,10 +684,10 @@ async def recover_opening_after_sigkill(execution_source, directory, monkeypatch
         assert retired.flat.trading_covered_block >= retired.flat.checkpoint.source_block
         with handoff.account_guard(account, require_registered=True) as guard:
             assert guard.verify_platform_return_source(registry, state, context, stop) == retired
-            if platform_ten and outcome == "fill":
-                await _verify_return_venue(
-                    origin, scenario, guard, registry, state, context, stop, monkeypatch
-                )
+        if platform_ten and outcome in {"fill", "attempted"}:
+            await _verify_return_venue(
+                origin, scenario, handoff, registry, state, context, stop, monkeypatch
+            )
         final = state.load_order_reservation_sync(instance, order_id)
         assert final.reserved_notional == final.filled_exposure == 0
         assert final.policy_id == reserved.policy_id

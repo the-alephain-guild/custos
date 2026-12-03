@@ -58,6 +58,13 @@ def test_papertrade_journal_upgrade_preserves_the_host_marker_and_old_store_bind
         connection.execute(_registry_guards(prior_version)["platform_registry_meta_guard_update"])
         row = connection.execute("SELECT * FROM platform_store_bindings").fetchone()
 
+    with pytest.raises(PlatformFenceError, match="platform_registry_schema_differs"):
+        PlatformProcessRegistry.open_registered(binding, read_only=True)
+    with sqlite3.connect(database) as connection:
+        assert connection.execute(
+            "SELECT schema_version FROM platform_registry_meta"
+        ).fetchone() == (prior_version,)
+
     upgraded = PlatformProcessRegistry.open_registered(binding)
     try:
         assert marker.read_bytes() == retained
@@ -82,6 +89,13 @@ def test_papertrade_journal_upgrade_preserves_the_host_marker_and_old_store_bind
         assert str(outbox.platform_storage_snapshot().store_id) == row[0]
     finally:
         upgraded.close()
+    reader = PlatformProcessRegistry.open_registered(binding, read_only=True)
+    try:
+        with pytest.raises(PlatformFenceError, match="platform_registry_unavailable"):
+            with reader._transaction():
+                pytest.fail("a read-only registry must not open a writer transaction")
+    finally:
+        reader.close()
     with sqlite3.connect(database) as connection:
         connection.execute("DROP TABLE platform_papertrade_stop_witnesses")
     with pytest.raises(PlatformFenceError, match="platform_registry_schema_differs"):

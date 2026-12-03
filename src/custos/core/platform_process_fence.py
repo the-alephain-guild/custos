@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from custos.core.local_runtime_state import RuntimeAuthorityRegistry, RuntimeStoreIdentity
     from custos.core.platform_process_identity import PlatformProcessContext
     from custos.core.runner_command_intake import VerifiedRunnerCommand
+    from custos.core.runner_fact import RunnerStateStore
     from custos.core.runtime_account_guard import HandoffAccountLease
     from custos.core.runtime_handoff import SourceStopWitness
     from custos.core.runtime_handoff_commit import HandoffCommitReceipt
@@ -399,16 +400,18 @@ class PlatformProcessRegistry:
         return cls.open_registered(binding)
 
     @classmethod
-    def open_machine_authority(cls) -> PlatformProcessRegistry | None:
+    def open_machine_authority(cls, *, read_only: bool = False) -> PlatformProcessRegistry | None:
         """Open the registry installed by the host administrator."""
         if os.name != "posix":
             return None
         etc = Path("/private/etc" if sys.platform == "darwin" else "/etc")
-        return cls._open_machine_authority(etc / "custos" / "platform-authority.toml", 0)
+        return cls._open_machine_authority(
+            etc / "custos" / "platform-authority.toml", 0, read_only=read_only
+        )
 
     @classmethod
     def _open_machine_authority(
-        cls, path: Path, administrator_uid: int
+        cls, path: Path, administrator_uid: int, *, read_only: bool = False
     ) -> PlatformProcessRegistry | None:
         try:
             named = path.lstat()
@@ -468,14 +471,15 @@ class PlatformProcessRegistry:
             )
         except (UnicodeError, ValueError, TypeError, AttributeError) as error:
             raise PlatformFenceError("platform_registry_binding_invalid") from error
-        return cls.open_registered(binding)
+        return cls.open_registered(binding, read_only=read_only)
 
     @classmethod
-    def open_registered(cls, binding: PlatformAuthorityBinding):
+    def open_registered(cls, binding: PlatformAuthorityBinding, *, read_only: bool = False):
         if not isinstance(binding, PlatformAuthorityBinding):
             raise PlatformFenceError("platform_registry_binding_invalid")
         registry = cls.__new__(cls)
         registry._binding = binding
+        registry._read_only = read_only
         registry._pid = os.getpid()
         registry._mutex = threading.RLock()
         registry._leases = {}
@@ -523,6 +527,8 @@ class PlatformProcessRegistry:
                     raise PlatformFenceError("platform_registry_replaced")
                 version = rows[0]["schema_version"]
             if version < _REGISTRY_SCHEMA_VERSION:
+                if read_only:
+                    raise PlatformFenceError("platform_registry_schema_differs")
                 registry._upgrade_schema()
             return registry
         except BaseException as error:
@@ -555,14 +561,19 @@ class PlatformProcessRegistry:
     @contextmanager
     def _transaction(self, *, write=True):
         self._require_current()
+        if write and self._read_only:
+            raise PlatformFenceError("platform_registry_unavailable")
+        mode = "ro" if self._read_only else "rw"
         connection = sqlite3.connect(
-            (self.binding.authority_root / "registry.sqlite3").as_uri() + "?mode=rw",
+            (self.binding.authority_root / "registry.sqlite3").as_uri() + f"?mode={mode}",
             uri=True,
             timeout=5,
         )
         connection.row_factory = sqlite3.Row
         try:
-            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute(
+                "PRAGMA query_only=ON" if self._read_only else "PRAGMA synchronous=FULL"
+            )
             connection.execute("PRAGMA foreign_keys=ON")
             connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             _validate_registry_schema(connection)
@@ -625,6 +636,39 @@ class PlatformProcessRegistry:
         ):
             raise PlatformFenceError("platform_storage_binding_differs")
         return witness
+
+    def open_papertrade_return_reader(
+        self, instance: UUID, *, tenant_id: str, runner_id: UUID
+    ) -> RunnerStateStore:
+        """Select the exact registered outbox without opening a database writer."""
+        from custos.core.runner_fact import RunnerFactOutbox, RunnerStateStore
+
+        with self._transaction(write=False) as connection:
+            binding = connection.execute(
+                """
+                SELECT store.* FROM platform_papertrade_journals AS journal
+                JOIN platform_store_bindings AS store USING(store_id)
+                WHERE journal.instance_id=? AND journal.journal_id IS NOT NULL
+                """,
+                (str(instance),),
+            ).fetchone()
+            if binding is None:
+                raise PlatformFenceError("platform_storage_unregistered")
+            path = Path(binding["path"])
+            try:
+                if _identity(path.lstat()) != (binding["device"], binding["inode"]):
+                    raise PlatformFenceError("platform_storage_replaced")
+                outbox = RunnerFactOutbox(path, read_only=True)
+            except OSError as error:
+                raise PlatformFenceError("platform_storage_unavailable") from error
+            self._check_storage(binding, outbox.platform_storage_snapshot())
+        return RunnerStateStore(
+            outbox=outbox,
+            identity=None,
+            tenant_id=tenant_id,
+            runner_id=runner_id,
+            authority_resolver=None,
+        )
 
     def _verify_papertrade_return_source(
         self,

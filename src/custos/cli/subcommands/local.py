@@ -110,6 +110,21 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     opening_export.add_argument("--run-manifest", type=Path, required=True)
     opening_export.add_argument("--permit", type=Path, required=True)
     opening_export.set_defaults(handler=_production_handoff_export_opening)
+    return_source = actions.add_parser(
+        "production-handoff-export-return-source",
+        help="Read and sign evidence for the retired platform deployment.",
+    )
+    return_source.add_argument("--run-manifest", type=Path, required=True)
+    return_source.add_argument("--deployment-instance-id", type=UUID, required=True)
+    return_source.set_defaults(handler=_production_handoff_export_return_source)
+    return_commit = actions.add_parser(
+        "production-handoff-return-commit",
+        help="Verify both return approvals and commit local ownership.",
+    )
+    return_commit.add_argument("--run-manifest", type=Path, required=True)
+    return_commit.add_argument("--permit", type=Path, required=True)
+    return_commit.add_argument("--return-authorization", type=Path, required=True)
+    return_commit.set_defaults(handler=_production_handoff_return_commit)
     for name, help_text, handler in (
         (
             "production-preflight",
@@ -544,6 +559,57 @@ async def _production_handoff_export_opening(args: argparse.Namespace) -> int:
         print(f"local handoff opening export refused: {type(error).__name__}", file=sys.stderr)
         return 1
     sys.stdout.buffer.write(envelope)
+    return 0
+
+
+async def _production_handoff_export_return_source(args: argparse.Namespace) -> int:
+    from custos.engines.nautilus.production_handoff import export_production_platform_return_source
+    from custos.local.prepared_handoff import PRODUCTION_HANDOFF_TRUST
+    from custos.local.production_identity import (
+        load_production_service_identity,
+        read_system_file,
+        require_inaccessible_signer,
+    )
+
+    try:
+        profile = load_production_service_identity()
+        require_inaccessible_signer(profile.management_private_key)
+        envelope = await export_production_platform_return_source(
+            profile,
+            deployment_instance_id=args.deployment_instance_id,
+            manifest_bytes=read_system_file(args.run_manifest),
+            trust_bytes=read_system_file(PRODUCTION_HANDOFF_TRUST),
+        )
+    except (OSError, ValueError, RuntimeError, ImportError, KeyError) as error:
+        print(f"platform return source export refused: {type(error).__name__}", file=sys.stderr)
+        return 1
+    sys.stdout.buffer.write(envelope)
+    return 0
+
+
+async def _production_handoff_return_commit(args: argparse.Namespace) -> int:
+    from custos.engines.nautilus.production_handoff import commit_production_platform_return
+    from custos.local.prepared_handoff import PRODUCTION_HANDOFF_TRUST
+    from custos.local.production_identity import (
+        load_production_service_identity,
+        read_system_file,
+        require_inaccessible_signer,
+    )
+
+    try:
+        profile = load_production_service_identity()
+        require_inaccessible_signer(profile.management_private_key)
+        report = await commit_production_platform_return(
+            profile,
+            manifest_bytes=read_system_file(args.run_manifest),
+            permit_bytes=read_system_file(args.permit),
+            trust_bytes=read_system_file(PRODUCTION_HANDOFF_TRUST),
+            authorization_bytes=_read_input(args.return_authorization),
+        )
+    except (OSError, ValueError, RuntimeError, ImportError, KeyError) as error:
+        print(f"platform return ownership commit refused: {type(error).__name__}", file=sys.stderr)
+        return 1
+    print(json.dumps(report, sort_keys=True))
     return 0
 
 

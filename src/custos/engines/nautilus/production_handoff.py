@@ -6,10 +6,13 @@ import asyncio
 import hashlib
 import json
 import time
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, cast
+from uuid import UUID
 
+from custos.core.platform_process_fence import PlatformProcessRegistry
 from custos.core.platform_process_identity import PlatformProcessContext, papertrade_opening_account
 from custos.core.runtime_authority import RuntimeAccountIdentity
 from custos.core.runtime_handoff import (
@@ -66,7 +69,6 @@ from custos.local.production_vault import read_production_handoff_principal
 
 if TYPE_CHECKING:
     from custos.core.platform_papertrade_stop import PlatformPapertradeStopWitness
-    from custos.core.platform_process_fence import PlatformProcessRegistry
     from custos.core.runner_command_intake import VerifiedRunnerCommand
     from custos.core.runner_fact import RunnerStateStore
     from custos.core.runtime_account_guard import RuntimeAccountGuard
@@ -445,13 +447,10 @@ async def commit_platform_return(
     authorization_digest = hashlib.sha256(authorization).hexdigest()
     prior = guard.read_platform_return(document.return_transfer_id)
     if prior is not None:
-        if (
-            prior.authorization_sha256 != authorization_digest
-            or prior.authorization != document
-            or document.target.manifest_sha256 != hashlib.sha256(target_manifest).hexdigest()
-            or document.target.permit_sha256 != hashlib.sha256(target_permit).hexdigest()
-            or document.source.deployment_instance_id != context.authority.deployment_instance_id
-        ):
+        _require_exact_return_retry(
+            prior, document, authorization_digest, target_manifest, target_permit
+        )
+        if document.source.deployment_instance_id != context.authority.deployment_instance_id:
             raise RuntimeHandoffConflict("platform return retry does not match the stored receipt")
         return prior
 
@@ -497,6 +496,125 @@ async def commit_platform_return(
     return guard.commit_platform_return(
         checkpoint, receipt, revalidate=revalidate, maximum_age=maximum_age
     )
+
+
+def _require_exact_return_retry(
+    prior: PlatformReturnCommitReceipt,
+    document: PlatformReturnDocumentV1,
+    authorization_digest: str,
+    target_manifest: bytes,
+    target_permit: bytes,
+) -> None:
+    if (
+        prior.authorization_sha256 != authorization_digest
+        or prior.authorization != document
+        or document.target.manifest_sha256 != hashlib.sha256(target_manifest).hexdigest()
+        or document.target.permit_sha256 != hashlib.sha256(target_permit).hexdigest()
+    ):
+        raise RuntimeHandoffConflict("platform return retry does not match the stored receipt")
+
+
+@contextmanager
+def _registered_platform_return_state(instance: UUID, trust: PlatformHandoffTrustV1):
+    platform = PlatformProcessRegistry.open_machine_authority(read_only=True)
+    if platform is None:
+        raise ValueError("production platform authority registry is not configured")
+    try:
+        store = platform.open_papertrade_return_reader(
+            instance, tenant_id=trust.tenant_id, runner_id=trust.runner_id
+        )
+        context, stop = store.load_papertrade_return_commands(instance)
+        yield platform, store, context, stop
+    finally:
+        platform.close()
+
+
+async def export_production_platform_return_source(
+    profile: ProductionIdentity,
+    *,
+    deployment_instance_id: UUID,
+    manifest_bytes: bytes,
+    trust_bytes: bytes,
+) -> bytes:
+    manifest = parse_local_manifest(manifest_bytes)
+    trust = parse_canonical_document(trust_bytes, PlatformHandoffTrustV1)
+    registry = open_production_registry(profile)
+    with registry.account_guard(manifest.account_identity, require_registered=True) as guard:
+        with _registered_platform_return_state(deployment_instance_id, trust) as (
+            platform,
+            store,
+            context,
+            stop,
+        ):
+            return await export_signed_platform_return_source(
+                profile, guard, platform, store, context, stop
+            )
+
+
+async def commit_production_platform_return(
+    profile: ProductionIdentity,
+    *,
+    manifest_bytes: bytes,
+    permit_bytes: bytes,
+    trust_bytes: bytes,
+    authorization_bytes: bytes,
+) -> dict[str, object]:
+    measure_installed_python_wheel(profile.runner, "custos-runner", "custos")
+    manifest = parse_local_manifest(manifest_bytes)
+    trust = parse_canonical_document(trust_bytes, PlatformHandoffTrustV1)
+    document = read_signed_platform_return_document(authorization_bytes, trust)
+    retained = open_production_registry(profile, read_only=True).read_platform_return(
+        manifest.account_identity, document.return_transfer_id
+    )
+    if retained is not None:
+        _require_exact_return_retry(
+            retained,
+            document,
+            hashlib.sha256(authorization_bytes).hexdigest(),
+            manifest_bytes,
+            permit_bytes,
+        )
+        return _platform_return_report(retained)
+
+    engine = profile.nautilus
+    await measure_native_runtime_archive(
+        system_path(engine.path),
+        archive_sha256=engine.sha256,
+        distribution_version=engine.version,
+    )
+    registry = open_production_registry(profile)
+    with registry.account_guard(manifest.account_identity, require_registered=True) as guard:
+        with _registered_platform_return_state(document.source.deployment_instance_id, trust) as (
+            platform,
+            store,
+            context,
+            stop,
+        ):
+            receipt = await commit_platform_return(
+                guard,
+                platform,
+                store,
+                context,
+                stop,
+                authorization=authorization_bytes,
+                trust=trust,
+                authenticator=profile.authenticator(),
+                target_manifest=manifest_bytes,
+                target_permit=permit_bytes,
+            )
+    return _platform_return_report(receipt)
+
+
+def _platform_return_report(receipt: PlatformReturnCommitReceipt) -> dict[str, object]:
+    document = receipt.authorization
+    return {
+        "status": "platform_return_committed",
+        "return_transfer_id": str(document.return_transfer_id),
+        "run_id": str(document.target.run_id),
+        "authorization_epoch": document.target.authorization_epoch,
+        "receipt_sha256": hashlib.sha256(receipt.canonical_payload().encode()).hexdigest(),
+        "execution_enabled": False,
+    }
 
 
 def check_opening_observation(

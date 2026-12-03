@@ -485,6 +485,20 @@ The ownership transaction must recheck that evidence under the same account fenc
 
 ### Commit the local return on the host
 
+`arx-runner local production-handoff-export-return-source` takes a protected
+`--run-manifest` and the retired `--deployment-instance-id`. It reads the
+configured platform authority and the registered Runner outbox, verifies the
+current applied STOP and original deployment, then emits the signed source
+envelope on stdout. The platform registry and Runner outbox are opened in
+read-only mode. Their schemas must already support the retained STOP proof.
+
+`arx-runner local production-handoff-return-commit` takes the protected
+`--run-manifest`, protected `--permit`, and signed `--return-authorization`.
+It resolves the STOP through the same registered outbox and uses the protected
+platform trust and operator public key. An exact retry can read the committed
+receipt after the old Runner outbox has been retired. The command reports the
+new local ownership epoch and receipt digest.
+
 The host transaction archives the outbound registration, drain, stop, flat
 witness and ownership receipt before replacing the active account row. The
 same transaction writes the return receipt and sets the exact local run and
