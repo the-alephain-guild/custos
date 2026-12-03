@@ -6,8 +6,9 @@ import asyncio
 import hashlib
 import json
 import time
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
+from custos.core.platform_process_identity import PlatformProcessContext, papertrade_opening_account
 from custos.core.runtime_authority import RuntimeAccountIdentity
 from custos.core.runtime_handoff import (
     HandoffSourceEvidence,
@@ -49,6 +50,13 @@ from custos.local.production_identity import (
     system_path,
 )
 from custos.local.production_vault import read_production_handoff_principal
+
+if TYPE_CHECKING:
+    from custos.core.platform_papertrade_stop import PlatformPapertradeStopWitness
+    from custos.core.platform_process_fence import PlatformProcessRegistry
+    from custos.core.runner_command_intake import VerifiedRunnerCommand
+    from custos.core.runner_fact import RunnerStateStore
+    from custos.core.runtime_account_guard import RuntimeAccountGuard
 
 
 def check_handoff_venue_observation(
@@ -283,6 +291,53 @@ def _flat_witness(
         finalized_block_hash=chain.finalized_block_hash,
         finalized_timestamp=chain.finalized_timestamp,
     )
+
+
+async def observe_platform_return_venue(
+    guard: RuntimeAccountGuard,
+    platform: PlatformProcessRegistry,
+    store: RunnerStateStore,
+    context: PlatformProcessContext,
+    stop: VerifiedRunnerCommand,
+    *,
+    maximum_age: int,
+) -> tuple[PlatformPapertradeStopWitness, HandoffFlatWitness]:
+    """Verify the retired server source against the venue under its account lock."""
+    if type(maximum_age) is not int or maximum_age <= 0:
+        raise ValueError("platform return observation age is invalid")
+    _require_direct_connection()
+    source = guard.verify_platform_return_source(platform, store, context, stop)
+    account = papertrade_opening_account(context)
+    checkpoint = source.flat.checkpoint
+    chain = await asyncio.to_thread(
+        observe_old_sessions_on_chain,
+        account,
+        addresses={checkpoint.session_address},
+        minimum_block=source.flat.trading_covered_block,
+        minimum_timestamp=source.stopped_at_unix,
+        maximum_age=maximum_age,
+    )
+    if not chain.old_sessions_absent or chain.finalized_timestamp < source.stopped_at_unix:
+        raise ValueError(
+            "platform return requires finalized proof that the retired session is absent"
+        )
+    native, public = await observe_readonly_account(account, maximum_age, quiet_stdout=True)
+    report = check_handoff_venue_observation(
+        source.flat,
+        (checkpoint,),
+        native,
+        public,
+        maximum_age=maximum_age,
+        now=time.time(),
+    )
+    if report["old_sessions_absent_from_venue"] is not True:
+        raise ValueError("platform return requires session revocation in the venue index")
+    witness = _flat_witness(native, public, chain)
+    witness.require_stop(source.flat)
+    if guard.verify_platform_return_source(platform, store, context, stop) != source:
+        raise ValueError("platform return source changed during venue observation")
+    witness.require_fresh(now=time.time(), maximum_age=maximum_age)
+    return source, witness
 
 
 def check_opening_observation(

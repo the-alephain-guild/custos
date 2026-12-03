@@ -444,6 +444,13 @@ revocation of the old platform session, and a new ownership commit binding an
 approved local run. The ownership commit must recheck the source and venue
 evidence under its transfer fences.
 
+The return venue observation keeps the account guard open while it confirms
+the retired session is absent at a canonical finalized block at or after
+retirement. It then reads the account through a signer-free Native node and
+the public index. Both observations must cover that block and agree on a
+flat account with no unresolved operations. The guard rechecks the retired
+source and the freshness of all three observations before returning the evidence.
+
 ## Failure, retry and cancellation
 
 Every operation is bound to transfer UUID and exact payload digest. Same UUID/content retries are idempotent; same UUID/different content is a conflict. Database commit precedes externally visible transfer success. An acknowledgement cannot claim that the target is trading.

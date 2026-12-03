@@ -14,6 +14,7 @@ from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlsplit
+from urllib.request import urlopen
 from uuid import UUID
 
 import nats
@@ -54,10 +55,12 @@ from custos.core.runner_fact import (
 )
 from custos.core.runner_safety_policy import DurableRunnerSafetyPolicyResolver
 from custos.engines.nautilus import papertrade_platform_opening as opening
+from custos.engines.nautilus import production_handoff, production_preflight
 from custos.engines.nautilus.host import NtTradingNodeHost
 from custos.engines.nautilus.native_opening_inventory import NativeRuntimeArtifactIdentity
 from custos.engines.nautilus.papertrade_platform_opening import PapertradeClosedOpening
 from custos.engines.nautilus.platform_account_identity import PlatformExecutionProcessFence
+from custos.engines.nautilus.production_handoff_chain import FinalizedSessionObservation
 from tests.test_local_runtime_state import probe
 from tests.test_runtime_authority import account as fixture_account
 
@@ -173,6 +176,43 @@ async def _complete_no_fill(scenario, recovered, runtime, stopped, state, checkp
     assert scenario.cancellations == [intent]
     print(
         "Cold STOP recovered terminal no-fill coverage and released the original reservation",
+        flush=True,
+    )
+
+
+async def _verify_return_venue(
+    origin, scenario, guard, registry, state, context, stop, monkeypatch
+):
+    retired = guard.verify_platform_return_source(registry, state, context, stop)
+    account = papertrade_opening_account(context)
+    with scenario.lock:
+        scenario.advance()
+        scenario.wallet["indexedThroughTimestamp"] = int(time.time())
+        scenario.wallet["sessionKeys"] = []
+        block = scenario.wallet["indexedThroughBlock"]
+        timestamp = scenario.wallet["indexedThroughTimestamp"]
+
+    def public_wallet(address):
+        assert address == account.wallet_address
+        with urlopen(origin + "state/user/live?wallet=" + address, timeout=3) as stream:
+            assert stream.readline().startswith(b"event: wallet")
+            return json.loads(stream.readline().removeprefix(b"data: "))
+
+    def chain(selected, *, addresses, minimum_block, minimum_timestamp, maximum_age):
+        assert selected == account and addresses == {retired.flat.checkpoint.session_address}
+        assert minimum_block <= block and minimum_timestamp <= timestamp
+        assert maximum_age == 15
+        return FinalizedSessionObservation(block, "0x" + "1" * 64, timestamp, True)
+
+    monkeypatch.setattr(production_preflight, "_public_wallet", public_wallet)
+    monkeypatch.setattr(production_handoff, "observe_old_sessions_on_chain", chain)
+    source, flat = await production_handoff.observe_platform_return_venue(
+        guard, registry, state, context, stop, maximum_age=15
+    )
+    assert source == retired and flat.finalized_block == block
+    assert flat.native_block >= block and flat.public_block >= block
+    print(
+        "Read-only return observation confirmed flatness after platform session revocation",
         flush=True,
     )
 
@@ -458,6 +498,10 @@ async def recover_opening_after_sigkill(execution_source, directory, monkeypatch
         assert retired.flat.trading_covered_block >= retired.flat.checkpoint.source_block
         with handoff.account_guard(account, require_registered=True) as guard:
             assert guard.verify_platform_return_source(registry, state, context, stop) == retired
+            if platform_ten and outcome == "fill":
+                await _verify_return_venue(
+                    origin, scenario, guard, registry, state, context, stop, monkeypatch
+                )
         final = state.load_order_reservation_sync(instance, order_id)
         assert final.reserved_notional == final.filled_exposure == 0
         assert final.policy_id == reserved.policy_id

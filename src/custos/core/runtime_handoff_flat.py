@@ -15,6 +15,7 @@ from custos.core.runtime_authority import (
 )
 from custos.core.runtime_handoff import (
     HandoffSourceEvidence,
+    SourceStopWitness,
     _source_session_digest,
     _upgrade_registry,
     handoff_schema_version,
@@ -119,7 +120,9 @@ class HandoffFlatWitness:
         return json.dumps(asdict(self), separators=(",", ":"), sort_keys=True)
 
     def require_source(self, source: HandoffSourceEvidence) -> None:
-        stop = source.stop
+        self.require_stop(source.stop)
+
+    def require_stop(self, stop: SourceStopWitness) -> None:
         if (
             self.finalized_block < stop.trading_covered_block
             or self.finalized_timestamp < stop.checkpoint.source_timestamp

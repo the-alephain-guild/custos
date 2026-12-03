@@ -78,6 +78,115 @@ def test_independent_flat_observation_checks_source_and_old_session(flat_wallet,
         assert reply["venue_source_block"] == 101
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fault", [None, "chain_registered", "venue_registered", "before_retirement", "source_changed"]
+)
+async def test_platform_return_reobserves_the_exact_retired_session(
+    flat_wallet, monkeypatch, fault
+):
+    from dataclasses import replace
+
+    from custos.core.platform_papertrade_stop import PlatformPapertradeStopWitness
+    from custos.core.runtime_handoff import SourceSessionWitness, SourceStopWitness
+    from custos.engines.nautilus import production_handoff as handoff
+    from custos.engines.nautilus.production_handoff_chain import FinalizedSessionObservation
+    from custos.engines.nautilus.production_preflight import flat_public_account_digest
+    from tests.test_runtime_authority import account
+
+    venue_account = account()
+    session = "0x" + "b" * 40
+    witness = PlatformPapertradeStopWitness(
+        deployment_instance_id=uuid4(),
+        owner_id=uuid4(),
+        process_epoch=2,
+        store_id=uuid4(),
+        store_sequence=18,
+        account_scope=venue_account.scope_digest,
+        handoff_commit_sha256="a" * 64,
+        stop_fingerprint="c" * 64,
+        stop_generation=2,
+        stopped_at_unix=1002,
+        flat=SourceStopWitness(
+            SourceSessionWitness(session, uuid4(), 9, "0x" + "d" * 64, 100, 1000), 101
+        ),
+    )
+    platform, store, stop = object(), object(), object()
+    context = SimpleNamespace(
+        authority=SimpleNamespace(trading_mode="live"),
+        spec={
+            "connector": "papertrade",
+            "nautilus_config": {
+                "venue": {
+                    "chain_id": venue_account.chain_id,
+                    "exchange": venue_account.exchange,
+                    "wallet_address": venue_account.wallet_address,
+                }
+            },
+        },
+    )
+    calls = []
+
+    def verify_source(*args):
+        assert args == (platform, store, context, stop)
+        calls.append("source")
+        if calls.count("source") == 2 and fault == "source_changed":
+            return replace(witness, process_epoch=3)
+        return witness
+
+    def chain(selected, *, addresses, minimum_block, minimum_timestamp, maximum_age):
+        assert selected == venue_account and addresses == {session}
+        assert (minimum_block, minimum_timestamp, maximum_age) == (101, 1002, 15)
+        calls.append("chain")
+        return FinalizedSessionObservation(
+            102,
+            "0x" + "f" * 64,
+            1001 if fault == "before_retirement" else 1003,
+            fault != "chain_registered",
+        )
+
+    async def venue(selected, maximum_age, *, quiet_stdout):
+        assert selected == venue_account and maximum_age == 15 and quiet_stdout
+        calls.append("venue")
+        flat_wallet["indexedThroughBlock"] = 103
+        flat_wallet["indexedThroughTimestamp"] = 1004
+        if fault == "venue_registered":
+            flat_wallet["sessionKeys"].append([session, "8000"])
+        return SimpleNamespace(
+            account_source_healthy=True,
+            reconciliation_complete=True,
+            account_material_keccak256=flat_public_account_digest(flat_wallet),
+            source_block=103,
+            source_timestamp=1004,
+            trading_covered_block=103,
+            session_key_address=None,
+            positions=(),
+            pending_client_order_ids=(),
+            venue_operation_intent_ids=(),
+            locked_raw=0,
+            queued_raw=0,
+            queue_node_count=0,
+            consumable_debt_raw=0,
+        ), flat_wallet
+
+    monkeypatch.setattr(handoff, "_require_direct_connection", lambda: None)
+    monkeypatch.setattr(handoff, "time", SimpleNamespace(time=lambda: 1005))
+    monkeypatch.setattr(handoff, "observe_old_sessions_on_chain", chain)
+    monkeypatch.setattr(handoff, "observe_readonly_account", venue)
+    guard = SimpleNamespace(verify_platform_return_source=verify_source)
+    observation = handoff.observe_platform_return_venue(
+        guard, platform, store, context, stop, maximum_age=15
+    )
+    if fault is None:
+        source, flat = await observation
+        assert source == witness and flat.finalized_block == 102 and flat.public_block == 103
+        assert calls == ["source", "chain", "venue", "source"]
+    else:
+        with pytest.raises(ValueError, match="platform return"):
+            await observation
+        assert calls[:2] == ["source", "chain"]
+
+
 @pytest.mark.parametrize(
     ("command", "extra", "chain", "record"),
     [
