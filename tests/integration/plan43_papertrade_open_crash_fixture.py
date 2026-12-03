@@ -10,16 +10,19 @@ import os
 import signal
 import sys
 import time
+from dataclasses import asdict
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 from urllib.request import urlopen
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import nats
 import pytest
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from custos_toolkit.contracts.strategy_execution import canonical_json_bytes
 from nats.js.errors import NotFoundError
 from nautilus_trader.adapters import papertrade
 from tests.unit.adapters.papertrade.test_execution_recovery import _until
@@ -61,7 +64,19 @@ from custos.engines.nautilus.native_opening_inventory import NativeRuntimeArtifa
 from custos.engines.nautilus.papertrade_platform_opening import PapertradeClosedOpening
 from custos.engines.nautilus.platform_account_identity import PlatformExecutionProcessFence
 from custos.engines.nautilus.production_handoff_chain import FinalizedSessionObservation
+from custos.local.authorization import (
+    LocalOperatorAuthority,
+    LocalPermitAuthenticator,
+    LocalRunPermitV1,
+    local_operator_key_id,
+    sign_local_permit,
+)
+from custos.local.manifest import parse_local_manifest
+from custos.local.prepared_handoff import PlatformHandoffTrustV1
+from tests.test_local_permit import utc
+from tests.test_local_run_manifest import manifest_document
 from tests.test_local_runtime_state import probe
+from tests.test_platform_return_authorization import _owner_envelope
 from tests.test_runtime_authority import account as fixture_account
 
 
@@ -180,10 +195,90 @@ async def _complete_no_fill(scenario, recovered, runtime, stopped, state, checkp
     )
 
 
+def _return_documents(account, committed, retired):
+    manifest = manifest_document()
+    manifest["account"] = asdict(account)
+    materials = Path(os.environ["PLAN43_FIXED_STRATEGY_MATERIALS"])
+    manifest["artifact"] = json.loads((materials / "strategy-artifact-ref-v1.json").read_bytes())
+    manifest["entry_point"] = json.loads((materials / "strategy-manifest-v1.json").read_bytes())[
+        "entry_point"
+    ]
+    manifest["release_bom_sha256"] = hashlib.sha256(
+        (materials / "strategy-release-bom-v1.json").read_bytes()
+    ).hexdigest()
+    manifest["effective_config_digest"] = os.environ["PLAN43_FIXED_EFFECTIVE_CONFIG_SHA256"]
+    manifest_raw = canonical_json_bytes(manifest)
+    manifest = parse_local_manifest(manifest_raw)
+    operator = Ed25519PrivateKey.generate()
+    operator_id = "return-operator-fixture"
+    key_id = local_operator_key_id(operator.public_key())
+    authenticator = LocalPermitAuthenticator(
+        {key_id: LocalOperatorAuthority(operator_id, operator.public_key())}
+    )
+    now = datetime.now(UTC)
+    permit = LocalRunPermitV1(
+        schema_version=1,
+        permit_id=uuid4(),
+        run_id=manifest.run_id,
+        manifest_digest=manifest.digest,
+        account_scope=account.scope_digest,
+        control_registry_id=committed.request.control_registry_id,
+        authorization_epoch=committed.target_authorization_epoch + 1,
+        operator_id=operator_id,
+        key_id=key_id,
+        issued_at_utc=utc(now - timedelta(seconds=1)),
+        not_before_utc=utc(now),
+        expires_at_utc=utc(now + timedelta(minutes=10)),
+        exit_until_utc=utc(now + timedelta(minutes=20)),
+    )
+    permit_raw = sign_local_permit(permit, operator)
+    owner = Ed25519PrivateKey.from_private_bytes(bytes([13]) * 32)
+    trust = PlatformHandoffTrustV1(
+        schema_version=1,
+        tenant_id=committed.prepared.tenant_id,
+        runner_id=committed.prepared.target_runner_id,
+        key_id="fixture-platform-owner",
+        public_key_hex=owner.public_key().public_bytes_raw().hex(),
+    )
+    issued = int(now.timestamp())
+    return {
+        "authorization": _owner_envelope(
+            {
+                "schema_version": "alephain.crucible.runtime-handoff-return.v1",
+                "return_transfer_id": str(uuid4()),
+                "tenant_id": trust.tenant_id,
+                "runner_id": str(trust.runner_id),
+                "control_registry_id": str(permit.control_registry_id),
+                "account_scope": account.scope_digest,
+                "source": {
+                    "deployment_instance_id": str(retired.deployment_instance_id),
+                    "authorization_epoch": committed.target_authorization_epoch,
+                    "handoff_commit_sha256": retired.handoff_commit_sha256,
+                    "stop_witness_sha256": hashlib.sha256(retired.canonical_document()).hexdigest(),
+                },
+                "target": {
+                    "run_id": str(manifest.run_id),
+                    "authorization_epoch": permit.authorization_epoch,
+                    "manifest_sha256": manifest.digest,
+                    "permit_sha256": hashlib.sha256(permit_raw).hexdigest(),
+                },
+                "issued_at_unix": issued,
+                "expires_at_unix": issued + 90,
+            },
+            owner,
+        ),
+        "trust": trust,
+        "authenticator": authenticator,
+        "target_manifest": manifest_raw,
+        "target_permit": permit_raw,
+    }
+
+
 async def _verify_return_venue(
     origin, scenario, guard, registry, state, context, stop, monkeypatch
 ):
     retired = guard.verify_platform_return_source(registry, state, context, stop)
+    committed = guard.verify_platform_handoff_opening(context)
     account = papertrade_opening_account(context)
     with scenario.lock:
         scenario.advance()
@@ -206,13 +301,14 @@ async def _verify_return_venue(
 
     monkeypatch.setattr(production_preflight, "_public_wallet", public_wallet)
     monkeypatch.setattr(production_handoff, "observe_old_sessions_on_chain", chain)
-    source, flat = await production_handoff.observe_platform_return_venue(
-        guard, registry, state, context, stop, maximum_age=15
+    approved, source, flat = await production_handoff.prepare_platform_return(
+        guard, registry, state, context, stop, **_return_documents(account, committed, retired)
     )
+    assert approved.target.authorization_epoch == committed.target_authorization_epoch + 1
     assert source == retired and flat.finalized_block == block
     assert flat.native_block >= block and flat.public_block >= block
     print(
-        "Read-only return observation confirmed flatness after platform session revocation",
+        "Read-only return accepted both authorizations and confirmed flatness after revocation",
         flush=True,
     )
 

@@ -6,6 +6,8 @@ import asyncio
 import hashlib
 import json
 import time
+from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING, cast
 
 from custos.core.platform_process_identity import PlatformProcessContext, papertrade_opening_account
@@ -43,6 +45,10 @@ from custos.engines.nautilus.production_preflight import (
 from custos.local.authorization import SignedLocalRunPermitV1
 from custos.local.handoff_commit_signing import sign_handoff_commit, sign_opening_observation
 from custos.local.manifest import LocalRunManifestV1, parse_canonical_document, parse_local_manifest
+from custos.local.platform_return_authorization import (
+    PlatformReturnDocumentV1,
+    verify_platform_return_authorization,
+)
 from custos.local.prepared_handoff import PlatformHandoffTrustV1, verify_prepared_handoff_receipt
 from custos.local.production_identity import (
     ProductionIdentity,
@@ -57,6 +63,7 @@ if TYPE_CHECKING:
     from custos.core.runner_command_intake import VerifiedRunnerCommand
     from custos.core.runner_fact import RunnerStateStore
     from custos.core.runtime_account_guard import RuntimeAccountGuard
+    from custos.local.authorization import LocalPermitAuthenticator
 
 
 def check_handoff_venue_observation(
@@ -338,6 +345,45 @@ async def observe_platform_return_venue(
         raise ValueError("platform return source changed during venue observation")
     witness.require_fresh(now=time.time(), maximum_age=maximum_age)
     return source, witness
+
+
+async def prepare_platform_return(
+    guard: RuntimeAccountGuard,
+    platform: PlatformProcessRegistry,
+    store: RunnerStateStore,
+    context: PlatformProcessContext,
+    stop: VerifiedRunnerCommand,
+    *,
+    authorization: bytes,
+    trust: PlatformHandoffTrustV1,
+    authenticator: LocalPermitAuthenticator,
+    target_manifest: bytes,
+    target_permit: bytes,
+) -> tuple[PlatformReturnDocumentV1, PlatformPapertradeStopWitness, HandoffFlatWitness]:
+    """Prepare both approvals and fresh venue evidence under the caller's account lock."""
+    original = guard.verify_platform_handoff_opening(context)
+    source = guard.verify_platform_return_source(platform, store, context, stop)
+    verify = partial(
+        verify_platform_return_authorization,
+        authorization,
+        trust,
+        account=papertrade_opening_account(context),
+        original=original,
+        authenticator=authenticator,
+        target_manifest=target_manifest,
+        target_permit=target_permit,
+    )
+    verify(source=source, now=datetime.now(UTC))
+    manifest = parse_local_manifest(target_manifest)
+    maximum_age = min(
+        OPENING_OBSERVATION_MAX_AGE_SECONDS, manifest.data_policy.max_account_age_seconds
+    )
+    source, flat = await observe_platform_return_venue(
+        guard, platform, store, context, stop, maximum_age=maximum_age
+    )
+    document = verify(source=source, now=datetime.now(UTC))
+    flat.require_fresh(now=time.time(), maximum_age=maximum_age)
+    return document, source, flat
 
 
 def check_opening_observation(

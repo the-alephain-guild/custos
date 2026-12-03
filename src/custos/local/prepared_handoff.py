@@ -23,7 +23,7 @@ from custos.local.manifest import (
 )
 
 _SIGNATURE_DOMAIN = b"CRUCIBLE-RUNTIME-HANDOFF-PREPARED-V1\x00"
-_MAX_RECEIPT_BYTES = 8192
+MAX_PLATFORM_HANDOFF_RECEIPT_BYTES = 8192
 _RECEIPT_LIFETIME_SECONDS = 120
 PRODUCTION_HANDOFF_TRUST = Path("/private/etc/custos/plan43/platform-handoff-trust.json")
 TenantId = Annotated[StrictStr, StringConstraints(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
@@ -80,43 +80,50 @@ class PreparedHandoffDocumentV1(LocalDocumentModel):
     expires_at_unix: Revision
 
 
-class PreparedHandoffEnvelopeV1(LocalVersionedDocument):
-    signature_profile: Literal["crucible-runtime-handoff-prepared-v1-exact-bytes"]
+class PlatformHandoffEnvelopeV1(LocalVersionedDocument):
     document_encoding: Literal["application/json;base64url"]
     document_bytes: StrictStr
     document_sha256: Sha256Hex
     signature_key_id: KeyId
     signature: StrictStr
 
+    def verify_owner_document(self, trust: PlatformHandoffTrustV1, domain: bytes) -> bytes:
+        if self.signature_key_id != trust.key_id:
+            raise ValueError("platform handoff receipt does not use the trusted signing key")
+        document_bytes = _decode_base64url(self.document_bytes)
+        signature = _decode_base64url(self.signature)
+        if hashlib.sha256(document_bytes).hexdigest() != self.document_sha256:
+            raise ValueError("platform handoff document digest differs")
+        key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(trust.public_key_hex))
+        message = domain + len(document_bytes).to_bytes(8, "big") + document_bytes
+        try:
+            key.verify(signature, message)
+        except InvalidSignature:
+            raise ValueError("platform handoff signature is invalid") from None
+        return document_bytes
+
+
+class PreparedHandoffEnvelopeV1(PlatformHandoffEnvelopeV1):
+    signature_profile: Literal["crucible-runtime-handoff-prepared-v1-exact-bytes"]
+
 
 def _decode_base64url(value: str) -> bytes:
     try:
         decoded = base64.b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True)
     except ValueError:
-        raise ValueError("prepared handoff receipt has invalid base64url") from None
+        raise ValueError("platform handoff receipt has invalid base64url") from None
     if not decoded or base64.urlsafe_b64encode(decoded).decode("ascii").rstrip("=") != value:
-        raise ValueError("prepared handoff receipt has noncanonical base64url")
+        raise ValueError("platform handoff receipt has noncanonical base64url")
     return decoded
 
 
 def verify_prepared_handoff_receipt(
     raw: bytes, trust: PlatformHandoffTrustV1, source_boundary: bytes, *, now: int
 ) -> PreparedHandoffDocumentV1:
-    if not 0 < len(raw) <= _MAX_RECEIPT_BYTES:
+    if not 0 < len(raw) <= MAX_PLATFORM_HANDOFF_RECEIPT_BYTES:
         raise ValueError("prepared handoff receipt size is invalid")
     envelope = PreparedHandoffEnvelopeV1.model_validate(parse_and_freeze_json_object(raw))
-    if envelope.signature_key_id != trust.key_id:
-        raise ValueError("prepared handoff receipt does not use the trusted signing key")
-    document_bytes = _decode_base64url(envelope.document_bytes)
-    signature = _decode_base64url(envelope.signature)
-    if hashlib.sha256(document_bytes).hexdigest() != envelope.document_sha256:
-        raise ValueError("prepared handoff document digest differs")
-    key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(trust.public_key_hex))
-    message = _SIGNATURE_DOMAIN + len(document_bytes).to_bytes(8, "big") + document_bytes
-    try:
-        key.verify(signature, message)
-    except InvalidSignature:
-        raise ValueError("prepared handoff signature is invalid") from None
+    document_bytes = envelope.verify_owner_document(trust, _SIGNATURE_DOMAIN)
 
     document = parse_canonical_document(document_bytes, PreparedHandoffDocumentV1)
     if not (

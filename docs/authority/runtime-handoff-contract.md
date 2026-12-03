@@ -451,6 +451,26 @@ the public index. Both observations must cover that block and agree on a
 flat account with no unresolved operations. The guard rechecks the retired
 source and the freshness of all three observations before returning the evidence.
 
+### Verify the platform return authorization and the local permit
+
+The platform owner signs a canonical document with schema
+`alephain.crucible.runtime-handoff-return.v1`. The envelope uses
+`crucible-runtime-handoff-return-v1-exact-bytes`, the trusted platform key ID,
+and canonical unpadded base64url. The Ed25519 message is
+`CRUCIBLE-RUNTIME-HANDOFF-RETURN-V1\0`, the length of the document in eight
+big-endian bytes, and the exact document bytes.
+
+The document names a new transfer ID, the tenant and runner, the protected
+control registry and account scope, and a validity interval of at most 120
+seconds. The source binds the deployment instance and its authorization epoch
+to the original ownership commit and retired STOP witness by SHA-256. The
+target binds the new local run, manifest and full signed operator permit. The
+new authorization epoch must follow the platform epoch immediately.
+
+The account guard verifies both authorities before independent venue
+observation and verifies both again before returning the prepared evidence.
+The ownership transaction must recheck that evidence under the same account fence.
+
 ## Failure, retry and cancellation
 
 Every operation is bound to transfer UUID and exact payload digest. Same UUID/content retries are idempotent; same UUID/different content is a conflict. Database commit precedes externally visible transfer success. An acknowledgement cannot claim that the target is trading.
