@@ -210,6 +210,7 @@ async def recover_opening_after_sigkill(execution_source, directory, monkeypatch
     queued = outcome == "queued"
     attempted = outcome == "attempted"
     before_native = queued or attempted
+    platform_ten = os.environ.get("PLAN43_NATIVE_PLATFORM_TEN") == "1"
     assert before_native == (checkpoint["intent_id"] is None)
     reserved = state.load_order_reservation_sync(instance, order_id)
     assert reserved.reserved_notional == 500 and reserved.filled_quantity == 0
@@ -358,7 +359,7 @@ async def recover_opening_after_sigkill(execution_source, directory, monkeypatch
         assert str(recovered._lease._papertrade_journal.journal_id) == checkpoint["journal_id"]
         assert recovered._lease.papertrade_native_strategy_id == checkpoint["strategy_id"]
         assert recovered._risk_blocker.is_frozen()
-        if attempted:
+        if attempted and not platform_ten:
             with scenario.lock:
                 scenario.advance()
                 fresh_block = scenario.wallet["indexedThroughBlock"]
@@ -399,7 +400,7 @@ async def recover_opening_after_sigkill(execution_source, directory, monkeypatch
             await _complete_no_fill(
                 scenario, recovered, runtime, stopped, state, checkpoint, monkeypatch
             )
-        elif queued:
+        elif before_native:
             await asyncio.wait_for(stopped, timeout=15)
             assert scenario.posts == [] and scenario.cancellations == []
             with outbox._connect() as connection:
@@ -412,6 +413,17 @@ async def recover_opening_after_sigkill(execution_source, directory, monkeypatch
             print("Cold STOP released the opening committed before Native dispatch", flush=True)
         else:
             await _until(lambda: scenario.ids.get("closePositions"), runtime.task)
+            if platform_ten:
+                with outbox._connect() as connection:
+                    (record,) = connection.execute(
+                        "SELECT receipt_json FROM runner_papertrade_native_send "
+                        "WHERE instance_id=? AND client_order_id<>?",
+                        (str(instance), order_id),
+                    ).fetchall()
+                assert (
+                    json.loads(record["receipt_json"])["intent_id"]
+                    == scenario.ids["closePositions"]
+                )
             booked = state.load_order_reservation_sync(instance, order_id)
             assert booked.policy_id == reserved.policy_id and booked.filled_exposure == 500
             assert booked.reserved_notional == 0
@@ -432,7 +444,7 @@ async def recover_opening_after_sigkill(execution_source, directory, monkeypatch
         final = state.load_order_reservation_sync(instance, order_id)
         assert final.reserved_notional == final.filled_exposure == 0
         assert final.policy_id == reserved.policy_id
-        if not cancel and not queued:
+        if not cancel and not before_native:
             with scenario.lock:
                 assert [item["action"] for item in scenario.posts] == [
                     "openPosition",
@@ -445,7 +457,7 @@ async def recover_opening_after_sigkill(execution_source, directory, monkeypatch
             for fact in json.loads(packet.payload)["facts"]
             if fact.get("client_order_id") == order_id and fact["kind"] == "execution_fill"
         ]
-        if cancel or queued:
+        if cancel or before_native:
             assert fills == []
         else:
             assert len(fills) == 1 and fills[0]["venue_order_id"] == checkpoint["intent_id"]

@@ -291,8 +291,11 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
     from tests.test_runtime_authority import account as fixture_account
 
     stop_fixture = os.environ.get("PLAN43_NATIVE_STOP_FIXTURE")
+    platform_ten = os.environ.get("PLAN43_NATIVE_PLATFORM_TEN") == "1"
     expected_profile = (
-        "native-papertrade-darwin9-v1"
+        "native-papertrade-darwin10-platform-v1"
+        if platform_ten
+        else "native-papertrade-darwin9-v1"
         if stop_fixture in {"cancel-covered", "recover"}
         else "native-papertrade-darwin8-v1"
     )
@@ -1111,8 +1114,11 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                     def checkpoint():
                         if crash_outcome == "attempted":
                             gate = boundary.platform_opening_gate
-                            assert gate.begin_papertrade_dispatch(client_order_id)
-                            assert not gate.begin_papertrade_dispatch(client_order_id)
+                            intent = SimpleNamespace(
+                                order=opening_order, position_id=None, params=None
+                            )
+                            assert gate.begin_papertrade_dispatch(client_order_id, intent)
+                            assert not gate.begin_papertrade_dispatch(client_order_id, intent)
                         committed.set()
 
                     defer(checkpoint, client_order_id=client_order_id)
@@ -1161,7 +1167,20 @@ async def test_same_mode_broker_and_native_hold(execution_source, tmp_path, monk
                         "WHERE instance_id=? AND client_order_id=?",
                         (instance, original_order_id),
                     ).fetchone()[0]
+                    send = connection.execute(
+                        "SELECT receipt_json FROM runner_papertrade_native_send "
+                        "WHERE instance_id=? AND client_order_id=?",
+                        (instance, original_order_id),
+                    ).fetchone()
                 assert phase == ("queued" if crash_outcome == "queued" else "attempted")
+                if platform_ten and crash_outcome != "queued":
+                    assert send is not None
+                    if before_native:
+                        assert send["receipt_json"] is None
+                    else:
+                        assert json.loads(send["receipt_json"])["intent_id"] == intent_id
+                else:
+                    assert send is None
                 if crash_outcome == "attempted":
                     with (
                         state._outbox._connect() as connection,
