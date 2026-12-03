@@ -53,6 +53,12 @@ from custos.core.runtime_handoff_flat import (
     persist_flat_witness,
     read_flat_witness,
 )
+from custos.core.runtime_return_commit import (
+    PlatformReturnCommitReceipt,
+    archive_outbound_handoff,
+    read_platform_return,
+    require_fresh_return_stores,
+)
 
 if TYPE_CHECKING:
     from custos.core.runtime_account_guard import PreparedRuntimeClaim
@@ -276,7 +282,7 @@ class RuntimeAuthorityRegistry:
             row = connection.execute("SELECT * FROM registry_meta").fetchall()
             if (
                 len(row) != 1
-                or row[0]["schema_version"] not in (1, 2, 3, 4, 5, 6)
+                or row[0]["schema_version"] not in (1, 2, 3, 4, 5, 6, 7)
                 or row[0]["registry_id"] != str(self.registry_id)
                 or self._marker.read_text().strip() != str(self.registry_id)
             ):
@@ -287,7 +293,8 @@ class RuntimeAuthorityRegistry:
                 for value in connection.execute(
                     "SELECT name FROM sqlite_master WHERE type='table'"
                     " AND name IN ('runtime_handoff','runtime_source_sessions',"
-                    "'runtime_handoff_stop','runtime_handoff_flat','runtime_handoff_commit')"
+                    "'runtime_handoff_stop','runtime_handoff_flat','runtime_handoff_commit',"
+                    "'runtime_platform_returns')"
                 )
             }
             if tables != set(
@@ -297,6 +304,7 @@ class RuntimeAuthorityRegistry:
                     "runtime_handoff_stop",
                     "runtime_handoff_flat",
                     "runtime_handoff_commit",
+                    "runtime_platform_returns",
                 )[: schema - 1]
             ):
                 raise RuntimeStorageUnavailable("authority registry handoff schema differs")
@@ -581,15 +589,113 @@ class RuntimeAuthorityRegistry:
             prepared.require_current(now)
             return receipt
 
+    def read_platform_return(
+        self, account: RuntimeAccountIdentity, return_transfer_id: UUID
+    ) -> PlatformReturnCommitReceipt | None:
+        with self._transaction(read_only=True) as connection:
+            return read_platform_return(
+                connection, account.scope_digest, transfer_id=return_transfer_id
+            )
+
+    def _commit_platform_return_locked(
+        self,
+        account: RuntimeAccountIdentity,
+        checkpoint: PreparedHandoffCommit,
+        receipt: PlatformReturnCommitReceipt,
+        *,
+        lock_descriptor: int,
+        revalidate: Callable[[], None],
+        maximum_age: int,
+    ) -> PlatformReturnCommitReceipt:
+        scope = account.scope_digest
+        doc = receipt.authorization
+        with self._transaction() as connection:
+            current = self._handoff_commit_evidence(
+                connection, account, lock_descriptor=lock_descriptor
+            )
+            original = current.committed
+            if current != checkpoint or original is None:
+                raise RuntimeFenceStale("platform ownership changed before return commit")
+            if (
+                doc.control_registry_id != self.registry_id
+                or doc.account_scope != scope
+                or doc.tenant_id != original.prepared.tenant_id
+                or doc.runner_id != original.prepared.target_runner_id
+                or doc.source.authorization_epoch != original.target_authorization_epoch
+                or doc.source.deployment_instance_id != original.request.target_run_id
+                or doc.source.handoff_commit_sha256
+                != hashlib.sha256(original.canonical_payload().encode()).hexdigest()
+                or doc.target.run_id
+                in {original.request.source_run_id, original.request.target_run_id}
+            ):
+                raise RuntimeHandoffConflict("platform return does not name the held ownership")
+            require_unused_transfer_id(connection, doc.return_transfer_id)
+            active = connection.execute(
+                "SELECT * FROM account_authority WHERE scope=?", (scope,)
+            ).fetchone()
+            if active is None:
+                raise RuntimeStorageUnavailable("platform return source registration is missing")
+            revalidate()
+            receipt.flat.require_fresh(now=time.time(), maximum_age=maximum_age)
+            archive_outbound_handoff(connection, active, receipt, original.request.transfer_id)
+            updated = connection.execute(
+                """
+                UPDATE account_authority
+                SET run_id=?, control_source='local', permit_digest=?, authorization_epoch=?,
+                    phase='return_pending', stores='{}'
+                WHERE scope=? AND run_id=? AND authorization_epoch=? AND process_generation=?
+                  AND phase='retired' AND owner_id IS NULL AND lock_device=? AND lock_inode=?
+                """,
+                (
+                    str(doc.target.run_id),
+                    doc.target.permit_sha256,
+                    doc.target.authorization_epoch,
+                    scope,
+                    str(current.registration.run_id),
+                    current.registration.authorization_epoch,
+                    current.registration.process_generation,
+                    *self._lock_identity(scope, lock_descriptor),
+                ),
+            )
+            if updated.rowcount != 1:
+                raise RuntimeFenceStale(
+                    "platform return could not replace the original registration"
+                )
+            revalidate()
+            receipt.flat.require_fresh(now=time.time(), maximum_age=maximum_age)
+            if self._lock_identity(scope, lock_descriptor) != (
+                active["lock_device"],
+                active["lock_inode"],
+            ):
+                raise RuntimeFenceStale("platform return account lock changed before commit")
+            if not doc.issued_at_unix <= time.time() < doc.expires_at_unix:
+                raise RuntimeFenceStale("platform return authorization expired before commit")
+            return receipt
+
     def _require_handoff_claim_allowed(
         self, connection: sqlite3.Connection, scope: str, row: sqlite3.Row | None
-    ) -> None:
+    ) -> PlatformReturnCommitReceipt | None:
         if read_handoff_commit(connection, scope) is not None:
             raise RuntimeAuthorityError("committed platform handoff requires target admission")
         if self._drain_for_registration(connection, scope, row) is not None and (
             row is None or row["phase"] != "recovery_required"
         ):
             raise RuntimeAuthorityError("handoff draining prevents a replacement run")
+        if row is None:
+            return None
+        returned = read_platform_return(connection, scope, epoch=row["authorization_epoch"])
+        if row["phase"] == "return_pending" and (
+            returned is None or row["stores"] != "{}" or row["owner_id"] is not None
+        ):
+            raise RuntimeStorageUnavailable("pending return registration is inconsistent")
+        if returned is not None and (
+            str(returned.authorization.target.run_id) != row["run_id"]
+            or returned.authorization.target.permit_sha256 != row["permit_digest"]
+            or row["control_source"] != "local"
+            or returned.authorization.control_registry_id != self.registry_id
+        ):
+            raise RuntimeStorageUnavailable("returned local registration differs from its receipt")
+        return returned
 
     def _registered_lock(
         self, scope: str
@@ -759,7 +865,7 @@ class RuntimeAuthorityRegistry:
             if str(run_id) == row["run_id"] or permit_digest == row["permit_digest"]:
                 raise RuntimeAuthorityError("retired runtime requires a new run and permit")
             authorization_epoch += 1
-        elif row["phase"] == "recovery_required":
+        elif row["phase"] in {"recovery_required", "return_pending"}:
             if str(run_id) != row["run_id"] or permit_digest != row["permit_digest"]:
                 raise RuntimeAuthorityError("runtime recovery authorization differs")
         else:
@@ -785,7 +891,7 @@ class RuntimeAuthorityRegistry:
             row = connection.execute(
                 "SELECT * FROM account_authority WHERE scope=?", (account.scope_digest,)
             ).fetchone()
-            self._require_handoff_claim_allowed(connection, account.scope_digest, row)
+            returned = self._require_handoff_claim_allowed(connection, account.scope_digest, row)
             identity = self._lock_identity(account.scope_digest, lock_descriptor)
             epoch, _generation = self._admit_claim(
                 row,
@@ -798,6 +904,7 @@ class RuntimeAuthorityRegistry:
             if row is not None:
                 if identity != (row["lock_device"], row["lock_inode"]):
                     raise RuntimeStorageUnavailable("registered account lock was replaced")
+            if row is not None and row["phase"] != "return_pending":
                 try:
                     metadata = json.loads(row["stores"])
                     for role in ("state", "journal"):
@@ -845,6 +952,7 @@ class RuntimeAuthorityRegistry:
                 expected_authorization_epoch=expected_authorization_epoch,
                 control_source=control_source,
                 registration=tuple(row) if row is not None else None,
+                platform_return=returned,
             )
 
     def _claim_locked(
@@ -874,7 +982,9 @@ class RuntimeAuthorityRegistry:
             row = connection.execute(
                 "SELECT * FROM account_authority WHERE scope=?", (account.scope_digest,)
             ).fetchone()
-            self._require_handoff_claim_allowed(connection, account.scope_digest, row)
+            returned = self._require_handoff_claim_allowed(connection, account.scope_digest, row)
+            if returned != checkpoint.platform_return:
+                raise RuntimeFenceStale("platform return receipt changed after preparation")
             if (tuple(row) if row is not None else None) != checkpoint.registration:
                 raise RuntimeFenceStale("runtime registration changed after preparation")
             lock_identity = self._lock_identity(account.scope_digest, lock_descriptor)
@@ -887,8 +997,10 @@ class RuntimeAuthorityRegistry:
                 expected_authorization_epoch=checkpoint.expected_authorization_epoch,
                 control_source=control_source,
             )
-            if row is not None:
+            if row is not None and row["phase"] != "return_pending":
                 self._require_continuity(metadata, row["stores"])
+            elif returned is not None:
+                require_fresh_return_stores(connection, returned, metadata)
             fence = RuntimeFence(
                 account.scope_digest,
                 run_id,
@@ -926,7 +1038,7 @@ class RuntimeAuthorityRegistry:
             stores,
             lock_descriptor,
             active_probe,
-            new_authorization=row is None or row["phase"] == "retired",
+            new_authorization=row is None or row["phase"] in {"retired", "return_pending"},
         )
 
     def _current(self, connection: sqlite3.Connection, fence: RuntimeFence) -> sqlite3.Row:

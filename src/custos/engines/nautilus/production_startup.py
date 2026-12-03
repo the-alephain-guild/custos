@@ -8,9 +8,12 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from decimal import Decimal
 from fractions import Fraction
+from typing import cast
 
 from custos.core.runtime_authority import RuntimeAuthorityError, RuntimeRiskPending
+from custos.core.runtime_handoff_flat import OPENING_OBSERVATION_MAX_AGE_SECONDS
 from custos.engines.nautilus.account_observation import NativeAccountObservation
+from custos.engines.nautilus.production_handoff_chain import observe_old_sessions_on_chain
 from custos.local.authorization import VerifiedLocalRunAuthorization
 
 
@@ -79,12 +82,49 @@ async def prepare_production_startup(
     )
 
     manifest = authorization.manifest
+    checkpoint = authorization.checkpoint
+    returned = checkpoint.platform_return
+    exit_until = authorization.execution_window.exit_until
+    chain = None
+    old_session = None
+    maximum_age = min(
+        OPENING_OBSERVATION_MAX_AGE_SECONDS, manifest.data_policy.max_account_age_seconds
+    )
+    if (
+        returned is not None
+        and returned.authorization.target.authorization_epoch == checkpoint.authorization_epoch
+    ):
+        old_session = returned.source.flat.checkpoint.session_address
+        chain = await asyncio.to_thread(
+            observe_old_sessions_on_chain,
+            manifest.account_identity,
+            addresses={old_session},
+            minimum_block=returned.flat.finalized_block,
+            minimum_timestamp=returned.flat.finalized_timestamp,
+            maximum_age=maximum_age,
+            target_session=session_address,
+        )
+        if (
+            not chain.old_sessions_absent
+            or chain.target_session_expiry is None
+            or chain.target_session_expiry <= exit_until
+        ):
+            raise RuntimeAuthorityError(
+                "production return requires a revoked platform session and a new exit session"
+            )
     public = await asyncio.to_thread(_public_wallet, manifest.account.wallet_address)
     block = _public_tip(
         public, maximum_age=manifest.data_policy.max_account_age_seconds, now=time.time()
     )
-    exit_until = authorization.execution_window.exit_until
-    if not session_covers_exit(_sessions(public), session_address, exit_until):
+    sessions = _sessions(public)
+    if chain is not None and (
+        old_session in sessions
+        or block < chain.finalized_block
+        or cast(int, public["indexedThroughTimestamp"]) < chain.finalized_timestamp
+        or not 0 <= time.time() - chain.finalized_timestamp <= maximum_age
+    ):
+        raise RuntimeAuthorityError("production return public account is behind its session fence")
+    if not session_covers_exit(sessions, session_address, exit_until):
         raise RuntimeAuthorityError("production startup session does not cover exit")
     digest = None
     if not recovering:

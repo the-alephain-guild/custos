@@ -384,6 +384,7 @@ async def test_public_startup_rechecks_conditions_before_store_creation(
             limits=SimpleNamespace(max_order_margin_usd="0.000000000000000100"),
         ),
         execution_window=SimpleNamespace(exit_until=now + 7200),
+        checkpoint=SimpleNamespace(platform_return=None),
     )
     if failure is not None:
         with pytest.raises(ValueError, match="production startup"):
@@ -394,3 +395,69 @@ async def test_public_startup_rechecks_conditions_before_store_creation(
         flat_wallet
     )
     assert not startup.admitted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fault", [None, "old_chain_session", "old_public_session", "new_session_expiry", "index_behind"]
+)
+async def test_returned_local_startup_rechecks_both_sessions(flat_wallet, monkeypatch, fault):
+    from custos.engines.nautilus import production_preflight, production_startup
+    from custos.engines.nautilus.production_handoff_chain import FinalizedSessionObservation
+
+    now = int(time.time())
+    target_session = "0x" + "a" * 40
+    old_session = "0x" + "b" * 40
+    exit_until = now + 7200
+    flat_wallet["indexedThroughTimestamp"] = now
+    flat_wallet["indexedThroughBlock"] = 105 if fault != "index_behind" else 103
+    flat_wallet["sessionKeys"] = [[target_session, str(exit_until + 1)]]
+    if fault == "old_public_session":
+        flat_wallet["sessionKeys"].append([old_session, str(exit_until + 1)])
+    selected_account = object()
+
+    def chain(actual, **kwargs):
+        assert actual is selected_account
+        assert kwargs == {
+            "addresses": {old_session},
+            "minimum_block": 100,
+            "minimum_timestamp": now - 10,
+            "maximum_age": 15,
+            "target_session": target_session,
+        }
+        return FinalizedSessionObservation(
+            104,
+            "0x" + "a" * 64,
+            now - 1,
+            fault != "old_chain_session",
+            exit_until if fault == "new_session_expiry" else exit_until + 1,
+        )
+
+    returned = SimpleNamespace(
+        authorization=SimpleNamespace(target=SimpleNamespace(authorization_epoch=3)),
+        source=SimpleNamespace(
+            flat=SimpleNamespace(checkpoint=SimpleNamespace(session_address=old_session))
+        ),
+        flat=SimpleNamespace(finalized_block=100, finalized_timestamp=now - 10),
+    )
+    authorization = SimpleNamespace(
+        manifest=SimpleNamespace(
+            account=SimpleNamespace(wallet_address=flat_wallet["address"]),
+            account_identity=selected_account,
+            data_policy=SimpleNamespace(max_account_age_seconds=15),
+            limits=SimpleNamespace(max_order_margin_usd="0.000000000000000100"),
+        ),
+        checkpoint=SimpleNamespace(platform_return=returned, authorization_epoch=3),
+        execution_window=SimpleNamespace(exit_until=exit_until),
+    )
+    monkeypatch.setattr(production_startup, "observe_old_sessions_on_chain", chain)
+    monkeypatch.setattr(production_preflight, "_public_wallet", lambda _: flat_wallet)
+    result = production_startup.prepare_production_startup(
+        authorization, target_session, recovering=False
+    )
+    if fault is not None:
+        with pytest.raises(ValueError, match="production return"):
+            await result
+    else:
+        startup = await result
+        assert startup.minimum_block == 105 and not startup.admitted

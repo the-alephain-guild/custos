@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from custos.core.platform_process_fence import PlatformProcessRegistry
     from custos.core.runner_command_intake import VerifiedRunnerCommand
     from custos.core.runner_fact import RunnerStateStore
+    from custos.core.runtime_return_commit import PlatformReturnCommitReceipt
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,7 @@ class PreparedRuntimeClaim:
     expected_authorization_epoch: int
     control_source: Literal["local", "platform"]
     registration: tuple | None
+    platform_return: PlatformReturnCommitReceipt | None = None
 
 
 class HandoffAccountLease:
@@ -331,6 +333,30 @@ class RuntimeAccountGuard:
             prepared,
             witness,
             lock_descriptor=self._descriptor,
+            maximum_age=maximum_age,
+        )
+
+    def read_platform_return(self, return_transfer_id: UUID) -> PlatformReturnCommitReceipt | None:
+        self._require_preparing()
+        return self._registry.read_platform_return(self._account, return_transfer_id)
+
+    def commit_platform_return(
+        self,
+        checkpoint: PreparedHandoffCommit,
+        receipt: PlatformReturnCommitReceipt,
+        *,
+        revalidate: Callable[[], None],
+        maximum_age: int,
+    ) -> PlatformReturnCommitReceipt:
+        self._require_preparing()
+        if checkpoint is not self._handoff or checkpoint is None:
+            raise RuntimeFenceStale("prepared platform return belongs to another guard")
+        return self._registry._commit_platform_return_locked(
+            self._account,
+            checkpoint,
+            receipt,
+            lock_descriptor=self._descriptor,
+            revalidate=revalidate,
             maximum_age=maximum_age,
         )
 

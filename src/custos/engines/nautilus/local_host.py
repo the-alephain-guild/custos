@@ -15,7 +15,9 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from functools import partial
 from pathlib import Path
+from tempfile import mkdtemp
 from typing import TYPE_CHECKING, Any
+from uuid import UUID
 
 from pydantic import SecretStr
 
@@ -53,6 +55,7 @@ from custos.local.reservations import LocalReservationStore
 from custos.local.risk_cohort import LocalRiskCohort
 
 if TYPE_CHECKING:
+    from custos.core.runtime_account_guard import PreparedRuntimeClaim
     from custos.engines.nautilus.local_risk_supervisor import PapertradeRiskSupervisor
 
 _log = get_logger("custos.local_host")
@@ -90,6 +93,30 @@ def _private_state_root(path: Path) -> Path:
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
         raise ValueError("local simulation state root must be private")
     return path
+
+
+def _runtime_store_directory(root: Path, checkpoint: PreparedRuntimeClaim) -> Path:
+    returned_runs = root / "returned-runs"
+    if checkpoint.state is None and checkpoint.journal is None:
+        if checkpoint.platform_return is None:
+            return root
+        returned_runs.mkdir(mode=0o700, exist_ok=True)
+        return Path(mkdtemp(prefix=f"{checkpoint.run_id}-", dir=_private_state_root(returned_runs)))
+    if checkpoint.state is None or checkpoint.journal is None:
+        raise RuntimeStorageUnavailable("registered local stores must be paired")
+    directory = checkpoint.state.path.parent
+    if directory == root:
+        return root
+    if directory.parent != returned_runs:
+        raise RuntimeStorageUnavailable("registered local store directory differs")
+    try:
+        run_id = UUID(directory.name[:36])
+    except ValueError as error:
+        raise RuntimeStorageUnavailable("registered return store directory differs") from error
+    if run_id.version != 4 or not directory.name.startswith(f"{run_id}-"):
+        raise RuntimeStorageUnavailable("registered return store directory differs")
+    _private_state_root(returned_runs)
+    return _private_state_root(directory)
 
 
 def open_simulation_registry(root: Path) -> RuntimeAuthorityRegistry:
@@ -505,7 +532,8 @@ async def run_local_papertrade(
             key = session_key.get_secret_value()
             if re.fullmatch(r"0x[0-9a-fA-F]{64}", key) is None:
                 raise ValueError("invalid Papertrade session credential")
-            state_path, journal = root / "state.sqlite3", root / "papertrade.redb"
+            stores = _runtime_store_directory(root, checkpoint)
+            state_path, journal = stores / "state.sqlite3", stores / "papertrade.redb"
             if checkpoint.state is None and checkpoint.journal is None:
                 if state_path.exists() or journal.exists():
                     raise RuntimeStorageUnavailable("unregistered local stores already exist")

@@ -301,14 +301,25 @@ async def _verify_return_venue(
 
     monkeypatch.setattr(production_preflight, "_public_wallet", public_wallet)
     monkeypatch.setattr(production_handoff, "observe_old_sessions_on_chain", chain)
-    approved, source, flat = await production_handoff.prepare_platform_return(
-        guard, registry, state, context, stop, **_return_documents(account, committed, retired)
+    documents = _return_documents(account, committed, retired)
+    receipt = await production_handoff.commit_platform_return(
+        guard, registry, state, context, stop, **documents
     )
+    approved = receipt.authorization
     assert approved.target.authorization_epoch == committed.target_authorization_epoch + 1
-    assert source == retired and flat.finalized_block == block
-    assert flat.native_block >= block and flat.public_block >= block
+    assert receipt.source == retired and receipt.flat.finalized_block == block
+    assert receipt.flat.native_block >= block and receipt.flat.public_block >= block
+    assert guard.read_platform_return(approved.return_transfer_id) == receipt
+    with pytest.raises(ValueError, match="source must be retired"):
+        guard.verify_platform_handoff_opening(context)
+    assert (
+        await production_handoff.commit_platform_return(
+            guard, registry, state, context, stop, **documents
+        )
+        == receipt
+    )
     print(
-        "Read-only return accepted both authorizations and confirmed flatness after revocation",
+        "Returned local ownership was committed after both authorizations and the flat venue check",
         flush=True,
     )
 

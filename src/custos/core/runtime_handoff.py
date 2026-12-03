@@ -120,9 +120,18 @@ def require_unused_transfer_id(connection: sqlite3.Connection, transfer_id: UUID
         is not None
     ):
         raise RuntimeHandoffConflict("handoff transfer ID is already recorded for another account")
+    if (
+        handoff_schema_version(connection) >= 7
+        and connection.execute(
+            "SELECT 1 FROM runtime_platform_returns WHERE original_transfer_id=? OR return_transfer_id=?",
+            (str(transfer_id), str(transfer_id)),
+        ).fetchone()
+        is not None
+    ):
+        raise RuntimeHandoffConflict("handoff transfer ID is already archived")
 
 
-def _upgrade_registry(connection: sqlite3.Connection, target: Literal[2, 3, 4, 5, 6]) -> None:
+def _upgrade_registry(connection: sqlite3.Connection, target: Literal[2, 3, 4, 5, 6, 7]) -> None:
     previous = handoff_schema_version(connection)
     if previous >= target:
         return
@@ -155,6 +164,40 @@ def _upgrade_registry(connection: sqlite3.Connection, target: Literal[2, 3, 4, 5
             "CREATE TABLE runtime_handoff_commit (scope TEXT PRIMARY KEY, transfer_id TEXT NOT NULL UNIQUE,"
             " receipt TEXT NOT NULL, receipt_sha256 TEXT NOT NULL)"
         )
+    if previous < 7 <= target:
+        connection.execute(
+            "CREATE TABLE runtime_platform_returns (scope TEXT NOT NULL,"
+            " target_epoch INTEGER NOT NULL, original_transfer_id TEXT NOT NULL UNIQUE,"
+            " return_transfer_id TEXT NOT NULL UNIQUE, receipt TEXT NOT NULL,"
+            " receipt_sha256 TEXT NOT NULL, outbound_archive TEXT NOT NULL,"
+            " outbound_archive_sha256 TEXT NOT NULL, PRIMARY KEY(scope,target_epoch))"
+        )
+        for operation in ("UPDATE", "DELETE"):
+            connection.execute(
+                f"CREATE TRIGGER platform_return_no_{operation.lower()} BEFORE {operation}"
+                " ON runtime_platform_returns BEGIN"
+                " SELECT RAISE(ABORT,'platform return history is immutable'); END"
+            )
+        connection.execute(
+            """
+            CREATE TABLE account_authority_upgrade (
+                scope TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                control_source TEXT NOT NULL CHECK(control_source IN ('local','platform')),
+                permit_digest TEXT NOT NULL,
+                authorization_epoch INTEGER NOT NULL,
+                process_generation INTEGER NOT NULL,
+                owner_id TEXT,
+                phase TEXT NOT NULL CHECK(phase IN ('recovery_required','retired','return_pending')),
+                stores TEXT NOT NULL,
+                lock_device TEXT NOT NULL,
+                lock_inode TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute("INSERT INTO account_authority_upgrade SELECT * FROM account_authority")
+        connection.execute("DROP TABLE account_authority")
+        connection.execute("ALTER TABLE account_authority_upgrade RENAME TO account_authority")
     connection.execute(
         f"CREATE TABLE registry_meta_upgrade (schema_version INTEGER NOT NULL "
         f"CHECK(schema_version={target}), registry_id TEXT NOT NULL)"

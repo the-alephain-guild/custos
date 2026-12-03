@@ -2689,6 +2689,209 @@ def test_ownership_commit_recovers_across_sigkill(commitment_material, committed
         assert checkpoint.committed == record
 
 
+def _platform_return_receipt(committed):
+    import hashlib
+
+    from custos.core.platform_papertrade_stop import PlatformPapertradeStopWitness
+    from custos.core.runtime_handoff import SourceSessionWitness, SourceStopWitness
+    from custos.core.runtime_return_commit import PlatformReturnCommitReceipt
+    from custos.local.platform_return_authorization import PlatformReturnDocumentV1
+
+    source = PlatformPapertradeStopWitness(
+        deployment_instance_id=committed.request.target_run_id,
+        owner_id=uuid4(),
+        process_epoch=2,
+        store_id=uuid4(),
+        store_sequence=9,
+        account_scope=committed.request.account_scope,
+        handoff_commit_sha256=hashlib.sha256(committed.canonical_payload().encode()).hexdigest(),
+        stop_fingerprint="d" * 64,
+        stop_generation=2,
+        stopped_at_unix=211,
+        flat=SourceStopWitness(
+            SourceSessionWitness("0x" + "b" * 40, uuid4(), 9, "0x" + "a" * 64, 110, 210),
+            111,
+        ),
+    )
+    doc = PlatformReturnDocumentV1.model_validate(
+        {
+            "schema_version": "alephain.crucible.runtime-handoff-return.v1",
+            "return_transfer_id": str(uuid4()),
+            "tenant_id": committed.prepared.tenant_id,
+            "runner_id": str(committed.prepared.target_runner_id),
+            "control_registry_id": str(committed.request.control_registry_id),
+            "account_scope": source.account_scope,
+            "source": {
+                "deployment_instance_id": str(source.deployment_instance_id),
+                "authorization_epoch": committed.target_authorization_epoch,
+                "handoff_commit_sha256": source.handoff_commit_sha256,
+                "stop_witness_sha256": hashlib.sha256(source.canonical_document()).hexdigest(),
+            },
+            "target": {
+                "run_id": str(uuid4()),
+                "authorization_epoch": committed.target_authorization_epoch + 1,
+                "manifest_sha256": "b" * 64,
+                "permit_sha256": "c" * 64,
+            },
+            "issued_at_unix": 211,
+            "expires_at_unix": 290,
+        }
+    )
+    flat = replace(
+        flat_witness(),
+        native_block=113,
+        native_covered_block=113,
+        native_timestamp=213,
+        public_block=113,
+        public_timestamp=213,
+        finalized_block=112,
+        finalized_timestamp=212,
+    )
+    return PlatformReturnCommitReceipt(doc, "d" * 64, source, flat, 213)
+
+
+@pytest.mark.asyncio
+async def test_platform_return_replaces_only_the_approved_local_authority(
+    signed_handoff_target, tmp_path, monkeypatch
+):
+    import json
+    from pathlib import Path
+    from uuid import UUID
+
+    from custos.core.local_runtime_state import BoundRuntimeStore, RuntimeStorageBindings
+    from custos.core.runtime_handoff import RuntimeHandoffConflict, require_unused_transfer_id
+
+    registry, owner, committed, store, original_command = signed_handoff_target
+    old = registry.read(owner)
+    assert old is not None
+    context = store.platform_process_snapshot(
+        EngineLifecycleAuthority.from_verified_command(original_command)
+    ).context
+    receipt = _platform_return_receipt(committed)
+    doc = receipt.authorization
+    monkeypatch.setattr("custos.core.local_runtime_state.time.time", lambda: 213)
+    with registry.account_guard(owner, require_registered=True) as guard:
+        checkpoint = guard.prepare_handoff()
+        assert (
+            guard.commit_platform_return(
+                checkpoint, receipt, revalidate=lambda: None, maximum_age=15
+            )
+            == receipt
+        )
+        assert guard.read_platform_return(doc.return_transfer_id) == receipt
+        with pytest.raises(RuntimeAuthorityError, match="source must be retired"):
+            guard.verify_platform_handoff_opening(context)
+
+    reopened = RuntimeAuthorityRegistry.open(registry.root, identity_probe=probe)
+    assert reopened.read_handoff_commit(owner) is None
+    pending = reopened.read(owner)
+    assert pending is not None
+    assert pending.phase == "return_pending" and pending.owner_id is None
+    assert pending.authorization_epoch == doc.target.authorization_epoch
+    assert pending.process_generation == old.process_generation
+    assert reopened.read_platform_return(owner, doc.return_transfer_id) == receipt
+
+    with reopened._transaction() as connection:
+        (history,) = connection.execute(
+            "SELECT outbound_archive FROM runtime_platform_returns"
+        ).fetchone()
+        archive = json.loads(history)
+        assert archive["runtime_handoff_commit"]["receipt"] == committed.canonical_payload()
+        assert archive["account_authority"]["run_id"] == str(old.run_id)
+        for used in (committed.request.transfer_id, doc.return_transfer_id):
+            with pytest.raises(RuntimeHandoffConflict, match="already archived"):
+                require_unused_transfer_id(connection, used)
+    old_stores = json.loads(archive["account_authority"]["stores"])
+    stale = RuntimeStorageBindings(
+        *(
+            BoundRuntimeStore(Path(old_stores[role]["path"]), UUID(old_stores[role]["store_id"]))
+            for role in ("state", "journal")
+        )
+    )
+    fresh = stores(tmp_path / "returned")
+    claim = dict(
+        run_id=doc.target.run_id,
+        permit_digest=doc.target.permit_sha256,
+        expected_authorization_epoch=doc.target.authorization_epoch,
+    )
+    with pytest.raises(RuntimeAuthorityError, match="recovery authorization differs"):
+        reopened.claim(owner, **(claim | {"run_id": old.run_id}), stores=fresh)
+    with pytest.raises(RuntimeStorageUnavailable, match="cannot reuse its archived stores"):
+        reopened.claim(owner, **claim, stores=stale)
+    platform_journal = tmp_path / "former-platform-journal.identity"
+    platform_journal_id = receipt.source.flat.checkpoint.journal_id
+    platform_journal.write_text(f"{platform_journal_id}:10")
+    with pytest.raises(RuntimeStorageUnavailable, match="cannot reuse its archived stores"):
+        reopened.claim(
+            owner,
+            **claim,
+            stores=RuntimeStorageBindings(
+                fresh.state, BoundRuntimeStore(platform_journal, platform_journal_id)
+            ),
+        )
+    lease = reopened.claim(owner, **claim, stores=fresh)
+    assert lease.fence.process_generation == old.process_generation + 1
+    assert lease.fence.authorization_epoch == doc.target.authorization_epoch
+    lease.close()
+    with reopened.claim(owner, **claim, stores=fresh) as recovered:
+        assert recovered.fence.process_generation == old.process_generation + 2
+        assert recovered.fence.authorization_epoch == doc.target.authorization_epoch
+
+
+@pytest.mark.parametrize("after_commit", [False, True])
+def test_platform_return_recovers_when_killed_at_commit(
+    commitment_material, monkeypatch, after_commit
+):
+    import os
+    import signal
+
+    registry, owner, prepared, old = commitment_material
+    with registry.account_guard(owner) as guard:
+        committed = guard.commit_handoff(
+            guard.prepare_handoff(), prepared, flat_witness(), maximum_age=15
+        )
+    receipt = _platform_return_receipt(committed)
+    monkeypatch.setattr("custos.core.local_runtime_state.time.time", lambda: 213)
+    child = os.fork()
+    if child == 0:
+        try:
+
+            def validate():
+                nonlocal calls
+                calls += 1
+                if calls == 2 and not after_commit:
+                    signal.raise_signal(signal.SIGKILL)
+
+            calls = 0
+            with registry.account_guard(owner) as guard:
+                guard.commit_platform_return(
+                    guard.prepare_handoff(), receipt, revalidate=validate, maximum_age=15
+                )
+            signal.raise_signal(signal.SIGKILL)
+        except BaseException:
+            os._exit(1)
+        os._exit(2)
+    _, status = os.waitpid(child, 0)
+    assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGKILL
+    reopened = RuntimeAuthorityRegistry.open(registry.root, identity_probe=probe)
+    assert reopened.observe(owner).lock_state == "free"
+    if after_commit:
+        assert reopened.read(owner).phase == "return_pending"
+        assert reopened.read_handoff_commit(owner) is None
+        assert (
+            reopened.read_platform_return(owner, receipt.authorization.return_transfer_id)
+            == receipt
+        )
+    else:
+        assert reopened.read(owner) == old
+        assert reopened.read_handoff_commit(owner) == committed
+        assert (
+            reopened.read_platform_return(owner, receipt.authorization.return_transfer_id) is None
+        )
+        with sqlite3.connect(reopened.path) as connection:
+            assert connection.execute("SELECT schema_version FROM registry_meta").fetchone()[0] == 6
+
+
 def test_production_status_shows_the_committed_target(commitment_material, monkeypatch, capsys):
     import json
     from types import SimpleNamespace

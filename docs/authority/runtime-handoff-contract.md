@@ -483,6 +483,22 @@ The account guard verifies both authorities before independent venue
 observation and verifies both again before returning the prepared evidence.
 The ownership transaction must recheck that evidence under the same account fence.
 
+### Commit the local return on the host
+
+The host transaction archives the outbound registration, drain, stop, flat
+witness and ownership receipt before replacing the active account row. The
+same transaction writes the return receipt and sets the exact local run and
+permit at the next epoch to `return_pending`. The active outbound record is
+cleared in that transaction, fencing the original platform lease. Matching
+retries read the retained receipt and preserve that epoch.
+
+The first local claim uses the locally signed target permit and a fresh pair
+of stores. Archived local store identities and the retired platform journal
+identity are excluded from this claim. Production startup rechecks the old
+platform session's absence on chain and in the public index. It also verifies
+that the new session covers the local exit window and that the held Native
+node reconciles the account before admitting strategy orders.
+
 ## Failure, retry and cancellation
 
 Every operation is bound to transfer UUID and exact payload digest. Same UUID/content retries are idempotent; same UUID/different content is a conflict. Database commit precedes externally visible transfer success. An acknowledgement cannot claim that the target is trading.

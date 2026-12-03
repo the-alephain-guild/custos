@@ -59,6 +59,16 @@ class PlatformReturnEnvelopeV1(PlatformHandoffEnvelopeV1):
     signature_profile: Literal["crucible-runtime-handoff-return-v1-exact-bytes"]
 
 
+def read_signed_platform_return_document(
+    raw: bytes, trust: PlatformHandoffTrustV1
+) -> PlatformReturnDocumentV1:
+    if type(raw) is not bytes or not 0 < len(raw) <= MAX_PLATFORM_HANDOFF_RECEIPT_BYTES:
+        raise ValueError("platform return authorization size is invalid")
+    envelope = parse_canonical_document(raw, PlatformReturnEnvelopeV1)
+    raw_document = envelope.verify_owner_document(trust, _SIGNATURE_DOMAIN)
+    return parse_canonical_document(raw_document, PlatformReturnDocumentV1)
+
+
 def verify_platform_return_authorization(
     raw: bytes,
     trust: PlatformHandoffTrustV1,
@@ -72,13 +82,9 @@ def verify_platform_return_authorization(
     now: datetime,
 ) -> PlatformReturnDocumentV1:
     """Check both signatures and the exact retired source and next local authority."""
-    if type(raw) is not bytes or not 0 < len(raw) <= MAX_PLATFORM_HANDOFF_RECEIPT_BYTES:
-        raise ValueError("platform return authorization size is invalid")
     if not isinstance(now, datetime) or now.utcoffset() != timedelta(0):
         raise ValueError("platform return authorization clock must be an aware UTC instant")
-    envelope = parse_canonical_document(raw, PlatformReturnEnvelopeV1)
-    raw_document = envelope.verify_owner_document(trust, _SIGNATURE_DOMAIN)
-    document = parse_canonical_document(raw_document, PlatformReturnDocumentV1)
+    document = read_signed_platform_return_document(raw, trust)
     current = (now - _EPOCH) // timedelta(seconds=1)
     if not (
         document.issued_at_unix <= current < document.expires_at_unix

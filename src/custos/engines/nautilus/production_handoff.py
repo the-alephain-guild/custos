@@ -14,6 +14,7 @@ from custos.core.platform_process_identity import PlatformProcessContext, papert
 from custos.core.runtime_authority import RuntimeAccountIdentity
 from custos.core.runtime_handoff import (
     HandoffSourceEvidence,
+    RuntimeHandoffConflict,
     SourceSessionWitness,
     SourceStopWitness,
 )
@@ -25,6 +26,7 @@ from custos.core.runtime_handoff_flat import (
     PapertradeRewardState,
     PapertradeSettlementCash,
 )
+from custos.core.runtime_return_commit import PlatformReturnCommitReceipt
 from custos.engines.nautilus.account_observation import NativeAccountObservation
 from custos.engines.nautilus.local_host import _account_from_factory, _require_direct_connection
 from custos.engines.nautilus.native_runtime_artifact import measure_native_runtime_archive
@@ -51,6 +53,7 @@ from custos.local.handoff_commit_signing import (
 from custos.local.manifest import LocalRunManifestV1, parse_canonical_document, parse_local_manifest
 from custos.local.platform_return_authorization import (
     PlatformReturnDocumentV1,
+    read_signed_platform_return_document,
     verify_platform_return_authorization,
 )
 from custos.local.prepared_handoff import PlatformHandoffTrustV1, verify_prepared_handoff_receipt
@@ -422,6 +425,78 @@ async def prepare_platform_return(
     document = verify(source=source, now=datetime.now(UTC))
     flat.require_fresh(now=time.time(), maximum_age=maximum_age)
     return document, source, flat
+
+
+async def commit_platform_return(
+    guard: RuntimeAccountGuard,
+    platform: PlatformProcessRegistry,
+    store: RunnerStateStore,
+    context: PlatformProcessContext,
+    stop: VerifiedRunnerCommand,
+    *,
+    authorization: bytes,
+    trust: PlatformHandoffTrustV1,
+    authenticator: LocalPermitAuthenticator,
+    target_manifest: bytes,
+    target_permit: bytes,
+) -> PlatformReturnCommitReceipt:
+    """Revalidate the signed return and replace ownership under the same account lock."""
+    document = read_signed_platform_return_document(authorization, trust)
+    authorization_digest = hashlib.sha256(authorization).hexdigest()
+    prior = guard.read_platform_return(document.return_transfer_id)
+    if prior is not None:
+        if (
+            prior.authorization_sha256 != authorization_digest
+            or prior.authorization != document
+            or document.target.manifest_sha256 != hashlib.sha256(target_manifest).hexdigest()
+            or document.target.permit_sha256 != hashlib.sha256(target_permit).hexdigest()
+            or document.source.deployment_instance_id != context.authority.deployment_instance_id
+        ):
+            raise RuntimeHandoffConflict("platform return retry does not match the stored receipt")
+        return prior
+
+    checkpoint = guard.prepare_handoff()
+    original = checkpoint.committed
+    if original is None:
+        raise RuntimeHandoffConflict("platform return requires a committed outbound handoff")
+    document, source, flat = await prepare_platform_return(
+        guard,
+        platform,
+        store,
+        context,
+        stop,
+        authorization=authorization,
+        trust=trust,
+        authenticator=authenticator,
+        target_manifest=target_manifest,
+        target_permit=target_permit,
+    )
+    manifest = parse_local_manifest(target_manifest)
+    maximum_age = min(
+        OPENING_OBSERVATION_MAX_AGE_SECONDS, manifest.data_policy.max_account_age_seconds
+    )
+
+    def revalidate() -> None:
+        if guard.verify_platform_return_source(platform, store, context, stop) != source:
+            raise RuntimeHandoffConflict("platform return source changed before commit")
+        verify_platform_return_authorization(
+            authorization,
+            trust,
+            account=manifest.account_identity,
+            original=original,
+            source=source,
+            authenticator=authenticator,
+            target_manifest=target_manifest,
+            target_permit=target_permit,
+            now=datetime.now(UTC),
+        )
+
+    receipt = PlatformReturnCommitReceipt(
+        document, authorization_digest, source, flat, time.time_ns() // 1_000_000_000
+    )
+    return guard.commit_platform_return(
+        checkpoint, receipt, revalidate=revalidate, maximum_age=maximum_age
+    )
 
 
 def check_opening_observation(
