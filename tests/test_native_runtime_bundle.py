@@ -341,7 +341,12 @@ def test_a_local_resource_cannot_override_the_installed_released_toolkit(tmp_pat
 
 
 @pytest.mark.parametrize(
-    "profile_id", ("native-papertrade-darwin8-v1", "native-papertrade-darwin9-v1")
+    "profile_id",
+    (
+        "native-papertrade-darwin8-v1",
+        "native-papertrade-darwin9-v1",
+        "native-papertrade-darwin10-platform-v1",
+    ),
 )
 def test_papertrade_cash_scope_requires_exact_measurement_before_daemon_start(
     monkeypatch, profile_id
@@ -366,14 +371,11 @@ def test_papertrade_cash_scope_requires_exact_measurement_before_daemon_start(
         with pytest.raises(subject.NativeRuntimeBundleError, match="measured Native wheel"):
             subject.require_papertrade_cash_measurement(manifest, measured)
     subject.require_papertrade_cash_measurement(manifest, actual)
-    (other_digest,) = [
-        digest
-        for name, (_, digest) in subject.PAPERTRADE_HOLD_PROFILES.items()
-        if name != profile_id
-    ]
-    inventory["runtime_artifact_digests"] = [other_digest]
-    with pytest.raises(subject.NativeRuntimeBundleError, match="measured Native wheel"):
-        subject.require_papertrade_cash_measurement(manifest, actual)
+    for name, (_, digest) in subject.PAPERTRADE_HOLD_PROFILES.items():
+        if name != profile_id:
+            inventory["runtime_artifact_digests"] = [digest]
+            with pytest.raises(subject.NativeRuntimeBundleError, match="measured Native wheel"):
+                subject.require_papertrade_cash_measurement(manifest, actual)
 
 
 def test_candidate_build_identity_cannot_cross_the_independent_and_platform_profiles():

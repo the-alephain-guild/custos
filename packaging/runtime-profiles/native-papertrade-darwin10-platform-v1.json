@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "profile_id": "native-papertrade-darwin10-platform-v1",
+  "engine": {
+    "distribution": "nautilus-trader",
+    "version": "2.0.0rc5+papertrade.10",
+    "artifact_sha256": "3944f420febb03275bd84308a3e191b3294992e15bbd3c940521e169202b5de0",
+    "abi": "cp312",
+    "platform": "macosx_11_0_arm64",
+    "native_build": {
+      "source_revision": "ab5dde49f3c9db506174d55fe8f9b1dccfd3b343",
+      "crate_version": "0.64.0",
+      "profile": "release",
+      "features": [
+        "extension-module",
+        "arrow",
+        "betfair",
+        "high-precision",
+        "mimalloc",
+        "redis",
+        "postgres",
+        "defi",
+        "hypersync",
+        "tracing-bridge"
+      ]
+    }
+  },
+  "versions": {
+    "custos-runner": "0.8.0.dev20261203+nt.papertrade.10.platform.1",
+    "custos-strategy-toolkit": "0.1.0.dev20261203+nt.papertrade.10.platform.1",
+    "custos-strategy-toolkit-nautilus": "0.1.0.dev20261203+nt.papertrade.10.platform.1",
+    "custos-strategy-publisher": "0.1.0.dev20261203+nt.papertrade.10.platform.1"
+  }
+}

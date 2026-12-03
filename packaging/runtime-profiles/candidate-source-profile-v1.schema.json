@@ -215,6 +215,18 @@
           }
         }
       }
+    },
+    {
+      "properties": {
+        "profile_id": {"const": "native-papertrade-darwin10-platform-v1"},
+        "source_version": {"const": "0.1.0.dev20261203+nt.papertrade.10.platform.1"},
+        "engine": {
+          "properties": {
+            "version": {"const": "2.0.0rc5+papertrade.10"},
+            "native_build": {"properties": {"profile": {"const": "release"}}}
+          }
+        }
+      }
     }
   ],
   "$defs": {

@@ -10,6 +10,7 @@ _ENGINES = {
     "native-papertrade-darwin8-v1": "2.0.0rc5+papertrade.8",
     "native-papertrade-darwin9-v1": "2.0.0rc5+papertrade.9",
     "native-papertrade-darwin10-v1": "2.0.0rc5+papertrade.10",
+    "native-papertrade-darwin10-platform-v1": "2.0.0rc5+papertrade.10",
 }
 _DEFINITIONS = (
     "packages/custos-strategy-toolkit/src/custos_toolkit/contracts/engine_profile.py",

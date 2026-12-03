@@ -28,6 +28,10 @@ PAPERTRADE_HOLD_PROFILES = MappingProxyType(
             "2.0.0rc5+papertrade.9",
             "e5f57bd6a7879832030b89e68a33a657d920f269337b319fc517f3350d8e6b4e",
         ),
+        "native-papertrade-darwin10-platform-v1": (
+            "2.0.0rc5+papertrade.10",
+            "3944f420febb03275bd84308a3e191b3294992e15bbd3c940521e169202b5de0",
+        ),
     }
 )
 PAPERTRADE_HOLD_RUNTIME_DIGESTS = MappingProxyType(

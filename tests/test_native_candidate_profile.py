@@ -34,6 +34,7 @@ def _candidate_tree(tmp_path, profile_id="native-capture-darwin7-v1"):
         ("native-papertrade-darwin8-v1", "2.0.0rc5+papertrade.8"),
         ("native-papertrade-darwin9-v1", "2.0.0rc5+papertrade.9"),
         ("native-papertrade-darwin10-v1", "2.0.0rc5+papertrade.10"),
+        ("native-papertrade-darwin10-platform-v1", "2.0.0rc5+papertrade.10"),
     ],
 )
 def test_rendered_candidate_uses_existing_v1_models_without_accepting_released_engine(
