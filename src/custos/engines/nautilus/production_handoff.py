@@ -43,7 +43,11 @@ from custos.engines.nautilus.production_preflight import (
     observe_readonly_account,
 )
 from custos.local.authorization import SignedLocalRunPermitV1
-from custos.local.handoff_commit_signing import sign_handoff_commit, sign_opening_observation
+from custos.local.handoff_commit_signing import (
+    sign_handoff_commit,
+    sign_opening_observation,
+    sign_platform_return_source,
+)
 from custos.local.manifest import LocalRunManifestV1, parse_canonical_document, parse_local_manifest
 from custos.local.platform_return_authorization import (
     PlatformReturnDocumentV1,
@@ -345,6 +349,40 @@ async def observe_platform_return_venue(
         raise ValueError("platform return source changed during venue observation")
     witness.require_fresh(now=time.time(), maximum_age=maximum_age)
     return source, witness
+
+
+async def export_signed_platform_return_source(
+    profile: ProductionIdentity,
+    guard: RuntimeAccountGuard,
+    platform: PlatformProcessRegistry,
+    store: RunnerStateStore,
+    context: PlatformProcessContext,
+    stop: VerifiedRunnerCommand,
+) -> bytes:
+    """Export the observed retired source under the protected Runner identity."""
+    measure_installed_python_wheel(profile.runner, "custos-runner", "custos")
+    engine = profile.nautilus
+    await measure_native_runtime_archive(
+        system_path(engine.path),
+        archive_sha256=engine.sha256,
+        distribution_version=engine.version,
+    )
+    original = guard.verify_platform_handoff_opening(context)
+    maximum_age = OPENING_OBSERVATION_MAX_AGE_SECONDS
+    source, flat = await observe_platform_return_venue(
+        guard, platform, store, context, stop, maximum_age=maximum_age
+    )
+    machine = read_production_handoff_principal(profile)
+    if guard.verify_platform_return_source(platform, store, context, stop) != source:
+        raise ValueError("platform return source changed before attestation")
+    return sign_platform_return_source(
+        original,
+        source,
+        flat,
+        machine,
+        issued_at_unix=time.time_ns() // 1_000_000_000,
+        maximum_age=maximum_age,
+    )
 
 
 async def prepare_platform_return(

@@ -11,14 +11,17 @@ from datetime import UTC, datetime
 from custos_toolkit.contracts.strategy_execution import canonical_json_bytes
 
 from custos.core.machine_credential_vault import MachineCredential
+from custos.core.platform_papertrade_stop import PlatformPapertradeStopWitness
 from custos.core.runtime_handoff_commit import HandoffCommitReceipt
 from custos.core.runtime_handoff_flat import (
     OPENING_OBSERVATION_MAX_AGE_SECONDS,
+    HandoffFlatWitness,
     PapertradeOpeningObservation,
 )
 
 _SIGNATURE_DOMAIN = b"CUSTOS-RUNTIME-HANDOFF-COMMIT-V1\x00"
 _OPENING_DOMAIN = b"CUSTOS-RUNTIME-HANDOFF-OPENING-OBSERVATION-V1\x00"
+_RETURN_SOURCE_DOMAIN = b"CUSTOS-RUNTIME-HANDOFF-RETURN-SOURCE-V1\x00"
 
 
 def _assert_host_signer(receipt: HandoffCommitReceipt, machine: MachineCredential) -> None:
@@ -108,6 +111,72 @@ def sign_opening_observation(
         machine,
         _OPENING_DOMAIN,
         "custos-runtime-handoff-opening-observation-v1-exact-bytes",
+    )
+
+
+def sign_platform_return_source(
+    original: HandoffCommitReceipt,
+    source: PlatformPapertradeStopWitness,
+    flat: HandoffFlatWitness,
+    machine: MachineCredential,
+    *,
+    issued_at_unix: int,
+    maximum_age: int,
+) -> bytes:
+    """Attest to the retired platform source and the fresh independent venue check."""
+    _assert_host_signer(original, machine)
+    original_sha256 = hashlib.sha256(original.canonical_payload().encode()).hexdigest()
+    if (
+        source.deployment_instance_id != original.request.target_run_id
+        or source.account_scope != original.request.account_scope
+        or source.handoff_commit_sha256 != original_sha256
+        or not 2 <= original.target_authorization_epoch < 2**63 - 1
+        or source.stop_generation < 2
+        or source.flat.checkpoint.journal_id.int == 0
+    ):
+        raise ValueError("platform return source differs from the original ownership commit")
+    if (
+        type(issued_at_unix) is not int
+        or not original.committed_at_unix <= source.stopped_at_unix <= issued_at_unix
+        or flat.finalized_timestamp < source.stopped_at_unix
+    ):
+        raise ValueError("platform return proof requires finalized coverage after retirement")
+    if type(maximum_age) is not int or not 0 < maximum_age <= OPENING_OBSERVATION_MAX_AGE_SECONDS:
+        raise ValueError("platform return proof requires a bounded observation lifetime")
+    machine.assert_active(now=datetime.fromtimestamp(issued_at_unix, UTC))
+    flat.require_stop(source.flat)
+    flat.require_not_behind(original.flat)
+    flat.require_fresh(now=issued_at_unix, maximum_age=maximum_age)
+    expires_at_unix = min(
+        min(flat.native_timestamp, flat.public_timestamp, flat.finalized_timestamp) + maximum_age,
+        int(machine.credential_valid_until.timestamp()),
+    )
+    if expires_at_unix <= issued_at_unix:
+        raise ValueError("platform return proof has no remaining validity")
+    witness = source.canonical_document()
+    document = canonical_json_bytes(
+        {
+            "schema_version": "alephain.custos.runtime-handoff-return-source.v1",
+            "tenant_id": machine.tenant_id,
+            "runner_id": str(machine.runner_id),
+            "credential_id": str(machine.credential_id),
+            "credential_version": machine.credential_version,
+            "machine_key_id": machine.machine_key_id,
+            "issued_at_unix": issued_at_unix,
+            "expires_at_unix": expires_at_unix,
+            "original_transfer_id": str(original.request.transfer_id),
+            "control_registry_id": str(original.request.control_registry_id),
+            "platform_authorization_epoch": original.target_authorization_epoch,
+            "stop_witness": json.loads(witness),
+            "stop_witness_sha256": hashlib.sha256(witness).hexdigest(),
+            "venue_flat": asdict(flat),
+        }
+    )
+    return _sign_envelope(
+        document,
+        machine,
+        _RETURN_SOURCE_DOMAIN,
+        "custos-runtime-handoff-return-source-v1-exact-bytes",
     )
 
 

@@ -453,6 +453,18 @@ source and the freshness of all three observations before returning the evidence
 
 ### Verify the platform return authorization and the local permit
 
+The enrolled Runner can attest to the independently checked return source
+using `alephain.custos.runtime-handoff-return-source.v1`. The signed envelope
+uses `custos-runtime-handoff-return-source-v1-exact-bytes` and the
+`CUSTOS-RUNTIME-HANDOFF-RETURN-SOURCE-V1\0` Ed25519 domain, followed by the
+eight-byte big-endian document length and the canonical document bytes.
+It binds the original transfer, registry, platform authorization epoch, and
+exact STOP witness to the fresh venue evidence. Its validity ends at the
+earliest evidence timestamp plus at most 15 seconds, or at the Runner
+credential expiry if earlier. The platform owner authenticates the proof
+against the retained ownership commit and the active machine credential.
+Authorization issuance also depends on the current STOP recorded by MODE.
+
 The platform owner signs a canonical document with schema
 `alephain.crucible.runtime-handoff-return.v1`. The envelope uses
 `crucible-runtime-handoff-return-v1-exact-bytes`, the trusted platform key ID,
