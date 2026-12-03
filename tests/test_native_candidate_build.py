@@ -485,3 +485,14 @@ def test_recipe_rejects_ambiguous_or_noncanonical_identity(source_repository, tm
             output_root=tmp_path / "candidate",
         )
     assert not (tmp_path / "candidate").exists()
+
+
+def test_platform_ten_recipe_uses_versions_distinct_from_the_standalone_candidate():
+    from scripts.build_native_candidate import _recipe
+
+    standalone = _recipe("native-papertrade-darwin10-v1")
+    platform = _recipe("native-papertrade-darwin10-platform-v1")
+    assert platform["engine"] == standalone["engine"]
+    assert platform["versions"] == {
+        name: version + ".platform.1" for name, version in standalone["versions"].items()
+    }

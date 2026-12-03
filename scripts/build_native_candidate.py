@@ -109,6 +109,8 @@ def _recipe(profile_id: str) -> dict:
         raise ValueError("candidate recipe has unknown fields or incompatible values")
     validate_native_engine(value["engine"], profile_id=profile_id)
     local_tag = f"nt.{Version(value['engine']['version']).local}"
+    if profile_id == "native-papertrade-darwin10-platform-v1":
+        local_tag += ".platform.1"
     try:
         versions = [Version(v) for v in value["versions"].values()]
         if any(
