@@ -30,6 +30,7 @@ class PlatformOpeningGate:
         self._store = store
         self.authority = authority
         self._process_lease: PlatformProcessLease | None = None
+        self._capture_native_send: Callable[..., Any] | None = None
 
     def bind_process_lease(self, lease: PlatformProcessLease) -> None:
         if self._process_lease is not None or lease.authority != self.authority:
@@ -83,13 +84,35 @@ class PlatformOpeningGate:
         self._store.record_papertrade_opening_queued_sync(self._process_lease, client_order_id)
         self._store.defer_opening_dispatch_until_commit(self.authority, callback)
 
-    def begin_papertrade_dispatch(self, client_order_id: str) -> bool:
+    def bind_native_send_capture(self, capture: Callable[..., Any]) -> None:
+        if self._capture_native_send is not None or self._process_lease is None:
+            raise RunnerStateAuthorityError("Papertrade Native send requires one held process")
+        self._capture_native_send = capture
+
+    def begin_papertrade_dispatch(self, client_order_id: str, intent: Any = None) -> bool:
         if self._store._outbox._opening_control.connection is not None:
             raise RunnerStateAuthorityError("Papertrade dispatch attempt requires its own commit")
         with self.control_action():
-            return self._store.record_papertrade_opening_attempt_sync(
-                self._process_lease, client_order_id
+            if self._capture_native_send is not None and intent is None:
+                raise RunnerStateAuthorityError(
+                    "Papertrade Native send requires its original order"
+                )
+            native = (
+                self._capture_native_send(intent.order, intent.position_id, intent.params)
+                if self._capture_native_send is not None
+                else None
             )
+            return self._store.record_papertrade_opening_attempt_sync(
+                self._process_lease, client_order_id, native=native
+            )
+
+    def arm_native_reduction(self, intent: Any) -> None:
+        if self._capture_native_send is None:
+            return
+        binding, observed = self._capture_native_send(
+            intent.order, intent.position_id, intent.params
+        )
+        self._store.arm_papertrade_native_close_sync(self._process_lease, binding, observed)
 
     async def current_observation_desired(self):
         current = await self._store.load_durable_desired_command(

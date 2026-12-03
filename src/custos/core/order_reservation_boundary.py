@@ -323,7 +323,10 @@ class RunnerReservationBoundary:
                 )
             self._durable_reductions.record_prepared(command)
             return reservations
-        return self._reserve_orders((command.order,), command_id=runner_command_id(command))
+        reservations = self._reserve_orders((command.order,), command_id=runner_command_id(command))
+        if self.has_platform_risk_observation and not reservations:
+            self.platform_opening_gate.arm_native_reduction(command)
+        return reservations
 
     def before_dispatch(self, reservations: tuple[_Reservation, ...]) -> bool:
         if self._durable_reductions is None:
@@ -345,9 +348,13 @@ class RunnerReservationBoundary:
             dispatch, client_order_id=reservation.client_order_id
         )
 
-    def begin_platform_order_dispatch(self, reservations: tuple[_Reservation, ...]) -> bool:
+    def begin_platform_order_dispatch(
+        self, reservations: tuple[_Reservation, ...], intent: Any
+    ) -> bool:
         (reservation,) = reservations
-        return self.platform_opening_gate.begin_papertrade_dispatch(reservation.client_order_id)
+        return self.platform_opening_gate.begin_papertrade_dispatch(
+            reservation.client_order_id, intent
+        )
 
     def arm_committed_platform_order(
         self, order: Any, reservations: tuple[_Reservation, ...]

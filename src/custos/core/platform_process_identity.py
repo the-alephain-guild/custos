@@ -17,9 +17,12 @@ RECOVERED_OPENING_FACTS_TABLE = "runner_recovered_opening_facts"
 RECOVERED_OPENING_FACTS_MARKER = "runner_recovered_opening_facts_required"
 PAPERTRADE_OPENING_DISPATCH_TABLE = "runner_papertrade_opening_dispatch"
 PAPERTRADE_OPENING_DISPATCH_MARKER = "runner_papertrade_opening_dispatch_required"
+PAPERTRADE_NATIVE_SEND_TABLE = "runner_papertrade_native_send"
+PAPERTRADE_NATIVE_SEND_MARKER = "runner_papertrade_native_send_required"
 OPENING_EXTENSION_MARKERS = {
     RECOVERED_OPENING_FACTS_TABLE: RECOVERED_OPENING_FACTS_MARKER,
     PAPERTRADE_OPENING_DISPATCH_TABLE: PAPERTRADE_OPENING_DISPATCH_MARKER,
+    PAPERTRADE_NATIVE_SEND_TABLE: PAPERTRADE_NATIVE_SEND_MARKER,
 }
 
 PLATFORM_STATE_TABLES = frozenset(
@@ -73,11 +76,11 @@ def platform_counter_triggers(
     for table, marker in OPENING_EXTENSION_MARKERS.items():
         if table in omitted_opening_tables:
             continue
-        subject = (
-            "recovered opening facts"
-            if table == RECOVERED_OPENING_FACTS_TABLE
-            else "Papertrade opening dispatch"
-        )
+        subject = {
+            RECOVERED_OPENING_FACTS_TABLE: "recovered opening facts",
+            PAPERTRADE_OPENING_DISPATCH_TABLE: "Papertrade opening dispatch",
+            PAPERTRADE_NATIVE_SEND_TABLE: "Papertrade Native send",
+        }[table]
         triggers[marker] = (
             f"CREATE TRIGGER {marker} "
             "BEFORE UPDATE ON runner_state_schema "
@@ -117,6 +120,34 @@ def platform_counter_triggers(
             f"WHEN EXISTS(SELECT 1 FROM {table} WHERE instance_id=NEW.instance_id "
             "AND client_order_id=NEW.client_order_id) "
             "BEGIN SELECT RAISE(ABORT,'Papertrade dispatch history is retained'); END"
+        )
+    if PAPERTRADE_NATIVE_SEND_TABLE not in omitted_opening_tables:
+        table = PAPERTRADE_NATIVE_SEND_TABLE
+        immutable = " OR ".join(
+            f"NEW.{column} IS NOT OLD.{column}"
+            for column in (
+                "instance_id",
+                "client_order_id",
+                "owner_id",
+                "journal_id",
+                "minimum_revision",
+                "binding_json",
+            )
+        )
+        triggers[f"{table}_guard_update"] = (
+            f"CREATE TRIGGER {table}_guard_update BEFORE UPDATE ON {table} "
+            f"WHEN OLD.receipt_json IS NOT NULL OR NEW.receipt_json IS NULL OR {immutable} "
+            "BEGIN SELECT RAISE(ABORT,'Papertrade Native send is immutable'); END"
+        )
+        triggers[f"{table}_no_delete"] = (
+            f"CREATE TRIGGER {table}_no_delete BEFORE DELETE ON {table} "
+            "BEGIN SELECT RAISE(ABORT,'Papertrade Native send is retained'); END"
+        )
+        triggers[f"{table}_guard_insert"] = (
+            f"CREATE TRIGGER {table}_guard_insert BEFORE INSERT ON {table} "
+            f"WHEN NEW.receipt_json IS NOT NULL OR EXISTS(SELECT 1 FROM {table} "
+            "WHERE instance_id=NEW.instance_id AND client_order_id=NEW.client_order_id) "
+            "BEGIN SELECT RAISE(ABORT,'Papertrade Native send requires a fresh arm'); END"
         )
     for table in sorted(PLATFORM_STATE_TABLES - omitted_opening_tables):
         for operation in ("INSERT", "UPDATE", "DELETE"):

@@ -15,7 +15,9 @@ import pytest
 
 from custos.core.platform_process_fence import PlatformProcessRegistry
 from custos.core.platform_process_identity import (
-    PAPERTRADE_OPENING_DISPATCH_MARKER,
+    OPENING_EXTENSION_MARKERS,
+    PAPERTRADE_NATIVE_SEND_MARKER,
+    PAPERTRADE_NATIVE_SEND_TABLE,
     PAPERTRADE_OPENING_DISPATCH_TABLE,
     RECOVERED_OPENING_FACTS_MARKER,
     RECOVERED_OPENING_FACTS_TABLE,
@@ -90,25 +92,38 @@ def test_real_predecessor_keeps_store_stream_signed_bytes_and_registry_binding(p
         registry.close()
 
 
-@pytest.mark.parametrize("has_recovered_opening_facts", [False, True])
+@pytest.mark.parametrize(
+    "missing_tables",
+    [
+        (PAPERTRADE_NATIVE_SEND_TABLE,),
+        (PAPERTRADE_NATIVE_SEND_TABLE, PAPERTRADE_OPENING_DISPATCH_TABLE),
+        (
+            PAPERTRADE_NATIVE_SEND_TABLE,
+            PAPERTRADE_OPENING_DISPATCH_TABLE,
+            RECOVERED_OPENING_FACTS_TABLE,
+        ),
+    ],
+)
 def test_existing_opening_store_upgrades_dispatch_state_without_changing_its_identity(
     predecessor,
-    has_recovered_opening_facts,
+    missing_tables,
 ):
     directory, before = predecessor
     database = directory / "runner.sqlite3"
     original = RunnerFactOutbox(database)
     snapshot = original.platform_storage_snapshot()
     with original._connect() as connection:
-        connection.execute(f"DROP TRIGGER {PAPERTRADE_OPENING_DISPATCH_MARKER}")
-        connection.execute(f"DROP TABLE {PAPERTRADE_OPENING_DISPATCH_TABLE}")
-        if not has_recovered_opening_facts:
-            connection.execute(f"DROP TRIGGER {RECOVERED_OPENING_FACTS_MARKER}")
-            connection.execute(f"DROP TABLE {RECOVERED_OPENING_FACTS_TABLE}")
+        for table in missing_tables:
+            connection.execute(f"DROP TRIGGER {OPENING_EXTENSION_MARKERS[table]}")
+            connection.execute(f"DROP TABLE {table}")
 
     reopened = RunnerFactOutbox(database)
     assert reopened.platform_storage_snapshot() == snapshot
     with reopened._connect() as connection:
+        assert (
+            connection.execute(f"SELECT count(*) FROM {PAPERTRADE_NATIVE_SEND_TABLE}").fetchone()[0]
+            == 0
+        )
         assert (
             connection.execute(
                 f"SELECT count(*) FROM {PAPERTRADE_OPENING_DISPATCH_TABLE}"
@@ -129,21 +144,48 @@ def test_existing_opening_store_upgrades_dispatch_state_without_changing_its_ide
         ] == before["outbox"]
 
 
-def test_registered_dispatch_table_cannot_be_recreated_after_loss(tmp_path):
+@pytest.mark.parametrize("table", [PAPERTRADE_OPENING_DISPATCH_TABLE, PAPERTRADE_NATIVE_SEND_TABLE])
+def test_registered_dispatch_table_cannot_be_recreated_after_loss(tmp_path, table):
     database = tmp_path / "runner.sqlite3"
     outbox = RunnerFactOutbox(database)
     with outbox._connect() as connection:
-        connection.execute(f"DROP TABLE {PAPERTRADE_OPENING_DISPATCH_TABLE}")
+        connection.execute(f"DROP TABLE {table}")
     with pytest.raises(PlatformFenceError, match="platform_storage_schema_differs"):
         RunnerFactOutbox(database)
     with sqlite3.connect(database) as connection:
         assert (
             connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-                (PAPERTRADE_OPENING_DISPATCH_TABLE,),
+                (table,),
             ).fetchone()
             is None
         )
+
+
+def test_native_send_history_can_accept_one_receipt_and_is_counted(predecessor):
+    directory, _ = predecessor
+    outbox = RunnerFactOutbox(directory / "runner.sqlite3")
+    before = outbox.platform_storage_snapshot()
+    table = PAPERTRADE_NATIVE_SEND_TABLE
+    with outbox._connect() as connection:
+        owner = connection.execute("SELECT owner_id FROM platform_process_bindings").fetchone()[0]
+        assert connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?",
+            (PAPERTRADE_NATIVE_SEND_MARKER,),
+        ).fetchone()
+        arm = ("fixture-instance", "fixture-client-id", owner, "fixture-journal-id", 11, b"binding")
+        connection.execute(f"INSERT INTO {table} VALUES(?,?,?,?,?,?,NULL)", arm)
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(f"INSERT OR REPLACE INTO {table} VALUES(?,?,?,?,?,?,NULL)", arm)
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(f"UPDATE {table} SET minimum_revision=12")
+        connection.execute(f"UPDATE {table} SET receipt_json=?", (b"receipt",))
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(f"UPDATE {table} SET receipt_json=NULL")
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(f"DELETE FROM {table}")
+        assert connection.execute(f"SELECT receipt_json FROM {table}").fetchone()[0] == b"receipt"
+    assert outbox.platform_storage_snapshot().mutation_seq == before.mutation_seq + 2
 
 
 def test_registered_recovered_fill_table_cannot_be_recreated_after_loss(tmp_path):

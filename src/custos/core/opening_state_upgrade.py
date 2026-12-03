@@ -7,6 +7,7 @@ from importlib.resources import files
 from uuid import UUID
 
 from custos.core.platform_process_identity import (
+    PAPERTRADE_NATIVE_SEND_TABLE,
     PAPERTRADE_OPENING_DISPATCH_TABLE,
     PLATFORM_STATE_TABLES,
     RECOVERED_OPENING_FACTS_TABLE,
@@ -39,8 +40,15 @@ def upgrade_known_opening_state(connection, validate_current):
     if actual_tables == current_tables:
         return
     supported_extensions = {
-        frozenset({PAPERTRADE_OPENING_DISPATCH_TABLE}),
-        frozenset({PAPERTRADE_OPENING_DISPATCH_TABLE, RECOVERED_OPENING_FACTS_TABLE}),
+        frozenset({PAPERTRADE_NATIVE_SEND_TABLE}),
+        frozenset({PAPERTRADE_NATIVE_SEND_TABLE, PAPERTRADE_OPENING_DISPATCH_TABLE}),
+        frozenset(
+            {
+                PAPERTRADE_NATIVE_SEND_TABLE,
+                PAPERTRADE_OPENING_DISPATCH_TABLE,
+                RECOVERED_OPENING_FACTS_TABLE,
+            }
+        ),
     }
     if (
         not (actual_tables - current_tables)

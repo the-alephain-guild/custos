@@ -1358,6 +1358,8 @@ class NtTradingNodeHost:
         instance = identity.instance_id
         self._claim_execution_account_partition(spec, identity)
         boundary.platform_opening_gate.bind_process_lease(lease)
+        if opening.uses_native_send_confirmation:
+            boundary.platform_opening_gate.bind_native_send_capture(opening.capture_native_send)
         cache, handle, portfolio = node.cache, node.handle(), node.portfolio
         boundary.bind_platform_risk_observation(
             functools.partial(opening.require_fresh_risk_observation, cache=cache),

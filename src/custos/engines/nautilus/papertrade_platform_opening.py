@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 from uuid import UUID
 
 from custos.core.engine_protocol import (
@@ -18,6 +18,7 @@ from custos.core.engine_protocol import (
 from custos.core.local_runtime_state import RuntimeAuthorityRegistry, RuntimeStoreIdentity
 from custos.core.log import get_logger
 from custos.core.native_runtime_bundle import PAPERTRADE_HOLD_PROFILES
+from custos.core.order_nonexecution import NativeDispatchAcknowledgement, NativeDispatchBinding
 from custos.core.platform_process_fence import (
     PlatformPapertradeJournal,
     PlatformProcessLease,
@@ -58,6 +59,7 @@ from custos.engines.nautilus.local_host import (
     wait_for_native_stop,
 )
 from custos.engines.nautilus.local_reductions import (
+    native_dispatch_binding,
     papertrade_position_size_matches,
     papertrade_reconciled_fill,
 )
@@ -176,6 +178,7 @@ def _build_native_node(
     *,
     execution_hold: _NativeExecutionHold | None = None,
     risk_blocker: _NativeRiskBlocker | None = None,
+    dispatch_gate: Any = None,
 ):
     from custos_toolkit.contracts.engine_profile import ENGINE_PROFILE_ID
     from nautilus_trader.adapters.papertrade import PapertradeExecutionClientConfig
@@ -186,6 +189,8 @@ def _build_native_node(
         hold_options["execution_hold"] = (
             _new_native_execution_hold() if execution_hold is None else execution_hold
         )
+    if dispatch_gate is not None:
+        hold_options["dispatch_gate"] = dispatch_gate
     blocker = _new_native_risk_blocker() if risk_blocker is None else risk_blocker
     blocker.require_account_observation()
     blocker.set_observation_valid_until_ns(0)
@@ -336,6 +341,8 @@ class PapertradeClosedOpening:
         self._handle: Any = None
         self._running: asyncio.Task | None = None
         self._stop_requested = False
+        self._native_send_gate: Any = None
+        self._native_stop_authority: VerifiedRunnerCommand | None = None
         self._observation_lock = asyncio.Lock()
         self._last_opening_flat: HandoffFlatWitness | None = None
 
@@ -379,6 +386,7 @@ class PapertradeClosedOpening:
                 hold_options["execution_hold"] = self._execution_hold
                 self._risk_blocker = _new_native_risk_blocker()
                 hold_options["risk_blocker"] = self._risk_blocker
+                self._add_native_send_gate(hold_options)
             journal = self._platform.prepare_papertrade_journal(
                 self._store, context, self._account_lock, target_session
             )
@@ -446,14 +454,18 @@ class PapertradeClosedOpening:
             self._execution_hold = _new_native_execution_hold()
             self._risk_blocker = _new_native_risk_blocker()
             self._risk_blocker.freeze()
+            hold_options = {
+                "execution_hold": self._execution_hold,
+                "risk_blocker": self._risk_blocker,
+            }
+            self._add_native_send_gate(hold_options)
             self._node = _build_native_node(
                 account,
                 journal,
                 cast(str, credential["api_secret"]),
                 context.spec["leverage"],
                 window,
-                execution_hold=self._execution_hold,
-                risk_blocker=self._risk_blocker,
+                **hold_options,
             )
             probe = _native_journal_probe(self._node)
             observed = _read_journal_identity(probe, account, journal.path)
@@ -475,10 +487,136 @@ class PapertradeClosedOpening:
                 )
             )
             self._stop_recovery = True
+            self._native_stop_authority = verified
             return self._node, self._strategy, self._lease
         except BaseException:
             self.close()
             raise
+
+    def _add_native_send_gate(self, options: dict[str, Any]) -> None:
+        from custos_toolkit.contracts.engine_profile import ENGINE_VERSION
+
+        if ENGINE_VERSION != "2.0.0rc5+papertrade.10":
+            return
+        try:
+            from nautilus_trader.adapters.papertrade import PapertradeDispatchGate
+        except ImportError as error:
+            raise EngineDeploymentRefused(
+                "papertrade_native_send_confirmation_unavailable",
+                "the selected Papertrade build has no Native send confirmation",
+            ) from error
+        self._native_send_gate = PapertradeDispatchGate(self._acknowledge_native_send)
+        options["dispatch_gate"] = self._native_send_gate
+
+    @property
+    def uses_native_send_confirmation(self) -> bool:
+        return self._native_send_gate is not None
+
+    def _native_send_evidence(self, identifier: str, raw: str | None = None):
+        if self._prepared is None or self._lease is None:
+            raise RuntimeAuthorityError("Papertrade Native send has no held journal")
+        account, path, probe, _, _ = self._prepared
+        owner = f"{account.chain_id}:{account.exchange}:{account.wallet_address}:{_ACCOUNT_ID}"
+        return order_evidence(
+            probe.order_evidence_json(identifier) if raw is None else raw,
+            owner=owner,
+            path=path,
+            account_id=_ACCOUNT_ID,
+            client_id=_CLIENT_ID,
+            client_order_id=identifier,
+        )
+
+    def capture_native_send(
+        self, order, position_id, params
+    ) -> tuple[NativeDispatchBinding, RuntimeStoreIdentity]:
+        from nautilus_trader.adapters.papertrade import PapertradeExecutionClientFactory
+
+        if not self.uses_native_send_confirmation:
+            raise RuntimeAuthorityError("Papertrade Native send is not configured")
+        identifier = str(order.client_order_id)
+        observed = self._native_send_evidence(identifier)
+        if observed.kind != "missing":
+            raise RuntimeAuthorityError("Papertrade already used the client order ID")
+        declared = None if params is None else params.get("papertrade_position_id")
+        routed = None if position_id is None else str(position_id).removeprefix("PT-")
+        if declared is not None and (
+            type(declared) is not str or (routed is not None and declared != routed)
+        ):
+            raise RuntimeAuthorityError("Papertrade Native send position routes differ")
+        target = routed if declared is None else declared
+        return NativeDispatchBinding(
+            client_order_id=identifier,
+            native_account_id=_ACCOUNT_ID,
+            client_id=_CLIENT_ID,
+            instrument_id=str(order.instrument_id),
+            side=cast(Literal["BUY", "SELL"], str(order.side)),
+            quantity=order.quantity.as_decimal(),
+            quote_quantity=order.is_quote_quantity,
+            reduce_only=order.is_reduce_only,
+            target=target,
+            submission_params_keccak256=PapertradeExecutionClientFactory().submission_params_keccak256(
+                params
+            ),
+        ), observed.journal
+
+    def _acknowledge_native_send(self, raw: str) -> bool:
+        from custos.core.opening_release_state import require_permission
+
+        try:
+            lease = self._lease
+            if lease is None or not self._execution_released:
+                return False
+            identifier = decode_document(raw, maximum_bytes=16384).get("client_order_id")
+            if type(identifier) is not str:
+                return False
+            observed = self._native_send_evidence(identifier, raw)
+            current = self._native_send_evidence(identifier)
+            native = observed.binding
+            if (
+                observed.kind != "unproven"
+                or current.kind != "unproven"
+                or native is None
+                or current.binding != native
+                or current.journal.store_id != observed.journal.store_id
+                or current.journal.sequence < observed.journal.sequence
+                or native.action != ("closePositions" if native.reduce_only else "openPosition")
+            ):
+                return False
+            evidence = NativeDispatchAcknowledgement(
+                native_dispatch_binding(observed, native),
+                observed.journal.store_id,
+                observed.journal.sequence,
+                native.intent_id,
+                native.command_keccak256,
+                native.deadline,
+            )
+            stop = self._native_stop_authority
+            if stop is not None:
+                if not native.reduce_only:
+                    return False
+                with lease.papertrade_stop_action(stop):
+                    self._store.acknowledge_papertrade_native_send_sync(lease, evidence)
+                lease.checkpoint_papertrade_stop(stop)
+            else:
+                with (
+                    self._store.opening_control_action(self._authority) as connection,
+                    lease.dispatch_control(connection),
+                ):
+                    if not native.reduce_only and (
+                        self._stop_requested
+                        or self._risk_blocker is None
+                        or self._risk_blocker.is_frozen()
+                    ):
+                        return False
+                    require_permission(self._store._identity, connection, self._authority, lease)
+                    self._store.acknowledge_papertrade_native_send_sync(lease, evidence)
+                lease.checkpoint()
+            return True
+        except Exception as error:
+            if self._risk_blocker is not None:
+                self._risk_blocker.freeze()
+            _log.warning("platform_papertrade_native_ack_failed", error_type=type(error).__name__)
+            return False
 
     def start_stop_recovery(self, verified: VerifiedRunnerCommand) -> asyncio.Task:
         """Run reconciliation and allow only the exits gated by this STOP."""
@@ -743,6 +881,7 @@ class PapertradeClosedOpening:
             )
         with self._lease.papertrade_stop_action(verified):
             self._risk_blocker.freeze()
+            self._native_stop_authority = verified
         task = self.running_task
         account_id = AccountId(_ACCOUNT_ID)
         client_id = ClientId(_CLIENT_ID)
@@ -1009,6 +1148,9 @@ class PapertradeClosedOpening:
             )
             if not close.is_reduce_only:
                 raise RuntimeAuthorityError("Papertrade STOP requires a Native reduce-only order")
+            if self.uses_native_send_confirmation:
+                binding, observed_journal = self.capture_native_send(close, position.id, None)
+                self._store.arm_papertrade_native_close_sync(self._lease, binding, observed_journal)
             self._stop_closes.add(key)
             Strategy.submit_order(
                 self._strategy, close, position_id=position.id, client_id=client_id
@@ -1164,6 +1306,8 @@ class PapertradeClosedOpening:
         self._prepared = None
         self._running = None
         self._execution_hold = None
+        self._native_send_gate = None
+        self._native_stop_authority = None
         self._last_opening_flat = None
         if self._lease is not None:
             self._lease.close()

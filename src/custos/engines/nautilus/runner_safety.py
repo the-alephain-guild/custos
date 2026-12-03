@@ -727,7 +727,7 @@ class RunnerSafetyOrderGate:
 
     def _submit_committed_platform_order(self, submit, intent, reservations) -> None:
         try:
-            if not self._boundary.begin_platform_order_dispatch(reservations):
+            if not self._boundary.begin_platform_order_dispatch(reservations, intent):
                 return
         except Exception as exc:  # no engine dispatch without a committed attempt
             self._refuse((intent.order,), self._reservation_refusal_reason(exc), exc=exc)

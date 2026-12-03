@@ -1259,6 +1259,206 @@ async def test_platform_native_never_starts_if_session_does_not_cover_exit(
     assert handoff.observe(owner).lock_state == "free"
 
 
+@pytest.mark.parametrize("candidate", ["legacy", "usable", "missing"])
+def test_platform_send_confirmation_is_required_for_the_selected_native_version(
+    monkeypatch, candidate
+):
+    import sys
+
+    from custos_toolkit.contracts import engine_profile
+
+    from custos.core.engine_protocol import EngineDeploymentRefused
+    from custos.engines.nautilus import papertrade_platform_opening as opening
+
+    def callback(_document):
+        return False
+
+    cfg = {}
+    holder = SimpleNamespace(_native_send_gate=None, _acknowledge_native_send=callback)
+    monkeypatch.setattr(
+        engine_profile,
+        "ENGINE_VERSION",
+        "2.0.0rc5+papertrade.9" if candidate == "legacy" else "2.0.0rc5+papertrade.10",
+    )
+    adapter = SimpleNamespace()
+    if candidate == "usable":
+        adapter.PapertradeDispatchGate = lambda acknowledge: SimpleNamespace(
+            acknowledge=acknowledge
+        )
+    monkeypatch.setitem(sys.modules, "nautilus_trader.adapters.papertrade", adapter)
+    if candidate == "missing":
+        with pytest.raises(EngineDeploymentRefused) as refused:
+            opening.PapertradeClosedOpening._add_native_send_gate(holder, cfg)
+        assert refused.value.reason_code == "papertrade_native_send_confirmation_unavailable"
+        assert not cfg
+    else:
+        opening.PapertradeClosedOpening._add_native_send_gate(holder, cfg)
+        if candidate == "usable":
+            assert cfg["dispatch_gate"] is holder._native_send_gate
+            assert holder._native_send_gate.acknowledge is callback
+        else:
+            assert not cfg
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prior", ["legacy", "unacknowledged", "acknowledged"])
+async def test_papertrade_predecessor_release_requires_the_original_unacknowledged_send_arm(
+    signed_handoff_target,
+    papertrade_platform_credential,
+    papertrade_platform_artifact,
+    tmp_path,
+    monkeypatch,
+    prior,
+):
+    import json
+    from datetime import UTC, datetime, timedelta
+    from decimal import Decimal
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from custos.core.local_runtime_state import RuntimeStoreIdentity
+    from custos.core.order_nonexecution import NativeDispatchAcknowledgement, NativeDispatchBinding
+    from custos.core.platform_process_fence import PlatformProcessRegistry
+    from custos.core.runner_fact import RunnerStateAuthorityError
+    from custos.core.utc_time import render_utc
+    from custos.engines.nautilus import papertrade_platform_opening as opening
+    from tests.test_runner_policy_runtime import _verified_policy
+
+    handoff, owner, _, store, verified = signed_handoff_target
+    authority = EngineLifecycleAuthority.from_verified_command(verified)
+    registry = PlatformProcessRegistry.initialize(tmp_path / "platform-send", host_scope_id=uuid4())
+    registry.register_store(store)
+    journal_id = uuid4()
+    revision = 10
+    now = datetime.now(UTC).replace(microsecond=0)
+    policy = _verified_policy(
+        Ed25519PrivateKey.generate(),
+        tenant_id=verified.command.tenant_id,
+        runner_id=verified.command.runner_id,
+        trading_mode="live",
+        settlement_currency="USDC",
+        max_order="500",
+        max_total="2000",
+        effective_at=render_utc(now - timedelta(minutes=1)),
+        expires_at=render_utc(now + timedelta(hours=1)),
+    )
+    await store.record_verified_runner_safety_policy(policy)
+    identifier = "old-opening"
+    instance = authority.deployment_instance_id
+    with store._outbox._connect() as connection:
+        connection.execute(
+            "INSERT INTO order_reservation VALUES(?,?,?,'500','0','0','reserved',1)",
+            (str(instance), identifier, str(policy.policy.policy_id)),
+        )
+
+    def build(account, journal, *_args):
+        assert handoff.observe(owner).lock_state == "held"
+        if journal.journal_id is None:
+            journal.path.touch(mode=0o600)
+        return SimpleNamespace(
+            dispose=lambda: None,
+            probe=SimpleNamespace(
+                snapshot_json=lambda: json.dumps(
+                    {
+                        "schema_version": 1,
+                        "journal_id": str(journal_id),
+                        "revision": revision,
+                        "owner": f"{account.chain_id}:{account.exchange}:{account.wallet_address}:PAPERTRADE-001",
+                        "canonical_path": str(journal.path),
+                    }
+                )
+            ),
+        )
+
+    monkeypatch.setattr(opening, "_build_native_node", build)
+    monkeypatch.setattr(opening, "_native_journal_probe", lambda node: node.probe)
+    binding = NativeDispatchBinding(
+        client_order_id=identifier,
+        native_account_id="PAPERTRADE-001",
+        client_id="PAPERTRADE",
+        instrument_id="BTC-USD-PERP.PAPERTRADE",
+        side="BUY",
+        quantity=Decimal("500"),
+        quote_quantity=True,
+        reduce_only=False,
+        target=None,
+        submission_params_keccak256="0x" + "11" * 32,
+    )
+    receipt = NativeDispatchAcknowledgement(
+        binding,
+        journal_id,
+        11,
+        "0x" + "22" * 32,
+        "0x" + "33" * 32,
+        1000,
+    )
+    first = opening.PapertradeClosedOpening(registry, store, handoff, authority)
+    second = opening.PapertradeClosedOpening(registry, store, handoff, authority)
+    try:
+        _, _, lease, _ = first.prepare(
+            papertrade_platform_credential, artifact=papertrade_platform_artifact
+        )
+        with (
+            store._platform_control_writer(authority) as connection,
+            lease.dispatch_control(connection),
+        ):
+            store.record_papertrade_opening_queued_sync(lease, identifier)
+        native = None if prior == "legacy" else (binding, RuntimeStoreIdentity(journal_id, 10))
+        with (
+            store._platform_control_writer(authority) as connection,
+            lease.dispatch_control(connection),
+        ):
+            assert store.record_papertrade_opening_attempt_sync(lease, identifier, native=native)
+        if prior == "acknowledged":
+            revision = 11
+            with (
+                store._platform_control_writer(authority) as connection,
+                lease.dispatch_control(connection),
+            ):
+                store.acknowledge_papertrade_native_send_sync(lease, receipt)
+                store.acknowledge_papertrade_native_send_sync(
+                    lease, replace(receipt, journal_revision=12)
+                )
+            with (
+                pytest.raises(RunnerStateAuthorityError, match="conflicts with its first receipt"),
+                store._platform_control_writer(authority) as connection,
+                lease.dispatch_control(connection),
+            ):
+                store.acknowledge_papertrade_native_send_sync(
+                    lease, replace(receipt, intent_id="0x" + "99" * 32)
+                )
+            lease.checkpoint()
+        first.close()
+        revision = 12
+        _, _, successor, _ = second.prepare(
+            papertrade_platform_credential, artifact=papertrade_platform_artifact
+        )
+        assert successor.process_epoch > lease.process_epoch
+        with (
+            pytest.raises(RunnerStateAuthorityError, match="armed order"),
+            store._platform_control_writer(authority) as connection,
+            successor.dispatch_control(connection),
+        ):
+            store.acknowledge_papertrade_native_send_sync(
+                successor, replace(receipt, journal_revision=12)
+            )
+        with (
+            store._platform_control_writer(authority) as connection,
+            successor.dispatch_control(connection),
+        ):
+            released = store.release_unsent_papertrade_opening_sync(
+                successor, identifier, RuntimeStoreIdentity(journal_id, revision)
+            )
+        assert released is (prior == "unacknowledged")
+        assert store.load_order_reservation_sync(instance, identifier).reserved_notional == (
+            0 if released else Decimal("500")
+        )
+    finally:
+        first.close()
+        second.close()
+        registry.close()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "case", ["recover", "missing", "replacement", "uuid", "rollback", "session"]

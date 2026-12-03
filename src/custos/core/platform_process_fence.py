@@ -1424,7 +1424,18 @@ class PlatformProcessLease:
 
     def checkpoint(self) -> None:
         # Finish the outbox read before taking the registry writer; never hold two writers.
-        snapshot = self._current_snapshot()
+        self._checkpoint_snapshot(self._current_snapshot())
+
+    def checkpoint_papertrade_stop(self, verified) -> None:
+        """Fence a committed Native send receipt using the current signed STOP."""
+        self._require_open()
+        with self._store._outbox._platform_storage_read() as (connection, _):
+            snapshot = self._store.papertrade_stop_snapshot_on(
+                connection, self._account.context, verified
+            )
+        self._checkpoint_snapshot(snapshot)
+
+    def _checkpoint_snapshot(self, snapshot) -> None:
         with self._registry._transaction() as connection:
             self._assert_snapshot(connection, snapshot)
             connection.execute(

@@ -74,7 +74,7 @@ def matches_native_dispatch(native: NativeOrderEvidence, local: NativeDispatchSn
     )
 
 
-def _dispatch_binding(
+def native_dispatch_binding(
     observation: NativeOrderEvidence, binding: NativeIntentBinding
 ) -> NativeDispatchBinding:
     return NativeDispatchBinding(
@@ -360,7 +360,7 @@ class LocalPapertradeReductions:
                 self.runtime_lease.assert_increase_allowed()
             self._dispatch.acknowledge(
                 NativeDispatchAcknowledgement(
-                    binding=_dispatch_binding(observed, binding),
+                    binding=native_dispatch_binding(observed, binding),
                     journal_id=observed.journal.store_id,
                     journal_revision=observed.journal.sequence,
                     intent_id=binding.intent_id,
@@ -400,7 +400,7 @@ class LocalPapertradeReductions:
                 ).hexdigest()
                 self._dispatch.settle_no_fill(
                     NativeNoFillSettlement(
-                        binding=_dispatch_binding(observed, binding),
+                        binding=native_dispatch_binding(observed, binding),
                         journal_id=observed.journal.store_id,
                         journal_revision=observed.journal.sequence,
                         sealed_at_revision=proof.sealed_at_revision,

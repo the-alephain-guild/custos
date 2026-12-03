@@ -11,6 +11,7 @@ from uuid import UUID
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from custos.core.platform_process_identity import (
+    PAPERTRADE_NATIVE_SEND_TABLE,
     PAPERTRADE_OPENING_DISPATCH_TABLE,
     RECOVERED_OPENING_FACTS_TABLE,
 )
@@ -32,9 +33,20 @@ PAPERTRADE_OPENING_DISPATCH_DDL = """
         REFERENCES order_reservation(deployment_instance_id,client_order_id)
     )
 """
+PAPERTRADE_NATIVE_SEND_DDL = """
+    CREATE TABLE IF NOT EXISTS runner_papertrade_native_send (
+      instance_id TEXT NOT NULL, client_order_id TEXT NOT NULL,
+      owner_id TEXT NOT NULL REFERENCES platform_process_bindings(owner_id),
+      journal_id TEXT NOT NULL, minimum_revision INTEGER NOT NULL CHECK(minimum_revision>0),
+      binding_json BLOB NOT NULL CHECK(typeof(binding_json)='blob'),
+      receipt_json BLOB CHECK(receipt_json IS NULL OR typeof(receipt_json)='blob'),
+      PRIMARY KEY(instance_id,client_order_id)
+    )
+"""
 OPENING_EXTENSION_DDL = {
     RECOVERED_OPENING_FACTS_TABLE: RECOVERED_OPENING_FACTS_DDL,
     PAPERTRADE_OPENING_DISPATCH_TABLE: PAPERTRADE_OPENING_DISPATCH_DDL,
+    PAPERTRADE_NATIVE_SEND_TABLE: PAPERTRADE_NATIVE_SEND_DDL,
 }
 
 

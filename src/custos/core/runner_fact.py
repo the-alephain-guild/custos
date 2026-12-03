@@ -48,6 +48,7 @@ from custos.core.engine_protocol import EngineLifecycleAuthority, EngineStopBoun
 from custos.core.log import get_logger
 from custos.core.native_runtime_bundle import PAPERTRADE_HOLD_RUNTIME_DIGESTS
 from custos.core.opening_observation import ObservabilityFactPlan
+from custos.core.order_nonexecution import NativeDispatchAcknowledgement, NativeDispatchBinding
 from custos.core.platform_process_identity import (
     OPENING_EXTENSION_MARKERS,
     PLATFORM_STATE_TABLES,
@@ -9079,7 +9080,11 @@ class RunnerStateStore:
         )
 
     def record_papertrade_opening_attempt_sync(
-        self, lease: PlatformProcessLease, client_order_id: str
+        self,
+        lease: PlatformProcessLease,
+        client_order_id: str,
+        *,
+        native: tuple[NativeDispatchBinding, RuntimeStoreIdentity] | None = None,
     ) -> bool:
         """Move a queued opening out of the provably unsent state."""
         connection = self._papertrade_dispatch_writer(lease)
@@ -9087,7 +9092,7 @@ class RunnerStateStore:
         journal = lease.registered_papertrade_journal
         row = connection.execute(
             """
-            SELECT phase FROM runner_papertrade_opening_dispatch
+            SELECT phase,policy_id,reserved_notional FROM runner_papertrade_opening_dispatch
             WHERE instance_id=? AND client_order_id=? AND owner_id=? AND journal_id=?
             """,
             (instance, client_order_id, str(lease.owner_id), str(journal.journal_id)),
@@ -9096,6 +9101,25 @@ class RunnerStateStore:
             raise RunnerStateAuthorityError("Papertrade dispatch has no committed queue record")
         if row["phase"] != "queued":
             return False
+        if native is not None:
+            binding, observed = native
+            reservation = self._reservation_snapshot(
+                self._reservation_row(connection, instance, client_order_id)
+            )
+            if (
+                binding.reduce_only
+                or binding.client_order_id != client_order_id
+                or reservation.state != "reserved"
+                or reservation.filled_quantity
+                or reservation.filled_exposure
+                or str(reservation.policy_id) != row["policy_id"]
+                or binding.quantity != reservation.reserved_notional
+                or reservation.reserved_notional != Decimal(row["reserved_notional"])
+            ):
+                raise RunnerStateAuthorityError(
+                    "Native send arm differs from its opening reservation"
+                )
+            self._arm_papertrade_native_send(connection, lease, binding, observed)
         connection.execute(
             """
             UPDATE runner_papertrade_opening_dispatch SET phase='attempted'
@@ -9105,24 +9129,142 @@ class RunnerStateStore:
         )
         return True
 
+    @staticmethod
+    def _arm_papertrade_native_send(
+        connection: sqlite3.Connection,
+        lease: PlatformProcessLease,
+        binding: NativeDispatchBinding,
+        missing_journal: RuntimeStoreIdentity,
+    ) -> None:
+        lease.require_papertrade_journal(missing_journal)
+        if binding.native_account_id != "PAPERTRADE-001" or binding.client_id != "PAPERTRADE":
+            raise RunnerStateAuthorityError("Native send arm names another Papertrade route")
+        connection.execute(
+            """
+            INSERT INTO runner_papertrade_native_send
+                (instance_id,client_order_id,owner_id,journal_id,minimum_revision,binding_json)
+            VALUES(?,?,?,?,?,?)
+            """,
+            (
+                str(lease.authority.deployment_instance_id),
+                binding.client_order_id,
+                str(lease.owner_id),
+                str(missing_journal.store_id),
+                missing_journal.sequence,
+                binding.document().encode(),
+            ),
+        )
+
+    def arm_papertrade_native_close_sync(
+        self,
+        lease: PlatformProcessLease,
+        binding: NativeDispatchBinding,
+        missing_journal: RuntimeStoreIdentity,
+    ) -> None:
+        """Bind the exact approved reduction before handing it to Native."""
+        connection = self._papertrade_dispatch_writer(lease)
+        if not binding.reduce_only:
+            raise RunnerStateAuthorityError("Native close arm requires an approved reduction")
+        self._arm_papertrade_native_send(connection, lease, binding, missing_journal)
+
+    def acknowledge_papertrade_native_send_sync(
+        self, lease: PlatformProcessLease, evidence: NativeDispatchAcknowledgement
+    ) -> None:
+        """Persist one host receipt for the exact Native journal order."""
+        from custos.core.local_runtime_state import RuntimeStoreIdentity
+
+        connection = self._papertrade_dispatch_writer(lease)
+        lease.require_papertrade_journal(
+            RuntimeStoreIdentity(evidence.journal_id, evidence.journal_revision)
+        )
+        instance = str(lease.authority.deployment_instance_id)
+        identifier = evidence.binding.client_order_id
+        row = connection.execute(
+            """
+            SELECT minimum_revision,binding_json,receipt_json
+            FROM runner_papertrade_native_send
+            WHERE instance_id=? AND client_order_id=? AND owner_id=? AND journal_id=?
+            """,
+            (instance, identifier, str(lease.owner_id), str(evidence.journal_id)),
+        ).fetchone()
+        if (
+            row is None
+            or row["binding_json"] != evidence.binding.document().encode()
+            or evidence.journal_revision <= row["minimum_revision"]
+        ):
+            raise RunnerStateAuthorityError("Native acknowledgement differs from its armed order")
+        if not evidence.binding.reduce_only:
+            dispatch = connection.execute(
+                """
+                SELECT policy_id,reserved_notional FROM runner_papertrade_opening_dispatch
+                WHERE instance_id=? AND client_order_id=? AND owner_id=? AND journal_id=? AND phase='attempted'
+                """,
+                (instance, identifier, str(lease.owner_id), str(evidence.journal_id)),
+            ).fetchone()
+            reservation = self._reservation_snapshot(
+                self._reservation_row(connection, instance, identifier)
+            )
+            if (
+                dispatch is None
+                or reservation.state != "reserved"
+                or reservation.filled_quantity
+                or reservation.filled_exposure
+                or str(reservation.policy_id) != dispatch["policy_id"]
+                or reservation.reserved_notional != Decimal(dispatch["reserved_notional"])
+                or reservation.reserved_notional != evidence.binding.quantity
+            ):
+                raise RunnerStateAuthorityError(
+                    "Native acknowledgement has no original opening reservation"
+                )
+        receipt = {
+            "intent_id": evidence.intent_id,
+            "command_keccak256": evidence.command_keccak256,
+            "deadline": evidence.deadline,
+        }
+        if row["receipt_json"] is not None:
+            previous = json.loads(row["receipt_json"])
+            revision = previous.pop("journal_revision")
+            if (
+                previous != receipt
+                or type(revision) is not int
+                or not row["minimum_revision"] < revision <= evidence.journal_revision
+            ):
+                raise RunnerStateAuthorityError(
+                    "Native acknowledgement conflicts with its first receipt"
+                )
+            return
+        connection.execute(
+            "UPDATE runner_papertrade_native_send SET receipt_json=? WHERE instance_id=? AND client_order_id=?",
+            (
+                _canonical_json_bytes({**receipt, "journal_revision": evidence.journal_revision}),
+                instance,
+                identifier,
+            ),
+        )
+
     def release_unsent_papertrade_opening_sync(
         self,
         lease: PlatformProcessLease,
         client_order_id: str,
         missing_journal: RuntimeStoreIdentity,
     ) -> bool:
-        """Release a predecessor's queue record that never crossed the dispatch boundary."""
+        """Release a queued or armed but unacknowledged predecessor with no Native order."""
         connection = self._papertrade_dispatch_writer(lease)
         lease.require_papertrade_journal(missing_journal)
         instance = str(lease.authority.deployment_instance_id)
         row = connection.execute(
             """
-            SELECT dispatch.minimum_revision,dispatch.policy_id,dispatch.reserved_notional
+            SELECT dispatch.minimum_revision,dispatch.policy_id,dispatch.reserved_notional,
+                   dispatch.phase,send.minimum_revision AS send_revision,
+                   send.binding_json AS send_binding,send.receipt_json AS send_receipt
             FROM runner_papertrade_opening_dispatch AS dispatch
             JOIN platform_process_bindings AS previous ON previous.owner_id=dispatch.owner_id
             JOIN platform_process_bindings AS current ON current.owner_id=?
+            LEFT JOIN runner_papertrade_native_send AS send ON send.instance_id=dispatch.instance_id
+              AND send.client_order_id=dispatch.client_order_id AND send.owner_id=dispatch.owner_id
+              AND send.journal_id=dispatch.journal_id
             WHERE dispatch.instance_id=? AND dispatch.client_order_id=? AND dispatch.journal_id=?
-              AND dispatch.phase='queued' AND previous.process_epoch<current.process_epoch
+              AND previous.process_epoch<current.process_epoch
               AND previous.instance_id=current.instance_id AND current.instance_id=dispatch.instance_id
               AND previous.registry_id=current.registry_id AND previous.context=current.context
               AND previous.aliases=current.aliases AND previous.adapter_binding=current.adapter_binding
@@ -9131,6 +9273,20 @@ class RunnerStateStore:
         ).fetchone()
         if row is None or missing_journal.sequence < row["minimum_revision"]:
             return False
+        if row["phase"] == "attempted":
+            if (
+                row["send_binding"] is None
+                or row["send_receipt"] is not None
+                or missing_journal.sequence < row["send_revision"]
+            ):
+                return False
+            binding = NativeDispatchBinding.from_document(row["send_binding"].decode())
+            if (
+                binding.reduce_only
+                or binding.client_order_id != client_order_id
+                or binding.quantity != Decimal(row["reserved_notional"])
+            ):
+                return False
         reservation = self._reservation_snapshot(
             self._reservation_row(connection, instance, client_order_id)
         )
