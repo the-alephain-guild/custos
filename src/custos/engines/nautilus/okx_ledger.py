@@ -298,6 +298,8 @@ class OkxVenueLedgerSource:
             if cursor is not None:
                 query["after"] = cursor
             page = rows(self._get(path, query))
+            if len(page) > 100:
+                raise VenueLedgerError("OKX history exceeded its page size")
             for row in page:
                 if "instId" in params and row.get("instId") != params["instId"]:
                     raise VenueLedgerError("OKX history contains a different instrument")

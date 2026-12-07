@@ -254,49 +254,70 @@ class BinanceVenueLedgerSource:
         path = "/fapi/v1/userTrades" if self._futures else "/api/v3/myTrades"
         start_ms = int(coverage_from.timestamp() * 1000)
         end_ms = self._closed_interval_end_ms(closed_at)
-        result: list[dict[str, Any]] = []
+        unique: dict[int, dict[str, Any]] = {}
+        page_count = 0
         cursor = start_ms
         while cursor <= end_ms:
             window_end = min(end_ms, cursor + int(timedelta(hours=23).total_seconds() * 1000))
-            page = self._expect_list(
-                self._signed_get(
-                    path,
-                    {
-                        "symbol": symbol,
-                        "startTime": cursor,
-                        "endTime": window_end,
-                        "limit": _PAGE_SIZE,
-                    },
-                )
-            )
-            result.extend(page)
-            while len(page) == _PAGE_SIZE:
-                last_id = max(int(row["id"]) for row in page)
-                page = self._expect_list(
-                    self._signed_get(
-                        path,
-                        {"symbol": symbol, "fromId": last_id + 1, "limit": _PAGE_SIZE},
+            query = {
+                "symbol": symbol,
+                "startTime": cursor,
+                "endTime": window_end,
+                "limit": _PAGE_SIZE,
+            }
+            next_id = None
+            while True:
+                page_count += 1
+                if page_count > 4096:
+                    raise BinanceVenueLedgerError(
+                        "Binance trade history exceeded bounded pagination"
                     )
-                )
-                in_window = [row for row in page if int(row.get("time", 0)) <= window_end]
-                result.extend(in_window)
-                if not in_window or any(int(row.get("time", 0)) > window_end for row in page):
+                page = self._expect_list(self._signed_get(path, query))
+                if len(page) > _PAGE_SIZE:
+                    raise BinanceVenueLedgerError("Binance trade history exceeded its page size")
+                maximum_id = -1
+                passed_window = False
+                for row in page:
+                    trade_id = self._history_integer(row.get("id"), "trade id")
+                    timestamp = self._history_integer(row.get("time"), "trade time")
+                    if row.get("symbol") != symbol or timestamp < cursor:
+                        raise BinanceVenueLedgerError(
+                            "Binance trade escaped the symbol or time window"
+                        )
+                    if trade_id in unique and unique[trade_id] != row:
+                        raise BinanceVenueLedgerError("Binance trade changed within one collection")
+                    if next_id is not None and trade_id < next_id:
+                        raise BinanceVenueLedgerError("Binance trade cursor did not advance")
+                    if timestamp > window_end:
+                        if next_id is None:
+                            raise BinanceVenueLedgerError("Binance trade escaped the time window")
+                        passed_window = True
+                    elif passed_window:
+                        raise BinanceVenueLedgerError(
+                            "Binance trade page returned to a closed window"
+                        )
+                    else:
+                        unique[trade_id] = row
+                    maximum_id = max(maximum_id, trade_id)
+                if len(page) < _PAGE_SIZE or passed_window:
                     break
+                next_id = maximum_id + 1
+                query = {"symbol": symbol, "fromId": next_id, "limit": _PAGE_SIZE}
             cursor = window_end + 1
-        unique: dict[str, dict[str, Any]] = {}
-        for row in result:
-            identity = str(row.get("id") or "")
-            if not identity:
-                raise BinanceVenueLedgerError("Binance trade row has no id")
-            unique[identity] = row
         return list(unique.values())
+
+    @staticmethod
+    def _history_integer(value: object, field: str) -> int:
+        text = str(value)
+        if not 0 < len(text) <= 20 or not text.isascii() or not text.isdecimal():
+            raise BinanceVenueLedgerError(f"Binance history has an invalid {field}")
+        return int(text)
 
     def _income_history(self, coverage_from: datetime, closed_at: datetime) -> list[dict[str, Any]]:
         start_ms = int(coverage_from.timestamp() * 1000)
         end_ms = self._closed_interval_end_ms(closed_at)
-        result: list[dict[str, Any]] = []
-        page_number = 1
-        while True:
+        unique: dict[tuple[str, int], dict[str, Any]] = {}
+        for page_number in range(1, 4097):
             page = self._expect_list(
                 self._signed_get(
                     "/fapi/v1/income",
@@ -308,12 +329,23 @@ class BinanceVenueLedgerSource:
                     },
                 )
             )
-            result.extend(page)
+            if len(page) > _PAGE_SIZE:
+                raise BinanceVenueLedgerError("Binance income history exceeded its page size")
+            previous_count = len(unique)
+            for row in page:
+                timestamp = self._history_integer(row.get("time"), "income time")
+                if not start_ms <= timestamp <= end_ms:
+                    raise BinanceVenueLedgerError("Binance income escaped the time window")
+                kind = self._required(row.get("incomeType"), "income type")
+                key = (kind, self._history_integer(row.get("tranId"), "income id"))
+                if key in unique and unique[key] != row:
+                    raise BinanceVenueLedgerError("Binance income changed within one collection")
+                unique[key] = row
             if len(page) < _PAGE_SIZE:
-                return result
-            page_number += 1
-            if page_number > 4096:
-                raise BinanceVenueLedgerError("Binance income pagination exceeded 4096 pages")
+                return list(unique.values())
+            if len(unique) == previous_count:
+                raise BinanceVenueLedgerError("Binance income pagination did not advance")
+        raise BinanceVenueLedgerError("Binance income pagination exceeded 4096 pages")
 
     def _account_rows(
         self,

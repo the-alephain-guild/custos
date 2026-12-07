@@ -90,6 +90,70 @@ def test_sodex_spot_validates_actual_settlement_coin(monkeypatch):
         source.validate_account()
 
 
+def test_binance_backfill_rejects_a_changed_trade_across_pages(monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    from custos.engines.nautilus import binance_ledger
+
+    source = object.__new__(binance_ledger.BinanceVenueLedgerSource)
+    source._futures = True
+    monkeypatch.setattr(binance_ledger, "_PAGE_SIZE", 2)
+    begin = datetime(2026, 12, 1, tzinfo=UTC)
+    stamp = int(begin.timestamp() * 1000)
+    trade = {"id": 2, "symbol": "BTCUSDT", "time": stamp, "qty": "1"}
+    pages = iter([[dict(trade, id=1), trade], [dict(trade, qty="2")]])
+    monkeypatch.setattr(
+        binance_ledger.BinanceVenueLedgerSource,
+        "_signed_get",
+        lambda self, path, query: next(pages),
+    )
+    with pytest.raises(binance_ledger.BinanceVenueLedgerError):
+        source._trade_history("BTCUSDT", begin, begin + timedelta(seconds=1))
+
+
+def test_binance_backfill_covers_full_page_and_stops_at_window_boundary(monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    from custos.engines.nautilus import binance_ledger
+
+    source = object.__new__(binance_ledger.BinanceVenueLedgerSource)
+    source._futures = True
+    monkeypatch.setattr(binance_ledger, "_PAGE_SIZE", 2)
+    begin = datetime(2026, 12, 1, tzinfo=UTC)
+    stamp = int(begin.timestamp() * 1000)
+    trade = {"id": 2, "symbol": "BTCUSDT", "time": stamp}
+    requests = []
+
+    def get(self, path, query):
+        requests.append((path, query))
+        if "fromId" not in query:
+            return [dict(trade, id=1), trade]
+        return [dict(trade, id=3), dict(trade, id=4, time=stamp + 1000)]
+
+    monkeypatch.setattr(binance_ledger.BinanceVenueLedgerSource, "_signed_get", get)
+    result = source._trade_history("BTCUSDT", begin, begin + timedelta(seconds=1))
+    assert [row["id"] for row in result] == [1, 2, 3]
+    assert requests[1] == ("/fapi/v1/userTrades", {"symbol": "BTCUSDT", "fromId": 3, "limit": 2})
+
+
+def test_okx_backfill_recovers_next_page_and_refuses_a_repeated_cursor(monkeypatch):
+    source = okx()
+    symbol = "BTC-USDT-SWAP"
+    page = [{"billId": str(n), "ts": "101", "instId": symbol} for n in range(101, 1, -1)]
+    requests = []
+
+    def get(path, query):
+        requests.append(query)
+        return page if "after" not in query else [{"billId": "1", "ts": "101", "instId": symbol}]
+
+    monkeypatch.setattr(source, "_get", get)
+    assert len(source._history("/fills", {"instId": symbol}, 100, 102)) == 101
+    assert requests[1]["after"] == "2"
+    monkeypatch.setattr(source, "_get", lambda *_: page)
+    with pytest.raises(VenueLedgerError, match="cursor did not advance"):
+        source._history("/fills", {"instId": symbol}, 100, 102)
+
+
 def test_okx_history_cannot_accept_another_instrument(monkeypatch):
     source = okx()
     monkeypatch.setattr(
