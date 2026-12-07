@@ -6,6 +6,16 @@ Status: accepted contract-only foundation for implementation after independent A
 
 Control source (`local` or `platform`) is orthogonal to trading mode (`sandbox`, `testnet`, `live`). A local run has a local UUID and never invents a platform tenant, deployment specification, enrolled identity or capability receipt. A platform adapter retains the actual platform provenance when it supplies the common execution kernel.
 
+The target entry matrix also distinguishes the legacy unsigned input from an
+operator-authorized run. Legacy unsigned input is limited to sandbox and
+testnet. Signed deployment input supports all three modes under platform
+admission. An operator-authorized entry supports sandbox, testnet and live as
+each connector and mode is independently qualified. Sandbox rejects trading
+credentials. Testnet uses a separate endpoint, account and credential scope.
+Live requires the protected operator and service identities and a permit for
+the actual account. These rows define admission requirements for implementation.
+They do not enable a connector or change any currently enforced gate.
+
 The first local live connector is Papertrade. Account identity is the venue account, not a credential identifier: connector, trading mode, chain ID, Exchange proxy and wallet form one scope. Account identity is derived from the loaded adapter deployment, not caller declarations. The first Papertrade live release accepts only chain 999 and Exchange proxy 0x6cd5661646289fb6e65ea5c032310fded797d0a2, matching the actual signing and journal domains. Unsupported mode, chain, Exchange or overridden endpoint deployment is refused before locking or creating storage. Addresses are validated 20-byte EVM addresses normalized to lowercase. The manifest must equal this derived identity; it cannot select a second scope for the same actual adapter target. The configured native engine AccountId is presentation/routing identity and cannot distinguish two controllers of the same wallet. Session keys, API keys and local file names are excluded from account identity.
 
 ## Local run manifest and permit
@@ -403,6 +413,32 @@ continue, while unaccounted venue evidence remains unresolved.
 Persistence failure, unreliable equity, stale account stream, incomplete fill history, ambiguous intent, changed identity or failed risk state blocks new exposure. Risk reduction requires confirmed current quantity and in-flight reduction accounting, or the venue's independently verified reduction guarantee; unavailable proof is not a reason to submit an unchecked reverse trade. Venue-accepted protective action and its unconfirmed outcome must be reported truthfully.
 
 Platform RunnerFact production is a sink with real platform authority, not a prerequisite for local event recording. Local records never become synthetic platform facts, historical eligibility, NAV or settlement inputs.
+
+The common execution history uses `(run_id, event_id)` for replay identity and
+a contiguous, positive per-run sequence for delivery. The immutable run
+header records the exact trading mode, origin (`offline_unsigned`,
+`operator_permit`, or `platform_signed`), verified account scope, connector,
+and strategy and configuration digests. Platform provenance has the actual
+tenant, instance and spec digest. Standalone and legacy offline headers omit
+these platform fields. An origin tag is recorded provenance and grants no
+authority. The event records the originating authorization digest and epoch,
+first process generation, source time where known, store time and a typed
+payload. A replay after a restart preserves the original event, authorization,
+and sequence. A new authorization grants no right to rewrite that history.
+
+The history record and its co-located risk update commit together. Historical
+records that predate complete capture remain available as legacy evidence;
+the capture boundary identifies the prior store waterline. Recovery cannot
+infer history coverage from the existence of a new table. A gap or ambiguous
+venue outcome still requires reconciliation before new exposure.
+
+Historical upload requires its own signed, scoped permission. It binds the
+authorized sender and tenant to the source account, mode and run range.
+Upload cannot acquire an execution lease or substitute for a platform
+deployment. Later attachment keeps the source run UUID and origin. Receipt
+progress advances only through a contiguous, durably confirmed prefix. This
+contract permits historical audit reads while preserving the existing
+economic opening boundary in the handoff contract.
 
 The internal `ExecutionEventStore` persists refusal observations and local risk
 mutations in the same account-registered state database. Immutable records bind
