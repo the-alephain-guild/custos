@@ -23,6 +23,7 @@ from custos.core.runner_fact import SUPPORTED_CURRENCIES
 from custos.core.runner_fact_producer import VenueLedgerEvidence
 from custos.core.venue_proxy import VenueProxy
 from custos.engines.nautilus.cash_inventory import book_mid, cash_inventory, scoped_balances
+from custos.engines.nautilus.cex_recovery import CexTerminalOrder, recovery_credential_digest
 from custos.engines.nautilus.external_target_flat_observation import VenueFlatObservation
 from custos.engines.nautilus.ledger_http import USER_AGENT
 
@@ -111,6 +112,58 @@ class BinanceVenueLedgerSource:
         ):
             raise BinanceVenueLedgerError("Binance flat observation differs from ledger scope")
         return await asyncio.to_thread(self._observe_flat, pair)
+
+    @property
+    def recovery_connector(self) -> str:
+        return "binance_perpetual" if self._futures else "binance"
+
+    @property
+    def recovery_mode(self) -> str:
+        return "testnet" if self._base_url in {_FUTURES_TESTNET, _SPOT_TESTNET} else "live"
+
+    @property
+    def recovery_credential(self) -> str:
+        return recovery_credential_digest(self._base_url, self.recovery_mode, self._api_key)
+
+    async def observe_recovery_flat(self, *, connector: str, pair: str) -> VenueFlatObservation:
+        if not self._futures or self._symbols != (pair.replace("-", ""),):
+            raise BinanceVenueLedgerError(
+                "Binance recovery flat observation differs from the bound pair"
+            )
+        return await self.observe_flat(connector=connector, pair=pair)
+
+    async def recovery_order(self, pair: str, client_order_id: str) -> CexTerminalOrder | None:
+        symbol = pair.replace("-", "")
+        if not self._futures or self._symbols != (symbol,):
+            raise BinanceVenueLedgerError(
+                "Binance recovery order lookup differs from the bound pair"
+            )
+        return await asyncio.to_thread(self._recovery_order, symbol, client_order_id)
+
+    def _recovery_order(self, symbol: str, client_order_id: str) -> CexTerminalOrder | None:
+        row = self._signed_get(
+            "/fapi/v1/order", {"symbol": symbol, "origClientOrderId": client_order_id}
+        )
+        if (
+            not isinstance(row, dict)
+            or row.get("symbol") != symbol
+            or row.get("clientOrderId") != client_order_id
+        ):
+            raise BinanceVenueLedgerError("Binance recovery order response lacks an exact identity")
+        if row.get("status") not in {
+            "FILLED",
+            "CANCELED",
+            "REJECTED",
+            "EXPIRED",
+            "EXPIRED_IN_MATCH",
+        }:
+            return None
+        return CexTerminalOrder(
+            client_order_id,
+            str(self._history_integer(row.get("orderId"), "order id")),
+            Decimal(self._decimal(row.get("executedQty"), "executedQty")),
+            datetime.fromisoformat(self._timestamp_ms(row.get("updateTime"))),
+        )
 
     def _observe_flat(self, pair: str) -> VenueFlatObservation:
         symbol = pair.replace("-", "")

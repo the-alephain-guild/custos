@@ -18,6 +18,7 @@ from custos.core.okx_ledger_binding import OkxLedgerObservationOwner
 from custos.core.runner_fact import SUPPORTED_CURRENCIES
 from custos.core.runner_fact_producer import OwnedOkxLedgerEvidence, VenueLedgerEvidence
 from custos.engines.nautilus.cash_inventory import book_mid, cash_inventory, scoped_balances
+from custos.engines.nautilus.cex_recovery import CexTerminalOrder, recovery_credential_digest
 from custos.engines.nautilus.external_target_flat_observation import VenueFlatObservation
 from custos.engines.nautilus.ledger_http import (
     ReadOnlyVenueHttp,
@@ -46,6 +47,16 @@ _HOSTS = {
     "eea": "https://eea.okx.com",
     "us": "https://us.okx.com",
 }
+_RECOVERY_ALGO_TYPES = (
+    "conditional",
+    "oco",
+    "trigger",
+    "move_order_stop",
+    "chase",
+    "iceberg",
+    "twap",
+    "smart_iceberg",
+)
 
 
 class OkxVenueLedgerSource:
@@ -240,7 +251,64 @@ class OkxVenueLedgerSource:
             raise VenueLedgerError("OKX flat observation differs from ledger scope")
         return await asyncio.to_thread(self._observe_flat, symbol, pair)
 
-    def _observe_flat(self, symbol: str, pair: str) -> VenueFlatObservation:
+    @property
+    def recovery_connector(self) -> str:
+        return "okx_perpetual" if self._perpetual else "okx"
+
+    @property
+    def recovery_mode(self) -> str:
+        return "testnet" if self._demo else "live"
+
+    @property
+    def recovery_credential(self) -> str:
+        return recovery_credential_digest(
+            self._http.base_url, self.recovery_mode, self._credential["api_key"]
+        )
+
+    async def observe_recovery_flat(self, *, connector: str, pair: str) -> VenueFlatObservation:
+        symbol = pair + "-SWAP"
+        if (
+            not self._perpetual
+            or connector != self.recovery_connector
+            or self._symbols != (symbol,)
+        ):
+            raise VenueLedgerError("OKX recovery flat observation differs from the bound pair")
+        return await asyncio.to_thread(
+            self._observe_flat, symbol, pair, algo_types=_RECOVERY_ALGO_TYPES
+        )
+
+    async def recovery_order(self, pair: str, client_order_id: str) -> CexTerminalOrder | None:
+        symbol = pair + "-SWAP"
+        if not self._perpetual or self._symbols != (symbol,):
+            raise VenueLedgerError("OKX recovery order lookup differs from the bound pair")
+        return await asyncio.to_thread(self._recovery_order, symbol, client_order_id)
+
+    def _recovery_order(self, symbol: str, client_order_id: str) -> CexTerminalOrder | None:
+        found = rows(
+            self._get("/api/v5/trade/order", {"instId": symbol, "clOrdId": client_order_id})
+        )
+        if (
+            len(found) != 1
+            or found[0].get("instId") != symbol
+            or found[0].get("clOrdId") != client_order_id
+        ):
+            raise VenueLedgerError("OKX recovery order response lacks an exact identity")
+        row = found[0]
+        if row.get("state") not in {"filled", "canceled", "mmp_canceled"}:
+            return None
+        contracts = decimal(row.get("accFillSz"), "accFillSz")
+        quantity = contracts * self._multiplier(symbol) if contracts else contracts
+        return CexTerminalOrder(
+            client_order_id, row.get("ordId"), quantity, timestamp_ms(row.get("uTime"))
+        )
+
+    def _observe_flat(
+        self,
+        symbol: str,
+        pair: str,
+        *,
+        algo_types: tuple[str, ...] = ("conditional", "oco", "trigger", "move_order_stop"),
+    ) -> VenueFlatObservation:
         positions = self._flat_positions(symbol)
         ordinary = rows(
             self._get(
@@ -249,7 +317,7 @@ class OkxVenueLedgerSource:
             )
         )
         conditional = []
-        for order_type in ("conditional", "oco", "trigger", "move_order_stop"):
+        for order_type in algo_types:
             conditional.extend(
                 rows(
                     self._get(
