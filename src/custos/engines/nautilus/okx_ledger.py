@@ -16,7 +16,11 @@ from decimal import Decimal
 from custos.core.engine_protocol import EngineLifecycleAuthority
 from custos.core.okx_ledger_binding import OkxLedgerObservationOwner
 from custos.core.runner_fact import SUPPORTED_CURRENCIES
-from custos.core.runner_fact_producer import OwnedOkxLedgerEvidence, VenueLedgerEvidence
+from custos.core.runner_fact_producer import (
+    OwnedOkxLedgerEvidence,
+    VenueLedgerEvidence,
+    VenueWalletLedgerWindow,
+)
 from custos.engines.nautilus.cash_inventory import book_mid, cash_inventory, scoped_balances
 from custos.engines.nautilus.cex_recovery import CexTerminalOrder, recovery_credential_digest
 from custos.engines.nautilus.external_target_flat_observation import VenueFlatObservation
@@ -60,7 +64,7 @@ _RECOVERY_ALGO_TYPES = (
 
 
 class OkxVenueLedgerSource:
-    def __init__(self, spec: dict, credential: dict) -> None:
+    def __init__(self, spec: dict, credential: dict, *, direct: bool = False) -> None:
         from custos.engines.nautilus.venue_okx import build_instrument_id_strings
 
         mode = spec.get("trading_mode")
@@ -70,8 +74,8 @@ class OkxVenueLedgerSource:
         region = options.get("region", "global")
         if region not in _HOSTS:
             raise VenueLedgerError("unsupported OKX ledger region")
-        self._http = ReadOnlyVenueHttp(_HOSTS[region])
-        self._funding_http = ReadOnlyVenueHttp(_HOSTS[region], minimum_interval=1.0)
+        self._http = ReadOnlyVenueHttp(_HOSTS[region], direct=direct)
+        self._funding_http = ReadOnlyVenueHttp(_HOSTS[region], minimum_interval=1.0, direct=direct)
         self._funding_window_lock = threading.Lock()
         self._credential = {
             key: require_credential(credential, key)
@@ -264,6 +268,15 @@ class OkxVenueLedgerSource:
         return recovery_credential_digest(
             self._http.base_url, self.recovery_mode, self._credential["api_key"]
         )
+
+    async def validate_recovery_account(self) -> None:
+        if not self._demo or not self._perpetual:
+            raise VenueLedgerError("OKX observer requires Demo perpetual swaps")
+        config = rows(await asyncio.to_thread(self._get, "/api/v5/account/config", {}))
+        if len(config) != 1 or config[0].get("posMode") != "net_mode":
+            raise VenueLedgerError("OKX observer requires a net-mode account")
+        if config[0].get("perm") != "read_only":
+            raise VenueLedgerError("OKX observer requires a read-only venue key")
 
     async def observe_recovery_flat(self, *, connector: str, pair: str) -> VenueFlatObservation:
         symbol = pair + "-SWAP"
@@ -463,7 +476,49 @@ class OkxVenueLedgerSource:
     async def collect(self, coverage_from: datetime, closed_at: datetime) -> VenueLedgerEvidence:
         return await asyncio.to_thread(self._collect, coverage_from, closed_at)
 
-    def _collect(self, start: datetime, end: datetime) -> VenueLedgerEvidence:
+    async def collect_recovery(self, start: datetime, cutoff: datetime) -> VenueLedgerEvidence:
+        return await asyncio.to_thread(self._collect, start, cutoff, include_wallet=True)
+
+    def _wallet_bill_window(self, start: datetime, end: datetime) -> VenueWalletLedgerWindow:
+        config = rows(self._get("/api/v5/account/config", {}))
+        if len(config) != 1:
+            raise VenueLedgerError("OKX wallet account is ambiguous")
+        window = collect_trading_bill_window(
+            self._get_exact,
+            start,
+            end,
+            expected_uid=config[0].get("uid"),
+            expected_main_uid=config[0].get("mainUid"),
+            trading_mode=self.recovery_mode,
+            api_origin=self._http.base_url,
+        )
+        movements = []
+        for document in window.raw_bills:
+            row = json.loads(document)
+            delta = decimal(row.get("balChg"), "wallet balance change")
+            # A derivatives bill can be present without a corresponding cash change.
+            if delta:
+                kind = row.get("type")
+                subtype = row.get("subType")
+                if not all(
+                    isinstance(value, str) and value.isascii() and value.isdigit()
+                    for value in (kind, subtype)
+                ):
+                    raise VenueLedgerError("OKX bill has an invalid venue kind")
+                movements.append(
+                    {
+                        "venue_id": row["billId"],
+                        "venue_kind": f"{kind}:{subtype}",
+                        "currency": row["ccy"],
+                        "amount_delta": format(delta, "f"),
+                        "occurred_at": timestamp_ms(row["ts"]).isoformat(),
+                    }
+                )
+        return VenueWalletLedgerWindow(window.wallet_type, window.content_digest, movements)
+
+    def _collect(
+        self, start: datetime, end: datetime, *, include_wallet: bool = False
+    ) -> VenueLedgerEvidence:
         begin, finish = period_bounds(start, end)
         if datetime.now(UTC) - start > timedelta(days=89):
             raise VenueLedgerError("OKX ledger interval exceeds supported history retention")
@@ -617,6 +672,7 @@ class OkxVenueLedgerSource:
             inventory = cash_inventory(
                 scoped_balances(balances, self._wallet_type, None), quote, prices
             )
+        wallet = self._wallet_bill_window(start, end) if include_wallet else None
         observed = timestamp_ms(rows(self._get("/api/v5/public/time", {}, private=False))[0]["ts"])
         watermark = hashlib.sha256(
             json.dumps(
@@ -663,6 +719,7 @@ class OkxVenueLedgerSource:
             valuation_wallet_type=self._wallet_type,
             valuation_positions=valuation_positions,
             cash_inventory=inventory,
+            wallet_ledger=wallet,
         )
 
 

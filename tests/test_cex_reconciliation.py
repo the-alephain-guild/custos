@@ -302,6 +302,7 @@ async def test_read_only_venue_adapters_reconcile_a_lost_execution_stream(
         CexRecoveryStore,
         reconcile_cex,
     )
+    from custos.engines.nautilus.ledger_http import ExactVenueResponse
     from custos.engines.nautilus.okx_ledger import OkxVenueLedgerSource
 
     base = datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=10)
@@ -314,6 +315,8 @@ async def test_read_only_venue_adapters_reconcile_a_lost_execution_stream(
 
     def okx_get(self, path, query, **kwargs):
         requests.append((path, query))
+        if path.endswith("/config"):
+            return [{"uid": "10", "mainUid": "10", "perm": "read_only", "posMode": "net_mode"}]
         if path.endswith("/time"):
             return [{"ts": str(int(clock.timestamp() * 1000))}]
         if path.endswith("/balance"):
@@ -360,8 +363,32 @@ async def test_read_only_venue_adapters_reconcile_a_lost_execution_stream(
             ]
         return []
 
+    def okx_exact(self, path, query, **kwargs):
+        if path.endswith("/bills-archive"):
+            requests.append((path, query))
+            data = (
+                [
+                    {
+                        "billId": "4",
+                        "ts": str(stamp),
+                        "type": "1",
+                        "subType": "11",
+                        "ccy": "USDT",
+                        "balChg": "-0.25",
+                        "fee": "",
+                    }
+                ]
+                if clock > fill_at
+                else []
+            )
+        else:
+            data = okx_get(self, path, query, **kwargs)
+        return ExactVenueResponse(data, "a" * 64)
+
     def binance_get(self, path, query):
         requests.append((path, query))
+        if path.endswith("/positionSide/dual"):
+            return {"dualSidePosition": False}
         if path.endswith("/account"):
             return {
                 "positions": [],
@@ -399,12 +426,23 @@ async def test_read_only_venue_adapters_reconcile_a_lost_execution_stream(
                 }
                 for order_id, side in orders.values()
             ]
+        if path.endswith("/income") and clock > fill_at:
+            return [
+                {
+                    "incomeType": "TRANSFER",
+                    "tranId": 4,
+                    "time": stamp,
+                    "asset": "USDT",
+                    "income": "-0.25",
+                }
+            ]
         return []
 
     params = {"connector": connector, "trading_mode": "testnet", "pairs": ["BTC-USDT"]}
     credential = {"api_key": "fixture-key", "api_secret": "fixture-secret"}
     if connector == "okx_perpetual":
         monkeypatch.setattr(OkxVenueLedgerSource, "_get", okx_get)
+        monkeypatch.setattr(OkxVenueLedgerSource, "_get_exact", okx_exact)
         source = OkxVenueLedgerSource(
             params, {**credential, "api_passphrase": "fixture-passphrase"}
         )
@@ -434,9 +472,16 @@ async def test_read_only_venue_adapters_reconcile_a_lost_execution_stream(
         assert store.arm_intent(client_id, clock)
     store = CexRecoveryStore.open(store.path, scope=scope, expected=store.identity())
     clock = base + timedelta(seconds=4)
-    result = await reconcile_cex(store, source, now=lambda: clock)
+    result = await reconcile_cex(
+        store,
+        source,
+        now=lambda: clock,
+        account_check=source.validate_recovery_account,
+        wallet_reader=source.collect_recovery,
+    )
     assert result.execution_reconciled and result.pending_orders == 0
     assert not result.venue_reported_cash_flows_complete
+    assert result.wallet_movement_count == 1
     assert [event.kind for event in store.history().events].count("execution_fill") == 2
     if connector == "okx_perpetual":
         assert any(

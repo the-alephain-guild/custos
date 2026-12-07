@@ -142,6 +142,29 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         production.add_argument("--permit", type=Path, required=True)
         production.set_defaults(handler=handler)
 
+    from custos.local.cex_vault import CONNECTORS
+
+    seal = actions.add_parser("cex-seal", help="Seal a Demo read-only key using protected prompts.")
+    preflight = actions.add_parser(
+        "cex-preflight", help="Reconcile a Demo account without an execution client."
+    )
+    for cex in (seal, preflight):
+        cex.add_argument("--credential-id", required=True)
+        cex.add_argument("--connector", choices=CONNECTORS, required=True)
+        cex.add_argument("--pair", required=True)
+        cex.add_argument("--region", choices=("global", "eea", "us"), default="global")
+    seal.add_argument("--age-recipient", required=True)
+    seal.add_argument("--sops", required=True, type=Path)
+    seal.add_argument("--output", required=True, type=Path)
+    seal.set_defaults(handler=_cex_seal)
+    preflight.add_argument(
+        "--initialize", action="store_true", help="Register a new observer store once."
+    )
+    preflight.add_argument(
+        "--watch", action="store_true", help="Reconcile again on each poll until stopped."
+    )
+    preflight.set_defaults(handler=_cex_preflight)
+
 
 def _register_material(
     parser: argparse.ArgumentParser, *, allow_identity_override: bool = True
@@ -249,6 +272,85 @@ def _stop_on_signal():
     finally:
         for sig in installed:
             loop.remove_signal_handler(sig)
+
+
+def _cex_seal(args: argparse.Namespace) -> int:
+    import getpass
+    import subprocess
+
+    from custos.local.cex_vault import seal_demo_cex_credential
+
+    try:
+        seal_demo_cex_credential(
+            alias=args.credential_id,
+            connector=args.connector,
+            pair=args.pair,
+            region=args.region,
+            recipient=args.age_recipient,
+            sops=args.sops,
+            output=args.output,
+        )
+    except (
+        OSError,
+        ValueError,
+        EOFError,
+        getpass.GetPassWarning,
+        subprocess.SubprocessError,
+    ) as exc:
+        print(f"local CEX credential sealing refused: {type(exc).__name__}", file=sys.stderr)
+        return 1
+    print("CEX Demo credential sealed")
+    return 0
+
+
+async def _cex_preflight(args: argparse.Namespace) -> int:
+    from custos.engines.nautilus.binance_ledger import BinanceVenueLedgerSource
+    from custos.engines.nautilus.local_cex_host import run_local_cex_observer
+    from custos.engines.nautilus.okx_ledger import OkxVenueLedgerSource
+    from custos.local.cex_vault import read_demo_cex_credential
+    from custos.local.production_identity import PRODUCTION_STATE_ROOT, load_production_identity
+
+    def report(state, status):
+        record = {"status": state, "execution_enabled": False}
+        if status is not None:
+            record.update(
+                covered_through=status.covered_through.isoformat(),
+                pending_orders=status.pending_orders,
+                wallet_movement_count=status.wallet_movement_count,
+                venue_reported_cash_flows_complete=status.venue_reported_cash_flows_complete,
+            )
+        print(json.dumps(record), flush=True)
+
+    try:
+        profile = load_production_identity()
+        credential = read_demo_cex_credential(
+            profile, args.credential_id, args.connector, args.pair, args.region
+        )
+        spec = {"connector": args.connector, "trading_mode": "testnet", "pairs": [args.pair]}
+        if args.connector == "okx_perpetual":
+            source = OkxVenueLedgerSource(
+                {**spec, "nautilus_config": {"venue": {"region": args.region}}},
+                credential,
+                direct=True,
+            )
+        else:
+            source = BinanceVenueLedgerSource(spec=spec, credential=credential)
+        with _stop_on_signal() as stop:
+            status = await run_local_cex_observer(
+                PRODUCTION_STATE_ROOT,
+                args.credential_id,
+                args.pair,
+                source,
+                initialize=args.initialize,
+                stop=stop if args.watch else None,
+                report=report,
+            )
+        if status is not None:
+            report("reconciled", status)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"local CEX preflight refused: {type(exc).__name__}", file=sys.stderr)
+        return 1
+    return 0
 
 
 async def _start(args: argparse.Namespace) -> int:

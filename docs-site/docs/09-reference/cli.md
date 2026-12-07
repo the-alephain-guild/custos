@@ -347,6 +347,29 @@ The following tables are generated from the actual parser. Defaults are shown wi
 | `--effective-config` | required | — | — |
 | `--permit` | required | — | — |
 
+### local cex-seal
+
+| Option | Requirement | Default | Choices / repetition |
+|---|---|---|---|
+| `--credential-id` | required | — | — |
+| `--connector` | required | — | `okx_perpetual`, `binance_perpetual` |
+| `--pair` | required | — | — |
+| `--region` | optional | `global` | `global`, `eea`, `us` |
+| `--age-recipient` | required | — | — |
+| `--sops` | required | — | — |
+| `--output` | required | — | — |
+
+### local cex-preflight
+
+| Option | Requirement | Default | Choices / repetition |
+|---|---|---|---|
+| `--credential-id` | required | — | — |
+| `--connector` | required | — | `okx_perpetual`, `binance_perpetual` |
+| `--pair` | required | — | — |
+| `--region` | optional | `global` | `global`, `eea`, `us` |
+| `--initialize` | optional | `False` | — |
+| `--watch` | optional | `False` | — |
+
 ### nats
 
 ### nats bootstrap

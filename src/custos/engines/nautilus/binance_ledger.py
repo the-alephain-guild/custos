@@ -20,12 +20,12 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 
 from custos.core.runner_fact import SUPPORTED_CURRENCIES
-from custos.core.runner_fact_producer import VenueLedgerEvidence
+from custos.core.runner_fact_producer import VenueLedgerEvidence, VenueWalletLedgerWindow
 from custos.core.venue_proxy import VenueProxy
 from custos.engines.nautilus.cash_inventory import book_mid, cash_inventory, scoped_balances
 from custos.engines.nautilus.cex_recovery import CexTerminalOrder, recovery_credential_digest
 from custos.engines.nautilus.external_target_flat_observation import VenueFlatObservation
-from custos.engines.nautilus.ledger_http import USER_AGENT
+from custos.engines.nautilus.ledger_http import USER_AGENT, NoVenueRedirect
 
 _SPOT_LIVE = "https://api.binance.com"
 _SPOT_TESTNET = "https://testnet.binance.vision"
@@ -77,7 +77,9 @@ class BinanceVenueLedgerSource:
         # through whatever HTTPS_PROXY the process inherited, which is not the
         # route the engine's own clients to this venue take.
         proxies = {"http": proxy.url, "https": proxy.url} if proxy is not None else {}
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies))
+        self._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler(proxies), NoVenueRedirect()
+        )
         self._base_url = (
             (_FUTURES_TESTNET if self._futures else _SPOT_TESTNET)
             if mode == "testnet"
@@ -104,6 +106,9 @@ class BinanceVenueLedgerSource:
     async def collect(self, coverage_from: datetime, closed_at: datetime) -> VenueLedgerEvidence:
         return await asyncio.to_thread(self._collect, coverage_from, closed_at)
 
+    async def collect_recovery(self, start: datetime, cutoff: datetime) -> VenueLedgerEvidence:
+        return await asyncio.to_thread(self._collect, start, cutoff, include_wallet=True)
+
     async def observe_flat(self, *, connector: str, pair: str) -> VenueFlatObservation:
         if (
             not self._futures
@@ -124,6 +129,13 @@ class BinanceVenueLedgerSource:
     @property
     def recovery_credential(self) -> str:
         return recovery_credential_digest(self._base_url, self.recovery_mode, self._api_key)
+
+    async def validate_recovery_account(self) -> None:
+        if not self._futures or self.recovery_mode != "testnet":
+            raise BinanceVenueLedgerError("Binance observer requires USD-M Demo Futures")
+        mode = await asyncio.to_thread(self._signed_get, "/fapi/v1/positionSide/dual", {})
+        if not isinstance(mode, dict) or mode.get("dualSidePosition") is not False:
+            raise BinanceVenueLedgerError("Binance observer requires a one-way position mode")
 
     async def observe_recovery_flat(self, *, connector: str, pair: str) -> VenueFlatObservation:
         if not self._futures or self._symbols != (pair.replace("-", ""),):
@@ -206,7 +218,9 @@ class BinanceVenueLedgerSource:
             raise BinanceVenueLedgerError("Binance account and position-risk quantity differs")
         return risk_pair
 
-    def _collect(self, coverage_from: datetime, closed_at: datetime) -> VenueLedgerEvidence:
+    def _collect(
+        self, coverage_from: datetime, closed_at: datetime, *, include_wallet: bool = False
+    ) -> VenueLedgerEvidence:
         coverage_from = coverage_from.astimezone(UTC)
         closed_at = closed_at.astimezone(UTC)
         collection_started_ms = self._server_time_ms()
@@ -266,6 +280,16 @@ class BinanceVenueLedgerSource:
             "income_ids": sorted(str(row.get("tranId")) for row in incomes),
         }
         watermark = hashlib.sha256(self._canonical(source_state)).hexdigest()
+        wallet = None
+        if include_wallet:
+            if not self._futures:
+                raise BinanceVenueLedgerError("Binance wallet observations require USD-M Futures")
+            wallet_rows = self._wallet_income_rows(incomes)
+            wallet = VenueWalletLedgerWindow(
+                self._wallet_type,
+                hashlib.sha256(self._canonical(wallet_rows)).hexdigest(),
+                wallet_rows,
+            )
         return VenueLedgerEvidence(
             venue="BINANCE",
             source="venue_api",
@@ -292,7 +316,25 @@ class BinanceVenueLedgerSource:
             valuation_wallet_type=self._wallet_type,
             valuation_positions=valuation_positions,
             cash_inventory=inventory,
+            wallet_ledger=wallet,
         )
+
+    def _wallet_income_rows(self, incomes: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
+        rows = []
+        for row in incomes:
+            kind = self._required(row.get("incomeType"), "income type")
+            if not kind.isascii() or not kind.replace("_", "").isalnum():
+                raise BinanceVenueLedgerError("Binance income has an invalid venue kind")
+            rows.append(
+                {
+                    "venue_id": f"{kind}:{self._history_integer(row.get('tranId'), 'income id')}",
+                    "venue_kind": kind,
+                    "currency": self._required(row.get("asset"), "income asset"),
+                    "amount_delta": self._decimal(row.get("income"), "income delta"),
+                    "occurred_at": self._timestamp_ms(row.get("time")),
+                }
+            )
+        return sorted(rows, key=lambda row: (row["occurred_at"], row["venue_id"]))
 
     def _server_time_ms(self) -> int:
         payload = self._public_get("/fapi/v1/time" if self._futures else "/api/v3/time")

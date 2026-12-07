@@ -7,7 +7,7 @@ import json
 import os
 import re
 import sqlite3
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
@@ -152,6 +152,7 @@ class CexRecoveryStatus:
     execution_reconciled: bool
     venue_reported_cash_flows_complete: bool
     pending_orders: int
+    wallet_movement_count: int | None = None
 
 
 @dataclass(frozen=True)
@@ -169,10 +170,18 @@ def _scope_document(scope: CexRecoveryScope) -> str:
 class CexRecoveryStore:
     """Persist execution evidence without granting a lease or authorizing a venue write."""
 
-    def __init__(self, path: Path, scope: CexRecoveryScope, expected: RuntimeStoreIdentity) -> None:
+    def __init__(
+        self,
+        path: Path,
+        scope: CexRecoveryScope,
+        expected: RuntimeStoreIdentity,
+        *,
+        observer: bool = False,
+    ) -> None:
         self.path = path.absolute()
         self.scope = scope
         self._expected = expected
+        self._observer = observer
         self._physical = self._file_identity()
 
     def _file_identity(self) -> tuple[int, int]:
@@ -195,7 +204,14 @@ class CexRecoveryStore:
         if (
             run.connector != scope.connector
             or run.mode != scope.mode
-            or run.origin != "operator_permit"
+            or not (
+                run.origin == "operator_permit"
+                or (
+                    run.origin == "offline_unsigned"
+                    and run.mode == "testnet"
+                    and run.strategy_digest is None
+                )
+            )
             or not _HEX_DIGEST.fullmatch(authorization_digest)
             or type(authorization_epoch) is not int
             or not 1 <= authorization_epoch <= 2**63 - 1
@@ -245,13 +261,20 @@ class CexRecoveryStore:
             os.fsync(parent)
         finally:
             os.close(parent)
-        return cls.open(path, scope=scope, expected=identity)
+        return cls.open(
+            path, scope=scope, expected=identity, observer=run.origin == "offline_unsigned"
+        )
 
     @classmethod
     def open(
-        cls, path: Path, *, scope: CexRecoveryScope, expected: RuntimeStoreIdentity
+        cls,
+        path: Path,
+        *,
+        scope: CexRecoveryScope,
+        expected: RuntimeStoreIdentity,
+        observer: bool = False,
     ) -> CexRecoveryStore:
-        store = cls(path, scope, expected)
+        store = cls(path, scope, expected, observer=observer)
         store.identity()
         return store
 
@@ -283,6 +306,10 @@ class CexRecoveryStore:
                     or row["revision"] < self._expected.sequence
                 ):
                     raise CexRecoveryError("CEX recovery store or covered revision differs")
+                if (
+                    ExecutionHistoryRun.from_json(row["run"]).origin == "offline_unsigned"
+                ) != self._observer:
+                    raise CexRecoveryError("CEX recovery store authority differs")
                 yield connection, row
                 if self._file_identity() != self._physical:
                     raise CexRecoveryError(
@@ -318,6 +345,8 @@ class CexRecoveryStore:
             raise CexRecoveryError("CEX client order identity is invalid")
         stamp = normalize_utc_timestamp(_utc(armed_at))
         with self._transaction(write=True) as (connection, row):
+            if ExecutionHistoryRun.from_json(row["run"]).origin != "operator_permit":
+                raise CexRecoveryError("CEX observation store cannot record a dispatch intent")
             existing = connection.execute(
                 "SELECT armed_at FROM cex_intent WHERE client_order_id=?", (client_order_id,)
             ).fetchone()
@@ -400,6 +429,9 @@ class CexRecoveryStore:
                 fee = {key: _identity_token(value[key]) for key in ("fee_id", "kind", "currency")}
                 fee.update(amount=_decimal_text(value["amount"]), occurred_at=at)
                 _append(connection, row, "fee", fee["fee_id"], fee, at)
+            wallet = None
+            if evidence.wallet_ledger is not None:
+                wallet = self._append_wallet_window(connection, row, attempt, cutoff, evidence)
             _append(
                 connection,
                 row,
@@ -412,6 +444,7 @@ class CexRecoveryStore:
                     "terminal_flat_observed_at": normalize_utc_timestamp(terminal_observed_at),
                     "balances": _balance_rows(evidence),
                     "venue_reported_cash_flows_complete": cash_complete,
+                    **({"wallet_ledger": wallet} if wallet is not None else {}),
                     "terminal_orders": [
                         {
                             "client_order_id": order.client_order_id,
@@ -429,10 +462,52 @@ class CexRecoveryStore:
                 "revision=revision+1 WHERE singleton=1",
                 (stamp, int(cash_complete)),
             )
-            return _status(connection, connection.execute("SELECT * FROM cex_recovery").fetchone())
+            return _status(
+                connection,
+                connection.execute("SELECT * FROM cex_recovery").fetchone(),
+                wallet_movement_count=None if wallet is None else wallet["movement_count"],
+            )
+
+    def _append_wallet_window(self, connection, row, attempt, cutoff, evidence):
+        window = evidence.wallet_ledger
+        expected = "trading" if self.scope.connector == "okx_perpetual" else "usdm_futures"
+        if window.wallet_type != expected:
+            raise CexRecoveryError("CEX wallet ledger differs from the recovery scope")
+        start = utc_timestamp_key(normalize_utc_timestamp(attempt.start))
+        end = utc_timestamp_key(normalize_utc_timestamp(cutoff))
+        unique = {}
+        for value in window.movements:
+            at = normalize_utc_timestamp(value["occurred_at"])
+            if not start <= utc_timestamp_key(at) < end:
+                raise CexRecoveryError("CEX wallet movement escaped the recovery interval")
+            movement = {
+                key: _identity_token(value[key]) for key in ("venue_id", "venue_kind", "currency")
+            }
+            movement.update(
+                wallet_type=expected,
+                occurred_at=at,
+                amount_delta=_decimal_text(value["amount_delta"]),
+            )
+            identity = movement["venue_id"]
+            if identity in unique and unique[identity] != movement:
+                raise CexRecoveryError("CEX wallet movement has conflicting facts")
+            unique[identity] = movement
+        for identity, movement in sorted(
+            unique.items(), key=lambda item: (item[1]["occurred_at"], item[0])
+        ):
+            _append(
+                connection, row, "cex_wallet_movement", identity, movement, movement["occurred_at"]
+            )
+        return {
+            "wallet_type": expected,
+            "movement_count": len(unique),
+            "watermark": _identity_token(window.watermark),
+        }
 
 
-def _status(connection: sqlite3.Connection, row: sqlite3.Row) -> CexRecoveryStatus:
+def _status(
+    connection: sqlite3.Connection, row: sqlite3.Row, *, wallet_movement_count: int | None = None
+) -> CexRecoveryStatus:
     pending = connection.execute(
         "SELECT COUNT(*) FROM cex_intent WHERE venue_order_id IS NULL"
     ).fetchone()[0]
@@ -441,6 +516,7 @@ def _status(connection: sqlite3.Connection, row: sqlite3.Row) -> CexRecoveryStat
         bool(row["reconciled"]) and pending == 0,
         bool(row["cash_complete"]) and pending == 0,
         pending,
+        wallet_movement_count,
     )
 
 
@@ -577,6 +653,8 @@ async def reconcile_cex(
     *,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
     maximum_age: timedelta = timedelta(seconds=30),
+    account_check: Callable[[], Awaitable[None]] | None = None,
+    wallet_reader: Callable[[datetime, datetime], Awaitable[VenueLedgerEvidence]] | None = None,
 ) -> CexRecoveryStatus:
     """Reconcile a dedicated pair through read-only venue evidence, or leave recovery pending."""
     attempt = store._begin()
@@ -587,6 +665,8 @@ async def reconcile_cex(
         scope.credential_digest,
     ):
         raise CexRecoveryError("CEX recovery reader differs from the registered scope")
+    if account_check is not None:
+        await account_check()
     first = await source.observe_recovery_flat(connector=scope.connector, pair=scope.pair)
     _require_flat(first, scope, now(), maximum_age)
     cutoff = first.observed_at
@@ -594,13 +674,15 @@ async def reconcile_cex(
         raise CexRecoveryError("CEX recovery coverage did not advance")
     if cutoff - attempt.start > _MAX_RECOVERY_LOOKBACK:
         raise CexRecoveryError("CEX recovery start exceeds supported venue history retention")
-    evidence = await source.collect(attempt.start, cutoff)
+    reader = wallet_reader or source.collect
+    evidence = await reader(attempt.start, cutoff)
     if (
         evidence.venue != _CONNECTORS[scope.connector]
         or evidence.source != "venue_api"
         or _utc(evidence.coverage_from) != attempt.start
         or _utc(evidence.observed_through) < cutoff
         or evidence.positions
+        or (wallet_reader is not None and evidence.wallet_ledger is None)
         or any(evidence.completeness.get(key) is not True for key in _COMPLETE_SECTIONS)
     ):
         raise CexRecoveryError("CEX ledger has incomplete or mismatched recovery coverage")

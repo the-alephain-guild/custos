@@ -100,6 +100,15 @@ class RunnerFactDeployment:
 
 
 @dataclass(frozen=True, slots=True)
+class VenueWalletLedgerWindow:
+    """Raw wallet-side credits and debits over the evidence's requested interval."""
+
+    wallet_type: str
+    watermark: str
+    movements: Sequence[Mapping[str, Any]]
+
+
+@dataclass(frozen=True, slots=True)
 class VenueLedgerEvidence:
     venue: str
     source: str
@@ -119,6 +128,7 @@ class VenueLedgerEvidence:
     cash_flows: Sequence[Mapping[str, Any]] = ()
     valuation_wallet_type: str | None = None
     valuation_sub_account: str | None = None
+    wallet_ledger: VenueWalletLedgerWindow | None = None
 
     def __post_init__(self) -> None:
         if self.venue_wallet_balances is not None and self.valuation_wallet_type is None:

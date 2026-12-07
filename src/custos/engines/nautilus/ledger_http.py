@@ -75,7 +75,7 @@ def _user_agent() -> str:
 USER_AGENT = _user_agent()
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
+class NoVenueRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         raise VenueLedgerError("venue ledger redirects are forbidden")
 
@@ -87,11 +87,15 @@ class ReadOnlyVenueHttp:
         minimum_interval: float = 0.45,
         *,
         before_request: Callable[[], None] | None = None,
+        direct: bool = False,
     ) -> None:
         self.base_url = base_url
         self._last_request = 0.0
         self._minimum_interval = minimum_interval
-        self._opener = urllib.request.build_opener(_NoRedirect())
+        handlers: list[urllib.request.BaseHandler] = [NoVenueRedirect()]
+        if direct:
+            handlers.append(urllib.request.ProxyHandler({}))
+        self._opener = urllib.request.build_opener(*handlers)
         self.before_request = before_request
 
     def get(

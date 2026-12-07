@@ -347,6 +347,29 @@ sidebar_position: 1
 | `--effective-config` | 必填 | — | — |
 | `--permit` | 必填 | — | — |
 
+### local cex-seal
+
+| 参数 | 要求 | 默认值 | 可选值 / 重复 |
+|---|---|---|---|
+| `--credential-id` | 必填 | — | — |
+| `--connector` | 必填 | — | `okx_perpetual`, `binance_perpetual` |
+| `--pair` | 必填 | — | — |
+| `--region` | 可选 | `global` | `global`, `eea`, `us` |
+| `--age-recipient` | 必填 | — | — |
+| `--sops` | 必填 | — | — |
+| `--output` | 必填 | — | — |
+
+### local cex-preflight
+
+| 参数 | 要求 | 默认值 | 可选值 / 重复 |
+|---|---|---|---|
+| `--credential-id` | 必填 | — | — |
+| `--connector` | 必填 | — | `okx_perpetual`, `binance_perpetual` |
+| `--pair` | 必填 | — | — |
+| `--region` | 可选 | `global` | `global`, `eea`, `us` |
+| `--initialize` | 可选 | `False` | — |
+| `--watch` | 可选 | `False` | — |
+
 ### nats
 
 ### nats bootstrap
