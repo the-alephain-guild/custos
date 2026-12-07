@@ -343,6 +343,87 @@ def _runner_fact_store(
 
 
 @pytest.mark.asyncio
+async def test_signed_execution_fill_keeps_local_history_after_outbox_reopen(tmp_path):
+    from custos.core.execution_history import read_history
+    from custos.core.runner_fact import execution_fill
+    from custos.core.runtime_authority import RuntimeAuthorityError
+
+    database = tmp_path / "runner-state.sqlite3"
+    outbox, store = _runner_fact_store(database)
+    _, _, verified = _verified_command()
+    await store.record_desired_command(
+        command=verified.command,
+        command_fingerprint=verified.command_fingerprint,
+        verification_receipt=verified.verification_receipt,
+    )
+    fact = execution_fill(
+        venue="BINANCE",
+        venue_trade_id="trade-1",
+        venue_order_id="order-1",
+        instrument="BTCUSDT-PERP.BINANCE",
+        side="buy",
+        quantity="0.01",
+        price="50000",
+        fee="0.1",
+        currency="USDT",
+        occurred_at="2026-07-15T08:00:00Z",
+        event_id=uuid4(),
+    )
+    authority, signer = _runner_authority(verified), _identity()
+    await outbox.enqueue(authority, signer, [fact])
+    restarted = RunnerFactOutbox(database)
+    await restarted.enqueue(authority, signer, [fact])
+    with pytest.raises(RuntimeAuthorityError, match="conflicts with durable bytes"):
+        await restarted.enqueue(authority, signer, [{**fact, "quantity": "0.02"}])
+    with sqlite3.connect(database) as connection:
+        ((run_id,),) = connection.execute("SELECT run_id FROM execution_history_run").fetchall()
+        history = read_history(connection, UUID(run_id), after=0, limit=10)
+    assert history.run.origin == "platform_signed"
+    assert history.run.platform.deployment_instance_id == authority.deployment_instance_id
+    assert history.run.platform.tenant_id == authority.tenant_id
+    assert history.run.mode == "sandbox"
+    assert history.head == 1
+    assert history.events[0].event_id == fact["event_id"]
+    assert (
+        history.events[0].authorization_digest
+        == verified.verification_receipt.verified_event_bytes_sha256
+    )
+    from custos.core.runtime_authority import RuntimeStorageUnavailable
+
+    def advance(event):
+        event["payload"]["generation"] += 1
+        event["aggregate_version"] += 1
+        event["event_id"] = str(uuid4())
+
+    _, _, newer = _verified_command(mutate_event=advance)
+    await store.record_desired_command(
+        command=newer.command,
+        command_fingerprint=newer.command_fingerprint,
+        verification_receipt=newer.verification_receipt,
+    )
+    with sqlite3.connect(database) as connection:
+        connection.execute("DELETE FROM execution_history_platform_grant WHERE run_id=?", (run_id,))
+    with pytest.raises(
+        RuntimeStorageUnavailable, match="registered platform execution history grant"
+    ):
+        await restarted.enqueue(authority, signer, [{**fact, "event_id": str(uuid4())}])
+
+
+def test_platform_history_tables_cannot_be_removed_as_a_legacy_upgrade(tmp_path):
+    from contextlib import closing
+
+    from custos.core.platform_process_identity import PLATFORM_HISTORY_TABLES, PlatformFenceError
+
+    path = tmp_path / "runner-state.sqlite3"
+    RunnerFactOutbox(path)
+    with closing(sqlite3.connect(path)) as connection, connection:
+        for table in sorted(PLATFORM_HISTORY_TABLES):
+            connection.execute(f"DROP TABLE {table}")
+    with pytest.raises(PlatformFenceError, match="platform_storage_schema_differs"):
+        RunnerFactOutbox(path)
+
+
+@pytest.mark.asyncio
 async def test_desired_command_persists_exact_bytes_and_replays_idempotently(
     tmp_path: Path,
 ) -> None:

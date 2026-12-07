@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
+from contextlib import closing
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import pytest
 
@@ -185,6 +188,53 @@ async def test_applies_desired_state_and_reports_observed_state(tmp_path: Path) 
     (subject, payload) = result["jetstream"].published[0]
     assert subject == f"arx.{TENANT}.deployment_status.{RUNNER}.supertrend-sandbox"
     assert json.loads(payload)["payload"]["observed_generation"] == 1
+
+
+async def test_unsigned_fill_is_durable_before_daemon_telemetry(tmp_path: Path) -> None:
+    from custos.core.execution_history import read_history
+    from tests.test_offline_telemetry import _fill
+
+    class FillingEngine(_FakeEngine):
+        def add_observation_sinks(self, *, order, position):
+            self.order_sink = order
+
+        async def deploy(self, spec, credential, artifact):
+            # Publish from inside deploy, before the reconciler persists the applied state.
+            self.order_sink(spec["deployment_instance_id"], _fill())
+            return await super().deploy(spec, credential, artifact)
+
+    message = OfflineDeploymentMessage.create(
+        tenant_id=TENANT, strategy_id=STRATEGY, spec=_spec()
+    ).to_bytes()
+    path = tmp_path / "state" / "offline.db"
+    for _ in range(2):
+        await _run(tmp_path, [message], engine=FillingEngine())
+    with closing(sqlite3.connect(path)) as connection:
+        ((run_id,),) = connection.execute("SELECT run_id FROM execution_history_run").fetchall()
+        history = read_history(connection, UUID(run_id), after=0, limit=10)
+    assert history.run.origin == "offline_unsigned"
+    assert history.run.platform is None
+    assert history.run.account_scope is None
+    assert history.run.mode == "sandbox"
+    assert history.head == 1
+    assert json.loads(history.events[0].payload_json)["venue_trade_id"] == "T-1"
+
+
+def test_offline_history_cannot_reinitialize_a_missing_upgraded_store(tmp_path: Path) -> None:
+    from custos.core.execution_history import HISTORY_PRODUCER_DDL
+    from custos.core.runtime_authority import RuntimeStorageUnavailable
+    from custos.offline.execution_history import OfflineExecutionHistory
+
+    path = tmp_path / "offline.db"
+    store = OfflineAppliedStore(path)
+    store.save("spec", AppliedRecord(1, "instance"))
+    OfflineExecutionHistory(path)
+    with closing(sqlite3.connect(path)) as connection, connection:
+        for table in HISTORY_PRODUCER_DDL:
+            connection.execute(f"DROP TABLE {table}")
+    with pytest.raises(RuntimeStorageUnavailable, match="registered execution history producer"):
+        OfflineExecutionHistory(path)
+    assert store.load()["spec"].generation == 1
 
 
 async def test_marks_the_runner_ready_so_the_health_probe_can_pass(tmp_path: Path) -> None:

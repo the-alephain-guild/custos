@@ -7,11 +7,10 @@ changes nothing about what trades.
 
 Snapshots are polled on their own clock, apart from the exposure guard, so a
 slow or absent transport never delays a risk evaluation. Fills and closed
-positions arrive inside the strategy's own callbacks, where a sink that raises
-makes the host's status unreliable and trips the guard; the sinks here therefore
-copy what they need into plain data, hand it to a bounded queue and never raise.
-A full queue drops the event and counts it, and the count rides on the next
-snapshot.
+positions arrive inside the strategy's own callbacks. Durable history captures
+the observation before offering it to the telemetry queue. A history failure
+marks the host observation unreliable through the existing sink boundary. A
+full telemetry queue drops publication and reports the count on the next snapshot.
 """
 
 from __future__ import annotations
@@ -28,6 +27,7 @@ import uuid6
 
 from custos.core.engine_protocol import EngineStatus, OrderSnapshot, PositionSnapshot
 from custos.core.log import get_logger
+from custos.core.runtime_authority import RuntimeStorageUnavailable
 from custos.offline.spec import now_rfc3339_nanos, offline_subject
 
 _log = get_logger("custos.offline.telemetry")
@@ -93,6 +93,7 @@ class OfflineTelemetry:
         deployments: Callable[[], Mapping[str, str]],
         interval: float = SNAPSHOT_SECS,
         queue_size: int = QUEUE_SIZE,
+        record_history: Callable[[str, str, dict[str, str]], None] | None = None,
     ) -> None:
         """``deployments`` names what is running now, as spec id to deployment instance id."""
 
@@ -104,6 +105,7 @@ class OfflineTelemetry:
         self._interval = interval
         self._events: asyncio.Queue[tuple[str, str, dict[str, str]]] = asyncio.Queue(queue_size)
         self._dropped: dict[str, int] = {}
+        self._record_history = record_history
 
     def attach(self, engine: object) -> bool:
         """Receive fills and closed positions from ``engine``, if it can send them."""
@@ -129,8 +131,6 @@ class OfflineTelemetry:
         event: Any,
         fields: tuple[str, ...],
     ) -> None:
-        # Runs inside the strategy's callback: anything raised here would mark the
-        # engine unreliable and stop the deployment, which telemetry must never do.
         try:
             data = _event_data(event, fields)
         except Exception as exc:  # noqa: BLE001 - see above
@@ -139,7 +139,13 @@ class OfflineTelemetry:
                 kind=kind,
                 error_type=type(exc).__name__,
             )
+            if self._record_history is not None:
+                raise RuntimeStorageUnavailable(
+                    "offline history observation is unreadable"
+                ) from None
             return
+        if self._record_history is not None:
+            self._record_history(deployment_instance_id, kind, data)
         try:
             self._events.put_nowait((deployment_instance_id, kind, data))
         except asyncio.QueueFull:

@@ -27,6 +27,7 @@ import uuid6
 from custos.contracts import LifecycleState
 from custos.core.fallback_breaker import FallbackBreakerConfig
 from custos.core.log import get_logger
+from custos.offline.execution_history import OfflineExecutionHistory
 from custos.offline.mode_guard import refuse_live
 from custos.offline.safety import OfflineExposureGuard, resolve_breaker_config
 from custos.offline.spec import (
@@ -183,6 +184,7 @@ class OfflineReconciler:
         strategy_config_for: Callable[[OfflineDeploymentSpec], StrategyTradingConfig],
         applied_store: AppliedStore | None = None,
         guard: OfflineExposureGuard | None = None,
+        history: OfflineExecutionHistory | None = None,
     ) -> None:
         self._tenant_id = tenant_id
         self._runner_label = runner_label
@@ -194,6 +196,7 @@ class OfflineReconciler:
         self._strategy_config_for = strategy_config_for
         self._store = applied_store
         self._guard = guard
+        self._history = history
         self._applied: dict[str, _Applied] = {
             spec_id: _Applied(generation=record.generation, container_id=record.container_id)
             for spec_id, record in (applied_store.load() if applied_store else {}).items()
@@ -426,6 +429,10 @@ class OfflineReconciler:
                 raise RuntimeError("previous offline runtime did not stop")
             if self._guard is not None:
                 self._guard.runtime_stopped(spec.spec_id)
+        if self._history is not None:
+            self._history.bind(
+                deployment_instance_id, identity.deployment_spec_digest, spec, trading
+            )
         return await self._engine.deploy(document, credential, artifact)
 
     async def shutdown(self, *, deadline: float) -> bool:

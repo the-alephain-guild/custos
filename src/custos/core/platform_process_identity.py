@@ -24,9 +24,15 @@ OPENING_EXTENSION_MARKERS = {
     PAPERTRADE_OPENING_DISPATCH_TABLE: PAPERTRADE_OPENING_DISPATCH_MARKER,
     PAPERTRADE_NATIVE_SEND_TABLE: PAPERTRADE_NATIVE_SEND_MARKER,
 }
+PLATFORM_HISTORY_TABLES = frozenset(
+    "execution_run execution_event execution_history_run execution_history_event "
+    "execution_history_writer execution_history_platform_grant".split()
+)
+PLATFORM_HISTORY_MARKER = "platform_execution_history_required"
 
-PLATFORM_STATE_TABLES = frozenset(
-    """runner_fact_stream runner_fact_atomic_group runner_fact_seen_event runner_fact_outbox
+PLATFORM_STATE_TABLES = (
+    frozenset(
+        """runner_fact_stream runner_fact_atomic_group runner_fact_seen_event runner_fact_outbox
     runner_fact_last_equity runner_fact_owed_month_close runner_terminal_valuation_fact
     runner_fact_stream_seal runner_fact_publication_receipt strategy_signal_stream
     strategy_signal_seen runner_order_identity runner_order_identity_release
@@ -40,7 +46,10 @@ PLATFORM_STATE_TABLES = frozenset(
     kept_command_unbound_notice command_in_progress_lease order_reservation
     runner_exposure_checkpoint runner_position_exposure_lot runner_order_reservation_event
     platform_process_bindings platform_process_heads""".split()
-) | frozenset(OPENING_EXTENSION_MARKERS)
+    )
+    | frozenset(OPENING_EXTENSION_MARKERS)
+    | PLATFORM_HISTORY_TABLES
+)
 
 
 def platform_counter_triggers(
@@ -87,6 +96,14 @@ def platform_counter_triggers(
             "WHEN NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' "
             f"AND name='{table}') "
             f"BEGIN SELECT RAISE(ABORT,'{subject} table is required'); END"
+        )
+    if not (PLATFORM_HISTORY_TABLES & omitted_opening_tables):
+        tables = ",".join(f"'{table}'" for table in sorted(PLATFORM_HISTORY_TABLES))
+        triggers[PLATFORM_HISTORY_MARKER] = (
+            f"CREATE TRIGGER {PLATFORM_HISTORY_MARKER} BEFORE UPDATE ON runner_state_schema "
+            f"WHEN (SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ({tables}))"
+            f"<>{len(PLATFORM_HISTORY_TABLES)} "
+            "BEGIN SELECT RAISE(ABORT,'platform execution history is required'); END"
         )
     if RECOVERED_OPENING_FACTS_TABLE not in omitted_opening_tables:
         triggers["runner_recovered_opening_facts_no_update"] = (
@@ -149,7 +166,11 @@ def platform_counter_triggers(
             "WHERE instance_id=NEW.instance_id AND client_order_id=NEW.client_order_id) "
             "BEGIN SELECT RAISE(ABORT,'Papertrade Native send requires a fresh arm'); END"
         )
-    for table in sorted(PLATFORM_STATE_TABLES - omitted_opening_tables):
+    # A writer attachment allocates provenance for future observations. Opening
+    # the database does not itself advance the paired execution-store watermark.
+    for table in sorted(
+        PLATFORM_STATE_TABLES - omitted_opening_tables - {"execution_history_writer"}
+    ):
         for operation in ("INSERT", "UPDATE", "DELETE"):
             name = f"platform_mutation_{table}_{operation.lower()}"
             triggers[name] = (

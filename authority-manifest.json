@@ -517,7 +517,8 @@
       "spec.py",
       "reconciler.py",
       "daemon.py",
-      "safety.py"
+      "safety.py",
+      "execution_history.py"
     ],
     "mode_agnostic_modules": [
       "__init__.py",

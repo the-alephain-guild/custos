@@ -27,6 +27,7 @@ import nats
 from custos.core.log import get_logger
 from custos.core.readiness import ReadinessFile
 from custos.core.runner_fact import RunnerRuntimeMetricsV1
+from custos.offline.execution_history import OfflineExecutionHistory
 from custos.offline.mode_guard import PERMITTED_MODES, refuse_live
 from custos.offline.reconciler import OfflineReconciler
 from custos.offline.safety import EVALUATION_DEADLINE_SECS, TICK_SECS, OfflineExposureGuard
@@ -143,6 +144,7 @@ async def run_offline_lane(
     # without first reading state this command generates.
     label = runner_label or runner_id
     store = OfflineAppliedStore(state_path)
+    history = OfflineExecutionHistory(store.path)
     connect = connect_factory or nats.connect
     stop_event = stop or asyncio.Event()
     guard = OfflineExposureGuard(engine=engine, interval=safety_interval, deadline=safety_deadline)
@@ -181,6 +183,7 @@ async def run_offline_lane(
             strategy_config_for=strategy_config_for or strategy_trading_config_for,
             applied_store=store,
             guard=guard,
+            history=history,
         )
         telemetry = OfflineTelemetry(
             tenant_id=tenant_id,
@@ -189,6 +192,7 @@ async def run_offline_lane(
             publish=jetstream.publish,
             deployments=guard.running,
             interval=telemetry_interval,
+            record_history=history.record,
         )
         telemetry.attach(engine)
         try:

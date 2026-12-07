@@ -45,12 +45,21 @@ from custos.contracts.crucible_runner_safety_policy import (
     VerifiedRunnerSafetyPolicy,
 )
 from custos.core.engine_protocol import EngineLifecycleAuthority, EngineStopBoundary
+from custos.core.execution_history import attach_history_writer
 from custos.core.log import get_logger
 from custos.core.native_runtime_bundle import PAPERTRADE_HOLD_RUNTIME_DIGESTS
 from custos.core.opening_observation import ObservabilityFactPlan
 from custos.core.order_nonexecution import NativeDispatchAcknowledgement, NativeDispatchBinding
+from custos.core.platform_execution_history import (
+    PLATFORM_HISTORY_DDL,
+    capture_platform_history,
+    install_platform_history,
+    remember_platform_history_grant,
+)
 from custos.core.platform_process_identity import (
     OPENING_EXTENSION_MARKERS,
+    PLATFORM_HISTORY_MARKER,
+    PLATFORM_HISTORY_TABLES,
     PLATFORM_STATE_TABLES,
     PlatformFenceError,
     PlatformProcessBinding,
@@ -3233,6 +3242,8 @@ class RunnerFactOutbox:
             return
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self._initialize()
+        with self.scoped_connection(write=True) as connection:
+            self._history_generation = attach_history_writer(connection)
 
     def _connect(self) -> sqlite3.Connection:
         if self.read_only:
@@ -3833,6 +3844,13 @@ class RunnerFactOutbox:
             from custos.core.opening_release_state import install as install_opening_release_state
 
             install_opening_release_state(connection)
+            if (
+                connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_history_writer'"
+                ).fetchone()
+                is None
+            ):
+                install_platform_history(connection)
             if not tables_before:
                 connection.execute(
                     "INSERT INTO runner_store_identity VALUES(1,?,1,0)", (str(uuid4()),)
@@ -3863,7 +3881,11 @@ class RunnerFactOutbox:
         expected_tables = (
             PLATFORM_STATE_TABLES | {"runner_store_identity"}
         ) - omitted_opening_tables
-        if any(OPENING_EXTENSION_MARKERS[table] in triggers for table in omitted_opening_tables):
+        if any(
+            OPENING_EXTENSION_MARKERS.get(table) in triggers for table in omitted_opening_tables
+        ):
+            raise PlatformFenceError("platform_storage_schema_differs")
+        if PLATFORM_HISTORY_TABLES & omitted_opening_tables and PLATFORM_HISTORY_MARKER in triggers:
             raise PlatformFenceError("platform_storage_schema_differs")
         if tables != expected_tables or any(
             " ".join(triggers.get(name, "").split()) != " ".join(statement.split())
@@ -3873,7 +3895,7 @@ class RunnerFactOutbox:
             ).items()
         ):
             raise PlatformFenceError("platform_storage_schema_differs")
-        for table, ddl in OPENING_EXTENSION_DDL.items():
+        for table, ddl in (OPENING_EXTENSION_DDL | PLATFORM_HISTORY_DDL).items():
             if table in omitted_opening_tables:
                 continue
             (schema,) = connection.execute(
@@ -4351,6 +4373,13 @@ class RunnerFactOutbox:
         for fact in candidates:
             if fact["kind"] == TERMINAL_VALUATION_KIND and fact["event_id"] in seen:
                 self._require_stored_terminal_bytes(connection, fact)
+        capture_platform_history(
+            connection,
+            authority,
+            [fact for fact in candidates if fact["event_id"] in seen],
+            process_generation=self._history_generation,
+            replay_only=True,
+        )
         candidates = [fact for fact in candidates if fact["event_id"] not in seen]
         if not candidates:
             return None
@@ -4442,6 +4471,9 @@ class RunnerFactOutbox:
             (authority.stream_key, source_seq_end + 1, emitted_at),
         )
         self._record_stream_markers(connection, authority, batch_id, sequenced, emitted_at)
+        capture_platform_history(
+            connection, authority, sequenced, process_generation=self._history_generation
+        )
         return batch_id
 
     @staticmethod
@@ -5830,6 +5862,10 @@ class RunnerStateStore:
                     (time.time_ns(), str(command.deployment_instance_id)),
                 )
             replay_disposition = InboundCommandDisposition.NONE
+            if decision in {CommandIdentityDecision.NEWER, CommandIdentityDecision.IDEMPOTENT}:
+                remember_platform_history_grant(
+                    connection, command, verification_receipt.verified_event_bytes_sha256
+                )
             if decision is CommandIdentityDecision.IDEMPOTENT:
                 outcome = connection.execute(
                     """

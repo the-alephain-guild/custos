@@ -9,6 +9,7 @@ from uuid import UUID
 from custos.core.platform_process_identity import (
     PAPERTRADE_NATIVE_SEND_TABLE,
     PAPERTRADE_OPENING_DISPATCH_TABLE,
+    PLATFORM_HISTORY_TABLES,
     PLATFORM_STATE_TABLES,
     RECOVERED_OPENING_FACTS_TABLE,
     PlatformFenceError,
@@ -39,7 +40,8 @@ def upgrade_known_opening_state(connection, validate_current):
     }
     if actual_tables == current_tables:
         return
-    supported_extensions = {
+    opening_extensions = {
+        frozenset(),
         frozenset({PAPERTRADE_NATIVE_SEND_TABLE}),
         frozenset({PAPERTRADE_NATIVE_SEND_TABLE, PAPERTRADE_OPENING_DISPATCH_TABLE}),
         frozenset(
@@ -49,6 +51,9 @@ def upgrade_known_opening_state(connection, validate_current):
                 RECOVERED_OPENING_FACTS_TABLE,
             }
         ),
+    }
+    supported_extensions = opening_extensions | {
+        extension | PLATFORM_HISTORY_TABLES for extension in opening_extensions
     }
     if (
         not (actual_tables - current_tables)
@@ -69,10 +74,20 @@ def upgrade_known_opening_state(connection, validate_current):
                 if omitted not in supported_extensions:
                     raise PlatformFenceError("platform_storage_schema_differs")
                 validate_current(connection, omitted_opening_tables=omitted)
-                for table in sorted(omitted):
+                for table in sorted(omitted - PLATFORM_HISTORY_TABLES):
                     connection.execute(OPENING_EXTENSION_DDL[table])
+                if PLATFORM_HISTORY_TABLES <= omitted:
+                    from custos.core.platform_execution_history import install_platform_history
+
+                    install_platform_history(connection)
+                present = {
+                    row[0]
+                    for row in connection.execute(
+                        "SELECT name FROM sqlite_master WHERE type='trigger'"
+                    )
+                }
                 for name, statement in platform_counter_triggers().items():
-                    if any(table in name for table in omitted):
+                    if name not in present:
                         connection.execute(statement)
             validate_current(connection)
         return
@@ -104,8 +119,10 @@ def upgrade_known_opening_state(connection, validate_current):
         ):
             raise PlatformFenceError("platform_storage_identity_invalid")
         from custos.core.opening_release_state import install
+        from custos.core.platform_execution_history import install_platform_history
 
         install(connection)
+        install_platform_history(connection)
         present = {
             row[0]
             for row in connection.execute("SELECT name FROM sqlite_master WHERE type='trigger'")
