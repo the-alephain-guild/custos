@@ -612,6 +612,17 @@ async def run_local_papertrade(
                     activation.quarantine.destroy()
 
         lifetime.callback(dispose_runtime)
+        recorder = LocalExecutionRecorder(
+            state, lease, configuration_revision=manifest.configuration_revision
+        )
+        state.bind_local_history(
+            lease=lease,
+            identity=recorder.identity,
+            mode="live" if isinstance(venue, ProductionIdentity) else "sandbox",
+            connector=identity.connector,
+            strategy_digest=manifest.artifact.artifact_sha256,
+            configuration_digest=manifest.effective_config_digest,
+        )
         activation = NautilusRuntimeEntryPointLoaderV1().load_local(
             material=material,
             authorization=authorization,
@@ -667,9 +678,6 @@ async def run_local_papertrade(
         )
         boundary.bootstrap(forwarder)
         forwarder.install(strategy)
-        recorder = LocalExecutionRecorder(
-            state, lease, configuration_revision=manifest.configuration_revision
-        )
         gate = RunnerSafetyOrderGate(
             boundary=boundary,
             client_order_id_len_limit=None,

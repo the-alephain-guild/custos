@@ -1,5 +1,8 @@
+import signal
+import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from dataclasses import asdict, replace
 from uuid import uuid4
 
@@ -10,6 +13,7 @@ from custos.core.execution_events import (
     LocalExecutionRecorder,
     OrderRefusalRecord,
 )
+from custos.core.execution_history import ExecutionHistoryRun, PlatformHistoryIdentity
 from custos.core.local_runtime_state import (
     BoundRuntimeStore,
     RuntimeAuthorityRegistry,
@@ -78,6 +82,239 @@ def record(recorder):
         side="BUY",
         reason_code="order_limit_exceeded",
     )
+
+
+def bind_history(store, lease, recorder):
+    store.bind_local_history(
+        lease=lease,
+        identity=recorder.identity,
+        mode="live",
+        connector="papertrade",
+        strategy_digest="b" * 64,
+        configuration_digest="c" * 64,
+    )
+
+
+def test_history_keeps_the_legacy_boundary_and_first_authority_across_reopen(recording):
+    store, registry, bindings, lease = recording
+    recorder = LocalExecutionRecorder(store, lease, configuration_revision=1)
+    record(recorder)
+    bind_history(store, lease, recorder)
+    recorder.record_local_refusal(
+        client_order_id="entry-2",
+        instrument_id="BTCUSD.PAPERTRADE",
+        side="BUY",
+        reason_code="order_limit_exceeded",
+    )
+    original = store.history(lease.fence.run_id)
+    assert original.legacy_through == 1
+    assert original.run.origin == "operator_permit"
+    assert original.run.mode == "live"
+    assert [event.sequence for event in original.events] == [1]
+    assert original.events[0].authorization_digest == "a" * 64
+    lease.close()
+    with registry.claim(
+        account(),
+        run_id=lease.fence.run_id,
+        permit_digest="a" * 64,
+        expected_authorization_epoch=1,
+        stores=bindings,
+    ) as current:
+        opened = ExecutionEventStore.open(store.path)
+        replay = LocalExecutionRecorder(opened, current, configuration_revision=1)
+        record(replay)
+        replay.record_local_refusal(
+            client_order_id="entry-2",
+            instrument_id="BTCUSD.PAPERTRADE",
+            side="BUY",
+            reason_code="order_limit_exceeded",
+        )
+        assert opened.history(current.fence.run_id) == original
+        assert opened.history(current.fence.run_id, after=1).events == ()
+        assert opened.identity().sequence == 2
+
+
+@pytest.mark.parametrize("mode", ["sandbox", "testnet", "live"])
+def test_history_has_one_shape_with_mode_and_original_authority(mode):
+    args = (uuid4(), mode, "a" * 64, "okx", "b" * 64, "c" * 64)
+    run_id, mode, *scope = args
+    local = ExecutionHistoryRun(run_id, mode, "operator_permit", *scope)
+    platform = PlatformHistoryIdentity("verified-tenant", uuid4(), "d" * 64)
+    signed = ExecutionHistoryRun(run_id, mode, "platform_signed", *scope, platform=platform)
+    assert local.canonical_json() != signed.canonical_json()
+    assert set(asdict(local)) == set(asdict(signed))
+    assert ExecutionHistoryRun.from_json(local.canonical_json()) == local
+    assert ExecutionHistoryRun.from_json(signed.canonical_json()) == signed
+    with pytest.raises(RuntimeAuthorityError, match="history run identity"):
+        replace(local, platform=platform)
+    with pytest.raises(RuntimeAuthorityError, match="history run identity"):
+        replace(signed, platform=None)
+    if mode == "live":
+        with pytest.raises(RuntimeAuthorityError, match="history run identity"):
+            replace(local, origin="offline_unsigned")
+    else:
+        offline = replace(local, origin="offline_unsigned")
+        assert ExecutionHistoryRun.from_json(offline.canonical_json()) == offline
+
+
+def test_failed_history_write_rolls_back_execution_event_and_sequence(recording):
+    store, _, _, lease = recording
+    recorder = LocalExecutionRecorder(store, lease, configuration_revision=1)
+    bind_history(store, lease, recorder)
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute(
+            "CREATE TRIGGER fail_capture BEFORE INSERT ON execution_history_event "
+            "BEGIN SELECT RAISE(ABORT, 'history write failed'); END"
+        )
+    with pytest.raises(RuntimeStorageUnavailable, match="transaction failed"):
+        record(recorder)
+    assert store.identity().sequence == 0
+    assert store.history(lease.fence.run_id).head == 0
+
+
+def test_sigkill_before_commit_preserves_source_and_history_watermarks(recording):
+    store, registry, bindings, lease = recording
+    recorder = LocalExecutionRecorder(store, lease, configuration_revision=1)
+    bind_history(store, lease, recorder)
+    run_id = lease.fence.run_id
+    lease.close()
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os
+import signal
+import sys
+from pathlib import Path
+from uuid import UUID
+
+from custos.core import execution_events
+from custos.core.execution_events import ExecutionEventStore, LocalExecutionRecorder
+from custos.core.local_runtime_state import BoundRuntimeStore, RuntimeAuthorityRegistry, RuntimeStorageBindings
+from tests.test_execution_events import record
+from tests.test_local_runtime_state import probe
+from tests.test_runtime_authority import account
+
+database, root, journal = map(Path, sys.argv[1:4])
+store = ExecutionEventStore.open(database)
+def identity_probe(path):
+    return ExecutionEventStore.open(path).identity() if path == database else probe(path)
+registry = RuntimeAuthorityRegistry.open(root, identity_probe=identity_probe)
+bindings = RuntimeStorageBindings(
+    BoundRuntimeStore(database, store.store_id), BoundRuntimeStore(journal, probe(journal).store_id)
+)
+capture = execution_events.capture_history_event
+def kill_before_commit(*args, **kwargs):
+    capture(*args, **kwargs)
+    os.kill(os.getpid(), signal.SIGKILL)
+execution_events.capture_history_event = kill_before_commit
+with registry.claim(account(), run_id=UUID(sys.argv[4]), permit_digest="a" * 64,
+                    expected_authorization_epoch=1, stores=bindings) as lease:
+    record(LocalExecutionRecorder(store, lease, configuration_revision=1))
+""",
+            str(store.path),
+            str(registry.root),
+            str(bindings.journal.path),
+            str(run_id),
+        ],
+        capture_output=True,
+        timeout=20,
+    )
+    assert result.returncode == -signal.SIGKILL, result.stderr.decode()
+    reopened = ExecutionEventStore.open(store.path)
+    assert reopened.identity().sequence == 0
+    assert reopened.history(run_id).head == 0
+    with registry.claim(
+        account(),
+        run_id=run_id,
+        permit_digest="a" * 64,
+        expected_authorization_epoch=1,
+        stores=bindings,
+    ) as restored:
+        record(LocalExecutionRecorder(reopened, restored, configuration_revision=1))
+    assert reopened.identity().sequence == 1
+    assert [event.sequence for event in reopened.history(run_id).events] == [1]
+
+
+@pytest.mark.parametrize("after", [0, 1])
+def test_history_detects_a_missing_durable_head(recording, after):
+    store, _, _, lease = recording
+    recorder = LocalExecutionRecorder(store, lease, configuration_revision=1)
+    bind_history(store, lease, recorder)
+    record(recorder)
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute("DELETE FROM execution_history_event")
+    with pytest.raises(RuntimeStorageUnavailable, match="sequence gap"):
+        store.history(lease.fence.run_id, after=after)
+    with pytest.raises(RuntimeStorageUnavailable, match="durable head is missing"):
+        recorder.record_local_refusal(
+            client_order_id="entry-2",
+            instrument_id="BTCUSD.PAPERTRADE",
+            side="BUY",
+            reason_code="order_limit_exceeded",
+        )
+    assert store.identity().sequence == 1
+
+
+def test_a_new_authorized_run_can_join_an_existing_history_store(recording):
+    store, registry, bindings, lease = recording
+    old_recorder = LocalExecutionRecorder(store, lease, configuration_revision=1)
+    bind_history(store, lease, old_recorder)
+    record(old_recorder)
+    old_history = store.history(lease.fence.run_id)
+    lease.retire()
+    lease.close()
+    with registry.claim(
+        account(),
+        run_id=uuid4(),
+        permit_digest="d" * 64,
+        expected_authorization_epoch=1,
+        stores=bindings,
+    ) as current:
+        recorder = LocalExecutionRecorder(store, current, configuration_revision=1)
+        bind_history(store, current, recorder)
+        record(recorder)
+        history = store.history(current.fence.run_id)
+        assert history.legacy_through == 0
+        assert history.events[0].sequence == 1
+        assert history.events[0].authorization_digest == "d" * 64
+        assert history.events[0].authorization_epoch == 2
+    assert store.history(lease.fence.run_id) == old_history
+
+
+def test_existing_run_cannot_initialize_a_replacement_history(recording):
+    store, _, _, lease = recording
+    recorder = LocalExecutionRecorder(store, lease, configuration_revision=1)
+    bind_history(store, lease, recorder)
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute("DELETE FROM execution_history_run")
+    with pytest.raises(
+        RuntimeStorageUnavailable, match="registered execution history run is missing"
+    ):
+        bind_history(store, lease, recorder)
+
+
+def test_history_reads_a_consistent_sqlite_backup(local_risk, tmp_path):
+    risk = local_risk
+    recorder = LocalExecutionRecorder(risk.events, risk.lease, configuration_revision=1)
+    bind_history(risk.events, risk.lease, recorder)
+    reserve(risk)
+    fill(risk)
+    run_id = risk.lease.fence.run_id
+    expected = risk.events.history(run_id)
+    assert expected.head == 2
+    assert all(event.kind == "risk_mutation" for event in expected.events)
+    backup = tmp_path / "history-backup.sqlite3"
+    with (
+        closing(sqlite3.connect(risk.events.path)) as source,
+        closing(sqlite3.connect(backup)) as target,
+    ):
+        source.backup(target)
+    restored = ExecutionEventStore.open(backup)
+    assert restored.history(run_id) == expected
+    assert restored.history(run_id, limit=1).events == expected.events[:1]
+    assert restored.history(run_id, after=1).events == expected.events[1:]
 
 
 def test_replaying_after_a_process_restart_preserves_one_immutable_event(recording):
