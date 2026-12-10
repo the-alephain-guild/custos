@@ -128,8 +128,9 @@ sequences.
     `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` or `NO_PROXY` is set, in any letter
     case, since the engine's clients may follow them while the runner's own
     reads do not. On such a runner the control plane and strategy artifact
-    downloads are reached directly as well, and OKX and SoDEX, which do not
-    route through the venue proxy, cannot use any proxy at all.
+    downloads can only be reached directly: a host that needs a proxy to reach
+    the control plane cannot run live. OKX and SoDEX, which do not route through
+    the venue proxy, cannot use any proxy there at all.
 - **A replacement generation stops the one it replaces.** The runner state store
   reported no applied generation for a command whose own generation had not been
   applied yet, so a new generation never stopped the running one: its deploy was
