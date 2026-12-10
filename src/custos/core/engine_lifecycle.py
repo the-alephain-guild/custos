@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
@@ -42,6 +42,55 @@ class EngineLifecycleBlocked(EngineLifecycleError):
 
 class EngineLifecycleQuarantined(EngineLifecycleError):
     """The durable restart budget is exhausted or a terminal event is final."""
+
+
+@dataclass(frozen=True, slots=True)
+class VenueCredentialRestrictions:
+    """What the venue itself says about a credential's restrictions.
+
+    ``verified``: the venue was asked and the answer passed its closed judgement.
+    ``not_read``: the venue has such a reading, but not in this environment, so
+    only the operator's declared scope stands; never presented as verified.
+    ``not_applicable``: the venue offers no such reading at all.
+    """
+
+    status: Literal["verified", "not_read", "not_applicable"]
+    reason_code: str
+
+
+class VenueCredentialRestrictionsError(RuntimeError):
+    """The venue's reading refused a credential, or the reading could not be taken.
+
+    ``violation`` separates an answer that refuses the credential from a read that
+    failed. The message is fixed text and the reason code only: it never carries
+    the credential, a request URL or a venue response body.
+    """
+
+    def __init__(self, reason_code: str, *, violation: bool) -> None:
+        super().__init__(f"venue credential restrictions refused: {reason_code}")
+        self.reason_code = reason_code
+        self.violation = violation
+
+
+VenueCredentialRestrictionsCheck = Callable[
+    [str, str, Mapping[str, Any]], Awaitable[VenueCredentialRestrictions]
+]
+
+
+@dataclass(frozen=True, slots=True)
+class _ClosedReasonCode:
+    # The runner command classifier renders ``error.code.value`` into the signed
+    # outcome's reason code, as it does for every other closed-code error.
+    value: str
+
+
+class EngineLifecycleCredentialRestricted(EngineLifecycleBlocked):
+    """A real-venue start refused because of the venue's reading of its credential."""
+
+    def __init__(self, reason_code: str, *, violation: bool) -> None:
+        super().__init__(f"venue credential restrictions refused the start: {reason_code}")
+        self.code = _ClosedReasonCode(reason_code)
+        self.violation = violation
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,11 +208,16 @@ class EngineLifecycleSupervisor:
         config: EngineLifecycleConfig | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock_ns: Callable[[], int] = time.time_ns,
+        venue_credential_restrictions: VenueCredentialRestrictionsCheck | None = None,
     ) -> None:
         self._engine = engine
         self._store = state_store
         self._artifact_capability = artifact_capability
         self._config = config or EngineLifecycleConfig()
+        # Asks the venue itself which permissions a real-venue credential carries.
+        # Without it a live start is refused: the operator's declared scope alone
+        # does not admit live.
+        self._venue_credential_restrictions = venue_credential_restrictions
         self._sleep = sleep
         self._clock_ns = clock_ns
         # (instance, generation, fingerprint) -> a stop whose node already stopped
@@ -234,6 +288,10 @@ class EngineLifecycleSupervisor:
                 artifact_activation_id=artifact_activation_id,
                 artifact_policy_id=artifact_policy_id,
             )
+        # Asked only when an engine is about to start, so an instance already
+        # running is never refused by a transient read. Every store call above has
+        # completed, so no database write is held while the venue answers.
+        await self._require_venue_credential_restrictions(authority, runtime_spec, credential)
         return await self._start_with_budget(
             delivery_id=delivery_id,
             verified=verified,
@@ -763,6 +821,70 @@ class EngineLifecycleSupervisor:
                 )
         return authority
 
+    async def _require_venue_credential_restrictions(
+        self,
+        authority: EngineLifecycleAuthority,
+        runtime_spec: dict[str, Any],
+        credential: dict[str, Any],
+    ) -> None:
+        """Admit a real-venue start only on the venue's own reading of its credential.
+
+        The declared ``permission_scope`` check in :meth:`_require_authorized_runtime`
+        stays as a second layer. A live start needs a reading that passed, or a venue
+        that offers none; a testnet start proceeds and is logged as not read.
+        """
+
+        mode = authority.trading_mode
+        if mode not in {"testnet", "live"}:
+            return
+        connector = str(runtime_spec.get("connector") or "")
+        context = {
+            "deployment_instance_id": str(authority.deployment_instance_id),
+            "generation": authority.generation,
+            "connector": connector,
+            "trading_mode": mode,
+        }
+        check = self._venue_credential_restrictions
+        if check is None:
+            outcome = VenueCredentialRestrictions(
+                status="not_read", reason_code="venue_credential_check_not_composed"
+            )
+        else:
+            try:
+                outcome = await check(connector, mode, credential)
+            except VenueCredentialRestrictionsError as error:
+                log.warning(
+                    "venue_credential_restrictions_refused",
+                    reason_code=error.reason_code,
+                    violation=error.violation,
+                    **context,
+                )
+                raise EngineLifecycleCredentialRestricted(
+                    error.reason_code, violation=error.violation
+                ) from None
+        status = getattr(outcome, "status", None)
+        if status not in {"verified", "not_read", "not_applicable"}:
+            log.error("venue_credential_restrictions_status_invalid", **context)
+            raise EngineLifecycleCredentialRestricted(
+                "venue_credential_restrictions_status_invalid", violation=False
+            )
+        if mode == "live" and status == "not_read":
+            reason_code = (
+                outcome.reason_code if check is None else "venue_credential_restrictions_not_read"
+            )
+            log.warning(
+                "venue_credential_restrictions_refused",
+                reason_code=reason_code,
+                violation=False,
+                **context,
+            )
+            raise EngineLifecycleCredentialRestricted(reason_code, violation=False)
+        log.info(
+            f"venue_credential_restrictions_{status}",
+            reason_code=outcome.reason_code,
+            **context,
+        )
+
     @staticmethod
     def _matches_ready_applied(state: EngineLifecycleDurableState, verified: Any) -> bool:
         return (
@@ -810,8 +932,12 @@ class EngineLifecycleSupervisor:
 __all__ = [
     "EngineLifecycleBlocked",
     "EngineLifecycleConfig",
+    "EngineLifecycleCredentialRestricted",
     "EngineLifecycleDurableState",
     "EngineLifecycleError",
     "EngineLifecycleQuarantined",
     "EngineLifecycleSupervisor",
+    "VenueCredentialRestrictions",
+    "VenueCredentialRestrictionsCheck",
+    "VenueCredentialRestrictionsError",
 ]

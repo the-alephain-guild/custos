@@ -319,3 +319,61 @@ def test_the_sandbox_simulator_has_no_one_node_limit() -> None:
     from custos.engines.nautilus.host import SandboxSimulationHost
 
     assert _engine_node_capacity("sandbox-sim", SandboxSimulationHost()) is None
+
+
+def test_the_sandbox_simulator_composes_no_venue_credential_reading() -> None:
+    from custos.cli._daemon import _venue_credential_restrictions
+
+    assert _venue_credential_restrictions("sandbox-sim") is None
+
+
+def test_the_nautilus_engine_reads_credentials_through_the_operator_proxy(monkeypatch) -> None:
+    import custos.engines.nautilus.binance_key_restrictions as restrictions
+    from custos.cli._daemon import _venue_credential_restrictions
+
+    seen: list[object] = []
+
+    def factory(*, proxy):
+        seen.append(proxy)
+        return "check"
+
+    monkeypatch.setattr(restrictions, "binance_credential_restrictions_check", factory)
+    monkeypatch.setenv("CUSTOS_VENUE_PROXY_URL", "http://user:pass@proxy.example:3128")
+
+    assert _venue_credential_restrictions("nautilus") == "check"
+    (proxy,) = seen
+    assert proxy.url == "http://user:pass@proxy.example:3128"
+
+    monkeypatch.delenv("CUSTOS_VENUE_PROXY_URL")
+    _venue_credential_restrictions("nautilus")
+    assert seen[-1] is None
+
+
+def test_an_unusable_venue_proxy_stops_the_credential_reading_composition(monkeypatch) -> None:
+    from custos.cli._daemon import _venue_credential_restrictions
+
+    monkeypatch.setenv("CUSTOS_VENUE_PROXY_URL", "socks5://proxy.example:1080")
+
+    with pytest.raises(SystemExit, match="CUSTOS_VENUE_PROXY_URL"):
+        _venue_credential_restrictions("nautilus")
+
+
+def test_the_daemon_lifecycle_is_composed_with_the_venue_credential_reading() -> None:
+    import ast
+    import inspect
+
+    import custos.cli._daemon as daemon
+
+    calls = [
+        node
+        for node in ast.walk(ast.parse(inspect.getsource(daemon)))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "EngineLifecycleSupervisor"
+    ]
+
+    assert calls, "the daemon no longer builds an engine lifecycle supervisor"
+    for call in calls:
+        (keyword,) = [k for k in call.keywords if k.arg == "venue_credential_restrictions"]
+        assert isinstance(keyword.value, ast.Call)
+        assert keyword.value.func.id == "_venue_credential_restrictions"

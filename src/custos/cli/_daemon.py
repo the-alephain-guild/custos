@@ -55,7 +55,11 @@ from custos.contracts.crucible_runner_safety_policy import (
     CrucibleRunnerSafetyPolicyAuthenticator,
 )
 from custos.core.credential_resolver import VaultRunnerCredentialResolverV1
-from custos.core.engine_lifecycle import EngineLifecycleConfig, EngineLifecycleSupervisor
+from custos.core.engine_lifecycle import (
+    EngineLifecycleConfig,
+    EngineLifecycleSupervisor,
+    VenueCredentialRestrictionsCheck,
+)
 from custos.core.engine_protocol import (
     EngineDependencyUnavailable,
     EngineLifecycleAuthority,
@@ -463,6 +467,28 @@ def _engine_node_capacity(engine: str, host: object) -> EngineNodeCapacity | Non
     if not isinstance(host, EngineNodeCapacity):
         raise RuntimeError("the nautilus engine host does not report which instance holds its node")
     return host
+
+
+def _venue_credential_restrictions(engine: str) -> VenueCredentialRestrictionsCheck | None:
+    """The venue's own reading of a real-venue credential, asked before each start.
+
+    Only the nautilus engine reaches a real venue; without a check the lifecycle
+    refuses every live start. The reading goes through the same operator proxy as
+    the engine's own clients, because a key's IP restriction names the address the
+    venue sees.
+    """
+
+    if engine != "nautilus":
+        return None
+    from custos.engines.nautilus.binance_key_restrictions import (
+        binance_credential_restrictions_check,
+    )
+
+    try:
+        proxy = venue_proxy_from_environment(os.environ)
+    except VenueProxyError as error:
+        raise SystemExit(str(error)) from None
+    return binance_credential_restrictions_check(proxy=proxy)
 
 
 async def _recover_durable_commands(
@@ -1367,6 +1393,9 @@ async def run_daemon(args: argparse.Namespace) -> int:
                 state_store=state_store,
                 artifact_capability=artifact_capability,
                 config=EngineLifecycleConfig(live_execution_enabled=runtime_admission is not None),
+                venue_credential_restrictions=_venue_credential_restrictions(
+                    getattr(args, "engine", "nautilus")
+                ),
             )
             # A stop whose node was still being reaped when the last process ended
             # is settled before any command is taken: that node ended with its process.

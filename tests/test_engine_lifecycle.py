@@ -869,3 +869,337 @@ async def test_replacement_restart_and_quarantine_never_produce_a_terminal_stop(
 
     assert "stop" in engine.events and "stop_at_boundary" not in engine.events
     assert store.stop_commits == []
+
+
+# --- the exchange's own reading of a credential's restrictions ---------------
+
+_LIVE_PERPETUAL_SPEC = {
+    "trading_mode": "live",
+    "connector": "binance_perpetual",
+    "promotion_id": "promotion-1",
+    "promotion_evidence_digest": "c" * 64,
+}
+_FAKE_KEY = "fake-lifecycle-api-key-0123456789"
+_FAKE_SECRET = "fake-lifecycle-api-secret-9876543210"
+_SCOPED_CREDENTIAL = {
+    "permission_scope": "trade_no_withdraw",
+    "api_key": _FAKE_KEY,
+    "api_secret": _FAKE_SECRET,
+}
+_NOT_COMPOSED = object()
+
+
+@dataclass
+class _RealVenueEngine(_Engine):
+    def supports_trading_mode(self, mode: str) -> bool:
+        return mode in {"sandbox", "testnet", "live"}
+
+
+class _RestrictionCheck:
+    def __init__(self, outcome=None, error: BaseException | None = None) -> None:
+        self.outcome = outcome
+        self.error = error
+        self.calls: list[tuple[str, str, dict]] = []
+
+    async def __call__(self, connector: str, trading_mode: str, credential):
+        self.calls.append((connector, trading_mode, dict(credential)))
+        if self.error is not None:
+            raise self.error
+        return self.outcome
+
+
+def _restriction_supervisor(
+    store: _Store, engine: _Engine, check: object = _NOT_COMPOSED
+) -> EngineLifecycleSupervisor:
+    async def no_sleep(_delay: float) -> None:
+        return None
+
+    composed = {} if check is _NOT_COMPOSED else {"venue_credential_restrictions": check}
+    return EngineLifecycleSupervisor(
+        engine=engine,
+        state_store=store,
+        artifact_capability=_capability(),
+        config=EngineLifecycleConfig(
+            readiness_timeout_secs=0.01,
+            restart_budget=2,
+            restart_backoff_initial_secs=0.001,
+            restart_backoff_max_secs=0.01,
+            live_execution_enabled=True,
+        ),
+        sleep=no_sleep,
+        clock_ns=lambda: 10,
+        **composed,
+    )
+
+
+def _restrictions(status: str, reason_code: str = "test_reason"):
+    from custos.core.engine_lifecycle import VenueCredentialRestrictions
+
+    return VenueCredentialRestrictions(status=status, reason_code=reason_code)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connector", ["binance_perpetual", "okx_perpetual"])
+async def test_a_live_start_without_a_composed_restriction_check_is_refused(
+    connector: str,
+) -> None:
+    store = _Store()
+    engine = _RealVenueEngine([_ready(_verified(mode="live"))])
+
+    with pytest.raises(EngineLifecycleBlocked) as caught:
+        await _restriction_supervisor(store, engine).apply(
+            delivery_id="live-unchecked",
+            verified=_verified(mode="live"),
+            runtime_spec=_LIVE_PERPETUAL_SPEC | {"connector": connector},
+            credential=_SCOPED_CREDENTIAL,
+            artifact=_Artifact(),
+        )
+
+    assert caught.value.code.value == "venue_credential_check_not_composed"
+    assert engine.events == []
+    assert store.events == ["load_state"]
+
+
+@pytest.mark.asyncio
+async def test_a_verified_reading_admits_the_live_start() -> None:
+    from structlog.testing import capture_logs
+
+    verified = _verified(mode="live")
+    store = _Store()
+    engine = _RealVenueEngine([_ready(verified)])
+    check = _RestrictionCheck(_restrictions("verified", "binance_key_restrictions_verified"))
+
+    with capture_logs() as events:
+        receipt = await _restriction_supervisor(store, engine, check).apply(
+            delivery_id="live-verified",
+            verified=verified,
+            runtime_spec=_LIVE_PERPETUAL_SPEC,
+            credential=_SCOPED_CREDENTIAL,
+            artifact=_Artifact(),
+        )
+
+    assert receipt.deployment_instance_id == INSTANCE
+    assert [(c, m) for c, m, _ in check.calls] == [("binance_perpetual", "live")]
+    assert check.calls[0][2] == _SCOPED_CREDENTIAL
+    assert engine.events == ["deploy", "wait_ready"]
+    (logged,) = [e for e in events if e["event"] == "venue_credential_restrictions_verified"]
+    assert logged["connector"] == "binance_perpetual"
+    assert logged["reason_code"] == "binance_key_restrictions_verified"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("violation", [True, False])
+async def test_a_refused_reading_stops_the_live_start_before_any_engine_action(
+    violation: bool,
+) -> None:
+    from structlog.testing import capture_logs
+
+    from custos.core.engine_lifecycle import (
+        EngineLifecycleCredentialRestricted,
+        VenueCredentialRestrictionsError,
+    )
+
+    store = _Store()
+    engine = _RealVenueEngine([_ready(_verified(mode="live"))])
+    reason = "binance_key_withdrawals_enabled" if violation else "binance_rate_limited"
+    check = _RestrictionCheck(error=VenueCredentialRestrictionsError(reason, violation=violation))
+
+    with capture_logs() as events, pytest.raises(EngineLifecycleCredentialRestricted) as caught:
+        await _restriction_supervisor(store, engine, check).apply(
+            delivery_id="live-refused",
+            verified=_verified(mode="live"),
+            runtime_spec=_LIVE_PERPETUAL_SPEC,
+            credential=_SCOPED_CREDENTIAL,
+            artifact=_Artifact(),
+        )
+
+    assert isinstance(caught.value, EngineLifecycleBlocked)
+    assert caught.value.code.value == reason
+    assert caught.value.violation is violation
+    assert engine.events == []
+    assert store.events == ["load_state"]
+    (logged,) = [e for e in events if e["event"] == "venue_credential_restrictions_refused"]
+    assert logged["reason_code"] == reason
+    assert logged["violation"] is violation
+    rendered = repr(events) + str(caught.value) + repr(caught.value)
+    assert _FAKE_KEY not in rendered and _FAKE_SECRET not in rendered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [
+        ("not_read", "venue_credential_restrictions_not_read"),
+        ("something_else", "venue_credential_restrictions_status_invalid"),
+    ],
+)
+async def test_a_live_start_requires_an_actual_reading(status: str, code: str) -> None:
+    store = _Store()
+    engine = _RealVenueEngine([_ready(_verified(mode="live"))])
+    check = _RestrictionCheck(_restrictions(status))
+
+    with pytest.raises(EngineLifecycleBlocked) as caught:
+        await _restriction_supervisor(store, engine, check).apply(
+            delivery_id="live-unread",
+            verified=_verified(mode="live"),
+            runtime_spec=_LIVE_PERPETUAL_SPEC,
+            credential=_SCOPED_CREDENTIAL,
+            artifact=_Artifact(),
+        )
+
+    assert caught.value.code.value == code
+    assert engine.events == []
+
+
+@pytest.mark.asyncio
+async def test_a_live_venue_with_no_exchange_reading_keeps_the_declared_scope_only() -> None:
+    verified = _verified(mode="live")
+    engine = _RealVenueEngine([_ready(verified)])
+    check = _RestrictionCheck(_restrictions("not_applicable", "no_exchange_reading"))
+
+    await _restriction_supervisor(_Store(), engine, check).apply(
+        delivery_id="live-okx",
+        verified=verified,
+        runtime_spec=_LIVE_PERPETUAL_SPEC | {"connector": "okx_perpetual"},
+        credential=_SCOPED_CREDENTIAL,
+        artifact=_Artifact(),
+    )
+
+    assert engine.events == ["deploy", "wait_ready"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("composed", [True, False])
+async def test_a_testnet_start_is_marked_not_read_and_proceeds(composed: bool) -> None:
+    from structlog.testing import capture_logs
+
+    verified = _verified(mode="testnet")
+    engine = _RealVenueEngine([_ready(verified)])
+    check = _RestrictionCheck(_restrictions("not_read", "binance_demo_has_no_sapi"))
+
+    with capture_logs() as events:
+        await _restriction_supervisor(_Store(), engine, check if composed else _NOT_COMPOSED).apply(
+            delivery_id="testnet",
+            verified=verified,
+            runtime_spec={"trading_mode": "testnet", "connector": "binance_perpetual"},
+            credential=_SCOPED_CREDENTIAL,
+            artifact=_Artifact(),
+        )
+
+    assert engine.events == ["deploy", "wait_ready"]
+    (logged,) = [e for e in events if e["event"] == "venue_credential_restrictions_not_read"]
+    assert logged["trading_mode"] == "testnet"
+    assert logged["reason_code"] == (
+        "binance_demo_has_no_sapi" if composed else "venue_credential_check_not_composed"
+    )
+    assert not [e for e in events if e["event"] == "venue_credential_restrictions_verified"]
+
+
+@pytest.mark.asyncio
+async def test_a_sandbox_start_never_asks_for_a_reading() -> None:
+    verified = _verified()
+    check = _RestrictionCheck(error=AssertionError("sandbox must not read"))
+
+    await _restriction_supervisor(_Store(), _RealVenueEngine([_ready(verified)]), check).apply(
+        delivery_id="sandbox",
+        verified=verified,
+        runtime_spec={"trading_mode": "sandbox", "connector": "binance_perpetual"},
+        credential={},
+        artifact=_Artifact(),
+    )
+
+    assert check.calls == []
+
+
+@pytest.mark.asyncio
+async def test_the_declared_scope_stays_a_second_layer_ahead_of_the_reading() -> None:
+    engine = _RealVenueEngine([_ready(_verified(mode="live"))])
+    check = _RestrictionCheck(_restrictions("verified"))
+
+    with pytest.raises(EngineLifecycleBlocked, match="trade_no_withdraw"):
+        await _restriction_supervisor(_Store(), engine, check).apply(
+            delivery_id="live-declared-read-only",
+            verified=_verified(mode="live"),
+            runtime_spec=_LIVE_PERPETUAL_SPEC,
+            credential=_SCOPED_CREDENTIAL | {"permission_scope": "read_only"},
+            artifact=_Artifact(),
+        )
+
+    assert check.calls == []
+    assert engine.events == []
+
+
+@pytest.mark.asyncio
+async def test_a_ready_instance_is_not_read_again_on_redelivery() -> None:
+    verified = _verified(mode="live")
+    store = _Store(
+        state=EngineLifecycleDurableState(
+            desired_status="applied",
+            applied_generation=verified.command.generation,
+            applied_command_fingerprint=verified.command_fingerprint,
+            engine_handle="handle-1",
+            observed_status="ready",
+            restart_count=0,
+            quarantine_reason=None,
+        )
+    )
+    check = _RestrictionCheck(error=AssertionError("a running instance must not be re-read"))
+
+    receipt = await _restriction_supervisor(
+        store, _RealVenueEngine([_ready(verified)]), check
+    ).apply(
+        delivery_id="live-redelivery",
+        verified=verified,
+        runtime_spec=_LIVE_PERPETUAL_SPEC,
+        credential=_SCOPED_CREDENTIAL,
+        artifact=_Artifact(),
+    )
+
+    assert receipt.deployment_instance_id == INSTANCE
+    assert check.calls == []
+
+
+@pytest.mark.asyncio
+async def test_an_instance_lost_across_a_restart_is_read_before_it_starts_again() -> None:
+    from custos.core.engine_lifecycle import VenueCredentialRestrictionsError
+
+    verified = _verified(mode="live")
+    store = _Store(
+        state=EngineLifecycleDurableState(
+            desired_status="applied",
+            applied_generation=verified.command.generation,
+            applied_command_fingerprint=verified.command_fingerprint,
+            engine_handle="handle-1",
+            observed_status="ready",
+            restart_count=0,
+            quarantine_reason=None,
+        )
+    )
+    engine = _RealVenueEngine([TimeoutError()])
+    check = _RestrictionCheck(
+        error=VenueCredentialRestrictionsError("binance_key_rejected", violation=True)
+    )
+
+    with pytest.raises(EngineLifecycleBlocked):
+        await _restriction_supervisor(store, engine, check).apply(
+            delivery_id="live-recovery",
+            verified=verified,
+            runtime_spec=_LIVE_PERPETUAL_SPEC,
+            credential=_SCOPED_CREDENTIAL,
+            artifact=_Artifact(),
+        )
+
+    assert len(check.calls) == 1
+    assert "deploy" not in engine.events
+
+
+def test_the_refusal_reaches_the_signed_reason_code_as_retryable() -> None:
+    from custos.core.engine_lifecycle import EngineLifecycleCredentialRestricted
+    from custos.core.runner_command_runtime import _classify_failure, _FailureKind
+
+    failure = _classify_failure(
+        EngineLifecycleCredentialRestricted("binance_key_withdrawals_enabled", violation=True)
+    )
+
+    assert failure.kind is _FailureKind.RETRYABLE
+    assert failure.reason_code == "runtime_dependency_unavailable:binance_key_withdrawals_enabled"

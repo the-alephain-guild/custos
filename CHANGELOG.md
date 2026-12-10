@@ -78,6 +78,23 @@ sequences.
 
 ### Changed
 
+- **A live Binance USDT-perpetual start is admitted on Binance's own reading of
+  the key, not only on the scope the operator declared.** Before an engine starts
+  on `binance_perpetual` in live mode, the runner reads
+  `GET /sapi/v1/account/apiRestrictions` from the live host, signed with the
+  key and sent through `CUSTOS_VENUE_PROXY_URL` when it is set. The judgement is
+  closed: reading and futures trading are the only permissions that may be on,
+  the IP restriction must be on, and every other field that is on, missing or of
+  the wrong type refuses the start, including a field the runner does not know.
+  A refused key (`-2015`, an enabled permission) and a reading that could not be
+  taken (`-1021`, 429, 418, another HTTP error, a transport failure) are told
+  apart in the log and both keep the engine stopped; the refusal is signed with
+  a `binance_*` reason code. The declared `trade_no_withdraw` scope is still
+  required as a second check. Testnet has no such endpoint, so a testnet start
+  is logged as not read and keeps only the declared scope. A runner composed
+  without the reading refuses every live start. Only HMAC keys are read; the
+  field names follow Binance's published documentation and are still to be
+  confirmed against a real key.
 - The parity matrix names ARX, not an internal service, as the owner of a fact
   after ingest.
 - **A release image carries the authorized toolkit release candidate, not a
