@@ -79,22 +79,41 @@ sequences.
 ### Changed
 
 - **A live Binance USDT-perpetual start is admitted on Binance's own reading of
-  the key, not only on the scope the operator declared.** Before an engine starts
-  on `binance_perpetual` in live mode, the runner reads
+  the key, not only on the scope the operator declared.** The runner reads
   `GET /sapi/v1/account/apiRestrictions` from the live host, signed with the
-  key and sent through `CUSTOS_VENUE_PROXY_URL` when it is set. The judgement is
-  closed: reading and futures trading are the only permissions that may be on,
-  the IP restriction must be on, and every other field that is on, missing or of
-  the wrong type refuses the start, including a field the runner does not know.
-  A refused key (`-2015`, an enabled permission) and a reading that could not be
-  taken (`-1021`, 429, 418, another HTTP error, a transport failure) are told
-  apart in the log and both keep the engine stopped; the refusal is signed with
-  a `binance_*` reason code. The declared `trade_no_withdraw` scope is still
-  required as a second check. Testnet has no such endpoint, so a testnet start
-  is logged as not read and keeps only the declared scope. A runner composed
-  without the reading refuses every live start. Only HMAC keys are read; the
-  field names follow Binance's published documentation and are still to be
-  confirmed against a real key.
+  key, when a command starts an engine on `binance_perpetual` in live mode,
+  before a new generation stops the one it replaces, before an engine lost with
+  the previous process is started again, and before an engine that crashed is
+  restarted. A command redelivered to an engine already running reads nothing,
+  and retries within one start do not read again. The judgement is closed:
+  reading and futures trading are the only permissions that may be on, the IP
+  restriction must be on, every other known field must be present and off, and a
+  field the runner does not know passes only when it is plainly `false`.
+  - A refused key is final: an enabled permission, `-2014` or `-2015`, or
+    `-1022` (a secret that does not match the key). The command is refused at
+    once with the reason code `venue_credential_rejected:<code>`, and a crashed
+    engine is quarantined instead of restarted.
+  - A reading that could not be taken is retried: `-1021`, 429, 418, another
+    HTTP error, a transport failure, or no answer within 30 seconds. The
+    command is retried as any unavailable dependency is; a crashed engine
+    counts it against its restart budget and backs off before reading again.
+  - Binance spot is not judged yet, so a live spot start is refused with
+    `venue_credential_rejected:binance_spot_key_restrictions_unjudged`. OKX and
+    SoDEX keep the declared scope alone. A runner composed without the reading
+    refuses every live start.
+  - The declared `trade_no_withdraw` scope is still required as a second check.
+    Testnet has no such endpoint, so a testnet start is logged as not read and
+    keeps only the declared scope. Only HMAC keys are read; the field names
+    follow Binance's published documentation and are still to be confirmed
+    against a real key.
+- **Every connection to a venue leaves from the same address.** The independent
+  ledger and the permission reading now go through `CUSTOS_VENUE_PROXY_URL`
+  whatever `NO_PROXY` says, and urllib's own handling of `NO_PROXY` no longer
+  sends them direct. `https://` proxies are refused at startup, because urllib
+  sends its tunnel request to the proxy in plaintext. A runner that may start
+  live refuses to start while `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` or
+  `NO_PROXY` is set, since the engine's clients may follow them while the
+  runner's own reads do not.
 - The parity matrix names ARX, not an internal service, as the owner of a fact
   after ingest.
 - **A release image carries the authorized toolkit release candidate, not a

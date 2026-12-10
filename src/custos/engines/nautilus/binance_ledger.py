@@ -25,7 +25,7 @@ from custos.core.venue_proxy import VenueProxy
 from custos.engines.nautilus.cash_inventory import book_mid, cash_inventory, scoped_balances
 from custos.engines.nautilus.cex_recovery import CexTerminalOrder, recovery_credential_digest
 from custos.engines.nautilus.external_target_flat_observation import VenueFlatObservation
-from custos.engines.nautilus.ledger_http import USER_AGENT, NoVenueRedirect
+from custos.engines.nautilus.ledger_http import USER_AGENT, venue_opener
 
 _SPOT_LIVE = "https://api.binance.com"
 _SPOT_TESTNET = "https://testnet.binance.vision"
@@ -73,13 +73,10 @@ class BinanceVenueLedgerSource:
             raise BinanceVenueLedgerError(f"unsupported Binance ledger connector {connector!r}")
         self._futures = connector == "binance_perpetual"
         self._wallet_type = "usdm_futures" if self._futures else "spot"
-        # An explicit, possibly empty, proxy table: urllib would otherwise route
-        # through whatever HTTPS_PROXY the process inherited, which is not the
+        # The operator's venue proxy for every request, whatever NO_PROXY says, or a
+        # direct connection; never the proxy the process inherited. That is the
         # route the engine's own clients to this venue take.
-        proxies = {"http": proxy.url, "https": proxy.url} if proxy is not None else {}
-        self._opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler(proxies), NoVenueRedirect()
-        )
+        self._opener = venue_opener(proxy)
         self._base_url = (
             (_FUTURES_TESTNET if self._futures else _SPOT_TESTNET)
             if mode == "testnet"

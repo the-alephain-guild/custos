@@ -59,10 +59,11 @@ Files holding identity or credentials use `0600`; private directories use `0700`
 
 ### Venue proxy
 
-Where a venue cannot be reached directly, set `CUSTOS_VENUE_PROXY_URL` to an `http://` or `https://` forward proxy, for example `http://proxy.internal:3128`. Market data, order execution and the independent account ledger then all connect through it. SOCKS proxies are refused at startup.
+Where a venue cannot be reached directly, set `CUSTOS_VENUE_PROXY_URL` to an `http://` forward proxy, for example `http://proxy.internal:3128`. Market data, order execution, the independent account ledger and the live API-key permission check then all connect through it, whatever `NO_PROXY` says. `https://` and SOCKS proxies are refused at startup: the ledger and the permission check cannot open a TLS connection to the proxy itself.
 
 - The address may include credentials. Pass it in the environment, not on the command line. Logs show only its scheme, host and port.
-- General variables such as `HTTPS_PROXY` do not affect venue traffic.
+- A runner that may start live refuses to start while `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` or `NO_PROXY` is set, in any letter case. The exchange checks an API key's IP allow-list against the address it sees, so every connection to it has to leave from the same place; name the proxy in `CUSTOS_VENUE_PROXY_URL` only.
+- Outside live, those general variables do not affect the ledger or the permission check.
 - Binance routes through the proxy. OKX and SoDEX do not yet; while a proxy is configured, a deployment on them is refused instead of connecting directly.
 
 Venue secrets are decrypted from the vault rather than inherited as runtime environment credentials. `vault put --api-secret-env` is a provisioning input; prefer stdin. See [deployment](/operator-guide/deployment) for policy provisioning and [trading modes](/concepts/trading-modes) for lane selection.

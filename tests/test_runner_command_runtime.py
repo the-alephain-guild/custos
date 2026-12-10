@@ -515,3 +515,254 @@ async def test_held_stop_waits_for_evidence_past_the_broker_delivery_budget() ->
     await asyncio.wait_for(coordinator.recoveries_settled(), timeout=2)
     assert events == ["apply_non_running"] * 5
     assert delivery.events == ["ack"]
+
+
+# --- the venue's reading of a live credential, through the coordinator -------
+
+_LIVE_KEY = "fake-coordinator-api-key-0123456789"
+
+
+class _LiveRuntimeSpec(_RuntimeSpec):
+    def model_dump(self, *, mode: str) -> dict:
+        return super().model_dump(mode=mode) | {
+            "trading_mode": "live",
+            "connector": "binance_perpetual",
+            "promotion_id": "promotion-1",
+            "promotion_evidence_digest": "c" * 64,
+        }
+
+
+class _LiveCommand(_Command):
+    deployment_spec_id = UUID(int=3)
+    deployment_spec_digest = "d" * 64
+    trading_mode = "live"
+
+    def to_runtime_spec(self) -> _RuntimeSpec:
+        return _LiveRuntimeSpec()
+
+
+LIVE_VERIFIED = SimpleNamespace(command=_LiveCommand(), command_fingerprint="9" * 64)
+
+
+class _LiveCredentialResolver:
+    async def resolve(self, verified, credential_scope):
+        return {
+            "scope_digest": "a" * 64,
+            "permission_scope": "trade_no_withdraw",
+            "api_key": _LIVE_KEY,
+            "api_secret": "fake-coordinator-api-secret",
+        }
+
+
+class _LifecycleStore:
+    def __init__(self, state) -> None:
+        self.state = state
+        self.events: list[str] = []
+        self.terminal: list[str] = []
+
+    async def load_engine_lifecycle_state(self, verified):
+        self.events.append("load_state")
+        return self.state
+
+    async def record_in_progress_lease(self, **kwargs):
+        self.events.append("lease")
+
+    async def record_engine_restart(self, **kwargs):
+        from dataclasses import replace
+
+        self.events.append(f"restart:{kwargs['reason_code']}")
+        self.state = replace(self.state, restart_count=self.state.restart_count + 1)
+        return self.state.restart_count
+
+    async def commit_verified_command_outcome_and_enqueue_fact(self, **kwargs):
+        self.terminal.append(kwargs["reason_code"])
+
+    async def commit_recovered_engine_ready(self, **kwargs):
+        self.events.append("commit_recovered_ready")
+
+    async def commit_applied_and_enqueue_lifecycle(self, **kwargs):
+        self.events.append("commit_ready")
+
+
+class _LiveEngine:
+    def __init__(self, terminal_events=()) -> None:
+        self.events: list[str] = []
+        self.terminal_events = list(terminal_events)
+
+    def supports_trading_mode(self, mode: str) -> bool:
+        return True
+
+    def supports_venue(self, venue: str, mode: str) -> bool:
+        return True
+
+    async def deploy(self, spec, credential, artifact) -> str:
+        self.events.append("deploy")
+        return "handle"
+
+    async def stop(self, deployment_instance_id: str) -> None:
+        self.events.append("stop")
+
+    async def wait_ready(self, authority, *, timeout_secs: float):
+        raise AssertionError("no engine may start in these tests")
+
+    async def wait_terminal(self, authority):
+        return self.terminal_events.pop(0)
+
+
+def _live_supervisor(store, engine, error: BaseException):
+    from custos.artifacts.runtime import ArtifactRuntimeCapabilityV1
+    from custos.core.engine_lifecycle import EngineLifecycleConfig, EngineLifecycleSupervisor
+
+    async def check(connector, trading_mode, credential):
+        raise error
+
+    async def no_sleep(_delay: float) -> None:
+        return None
+
+    return EngineLifecycleSupervisor(
+        engine=engine,
+        state_store=store,
+        artifact_capability=ArtifactRuntimeCapabilityV1.production_ready(),
+        config=EngineLifecycleConfig(
+            live_execution_enabled=True,
+            restart_budget=2,
+            restart_backoff_initial_secs=0.001,
+            restart_backoff_max_secs=0.01,
+        ),
+        sleep=no_sleep,
+        venue_credential_restrictions=check,
+    )
+
+
+def _pending_state():
+    from custos.core.engine_lifecycle import EngineLifecycleDurableState
+
+    return EngineLifecycleDurableState(
+        desired_status="pending",
+        applied_generation=None,
+        applied_command_fingerprint=None,
+        engine_handle=None,
+        observed_status=None,
+        restart_count=0,
+        quarantine_reason=None,
+    )
+
+
+def _live_coordinator(events: list[str], lifecycle) -> RunnerCommandRuntimeCoordinator:
+    return RunnerCommandRuntimeCoordinator(
+        intake=_Intake(verified=LIVE_VERIFIED),
+        durability=_Durability(events),
+        release_resolver=_Resolver(),
+        artifact_runtime=_ArtifactRuntime(),
+        development_artifact_runtime=None,
+        entry_point_loader=object(),
+        credential_resolver=_LiveCredentialResolver(),
+        engine_lifecycle=lifecycle,
+        delivery_policy=CommandDeliveryPolicy(in_progress_interval_seconds=0.01),
+        capability_binding=lambda verified: None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_confirmed_key_violation_is_signed_as_a_final_refusal() -> None:
+    from custos.core.engine_lifecycle import VenueCredentialRestrictionsError
+
+    events: list[str] = []
+    store = _LifecycleStore(_pending_state())
+    engine = _LiveEngine()
+    delivery = _Delivery()
+    lifecycle = _live_supervisor(
+        store,
+        engine,
+        VenueCredentialRestrictionsError("binance_key_withdrawals_enabled", violation=True),
+    )
+
+    result = await _live_coordinator(events, lifecycle).process(delivery)
+
+    assert result.status is RunnerCommandRuntimeStatus.TERMINAL_REJECTED
+    assert result.reason_code == "venue_credential_rejected:binance_key_withdrawals_enabled"
+    assert events == ["commit:venue_credential_rejected:binance_key_withdrawals_enabled"]
+    assert delivery.events == ["term"]
+    assert engine.events == []
+    assert store.events == ["load_state"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_key_reading_is_retried_not_refused() -> None:
+    from custos.core.engine_lifecycle import VenueCredentialRestrictionsError
+
+    events: list[str] = []
+    engine = _LiveEngine()
+    delivery = _Delivery()
+    lifecycle = _live_supervisor(
+        _LifecycleStore(_pending_state()),
+        engine,
+        VenueCredentialRestrictionsError("binance_rate_limited", violation=False),
+    )
+
+    result = await _live_coordinator(events, lifecycle).process(delivery)
+
+    assert result.status is RunnerCommandRuntimeStatus.RETRY_SCHEDULED
+    assert result.reason_code == "runtime_dependency_unavailable:binance_rate_limited"
+    assert events == []
+    assert delivery.events == ["nak:10.0"]
+    assert engine.events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("violation", [True, False])
+async def test_a_crash_restart_refused_by_the_key_reading_leaves_the_runner_running(
+    violation: bool,
+) -> None:
+    from custos.core.engine_lifecycle import (
+        EngineLifecycleDurableState,
+        VenueCredentialRestrictionsError,
+    )
+    from custos.core.engine_protocol import EngineLifecycleAuthority, EngineTerminalEvent
+
+    authority = EngineLifecycleAuthority.from_verified_command(LIVE_VERIFIED)
+    store = _LifecycleStore(
+        EngineLifecycleDurableState(
+            desired_status="applied",
+            applied_generation=1,
+            applied_command_fingerprint=LIVE_VERIFIED.command_fingerprint,
+            engine_handle="handle",
+            observed_status="ready",
+            restart_count=0,
+            quarantine_reason=None,
+        )
+    )
+    engine = _LiveEngine(
+        [
+            EngineTerminalEvent.from_authority(
+                authority, reason_code="zombie_disconnect", retryable=True
+            )
+        ]
+    )
+    reason = "binance_key_withdrawals_enabled" if violation else "binance_unreachable"
+    lifecycle = _live_supervisor(
+        store, engine, VenueCredentialRestrictionsError(reason, violation=violation)
+    )
+    coordinator = _live_coordinator([], lifecycle)
+
+    coordinator._start_engine_supervision(
+        delivery_id="delivery-1",
+        verified=LIVE_VERIFIED,
+        runtime_spec=_LiveRuntimeSpec().model_dump(mode="python"),
+        credential=await _LiveCredentialResolver().resolve(LIVE_VERIFIED, None),
+        artifact=SimpleNamespace(activation_id="activation-1", strategy=object()),
+        artifact_policy_id="policy-1",
+    )
+    task = coordinator._engine_supervisions[LIVE_VERIFIED.command.deployment_instance_id]
+    await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=2)
+    stop = asyncio.Event()
+    stop.set()
+    await asyncio.wait_for(coordinator.run_engine_supervision(stop), timeout=1)
+
+    assert coordinator._engine_supervision_failures.empty()
+    assert "deploy" not in engine.events
+    assert store.terminal == [
+        "venue_credential_rejected:binance_key_withdrawals_enabled"
+        if violation
+        else "restart_budget_exhausted:venue_credential_unavailable"
+    ]

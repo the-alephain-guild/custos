@@ -4,16 +4,18 @@ A live USDT-perpetual start used to rest on the ``permission_scope`` the operato
 wrote into the vault. This module asks Binance instead, through
 ``GET /sapi/v1/account/apiRestrictions``, and judges the answer closed: reading and
 futures trading are the only permissions that may be on, the IP restriction must
-be on, and anything else that is on -- including a field this runner has never
-seen -- refuses the key.
+be on, and every other field must be present and off. A field this runner has
+never seen passes only when its value is plainly ``false``; any other value
+refuses the key.
 
 Live only. The Demo and testnet hosts do not route ``/sapi`` (the pinned
 NautilusTrader fork's ``get_sapi_base_url`` returns no host for them), so a
-testnet start is reported as not read rather than verified.
+testnet start is reported as not read rather than verified. Binance spot uses
+the same endpoint, but its judgement is not written yet: a spot start is
+reported as not read, which refuses it in live.
 
 The field names follow Binance's public documentation and have not yet been
-checked against a real answer from the exchange; an unexpected field refuses the
-key rather than passing it.
+checked against a real answer from the exchange.
 
 non-custodial red line 0.1: the key and secret go into the request and nowhere
 else. No log line, error message or reason code carries them, the signed URL, or
@@ -25,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import http.client
 import json
 import re
 import time
@@ -43,7 +46,7 @@ from custos.core.engine_lifecycle import (
 )
 from custos.core.log import get_logger
 from custos.core.venue_proxy import VenueProxy
-from custos.engines.nautilus.ledger_http import USER_AGENT, NoVenueRedirect, VenueLedgerError
+from custos.engines.nautilus.ledger_http import USER_AGENT, VenueLedgerError, venue_opener
 
 _log = get_logger("custos.binance-key-restrictions")
 
@@ -52,8 +55,12 @@ API_RESTRICTIONS_PATH = "/sapi/v1/account/apiRestrictions"
 
 # The one connector whose live credential is judged by this reading.
 _PERPETUAL_CONNECTOR = "binance_perpetual"
+_SPOT_CONNECTOR = "binance"
 _RECV_WINDOW_MS = 5000
+# Bounds each socket operation (connect, each read), not the whole reading.
 _TIMEOUT_SECS = 10
+# Bounds the whole reading, from the request to the decoded answer.
+READ_DEADLINE_SECS = 30.0
 # The documented answer is a dozen flat fields; anything near this bound is not it.
 _MAX_RESPONSE_BYTES = 64 * 1024
 _ERROR_BODY_BYTES = 4096
@@ -61,7 +68,7 @@ _PRINTABLE_FIELD = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
 
 
 class KeyRestrictionsCode(StrEnum):
-    # The exchange's answer refuses the key.
+    # The exchange's answer refuses the key: final.
     WITHDRAWALS_ENABLED = "binance_key_withdrawals_enabled"
     INTERNAL_TRANSFER_ENABLED = "binance_key_internal_transfer_enabled"
     UNIVERSAL_TRANSFER_ENABLED = "binance_key_universal_transfer_enabled"
@@ -79,14 +86,16 @@ class KeyRestrictionsCode(StrEnum):
     FIELD_INVALID = "binance_key_field_invalid"
     RESPONSE_INVALID = "binance_key_response_invalid"
     KEY_REJECTED = "binance_key_rejected"
+    SIGNATURE_REJECTED = "binance_signature_rejected"
     KEY_TYPE_UNSUPPORTED = "binance_key_type_unsupported"
     CREDENTIAL_INCOMPLETE = "binance_credential_incomplete"
-    # The reading could not be taken.
+    # The reading could not be taken: may pass on a later attempt.
     CLOCK_SKEW = "binance_clock_skew"
     RATE_LIMITED = "binance_rate_limited"
     IP_BANNED = "binance_ip_banned"
     HTTP_ERROR = "binance_http_error"
     UNREACHABLE = "binance_unreachable"
+    READ_DEADLINE_EXCEEDED = "binance_read_deadline_exceeded"
     RESPONSE_UNREADABLE = "binance_response_unreadable"
 
 
@@ -114,7 +123,14 @@ _KNOWN_FIELDS = frozenset(
     [name for name, _code in _MUST_BE_OFF + _MUST_BE_ON] + list(_METADATA_FIELDS)
 )
 
+# Binance error codes, from its public error-code documentation.
+# -2014 malformed key, -2015 invalid key, an IP outside the key's restriction or a
+# key without the permission: the exchange refuses this credential.
 _KEY_REJECTED_VENUE_CODES = frozenset({-2014, -2015})
+# -1022 an invalid signature: the secret does not match the key, which does not
+# pass by retrying.
+_SIGNATURE_REJECTED_VENUE_CODE = -1022
+# -1021 a timestamp outside the receive window: the runner's clock, which can pass.
 _CLOCK_SKEW_VENUE_CODE = -1021
 
 
@@ -134,7 +150,11 @@ class KeyRestrictionsJudgement:
 
 
 class BinanceKeyRestrictionsError(VenueCredentialRestrictionsError):
-    """A refused key (``violation``) or a reading that could not be taken."""
+    """A refused key (``violation``) or a reading that could not be taken.
+
+    ``error_type`` names the transport exception behind a failed reading, by type
+    only: its message may carry an address or a request.
+    """
 
     def __init__(
         self,
@@ -144,12 +164,14 @@ class BinanceKeyRestrictionsError(VenueCredentialRestrictionsError):
         fields: tuple[str, ...] = (),
         http_status: int | None = None,
         venue_code: int | None = None,
+        error_type: str | None = None,
     ) -> None:
         super().__init__(code.value, violation=violation)
         self.code = code
         self.fields = fields
         self.http_status = http_status
         self.venue_code = venue_code
+        self.error_type = error_type
 
 
 def judge_key_restrictions(payload: object) -> KeyRestrictionsJudgement:
@@ -229,6 +251,12 @@ def _reject_constant(_value: str) -> object:
     raise ValueError("non-finite JSON constant")
 
 
+def sign_query(secret: str, query: str) -> str:
+    """Binance's HMAC SHA256 signature of a signed request's query string, in hex."""
+
+    return hmac.new(secret.encode("utf-8"), query.encode("ascii"), hashlib.sha256).hexdigest()
+
+
 class BinanceKeyRestrictionsReader:
     """One signed, read-only request to Binance's live ``/sapi`` host."""
 
@@ -260,15 +288,10 @@ class BinanceKeyRestrictionsReader:
             )
         self._api_key = api_key
         self._api_secret = api_secret
-        if opener is None:
-            # An explicit, possibly empty, proxy table: urllib would otherwise route
-            # through whatever HTTPS_PROXY the process inherited. The key's IP
-            # restriction must match the route the engine's own clients take.
-            proxies = {"http": proxy.url, "https": proxy.url} if proxy is not None else {}
-            opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler(proxies), NoVenueRedirect()
-            )
-        self._opener = opener
+        # The operator's venue proxy for every request, whatever NO_PROXY says, or a
+        # direct connection; never the process's own proxy. The key's IP restriction
+        # must name the address the engine's clients reach the venue from.
+        self._opener = opener if opener is not None else venue_opener(proxy)
         self._clock_ms = clock_ms or (lambda: time.time_ns() // 1_000_000)
 
     def read(self) -> object:
@@ -277,11 +300,9 @@ class BinanceKeyRestrictionsReader:
         query = urllib.parse.urlencode(
             {"recvWindow": _RECV_WINDOW_MS, "timestamp": self._clock_ms()}
         )
-        signature = hmac.new(
-            self._api_secret.encode("utf-8"), query.encode("ascii"), hashlib.sha256
-        ).hexdigest()
         request = urllib.request.Request(
-            f"{SAPI_LIVE_BASE_URL}{API_RESTRICTIONS_PATH}?{query}&signature={signature}",
+            f"{SAPI_LIVE_BASE_URL}{API_RESTRICTIONS_PATH}?{query}"
+            f"&signature={sign_query(self._api_secret, query)}",
             headers={
                 "Accept": "application/json",
                 "User-Agent": USER_AGENT,
@@ -295,9 +316,17 @@ class BinanceKeyRestrictionsReader:
                 payload = response.read(_MAX_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as error:
             raise _http_failure(error) from None
-        except (urllib.error.URLError, OSError, ValueError, VenueLedgerError):
+        except (
+            urllib.error.URLError,
+            OSError,
+            ValueError,
+            http.client.HTTPException,
+            VenueLedgerError,
+        ) as error:
             raise BinanceKeyRestrictionsError(
-                KeyRestrictionsCode.UNREACHABLE, violation=False
+                KeyRestrictionsCode.UNREACHABLE,
+                violation=False,
+                error_type=type(error).__name__,
             ) from None
         if status != 200:
             raise BinanceKeyRestrictionsError(
@@ -325,9 +354,12 @@ def _decode(payload: bytes) -> object:
             fields=(_printable(str(error)),),
             http_status=200,
         ) from None
-    except (ValueError, UnicodeError, RecursionError):
+    except (ValueError, UnicodeError, RecursionError) as error:
         raise BinanceKeyRestrictionsError(
-            KeyRestrictionsCode.RESPONSE_UNREADABLE, violation=False, http_status=200
+            KeyRestrictionsCode.RESPONSE_UNREADABLE,
+            violation=False,
+            http_status=200,
+            error_type=type(error).__name__,
         ) from None
 
 
@@ -339,9 +371,9 @@ def _http_failure(error: urllib.error.HTTPError) -> BinanceKeyRestrictionsError:
     elif status == 429:
         code, violation = KeyRestrictionsCode.RATE_LIMITED, False
     elif venue_code in _KEY_REJECTED_VENUE_CODES:
-        # Invalid key, an IP outside the key's restriction, or a key without the
-        # permission: the exchange refuses this credential, which is not transient.
         code, violation = KeyRestrictionsCode.KEY_REJECTED, True
+    elif venue_code == _SIGNATURE_REJECTED_VENUE_CODE:
+        code, violation = KeyRestrictionsCode.SIGNATURE_REJECTED, True
     elif venue_code == _CLOCK_SKEW_VENUE_CODE:
         code, violation = KeyRestrictionsCode.CLOCK_SKEW, False
     else:
@@ -367,6 +399,7 @@ async def verify_live_key_restrictions(
     proxy: VenueProxy | None = None,
     opener: Any | None = None,
     clock_ms: Callable[[], int] | None = None,
+    deadline_secs: float = READ_DEADLINE_SECS,
 ) -> VenueCredentialRestrictions:
     """Read the live key's restrictions and refuse it unless the judgement passes."""
 
@@ -375,7 +408,17 @@ async def verify_live_key_restrictions(
         reader = BinanceKeyRestrictionsReader(
             credential, proxy=proxy, opener=opener, clock_ms=clock_ms
         )
-        payload = await asyncio.to_thread(reader.read)
+        try:
+            # A thread cannot be cancelled: past the deadline the reading is given
+            # up and its answer discarded, while the thread itself ends when its
+            # socket timeout does.
+            payload = await asyncio.wait_for(asyncio.to_thread(reader.read), deadline_secs)
+        except TimeoutError:
+            raise BinanceKeyRestrictionsError(
+                KeyRestrictionsCode.READ_DEADLINE_EXCEEDED,
+                violation=False,
+                error_type="TimeoutError",
+            ) from None
         judgement = judge_key_restrictions(payload)
         if not judgement.accepted:
             raise BinanceKeyRestrictionsError(
@@ -392,6 +435,7 @@ async def verify_live_key_restrictions(
             fields=list(error.fields),
             http_status=error.http_status,
             venue_code=error.venue_code,
+            error_type=error.error_type,
             key_hash=key_hash,
         )
         raise
@@ -407,14 +451,20 @@ def binance_credential_restrictions_check(
     opener: Any | None = None,
     clock_ms: Callable[[], int] | None = None,
 ) -> VenueCredentialRestrictionsCheck:
-    """The start-time check the engine lifecycle asks before a real-venue start."""
+    """The check the engine lifecycle asks before it starts or restarts an engine."""
 
     async def check(
         connector: str, trading_mode: str, credential: Mapping[str, Any]
     ) -> VenueCredentialRestrictions:
+        if connector == _SPOT_CONNECTOR:
+            # Spot reads the same endpoint but needs its own judgement (spot trading
+            # on, futures off), which is not written: no spot key is read or passed.
+            return VenueCredentialRestrictions(
+                status="not_read", reason_code="binance_spot_key_restrictions_unjudged"
+            )
         if connector != _PERPETUAL_CONNECTOR:
             return VenueCredentialRestrictions(
-                status="not_applicable", reason_code="venue_has_no_restrictions_reading"
+                status="not_applicable", reason_code="venue_restrictions_reading_not_implemented"
             )
         if trading_mode != "live":
             return VenueCredentialRestrictions(
@@ -429,6 +479,7 @@ def binance_credential_restrictions_check(
 
 __all__ = [
     "API_RESTRICTIONS_PATH",
+    "READ_DEADLINE_SECS",
     "SAPI_LIVE_BASE_URL",
     "BinanceKeyRestrictionsError",
     "BinanceKeyRestrictionsReader",
@@ -437,5 +488,6 @@ __all__ = [
     "KeyRestrictionsJudgement",
     "binance_credential_restrictions_check",
     "judge_key_restrictions",
+    "sign_query",
     "verify_live_key_restrictions",
 ]

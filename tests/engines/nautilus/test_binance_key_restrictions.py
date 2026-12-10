@@ -13,9 +13,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import http.client
 import importlib.metadata
 import io
 import json
+import socket
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -28,14 +32,17 @@ from custos.core.engine_lifecycle import VenueCredentialRestrictionsError
 from custos.core.venue_proxy import VenueProxy
 from custos.engines.nautilus.binance_key_restrictions import (
     API_RESTRICTIONS_PATH,
+    READ_DEADLINE_SECS,
     SAPI_LIVE_BASE_URL,
     BinanceKeyRestrictionsError,
     BinanceKeyRestrictionsReader,
     KeyRestrictionsCode,
     binance_credential_restrictions_check,
     judge_key_restrictions,
+    sign_query,
     verify_live_key_restrictions,
 )
+from custos.engines.nautilus.ledger_http import ForcedVenueProxy
 
 API_KEY = "fake-binance-api-key-0123456789abcdef"
 API_SECRET = "fake-binance-api-secret-fedcba9876543210"
@@ -303,21 +310,122 @@ def test_the_reading_is_one_signed_get_to_the_live_sapi_host() -> None:
     assert opener.timeouts == [10]
 
 
-def test_the_reading_takes_the_operator_proxy_and_ignores_the_process_proxy() -> None:
-    proxy = VenueProxy.parse("http://user:pass@proxy.example:3128")
+def test_the_signature_matches_binance_s_published_hmac_example() -> None:
+    # The worked HMAC SHA256 example of Binance's "Signed endpoint" documentation:
+    # its documentation secret, query string and resulting signature.
+    secret = "NhqPtmdSJYdKjVHjA7PZj4Mge3R5YNiP1e3UZjInClVN65XAbvqqM6A7H5fATj0j"
+    query = (
+        "symbol=LTCBTC&side=BUY&type=LIMIT&timeInForce=GTC&quantity=1&price=0.1"
+        "&recvWindow=5000&timestamp=1499827319559"
+    )
 
-    def proxies(reader: BinanceKeyRestrictionsReader) -> dict[str, str]:
-        found: dict[str, str] = {}
-        for handler in reader._opener.handlers:  # type: ignore[union-attr]
-            if isinstance(handler, urllib.request.ProxyHandler):
-                found.update(handler.proxies)
-        return found
+    assert sign_query(secret, query) == (
+        "c8db56825ae71d6d79447849e617115f4a920fa2acdcab2b053c4b2838bd6b71"
+    )
 
-    assert proxies(BinanceKeyRestrictionsReader(CREDENTIAL, proxy=proxy)) == {
-        "http": proxy.url,
-        "https": proxy.url,
-    }
-    assert proxies(BinanceKeyRestrictionsReader(CREDENTIAL)) == {}
+
+def test_the_reading_signs_its_own_query_with_the_published_function() -> None:
+    opener = _json_opener(_accepted())
+
+    _read(opener)
+
+    (request,) = opener.requests
+    unsigned, _, signature_part = urllib.parse.urlsplit(request.full_url).query.rpartition("&")
+    assert signature_part == f"signature={sign_query(API_SECRET, unsigned)}"
+
+
+class _LoopbackProxy:
+    """A loopback listener that records what a client sends it and refuses the tunnel."""
+
+    def __init__(self) -> None:
+        self.server = socket.socket()
+        self.server.bind(("127.0.0.1", 0))
+        self.server.listen(1)
+        self.port = self.server.getsockname()[1]
+        self.received = b""
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self) -> None:
+        connection, _ = self.server.accept()
+        connection.settimeout(3)
+        try:
+            while b"\r\n\r\n" not in self.received:
+                chunk = connection.recv(4096)
+                if not chunk:
+                    break
+                self.received += chunk
+            connection.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+        finally:
+            connection.close()
+            self.server.close()
+
+
+@pytest.fixture
+def loopback_only(monkeypatch) -> list[str]:
+    """Refuse every connection that does not go to the loopback address."""
+
+    attempted: list[str] = []
+    real = socket.create_connection
+
+    def create_connection(address, *args, **kwargs):
+        attempted.append(str(address[0]))
+        if address[0] != "127.0.0.1":
+            raise OSError("test refused a non-loopback connection")
+        return real(address, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "create_connection", create_connection)
+    return attempted
+
+
+@pytest.mark.parametrize("bypass", ["*", ".binance.com", "api.binance.com"])
+def test_the_reading_goes_through_the_operator_proxy_whatever_no_proxy_says(
+    monkeypatch, loopback_only: list[str], bypass: str
+) -> None:
+    for name in ("no_proxy", "NO_PROXY"):
+        monkeypatch.setenv(name, bypass)
+    monkeypatch.setenv("HTTPS_PROXY", "http://elsewhere.example:3128")
+    listener = _LoopbackProxy()
+    proxy = VenueProxy.parse(f"http://alice:proxy-pass@127.0.0.1:{listener.port}")
+
+    with pytest.raises(BinanceKeyRestrictionsError) as caught:
+        BinanceKeyRestrictionsReader(CREDENTIAL, proxy=proxy, clock_ms=lambda: NOW_MS).read()
+    listener.thread.join(3)
+
+    assert loopback_only == ["127.0.0.1"]
+    request_line, _, headers = listener.received.decode("latin-1").partition("\r\n")
+    assert request_line == "CONNECT api.binance.com:443 HTTP/1.1"
+    assert "Proxy-Authorization: Basic YWxpY2U6cHJveHktcGFzcw==" in headers
+    assert API_KEY not in listener.received.decode("latin-1")
+    assert caught.value.code is KeyRestrictionsCode.UNREACHABLE
+
+
+def test_without_an_operator_proxy_the_process_proxy_is_ignored(
+    monkeypatch, loopback_only: list[str]
+) -> None:
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:9")
+
+    with pytest.raises(BinanceKeyRestrictionsError):
+        BinanceKeyRestrictionsReader(CREDENTIAL, clock_ms=lambda: NOW_MS).read()
+
+    assert loopback_only == ["api.binance.com"]
+
+
+def test_the_forced_proxy_keeps_the_venue_host_and_tunnels_to_it() -> None:
+    forced = ForcedVenueProxy(VenueProxy.parse("http://proxy.example"))
+    request = urllib.request.Request(f"{SAPI_LIVE_BASE_URL}{API_RESTRICTIONS_PATH}")
+
+    opener = urllib.request.build_opener()
+    (https,) = [h for h in opener.handlers if isinstance(h, urllib.request.HTTPSHandler)]
+    request = https.https_request(request)
+    request = forced.https_request(request)
+
+    assert forced.handler_order > urllib.request.HTTPSHandler.handler_order
+    assert request.host == "proxy.example:80"
+    assert request._tunnel_host == "api.binance.com"
+    assert request.unredirected_hdrs["Host"] == "api.binance.com"
+    assert "Proxy-authorization" not in request.unredirected_hdrs
 
 
 @pytest.mark.parametrize("key_type", ["ED25519", "RSA", "rsa"])
@@ -361,6 +469,12 @@ def test_an_incomplete_credential_is_refused_before_anything_is_sent(missing: st
             400,
             {"code": -2014, "msg": "API-key format invalid."},
             KeyRestrictionsCode.KEY_REJECTED,
+            True,
+        ),
+        (
+            400,
+            {"code": -1022, "msg": "Signature for this request is not valid."},
+            KeyRestrictionsCode.SIGNATURE_REJECTED,
             True,
         ),
         (
@@ -429,8 +543,82 @@ def test_a_timeout_is_a_read_failure_not_a_violation() -> None:
 
 
 @pytest.mark.parametrize(
+    "error",
+    [
+        http.client.IncompleteRead(b"partial"),
+        http.client.LineTooLong("header line"),
+        http.client.RemoteDisconnected("closed"),
+    ],
+)
+def test_a_broken_http_exchange_is_a_read_failure_named_by_its_type(error) -> None:
+    with capture_logs() as events, pytest.raises(BinanceKeyRestrictionsError) as caught:
+        _verify(_Opener(error=error))
+
+    assert caught.value.code is KeyRestrictionsCode.UNREACHABLE
+    assert caught.value.violation is False
+    assert caught.value.error_type == type(error).__name__
+    (logged,) = [e for e in events if e["event"] == "binance_key_restrictions_refused"]
+    assert logged["error_type"] == type(error).__name__
+
+
+def test_a_transport_failure_is_logged_with_its_type_only() -> None:
+    with capture_logs() as events, pytest.raises(BinanceKeyRestrictionsError):
+        _verify(_Opener(error=urllib.error.URLError(f"refused for {API_KEY}")))
+
+    (logged,) = [e for e in events if e["event"] == "binance_key_restrictions_refused"]
+    assert logged["error_type"] == "URLError"
+    assert API_KEY not in json.dumps(events, default=str)
+
+
+@dataclass
+class _HangingOpener(_Opener):
+    release: threading.Event = field(default_factory=threading.Event)
+
+    def open(self, request: urllib.request.Request, timeout: float) -> _Response:
+        self.requests.append(request)
+        self.release.wait(5)
+        return _Response(json.dumps(_accepted()).encode())
+
+
+def test_a_reading_that_outlives_its_deadline_is_a_read_failure() -> None:
+    opener = _HangingOpener()
+
+    async def scenario() -> tuple[BinanceKeyRestrictionsError, float]:
+        started = time.monotonic()
+        try:
+            await verify_live_key_restrictions(
+                CREDENTIAL, opener=opener, clock_ms=lambda: NOW_MS, deadline_secs=0.2
+            )
+        except BinanceKeyRestrictionsError as error:
+            return error, time.monotonic() - started
+        finally:
+            # The abandoned thread is released so the test loop can close.
+            opener.release.set()
+        raise AssertionError("the reading should have outlived its deadline")
+
+    error, elapsed = asyncio.run(scenario())
+
+    assert elapsed < 2
+    assert error.code is KeyRestrictionsCode.READ_DEADLINE_EXCEEDED
+    assert error.violation is False
+
+
+def test_the_default_deadline_bounds_the_whole_reading() -> None:
+    assert 10 < READ_DEADLINE_SECS <= 60
+
+
+def _padded_json(size: int) -> bytes:
+    body = json.dumps(_accepted()).encode()
+    return body[:-1] + b" " * (size - len(body)) + b"}"
+
+
+def test_a_valid_answer_just_under_the_bound_is_read() -> None:
+    assert _read(_Opener(body=_padded_json(64 * 1024))) == _accepted()
+
+
+@pytest.mark.parametrize(
     "body",
-    [b"not json", b"", b'{"ipRestrict": NaN}', b"{" * 2 + b"x" * (64 * 1024)],
+    [b"not json", b"", b'{"ipRestrict": NaN}', _padded_json(64 * 1024 + 1)],
 )
 def test_an_unreadable_200_body_is_a_read_failure(body: bytes) -> None:
     with pytest.raises(BinanceKeyRestrictionsError) as caught:
@@ -494,17 +682,29 @@ def test_testnet_is_marked_not_read_and_never_calls_sapi() -> None:
     assert opener.requests == []
 
 
-@pytest.mark.parametrize(
-    ("connector", "mode"),
-    [("binance", "live"), ("okx_perpetual", "live"), ("sodex_perpetual", "live")],
-)
-def test_other_connectors_have_no_exchange_reading(connector: str, mode: str) -> None:
+@pytest.mark.parametrize("mode", ["live", "testnet"])
+def test_binance_spot_is_not_judged_and_says_so(mode: str) -> None:
     opener = _json_opener(_accepted())
     check = binance_credential_restrictions_check(opener=opener, clock_ms=lambda: NOW_MS)
 
-    outcome = asyncio.run(check(connector, mode, CREDENTIAL))
+    outcome = asyncio.run(check("binance", mode, CREDENTIAL))
+
+    assert outcome.status == "not_read"
+    assert outcome.reason_code == "binance_spot_key_restrictions_unjudged"
+    assert opener.requests == []
+
+
+@pytest.mark.parametrize(
+    "connector", ["okx", "okx_perpetual", "sodex", "sodex_perpetual", "papertrade"]
+)
+def test_venues_without_an_implemented_reading_say_so(connector: str) -> None:
+    opener = _json_opener(_accepted())
+    check = binance_credential_restrictions_check(opener=opener, clock_ms=lambda: NOW_MS)
+
+    outcome = asyncio.run(check(connector, "live", CREDENTIAL))
 
     assert outcome.status == "not_applicable"
+    assert outcome.reason_code == "venue_restrictions_reading_not_implemented"
     assert opener.requests == []
 
 

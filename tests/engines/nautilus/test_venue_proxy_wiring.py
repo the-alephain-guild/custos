@@ -16,7 +16,11 @@ pytest.importorskip("nautilus_trader")
 
 from custos.core.venue_proxy import VenueProxy  # noqa: E402
 from custos.engines.nautilus import venue_binance  # noqa: E402
-from custos.engines.nautilus.binance_ledger import BinanceVenueLedgerSource  # noqa: E402
+from custos.engines.nautilus.binance_ledger import (  # noqa: E402
+    BinanceVenueLedgerError,
+    BinanceVenueLedgerSource,
+)
+from custos.engines.nautilus.ledger_http import ForcedVenueProxy  # noqa: E402
 
 SECRET = "hunter2-proxy-secret"
 PROXY = VenueProxy.parse(f"http://alice:{SECRET}@proxy.example:8080")
@@ -90,20 +94,21 @@ def test_without_a_proxy_the_clients_connect_directly(monkeypatch) -> None:
     assert execution["proxy_url"] is None
 
 
-def _proxies(ledger: BinanceVenueLedgerSource) -> dict[str, str]:
-    # An empty ProxyHandler registers no protocol methods, so the opener keeps
-    # no handler at all for it: no proxy handler means a direct connection.
-    proxies: dict[str, str] = {}
+def _route(ledger: BinanceVenueLedgerSource) -> str | None:
+    # The process-environment ProxyHandler must stay empty (an empty one registers
+    # no protocol methods); the venue proxy, if any, is the forced handler.
     for handler in ledger._opener.handlers:
         if isinstance(handler, urllib.request.ProxyHandler):
-            proxies.update(handler.proxies)
-    return proxies
+            assert handler.proxies == {}
+    forced = [h for h in ledger._opener.handlers if isinstance(h, ForcedVenueProxy)]
+    assert len(forced) <= 1
+    return forced[0].proxy.url if forced else None
 
 
 def test_the_ledger_reads_through_the_proxy() -> None:
     ledger = venue_binance.venue_ledger_source(_spec(), _credential(), proxy=PROXY)
 
-    assert _proxies(ledger) == {"http": PROXY.url, "https": PROXY.url}
+    assert _route(ledger) == PROXY.url
 
 
 def test_the_ledger_ignores_a_machine_wide_proxy(monkeypatch) -> None:
@@ -113,7 +118,55 @@ def test_the_ledger_ignores_a_machine_wide_proxy(monkeypatch) -> None:
 
     ledger = venue_binance.venue_ledger_source(_spec(), _credential())
 
-    assert _proxies(ledger) == {}
+    assert _route(ledger) is None
+
+
+def test_the_ledger_goes_through_the_proxy_whatever_no_proxy_says(monkeypatch) -> None:
+    # urllib's own ProxyHandler consults NO_PROXY and would send this read direct,
+    # while the engine's clients keep using the proxy: two egress addresses.
+    import socket
+    import threading
+
+    for name in ("no_proxy", "NO_PROXY"):
+        monkeypatch.setenv(name, "*")
+    attempted: list[str] = []
+    real = socket.create_connection
+
+    def create_connection(address, *args, **kwargs):
+        attempted.append(str(address[0]))
+        if address[0] != "127.0.0.1":
+            raise OSError("test refused a non-loopback connection")
+        return real(address, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "create_connection", create_connection)
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    received: list[bytes] = []
+
+    def serve() -> None:
+        connection, _ = server.accept()
+        connection.settimeout(3)
+        try:
+            received.append(connection.recv(4096))
+            connection.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+        finally:
+            connection.close()
+            server.close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    proxy = VenueProxy.parse(f"http://127.0.0.1:{server.getsockname()[1]}")
+    ledger = venue_binance.venue_ledger_source(
+        _spec("binance_perpetual"), _credential(), proxy=proxy
+    )
+
+    with pytest.raises(BinanceVenueLedgerError):
+        ledger._request_json("https://demo-fapi.binance.com/fapi/v1/time", headers={})
+    thread.join(3)
+
+    assert attempted == ["127.0.0.1"]
+    assert received[0].startswith(b"CONNECT demo-fapi.binance.com:443 HTTP/1.1\r\n")
 
 
 def test_a_venue_without_proxy_support_refuses_to_deploy_behind_one() -> None:

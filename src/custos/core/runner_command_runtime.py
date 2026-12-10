@@ -34,6 +34,7 @@ from custos.artifacts.runtime import (
 from custos.core.engine_lifecycle import (
     EngineLifecycleBlocked,
     EngineLifecycleQuarantined,
+    EngineLifecycleRefused,
     EngineLifecycleSupervisor,
 )
 from custos.core.engine_protocol import EngineNodeCapacity, EngineReadyReceipt
@@ -914,6 +915,9 @@ def _classify_failure(error: Exception) -> _Failure:
         return _Failure(_FailureKind.REFUSED, _reason_code("artifact_authority_rejected", error))
     if isinstance(error, RunnerCredentialResolutionRejected | ArtifactRuntimeActivationError):
         return _Failure(_FailureKind.REFUSED, _reason_code("runtime_authority_rejected", error))
+    if isinstance(error, EngineLifecycleRefused):
+        # The lifecycle names the gate that refused and its closed code itself.
+        return _Failure(_FailureKind.REFUSED, error.reason_code)
     if isinstance(error, RunnerEngineOccupied):
         return _Failure(_FailureKind.REFUSED, f"runtime_capacity_rejected:{error.reason_code}")
     if isinstance(error, RunnerEngineReleasing):

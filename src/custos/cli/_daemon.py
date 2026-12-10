@@ -127,7 +127,12 @@ from custos.core.runner_safety_policy import (
 from custos.core.runner_safety_policy_authority import RunnerSafetyPolicyAuthorityClient
 from custos.core.runner_toml import RunnerToml
 from custos.core.runtime_identity import observe_runtime_identity, require_declared_runtime
-from custos.core.venue_proxy import VenueProxyError, venue_proxy_from_environment
+from custos.core.venue_proxy import (
+    VenueProxy,
+    VenueProxyError,
+    require_no_process_proxy,
+    venue_proxy_from_environment,
+)
 from custos.engines.nautilus.runtime_loader import NautilusRuntimeEntryPointLoaderV1
 
 log = logging.getLogger("custos")
@@ -139,6 +144,8 @@ log = logging.getLogger("custos")
 _slog = get_logger("custos.supervision")
 
 _AVAILABLE_ENGINES = {"nautilus", "sandbox-sim"}
+# The default of ``_build_host``'s venue proxy: read CUSTOS_VENUE_PROXY_URL there.
+_PROXY_FROM_ENVIRONMENT: Final = object()
 
 
 class RunnerExecutionHost(ExecutionEngineProtocol, RunnerFactHost, Protocol):
@@ -395,12 +402,14 @@ def _build_host(
     state_store: RunnerStateStore | None = None,
     ledger_credential_resolver=None,
     papertrade_stop_credential_resolver=None,
+    venue_proxy: VenueProxy | None | object = _PROXY_FROM_ENVIRONMENT,
 ) -> RunnerExecutionHost:
     """Pick the execution engine host from the clean-break ``--engine`` enum.
 
     ``nautilus`` selects the real ``NtTradingNodeHost`` and ``sandbox-sim``
     selects the deterministic sandbox-only simulator. Execution admission rejects
-    testnet and live before the simulator can deploy.
+    testnet and live before the simulator can deploy. The daemon passes the venue
+    proxy it read once; without one the host reads ``CUSTOS_VENUE_PROXY_URL`` itself.
     """
     engine = getattr(args, "engine", "nautilus")
     if engine not in _AVAILABLE_ENGINES:
@@ -417,10 +426,13 @@ def _build_host(
     if engine == "nautilus":
         from custos.engines.nautilus.host import NtTradingNodeHost
 
-        try:
-            venue_proxy = venue_proxy_from_environment(os.environ)
-        except VenueProxyError as error:
-            raise SystemExit(str(error)) from None
+        if venue_proxy is _PROXY_FROM_ENVIRONMENT:
+            try:
+                venue_proxy = venue_proxy_from_environment(os.environ)
+            except VenueProxyError as error:
+                raise SystemExit(str(error)) from None
+        if venue_proxy is not None and not isinstance(venue_proxy, VenueProxy):
+            raise TypeError("the venue proxy must be a VenueProxy or None")
         if venue_proxy is not None:
             _slog.info("runner_venue_proxy_configured", proxy=venue_proxy.redacted)
         return NtTradingNodeHost(
@@ -469,8 +481,32 @@ def _engine_node_capacity(engine: str, host: object) -> EngineNodeCapacity | Non
     return host
 
 
-def _venue_credential_restrictions(engine: str) -> VenueCredentialRestrictionsCheck | None:
-    """The venue's own reading of a real-venue credential, asked before each start.
+def _daemon_venue_proxy(
+    environ: Mapping[str, str], *, engine: str, live_enabled: bool
+) -> VenueProxy | None:
+    """Read the venue proxy once, for the engine host and the credential reading alike.
+
+    A runner that may start live refuses process-wide proxy variables: the
+    engine's clients could follow them while the runner's own reads follow only
+    the venue proxy, and a key's IP restriction would then be checked from one
+    address and used from another.
+    """
+
+    if engine != "nautilus":
+        return None
+    try:
+        proxy = venue_proxy_from_environment(environ)
+        if live_enabled:
+            require_no_process_proxy(environ)
+    except VenueProxyError as error:
+        raise SystemExit(str(error)) from None
+    return proxy
+
+
+def _venue_credential_restrictions(
+    engine: str, venue_proxy: VenueProxy | None
+) -> VenueCredentialRestrictionsCheck | None:
+    """The venue's own reading of a real-venue credential, asked before an engine starts.
 
     Only the nautilus engine reaches a real venue; without a check the lifecycle
     refuses every live start. The reading goes through the same operator proxy as
@@ -484,11 +520,24 @@ def _venue_credential_restrictions(engine: str) -> VenueCredentialRestrictionsCh
         binance_credential_restrictions_check,
     )
 
-    try:
-        proxy = venue_proxy_from_environment(os.environ)
-    except VenueProxyError as error:
-        raise SystemExit(str(error)) from None
-    return binance_credential_restrictions_check(proxy=proxy)
+    return binance_credential_restrictions_check(proxy=venue_proxy)
+
+
+def _build_engine_lifecycle(
+    *,
+    engine: str,
+    host: object,
+    state_store: object,
+    live_enabled: bool,
+    venue_proxy: VenueProxy | None,
+) -> EngineLifecycleSupervisor:
+    return EngineLifecycleSupervisor(
+        engine=host,
+        state_store=state_store,
+        artifact_capability=ArtifactRuntimeCapabilityV1.production_ready(),
+        config=EngineLifecycleConfig(live_execution_enabled=live_enabled),
+        venue_credential_restrictions=_venue_credential_restrictions(engine, venue_proxy),
+    )
 
 
 async def _recover_durable_commands(
@@ -1372,6 +1421,12 @@ async def run_daemon(args: argparse.Namespace) -> int:
                         platform_registry, state_store
                     )
             ledger_credential_resolver = VaultRunnerCredentialResolverV1(_build_vault(args))
+            engine_name = getattr(args, "engine", "nautilus")
+            venue_proxy = _daemon_venue_proxy(
+                os.environ,
+                engine=engine_name,
+                live_enabled=runtime_admission is not None,
+            )
             host = _build_host(
                 args,
                 native_runtime_artifact_identity=native_runtime_artifact_identity,
@@ -1386,16 +1441,14 @@ async def run_daemon(args: argparse.Namespace) -> int:
                     safety_policy_resolver=safety_policy_resolver,
                     boundaries=runner_safety_boundaries,
                 ),
+                venue_proxy=venue_proxy,
             )
-            artifact_capability = ArtifactRuntimeCapabilityV1.production_ready()
-            lifecycle = EngineLifecycleSupervisor(
-                engine=host,
+            lifecycle = _build_engine_lifecycle(
+                engine=engine_name,
+                host=host,
                 state_store=state_store,
-                artifact_capability=artifact_capability,
-                config=EngineLifecycleConfig(live_execution_enabled=runtime_admission is not None),
-                venue_credential_restrictions=_venue_credential_restrictions(
-                    getattr(args, "engine", "nautilus")
-                ),
+                live_enabled=runtime_admission is not None,
+                venue_proxy=venue_proxy,
             )
             # A stop whose node was still being reaped when the last process ended
             # is settled before any command is taken: that node ended with its process.

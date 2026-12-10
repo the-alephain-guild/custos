@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
@@ -44,14 +45,55 @@ class EngineLifecycleQuarantined(EngineLifecycleError):
     """The durable restart budget is exhausted or a terminal event is final."""
 
 
+_CLOSED_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+
+
+def _closed_reason(value: object) -> str:
+    # A check's reason code is committed with the outcome; only a closed code is.
+    if isinstance(value, str) and _CLOSED_CODE.fullmatch(value):
+        return value
+    return "venue_credential_reason_invalid"
+
+
+@dataclass(frozen=True, slots=True)
+class _ClosedReasonCode:
+    # The runner command classifier renders ``error.code.value`` into the reason
+    # code it commits, as it does for every other closed-code error.
+    value: str
+
+
+class EngineLifecycleRefused(EngineLifecycleError):
+    """A start refused for good: a decision about the command, not a passing condition.
+
+    The runner command classifier commits it as a final refusal with the reason
+    code ``<refusal_kind>:<code>`` and never retries it. Both parts are closed
+    codes, so a refusal carries no free text into what is signed; the message is
+    the reason code alone. ``refusal_kind`` names the gate that refused, for
+    example ``venue_credential_rejected``.
+    """
+
+    def __init__(self, refusal_kind: str, code: str) -> None:
+        for part in (refusal_kind, code):
+            if not isinstance(part, str) or not _CLOSED_CODE.fullmatch(part):
+                raise ValueError("a final refusal takes closed lowercase codes only")
+        super().__init__(f"{refusal_kind}:{code}")
+        self.refusal_kind = refusal_kind
+        self.code = _ClosedReasonCode(code)
+
+    @property
+    def reason_code(self) -> str:
+        return f"{self.refusal_kind}:{self.code.value}"
+
+
 @dataclass(frozen=True, slots=True)
 class VenueCredentialRestrictions:
-    """What the venue itself says about a credential's restrictions.
+    """What the venue's reading of a credential's restrictions came to.
 
     ``verified``: the venue was asked and the answer passed its closed judgement.
-    ``not_read``: the venue has such a reading, but not in this environment, so
-    only the operator's declared scope stands; never presented as verified.
-    ``not_applicable``: the venue offers no such reading at all.
+    ``not_read``: no reading was taken for this connector and mode, so only the
+    operator's declared scope stands; never presented as verified, and refused in
+    live. ``not_applicable``: no reading is implemented for this venue yet; the
+    declared scope alone admits it.
     """
 
     status: Literal["verified", "not_read", "not_applicable"]
@@ -61,9 +103,11 @@ class VenueCredentialRestrictions:
 class VenueCredentialRestrictionsError(RuntimeError):
     """The venue's reading refused a credential, or the reading could not be taken.
 
-    ``violation`` separates an answer that refuses the credential from a read that
-    failed. The message is fixed text and the reason code only: it never carries
-    the credential, a request URL or a venue response body.
+    ``violation`` is true when the answer settles the matter (an enabled
+    permission, a key the venue rejects): the start is refused for good. It is
+    false when the reading failed and may pass on a later attempt. The message is
+    fixed text and the reason code only: it never carries the credential, a
+    request URL or a venue response body.
     """
 
     def __init__(self, reason_code: str, *, violation: bool) -> None:
@@ -77,20 +121,19 @@ VenueCredentialRestrictionsCheck = Callable[
 ]
 
 
-@dataclass(frozen=True, slots=True)
-class _ClosedReasonCode:
-    # The runner command classifier renders ``error.code.value`` into the signed
-    # outcome's reason code, as it does for every other closed-code error.
-    value: str
+class EngineLifecycleCredentialRejected(EngineLifecycleRefused):
+    """The venue's reading, or its absence in live, refuses the start for good."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__("venue_credential_rejected", code)
 
 
-class EngineLifecycleCredentialRestricted(EngineLifecycleBlocked):
-    """A real-venue start refused because of the venue's reading of its credential."""
+class EngineLifecycleCredentialUnavailable(EngineLifecycleBlocked):
+    """The venue's reading of the credential could not be taken; the start may pass later."""
 
-    def __init__(self, reason_code: str, *, violation: bool) -> None:
-        super().__init__(f"venue credential restrictions refused the start: {reason_code}")
-        self.code = _ClosedReasonCode(reason_code)
-        self.violation = violation
+    def __init__(self, code: str) -> None:
+        super().__init__(f"venue credential restrictions unavailable: {code}")
+        self.code = _ClosedReasonCode(code)
 
 
 @dataclass(frozen=True, slots=True)
@@ -266,9 +309,19 @@ class EngineLifecycleSupervisor:
                 )
                 recovered_applied = True
             else:
+                # A running instance's redelivery starts nothing and reads nothing,
+                # so a transient read can never refuse it.
                 self._require_ready_identity(receipt, authority)
                 return receipt
+            # The prior engine is already gone; the reading follows the budget check
+            # below and precedes the restart.
+            read_before_start = True
         else:
+            # Read before the lease and before a running earlier generation is
+            # stopped: a reading that fails leaves that generation running. No store
+            # write is open while the venue answers.
+            await self._require_venue_credential_restrictions(authority, runtime_spec, credential)
+            read_before_start = False
             restart_count = state.restart_count
             if (
                 state.applied_generation is not None
@@ -288,10 +341,8 @@ class EngineLifecycleSupervisor:
                 artifact_activation_id=artifact_activation_id,
                 artifact_policy_id=artifact_policy_id,
             )
-        # Asked only when an engine is about to start, so an instance already
-        # running is never refused by a transient read. Every store call above has
-        # completed, so no database write is held while the venue answers.
-        await self._require_venue_credential_restrictions(authority, runtime_spec, credential)
+        if read_before_start:
+            await self._require_venue_credential_restrictions(authority, runtime_spec, credential)
         return await self._start_with_budget(
             delivery_id=delivery_id,
             verified=verified,
@@ -558,6 +609,16 @@ class EngineLifecycleSupervisor:
                 artifact_policy_id=artifact_policy_id,
             )
         await self._sleep(self._backoff(restart_count))
+        restart_count = await self._read_before_supervised_restart(
+            delivery_id=delivery_id,
+            verified=verified,
+            authority=authority,
+            runtime_spec=runtime_spec,
+            credential=credential,
+            artifact_activation_id=artifact_activation_id,
+            artifact_policy_id=artifact_policy_id,
+            restart_count=restart_count,
+        )
         return await self._start_with_budget(
             delivery_id=delivery_id,
             verified=verified,
@@ -831,7 +892,11 @@ class EngineLifecycleSupervisor:
 
         The declared ``permission_scope`` check in :meth:`_require_authorized_runtime`
         stays as a second layer. A live start needs a reading that passed, or a venue
-        that offers none; a testnet start proceeds and is logged as not read.
+        with no reading implemented; a testnet start proceeds and is logged as not
+        read. A refusal the reading settles, a live start with no reading taken and a
+        supervisor composed without a check raise :class:`EngineLifecycleRefused`,
+        which is final; a reading that could not be taken raises a retryable
+        :class:`EngineLifecycleBlocked`.
         """
 
         mode = authority.trading_mode
@@ -853,37 +918,94 @@ class EngineLifecycleSupervisor:
             try:
                 outcome = await check(connector, mode, credential)
             except VenueCredentialRestrictionsError as error:
+                reason_code = _closed_reason(error.reason_code)
                 log.warning(
                     "venue_credential_restrictions_refused",
-                    reason_code=error.reason_code,
+                    reason_code=reason_code,
                     violation=error.violation,
                     **context,
                 )
-                raise EngineLifecycleCredentialRestricted(
-                    error.reason_code, violation=error.violation
+                if error.violation:
+                    raise EngineLifecycleCredentialRejected(reason_code) from None
+                raise EngineLifecycleCredentialUnavailable(reason_code) from None
+            except Exception as error:
+                # A defect in the check is not a verdict on the credential: the start
+                # stays blocked and is retried. Only the type is logged, since the
+                # message of an arbitrary error may carry what it was handed.
+                log.error(
+                    "venue_credential_check_failed",
+                    error_type=type(error).__name__,
+                    **context,
+                )
+                raise EngineLifecycleCredentialUnavailable(
+                    "venue_credential_check_failed"
                 ) from None
         status = getattr(outcome, "status", None)
         if status not in {"verified", "not_read", "not_applicable"}:
             log.error("venue_credential_restrictions_status_invalid", **context)
-            raise EngineLifecycleCredentialRestricted(
-                "venue_credential_restrictions_status_invalid", violation=False
-            )
+            raise EngineLifecycleCredentialRejected("venue_credential_restrictions_status_invalid")
+        reason_code = _closed_reason(getattr(outcome, "reason_code", None))
         if mode == "live" and status == "not_read":
-            reason_code = (
-                outcome.reason_code if check is None else "venue_credential_restrictions_not_read"
-            )
             log.warning(
                 "venue_credential_restrictions_refused",
                 reason_code=reason_code,
-                violation=False,
+                violation=True,
                 **context,
             )
-            raise EngineLifecycleCredentialRestricted(reason_code, violation=False)
-        log.info(
-            f"venue_credential_restrictions_{status}",
-            reason_code=outcome.reason_code,
-            **context,
-        )
+            raise EngineLifecycleCredentialRejected(reason_code)
+        log.info(f"venue_credential_restrictions_{status}", reason_code=reason_code, **context)
+
+    async def _read_before_supervised_restart(
+        self,
+        *,
+        delivery_id: str,
+        verified: Any,
+        authority: EngineLifecycleAuthority,
+        runtime_spec: dict[str, Any],
+        credential: dict[str, Any],
+        artifact_activation_id: str,
+        artifact_policy_id: str | None,
+        restart_count: int,
+    ) -> int:
+        """Read the credential again before a crashed engine is restarted.
+
+        The engine is already stopped. A refusal the reading settles quarantines the
+        instance, as a final terminal event does. A reading that could not be taken
+        counts as one more restart and backs off before the next reading, so it
+        ends in the same quarantine once the budget is spent; it never escapes as
+        an error, which would stop the runner's supervision of every instance.
+        """
+
+        while True:
+            try:
+                await self._require_venue_credential_restrictions(
+                    authority, runtime_spec, credential
+                )
+                return restart_count
+            except EngineLifecycleRefused as refusal:
+                await self._quarantine(
+                    delivery_id=delivery_id,
+                    verified=verified,
+                    reason_code=refusal.reason_code,
+                    artifact_activation_id=artifact_activation_id,
+                    artifact_policy_id=artifact_policy_id,
+                )
+            except EngineLifecycleBlocked as unavailable:
+                code = getattr(getattr(unavailable, "code", None), "value", "unavailable")
+                restart_count = await self._record_restart(
+                    delivery_id=delivery_id,
+                    verified=verified,
+                    reason_code=f"venue_credential_unavailable:{code}",
+                )
+                if restart_count > self._config.restart_budget:
+                    await self._quarantine(
+                        delivery_id=delivery_id,
+                        verified=verified,
+                        reason_code="restart_budget_exhausted:venue_credential_unavailable",
+                        artifact_activation_id=artifact_activation_id,
+                        artifact_policy_id=artifact_policy_id,
+                    )
+                await self._sleep(self._backoff(restart_count))
 
     @staticmethod
     def _matches_ready_applied(state: EngineLifecycleDurableState, verified: Any) -> bool:
@@ -932,10 +1054,12 @@ class EngineLifecycleSupervisor:
 __all__ = [
     "EngineLifecycleBlocked",
     "EngineLifecycleConfig",
-    "EngineLifecycleCredentialRestricted",
+    "EngineLifecycleCredentialRejected",
+    "EngineLifecycleCredentialUnavailable",
     "EngineLifecycleDurableState",
     "EngineLifecycleError",
     "EngineLifecycleQuarantined",
+    "EngineLifecycleRefused",
     "EngineLifecycleSupervisor",
     "VenueCredentialRestrictions",
     "VenueCredentialRestrictionsCheck",
