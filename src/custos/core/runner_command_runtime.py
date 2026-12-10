@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import logging
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Protocol
@@ -33,6 +35,8 @@ from custos.artifacts.runtime import (
 )
 from custos.core.engine_lifecycle import (
     EngineLifecycleBlocked,
+    EngineLifecycleCredentialRejected,
+    EngineLifecycleCredentialUnavailable,
     EngineLifecycleQuarantined,
     EngineLifecycleRefused,
     EngineLifecycleSupervisor,
@@ -163,6 +167,7 @@ class RunnerCommandRuntimeCoordinator:
         self._node_capacity = node_capacity
         self._papertrade_opening_verifier = papertrade_opening_verifier
         self._engine_supervisions: dict[object, asyncio.Task[None]] = {}
+        self._engine_supervision_contexts: dict[object, dict[str, Any]] = {}
         self._engine_supervision_failures: asyncio.Queue[BaseException] = asyncio.Queue()
         # One lifecycle operation per deployment at a time, and the background
         # recovery a restarted runner started for it, if one is still running.
@@ -248,7 +253,9 @@ class RunnerCommandRuntimeCoordinator:
                         "generation": verified.command.generation,
                     },
                 )
-            return await self._retry_or_exhaust(delivery, intake, verified, failure.reason_code)
+            return await self._retry_or_exhaust(
+                delivery, intake, verified, failure.reason_code, error=error
+            )
 
         await delivery.ack()
         return RunnerCommandRuntimeResult(
@@ -596,15 +603,19 @@ class RunnerCommandRuntimeCoordinator:
         runtime_spec["reconciliation_coverage_started_at"] = (
             verified.command.issued_at if initial_reconciliation_backfill else None
         )
-        await self._cancel_engine_supervision(verified.command.deployment_instance_id)
-        ready = await self._engine_lifecycle.apply(
-            delivery_id=delivery_id,
-            verified=verified,
-            runtime_spec=runtime_spec,
-            credential=credential,
-            artifact=activated,
-            artifact_policy_id=artifact_policy_id,
-        )
+        earlier = await self._suspend_engine_supervision(verified.command.deployment_instance_id)
+        try:
+            ready = await self._engine_lifecycle.apply(
+                delivery_id=delivery_id,
+                verified=verified,
+                runtime_spec=runtime_spec,
+                credential=credential,
+                artifact=activated,
+                artifact_policy_id=artifact_policy_id,
+            )
+        except (EngineLifecycleCredentialRejected, EngineLifecycleCredentialUnavailable) as error:
+            await self._settle_refused_replacement(earlier, verified, credential, error)
+            raise
         self._start_engine_supervision(
             delivery_id=delivery_id,
             verified=verified,
@@ -654,18 +665,22 @@ class RunnerCommandRuntimeCoordinator:
         artifact_policy_id: str | None,
     ) -> None:
         instance_id = verified.command.deployment_instance_id
+        context: dict[str, Any] = {
+            "delivery_id": delivery_id,
+            "verified": verified,
+            "runtime_spec": runtime_spec,
+            "credential": credential,
+            "artifact": artifact,
+            "artifact_policy_id": artifact_policy_id,
+        }
         task = asyncio.create_task(
-            self._supervise_running_engine(
-                delivery_id=delivery_id,
-                verified=verified,
-                runtime_spec=runtime_spec,
-                credential=credential,
-                artifact=artifact,
-                artifact_policy_id=artifact_policy_id,
-            ),
+            self._supervise_running_engine(**context),
             name=(f"runner-engine-supervision:{instance_id}:{verified.command.generation}"),
         )
         self._engine_supervisions[instance_id] = task
+        # Kept with the task so that a replacement refused before it touched the
+        # running engine can put that engine back under supervision.
+        self._engine_supervision_contexts[instance_id] = context
         task.add_done_callback(
             lambda completed, instance=instance_id: self._on_engine_supervision_done(
                 instance,
@@ -680,11 +695,64 @@ class RunnerCommandRuntimeCoordinator:
                 return
 
     async def _cancel_engine_supervision(self, instance_id: object) -> None:
+        await self._suspend_engine_supervision(instance_id)
+
+    async def _suspend_engine_supervision(self, instance_id: object) -> dict[str, Any] | None:
+        """Cancel the instance's supervision and return what it supervised, if anything."""
+
         task = self._engine_supervisions.pop(instance_id, None)
+        context = self._engine_supervision_contexts.pop(instance_id, None)
         if task is None:
-            return
+            return None
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+        return context
+
+    def _supervises_earlier_generation(self, verified: VerifiedRunnerCommand) -> bool:
+        """Whether an earlier generation of this instance runs here under supervision."""
+
+        instance_id = verified.command.deployment_instance_id
+        task = self._engine_supervisions.get(instance_id)
+        context = self._engine_supervision_contexts.get(instance_id)
+        return (
+            task is not None
+            and not task.done()
+            and context is not None
+            and context["verified"].command.generation < verified.command.generation
+        )
+
+    async def _settle_refused_replacement(
+        self,
+        earlier: dict[str, Any] | None,
+        verified: VerifiedRunnerCommand,
+        credential: Mapping[str, Any],
+        error: Exception,
+    ) -> None:
+        """Decide what happens to the running earlier generation a replacement could not use.
+
+        The venue's reading fails or refuses before the lifecycle touches the running
+        engine. A key the venue refused for good stops that engine when it is the
+        same key it runs with (or the key it runs with is unknown here): the refusal
+        about to be signed then says truthfully that the instance is stopped. A
+        refused new key, or a reading that could not be taken, leaves the earlier
+        generation running and puts it back under supervision; the refusal, if one
+        follows, is then recorded for the new generation alone.
+        """
+
+        if earlier is None or earlier["verified"].command.generation >= verified.command.generation:
+            return
+        if isinstance(error, EngineLifecycleCredentialRejected) and _same_venue_key(
+            earlier["credential"], credential
+        ):
+            await self._engine_lifecycle.stop_replaced_generation(verified)
+            return
+        self._start_engine_supervision(**earlier)
+
+    async def _stop_earlier_generation(self, verified: VerifiedRunnerCommand) -> None:
+        if not self._supervises_earlier_generation(verified):
+            return
+        await self._suspend_engine_supervision(verified.command.deployment_instance_id)
+        await self._engine_lifecycle.stop_replaced_generation(verified)
 
     def _on_engine_supervision_done(
         self,
@@ -693,6 +761,9 @@ class RunnerCommandRuntimeCoordinator:
     ) -> None:
         if self._engine_supervisions.get(instance_id) is task:
             self._engine_supervisions.pop(instance_id, None)
+            # The supervised engine has ended or been given up: nothing is left to
+            # put back under supervision.
+            self._engine_supervision_contexts.pop(instance_id, None)
         if task.cancelled():
             return
         error = task.exception()
@@ -719,6 +790,7 @@ class RunnerCommandRuntimeCoordinator:
             await asyncio.gather(failure, stopped, return_exceptions=True)
             tasks = tuple(self._engine_supervisions.values())
             self._engine_supervisions.clear()
+            self._engine_supervision_contexts.clear()
             for task in tasks:
                 task.cancel()
             if tasks:
@@ -779,12 +851,20 @@ class RunnerCommandRuntimeCoordinator:
         verified: VerifiedRunnerCommand,
         reason_code: str,
     ) -> RunnerCommandRuntimeResult:
+        # An earlier generation still running here under supervision was not
+        # touched by this refusal, so the fact must not say the instance stopped.
+        earlier_running = (
+            {"earlier_generation_running": True}
+            if self._supervises_earlier_generation(verified)
+            else {}
+        )
         try:
             await self._durability.commit_verified_terminal_outcome(
                 delivery_id=delivery.delivery_id,
                 verified=verified,
                 outcome="retry_exhausted",
                 reason_code=reason_code,
+                **earlier_running,
             )
         except RunnerFactContractError as error:
             # The refusal cannot be signed for this instance. Redelivering it
@@ -859,8 +939,15 @@ class RunnerCommandRuntimeCoordinator:
         intake: CommandIntakeResult,
         verified: VerifiedRunnerCommand,
         reason_code: str,
+        *,
+        error: Exception | None = None,
     ) -> RunnerCommandRuntimeResult:
         if delivery.delivered_count >= self._policy.max_deliver:
+            if isinstance(error, EngineLifecycleCredentialUnavailable):
+                # The new generation's key could not be read for the whole delivery
+                # budget: the earlier generation it was to replace is stopped before
+                # the refusal says the instance stopped.
+                await self._stop_earlier_generation(verified)
             return await self._terminal_rejection(
                 delivery,
                 intake,
@@ -897,6 +984,23 @@ def _reason_code(prefix: str, error: BaseException) -> str:
     value = getattr(code, "value", None)
     suffix = str(value or type(error).__name__).lower()
     return f"{prefix}:{suffix}"
+
+
+def _same_venue_key(earlier: Mapping[str, Any], current: Mapping[str, Any]) -> bool:
+    """Whether two credentials hold the same venue API key.
+
+    A key missing from either side counts as the same: stopping the running
+    generation is the safer side when it cannot be told apart. The keys are
+    compared by digest, in constant time.
+    """
+
+    old, new = earlier.get("api_key"), current.get("api_key")
+    if not (isinstance(old, str) and old and isinstance(new, str) and new):
+        return True
+    return hmac.compare_digest(
+        hashlib.sha256(old.encode("utf-8")).digest(),
+        hashlib.sha256(new.encode("utf-8")).digest(),
+    )
 
 
 def _classify_failure(error: Exception) -> _Failure:

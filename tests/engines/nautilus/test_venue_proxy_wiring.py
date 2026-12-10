@@ -167,6 +167,54 @@ def test_the_ledger_goes_through_the_proxy_whatever_no_proxy_says(monkeypatch) -
 
     assert attempted == ["127.0.0.1"]
     assert received[0].startswith(b"CONNECT demo-fapi.binance.com:443 HTTP/1.1\r\n")
+    assert b"Proxy-Authorization" not in received[0]
+
+
+def test_an_authenticated_proxy_gets_its_credentials_on_the_connect_only(monkeypatch) -> None:
+    # Percent-encoded user and password are decoded before Basic encoding:
+    # base64("us@er:p:ss") is dXNAZXI6cDpzcw==.
+    import socket
+    import threading
+
+    for name in ("no_proxy", "NO_PROXY", "HTTPS_PROXY", "https_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    real = socket.create_connection
+
+    def create_connection(address, *args, **kwargs):
+        if address[0] != "127.0.0.1":
+            raise OSError("test refused a non-loopback connection")
+        return real(address, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "create_connection", create_connection)
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    received: list[bytes] = []
+
+    def serve() -> None:
+        connection, _ = server.accept()
+        connection.settimeout(3)
+        try:
+            received.append(connection.recv(4096))
+            connection.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+        finally:
+            connection.close()
+            server.close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    proxy = VenueProxy.parse(f"http://us%40er:p%3Ass@127.0.0.1:{server.getsockname()[1]}")
+    ledger = venue_binance.venue_ledger_source(
+        _spec("binance_perpetual"), _credential(), proxy=proxy
+    )
+
+    with pytest.raises(BinanceVenueLedgerError):
+        ledger._request_json("https://demo-fapi.binance.com/fapi/v1/time", headers={})
+    thread.join(3)
+
+    request_line, _, headers = received[0].decode("latin-1").partition("\r\n")
+    assert request_line == "CONNECT demo-fapi.binance.com:443 HTTP/1.1"
+    assert "Proxy-Authorization: Basic dXNAZXI6cDpzcw==\r\n" in headers
 
 
 def test_a_venue_without_proxy_support_refuses_to_deploy_behind_one() -> None:

@@ -664,7 +664,10 @@ def _live_coordinator(events: list[str], lifecycle) -> RunnerCommandRuntimeCoord
 
 
 @pytest.mark.asyncio
-async def test_a_confirmed_key_violation_is_signed_as_a_final_refusal() -> None:
+async def test_a_confirmed_key_violation_is_committed_as_a_final_refusal() -> None:
+    # The reason code is the runner's local record of the refusal. The signed
+    # lifecycle fact carries only the outcome (retry_exhausted) and the observed
+    # lifecycle state: RunnerDeploymentLifecycleFact.v1 has no reason field.
     from custos.core.engine_lifecycle import VenueCredentialRestrictionsError
 
     events: list[str] = []
@@ -764,5 +767,5 @@ async def test_a_crash_restart_refused_by_the_key_reading_leaves_the_runner_runn
     assert store.terminal == [
         "venue_credential_rejected:binance_key_withdrawals_enabled"
         if violation
-        else "restart_budget_exhausted:venue_credential_unavailable"
+        else "venue_credential_unavailable:binance_unreachable"
     ]

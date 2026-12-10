@@ -34,6 +34,30 @@ Start with the selected lane, source/image revision, CLI arguments and local JSO
 
 Check signature/key id, subject identity, exact digest, generation, artifact binding, capability and credential scope. Invalid input is terminal; recoverable local dependency failures are retried. Correct the canonical desired state in ARX rather than injecting unsigned input into the signed subscription.
 
+## Live API-key permission check (Binance USDT perpetual)
+
+Before a live Binance USDT-perpetual engine starts, before a new generation replaces the one running, and before a crashed engine restarts, the runner asks Binance which permissions its key carries. The runtime log event `binance_key_restrictions_refused` names the reason; the local refusal reason is `venue_credential_rejected:<reason>`.
+
+| Reason | Meaning | Action |
+|---|---|---|
+| `binance_key_rejected` | Binance answered `-2014` or `-2015`: the key is malformed or unknown, lacks the permission, or the request came from an address outside the key's IP allow-list | Check the key at Binance and the address the runner reaches it from (below) |
+| `binance_signature_rejected` | `-1022`: the secret does not match the key | Seal the key and its secret again |
+| `binance_key_withdrawals_enabled` and the other `binance_key_*_enabled` | A permission other than reading and futures trading is on | Turn it off at Binance |
+| `binance_key_ip_unrestricted`, `binance_key_futures_disabled`, `binance_key_reading_disabled` | A required setting is off | Turn on the IP allow-list, futures trading or reading |
+| `binance_key_field_missing`, `binance_key_field_invalid`, `binance_key_unknown_field` | The answer does not match what the runner judges | Keep the key out of live and report the runtime log |
+| `binance_rate_limited`, `binance_ip_banned`, `binance_clock_skew`, `binance_unreachable`, `binance_http_error`, `binance_read_deadline_exceeded`, `binance_response_unreadable`, `binance_response_unrecognised` | The reading could not be taken | Retried: five attempts, 10, 30, 60 and 120 seconds apart. Check the route, the host clock and the request weight |
+
+A refusal for good is final: the command is refused, a crashed engine is quarantined instead of restarted, and a replacement that uses the same key stops the generation it was to replace before the refusal is signed. A replacement with a different key leaves the running generation running.
+
+### When the egress address drifts
+
+`-2015` also covers a request from an address the key's IP allow-list does not name, so a change of the host's egress address, or of the venue proxy's, refuses the next start or restart for good. Positions held at the time follow the deployment's shutdown policy when an engine is stopped, and stay open at the venue when it was not running. To recover:
+
+1. Find the address the runner reaches Binance from: the venue proxy's egress if `CUSTOS_VENUE_PROXY_URL` is set, otherwise the host's.
+2. Check positions and open orders at Binance and handle them by hand if no engine is managing them.
+3. Correct the allow-list or the route, so that they name the same address again.
+4. Issue a new signed command from ARX; a refused or quarantined generation does not start again on its own.
+
 ## Vault check
 
 ```bash

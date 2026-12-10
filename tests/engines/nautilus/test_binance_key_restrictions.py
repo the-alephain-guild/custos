@@ -638,6 +638,35 @@ def test_a_duplicated_field_cannot_hide_an_enabled_permission() -> None:
     assert caught.value.violation is True
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"code": -2015, "msg": "Invalid API-key, IP, or permissions for action."},
+        {},
+        [],
+        "ok",
+        None,
+    ],
+)
+def test_a_200_answer_with_none_of_the_known_fields_is_a_failed_reading(payload) -> None:
+    # Not an answer about this key at all, so it settles nothing about it.
+    with pytest.raises(BinanceKeyRestrictionsError) as caught:
+        _verify(_json_opener(payload))
+
+    assert caught.value.code is KeyRestrictionsCode.RESPONSE_UNRECOGNISED
+    assert caught.value.violation is False
+
+
+def test_an_answer_with_some_known_fields_is_still_judged_closed() -> None:
+    payload = {"ipRestrict": True, "enableReading": True}
+
+    with pytest.raises(BinanceKeyRestrictionsError) as caught:
+        _verify(_json_opener(payload))
+
+    assert caught.value.code is KeyRestrictionsCode.FIELD_MISSING
+    assert caught.value.violation is True
+
+
 def test_a_float_timestamp_field_is_not_accepted_as_an_integer() -> None:
     payload = json.dumps(_accepted()).replace("1765000000000", "1765000000000.0")
 

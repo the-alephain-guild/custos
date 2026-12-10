@@ -520,7 +520,85 @@ def test_the_daemon_composes_one_proxy_and_one_lifecycle_through_the_helpers() -
     (keyword,) = [k for k in supervisors[0].keywords if k.arg == "venue_credential_restrictions"]
     assert isinstance(keyword.value, ast.Call)
     assert keyword.value.func.id == "_venue_credential_restrictions"
+    # run_daemon composes the host and the lifecycle through the one helper the
+    # behaviour tests below drive, handing it the process environment and the
+    # live admission it loaded, not a value of its own.
+    (composed,) = calls("_compose_host_and_lifecycle")
+    arguments = {k.arg: k.value for k in composed.keywords}
+    assert ast.unparse(arguments["environ"]) == "os.environ"
+    assert ast.unparse(arguments["runtime_admission"]) == "runtime_admission"
     assert len(calls("_build_engine_lifecycle")) == 1
     assert len(calls("_daemon_venue_proxy")) == 1
-    hosts = [c for c in calls("_build_host") if any(k.arg == "venue_proxy" for k in c.keywords)]
-    assert len(hosts) == 1
+
+
+class _RecordingHost(_LiveCapableHost):
+    pass
+
+
+def _compose(monkeypatch, environ: dict, runtime_admission):
+    import custos.cli._daemon as daemon
+    import custos.engines.nautilus.binance_key_restrictions as restrictions
+
+    seen: dict[str, object] = {}
+    real_check = restrictions.binance_credential_restrictions_check
+
+    def build_host(args, **options):
+        seen["host_proxy"] = options["venue_proxy"]
+        seen["host_options"] = options
+        return _RecordingHost()
+
+    def check_factory(*, proxy):
+        seen["reading_proxy"] = proxy
+        return real_check(proxy=proxy)
+
+    monkeypatch.setattr(daemon, "_build_host", build_host)
+    monkeypatch.setattr(restrictions, "binance_credential_restrictions_check", check_factory)
+    host, lifecycle = daemon._compose_host_and_lifecycle(
+        SimpleNamespace(engine="nautilus"),
+        environ=environ,
+        runtime_admission=runtime_admission,
+        state_store=_LifecycleStoreForDaemon(),
+        fact_emitter="emitter",
+    )
+    return host, lifecycle, seen
+
+
+def test_the_host_and_the_reading_take_the_one_proxy_the_daemon_read(monkeypatch) -> None:
+    host, lifecycle, seen = _compose(
+        monkeypatch,
+        {"CUSTOS_VENUE_PROXY_URL": "http://proxy.example:3128"},
+        runtime_admission=object(),
+    )
+
+    assert seen["host_proxy"] is not None
+    assert seen["host_proxy"] is seen["reading_proxy"]
+    assert seen["host_proxy"].redacted == "http://proxy.example:3128"
+    assert seen["host_options"]["fact_emitter"] == "emitter"
+    assert lifecycle._engine is host
+
+
+def test_a_composition_without_a_venue_proxy_connects_both_direct(monkeypatch) -> None:
+    _, _, seen = _compose(monkeypatch, {}, runtime_admission=object())
+
+    assert seen["host_proxy"] is None
+    assert seen["reading_proxy"] is None
+
+
+@pytest.mark.parametrize("name", ["HTTPS_PROXY", "no_proxy"])
+def test_a_live_composition_refuses_a_process_wide_proxy_variable(monkeypatch, name) -> None:
+    with pytest.raises(SystemExit, match=name.lower()):
+        _compose(monkeypatch, {name: "http://elsewhere.example:3128"}, runtime_admission=object())
+
+
+def test_a_composition_without_live_keeps_process_wide_proxy_variables(monkeypatch) -> None:
+    _, lifecycle, _ = _compose(
+        monkeypatch, {"HTTPS_PROXY": "http://elsewhere.example:3128"}, runtime_admission=None
+    )
+
+    assert lifecycle._config.live_execution_enabled is False
+
+
+def test_a_live_composition_enables_live_in_the_lifecycle(monkeypatch) -> None:
+    _, lifecycle, _ = _compose(monkeypatch, {}, runtime_admission=object())
+
+    assert lifecycle._config.live_execution_enabled is True

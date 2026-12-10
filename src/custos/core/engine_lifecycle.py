@@ -6,7 +6,7 @@ import asyncio
 import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
 
@@ -22,7 +22,7 @@ from custos.core.engine_protocol import (
     ExecutionEngineProtocol,
 )
 from custos.core.log import get_logger
-from custos.core.runner_command_intake import VerifiedRunnerCommand
+from custos.core.runner_command_intake import CommandDeliveryPolicy, VerifiedRunnerCommand
 from custos.core.runner_fact import (
     CommandOutcomeCommitResult,
     EngineLifecycleDurableState,
@@ -146,6 +146,11 @@ class EngineLifecycleConfig:
     restart_backoff_initial_secs: float = 1.0
     restart_backoff_max_secs: float = 30.0
     live_execution_enabled: bool = False
+    # How often, and how far apart, a crashed engine's restart retries a venue
+    # credential reading that could not be taken: the attempts and back-off a
+    # command delivery gets, so a restart tolerates a venue outage as long as a
+    # first start does. These attempts do not spend the engine restart budget.
+    credential_read_policy: CommandDeliveryPolicy = field(default_factory=CommandDeliveryPolicy)
 
     def __post_init__(self) -> None:
         if self.readiness_timeout_secs <= 0:
@@ -922,7 +927,7 @@ class EngineLifecycleSupervisor:
                 log.warning(
                     "venue_credential_restrictions_refused",
                     reason_code=reason_code,
-                    violation=error.violation,
+                    final=error.violation,
                     **context,
                 )
                 if error.violation:
@@ -942,14 +947,18 @@ class EngineLifecycleSupervisor:
                 ) from None
         status = getattr(outcome, "status", None)
         if status not in {"verified", "not_read", "not_applicable"}:
+            # A check that answers outside its own contract is a defect in the
+            # check, as when it raises, not a verdict on the credential.
             log.error("venue_credential_restrictions_status_invalid", **context)
-            raise EngineLifecycleCredentialRejected("venue_credential_restrictions_status_invalid")
+            raise EngineLifecycleCredentialUnavailable(
+                "venue_credential_restrictions_status_invalid"
+            )
         reason_code = _closed_reason(getattr(outcome, "reason_code", None))
         if mode == "live" and status == "not_read":
             log.warning(
                 "venue_credential_restrictions_refused",
                 reason_code=reason_code,
-                violation=True,
+                final=True,
                 **context,
             )
             raise EngineLifecycleCredentialRejected(reason_code)
@@ -971,12 +980,17 @@ class EngineLifecycleSupervisor:
 
         The engine is already stopped. A refusal the reading settles quarantines the
         instance, as a final terminal event does. A reading that could not be taken
-        counts as one more restart and backs off before the next reading, so it
-        ends in the same quarantine once the budget is spent; it never escapes as
-        an error, which would stop the runner's supervision of every instance.
+        is retried with the attempts and back-off of a command delivery, refreshing
+        the lease each time, and quarantines the instance once they are spent. It
+        does not spend the engine restart budget, which counts engine failures, and
+        it never escapes as an error, which would stop the runner's supervision of
+        every instance.
         """
 
+        policy = self._config.credential_read_policy
+        attempt = 0
         while True:
+            attempt += 1
             try:
                 await self._require_venue_credential_restrictions(
                     authority, runtime_spec, credential
@@ -992,20 +1006,46 @@ class EngineLifecycleSupervisor:
                 )
             except EngineLifecycleBlocked as unavailable:
                 code = getattr(getattr(unavailable, "code", None), "value", "unavailable")
-                restart_count = await self._record_restart(
-                    delivery_id=delivery_id,
-                    verified=verified,
-                    reason_code=f"venue_credential_unavailable:{code}",
-                )
-                if restart_count > self._config.restart_budget:
+                if attempt >= policy.max_deliver:
                     await self._quarantine(
                         delivery_id=delivery_id,
                         verified=verified,
-                        reason_code="restart_budget_exhausted:venue_credential_unavailable",
+                        reason_code=f"venue_credential_unavailable:{code}",
                         artifact_activation_id=artifact_activation_id,
                         artifact_policy_id=artifact_policy_id,
                     )
-                await self._sleep(self._backoff(restart_count))
+                delay = policy.backoff_for(attempt)
+                log.warning(
+                    "engine_restart_credential_reading_retry_scheduled",
+                    deployment_instance_id=str(authority.deployment_instance_id),
+                    generation=authority.generation,
+                    reason_code=code,
+                    attempt=attempt,
+                    max_attempts=policy.max_deliver,
+                    retry_in_seconds=delay,
+                )
+                await self._sleep(delay)
+                await self._store.record_in_progress_lease(
+                    delivery_id=delivery_id,
+                    verified=verified,
+                    lease_until_ns=self._lease_deadline_ns(),
+                )
+
+    async def stop_replaced_generation(self, verified: Any) -> None:
+        """Stop the running earlier generation that a refused replacement leaves behind.
+
+        Called by the command runtime before it commits a refusal that says the
+        instance is stopped, so that what is signed is true. The engine's own stop
+        runs the shutdown policy the running generation's spec declared.
+        """
+
+        instance_id = str(verified.command.deployment_instance_id)
+        log.warning(
+            "engine_replaced_generation_stopped_for_refusal",
+            deployment_instance_id=instance_id,
+            refused_generation=verified.command.generation,
+        )
+        await self._engine.stop(instance_id)
 
     @staticmethod
     def _matches_ready_applied(state: EngineLifecycleDurableState, verified: Any) -> bool:

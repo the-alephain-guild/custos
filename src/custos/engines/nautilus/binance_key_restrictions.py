@@ -97,6 +97,7 @@ class KeyRestrictionsCode(StrEnum):
     UNREACHABLE = "binance_unreachable"
     READ_DEADLINE_EXCEEDED = "binance_read_deadline_exceeded"
     RESPONSE_UNREADABLE = "binance_response_unreadable"
+    RESPONSE_UNRECOGNISED = "binance_response_unrecognised"
 
 
 # In judgement order: the first violation found is the one a refusal is named by,
@@ -419,6 +420,12 @@ async def verify_live_key_restrictions(
                 violation=False,
                 error_type="TimeoutError",
             ) from None
+        if not isinstance(payload, dict) or not _KNOWN_FIELDS.intersection(payload):
+            # Not an answer about the key at all (an error body sent with 200, an
+            # empty object): it settles nothing, so it is a reading that failed.
+            raise BinanceKeyRestrictionsError(
+                KeyRestrictionsCode.RESPONSE_UNRECOGNISED, violation=False, http_status=200
+            )
         judgement = judge_key_restrictions(payload)
         if not judgement.accepted:
             raise BinanceKeyRestrictionsError(

@@ -94,9 +94,20 @@ sequences.
     once with the reason code `venue_credential_rejected:<code>`, and a crashed
     engine is quarantined instead of restarted.
   - A reading that could not be taken is retried: `-1021`, 429, 418, another
-    HTTP error, a transport failure, or no answer within 30 seconds. The
-    command is retried as any unavailable dependency is; a crashed engine
-    counts it against its restart budget and backs off before reading again.
+    HTTP error, a transport failure, no answer within 30 seconds, an answer with
+    none of the known fields, or a check that answers outside its contract. The
+    command is retried as any unavailable dependency is. A crashed engine retries
+    the reading with the same five attempts, 10, 30, 60 and 120 seconds apart,
+    without spending its engine restart budget, and is quarantined after the
+    last.
+  - A replacement generation refused for good stops the generation it was to
+    replace before the refusal is signed, when both use the same key or the
+    running one's key is not known; with a different key the running generation
+    keeps running under supervision, and the refusal is signed for the new
+    generation with the instance still running. A reading that could not be
+    taken leaves the running generation running and supervised; once the
+    attempts are spent it is stopped before the refusal is signed. Signed
+    refusals now say `stopped` only when nothing runs.
   - Binance spot is not judged yet, so a live spot start is refused with
     `venue_credential_rejected:binance_spot_key_restrictions_unjudged`. OKX and
     SoDEX keep the declared scope alone. A runner composed without the reading
@@ -107,13 +118,24 @@ sequences.
     follow Binance's published documentation and are still to be confirmed
     against a real key.
 - **Every connection to a venue leaves from the same address.** The independent
-  ledger and the permission reading now go through `CUSTOS_VENUE_PROXY_URL`
-  whatever `NO_PROXY` says, and urllib's own handling of `NO_PROXY` no longer
-  sends them direct. `https://` proxies are refused at startup, because urllib
-  sends its tunnel request to the proxy in plaintext. A runner that may start
-  live refuses to start while `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` or
-  `NO_PROXY` is set, since the engine's clients may follow them while the
-  runner's own reads do not.
+  Binance ledger and the permission reading now go through
+  `CUSTOS_VENUE_PROXY_URL` whatever `NO_PROXY` says, and urllib's own handling
+  of `NO_PROXY` no longer sends them direct.
+  - **Breaking:** an `https://` venue proxy is refused at startup, in every
+    mode, because urllib sends its tunnel request to the proxy in plaintext.
+    Name an `http://` proxy instead.
+  - **Breaking:** a runner that may start live refuses to start while
+    `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` or `NO_PROXY` is set, in any letter
+    case, since the engine's clients may follow them while the runner's own
+    reads do not. On such a runner the control plane and strategy artifact
+    downloads are reached directly as well, and OKX and SoDEX, which do not
+    route through the venue proxy, cannot use any proxy at all.
+- **A replacement generation stops the one it replaces.** The runner state store
+  reported no applied generation for a command whose own generation had not been
+  applied yet, so a new generation never stopped the running one: its deploy was
+  refused as already deployed until the replacement was quarantined, with the
+  earlier engine still running. The store now reports the instance's applied
+  generation whichever command it belongs to.
 - The parity matrix names ARX, not an internal service, as the owner of a fact
   after ingest.
 - **A release image carries the authorized toolkit release candidate, not a

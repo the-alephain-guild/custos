@@ -540,6 +540,36 @@ def _build_engine_lifecycle(
     )
 
 
+def _compose_host_and_lifecycle(
+    args: argparse.Namespace,
+    *,
+    environ: Mapping[str, str],
+    runtime_admission: object | None,
+    state_store: object,
+    **host_options: Any,
+) -> tuple[RunnerExecutionHost, EngineLifecycleSupervisor]:
+    """Build the engine host and its lifecycle around the one venue proxy read here.
+
+    Live is enabled exactly when a runtime admission was loaded. The proxy is read
+    once and handed to both the host's clients and the credential reading, so the
+    venue sees the key from the address its IP restriction names; a runner that may
+    start live first refuses process-wide proxy variables.
+    """
+
+    engine = getattr(args, "engine", "nautilus")
+    live_enabled = runtime_admission is not None
+    venue_proxy = _daemon_venue_proxy(environ, engine=engine, live_enabled=live_enabled)
+    host = _build_host(args, state_store=state_store, venue_proxy=venue_proxy, **host_options)
+    lifecycle = _build_engine_lifecycle(
+        engine=engine,
+        host=host,
+        state_store=state_store,
+        live_enabled=live_enabled,
+        venue_proxy=venue_proxy,
+    )
+    return host, lifecycle
+
+
 async def _recover_durable_commands(
     *,
     state_store,
@@ -1421,19 +1451,15 @@ async def run_daemon(args: argparse.Namespace) -> int:
                         platform_registry, state_store
                     )
             ledger_credential_resolver = VaultRunnerCredentialResolverV1(_build_vault(args))
-            engine_name = getattr(args, "engine", "nautilus")
-            venue_proxy = _daemon_venue_proxy(
-                os.environ,
-                engine=engine_name,
-                live_enabled=runtime_admission is not None,
-            )
-            host = _build_host(
+            host, lifecycle = _compose_host_and_lifecycle(
                 args,
+                environ=os.environ,
+                runtime_admission=runtime_admission,
+                state_store=state_store,
                 native_runtime_artifact_identity=native_runtime_artifact_identity,
                 fact_emitter=fact_emitter,
                 capability_receipt=capability,
                 platform_process_fence=platform_process_fence,
-                state_store=state_store,
                 ledger_credential_resolver=ledger_credential_resolver,
                 papertrade_stop_credential_resolver=ledger_credential_resolver,
                 runner_safety_boundary_factory=_build_runner_safety_boundary_factory(
@@ -1441,14 +1467,6 @@ async def run_daemon(args: argparse.Namespace) -> int:
                     safety_policy_resolver=safety_policy_resolver,
                     boundaries=runner_safety_boundaries,
                 ),
-                venue_proxy=venue_proxy,
-            )
-            lifecycle = _build_engine_lifecycle(
-                engine=engine_name,
-                host=host,
-                state_store=state_store,
-                live_enabled=runtime_admission is not None,
-                venue_proxy=venue_proxy,
             )
             # A stop whose node was still being reaped when the last process ended
             # is settled before any command is taken: that node ended with its process.

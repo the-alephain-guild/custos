@@ -909,10 +909,15 @@ class _RestrictionCheck:
 
 
 def _restriction_supervisor(
-    store: _Store, engine: _Engine, check: object = _NOT_COMPOSED
+    store: _Store,
+    engine: _Engine,
+    check: object = _NOT_COMPOSED,
+    *,
+    sleeps: list[float] | None = None,
 ) -> EngineLifecycleSupervisor:
-    async def no_sleep(_delay: float) -> None:
-        return None
+    async def no_sleep(delay: float) -> None:
+        if sleeps is not None:
+            sleeps.append(delay)
 
     composed = {} if check is _NOT_COMPOSED else {"venue_credential_restrictions": check}
     return EngineLifecycleSupervisor(
@@ -1024,7 +1029,8 @@ async def test_a_confirmed_violation_refuses_the_live_start_for_good() -> None:
     assert store.events == ["load_state"]
     (logged,) = [e for e in events if e["event"] == "venue_credential_restrictions_refused"]
     assert logged["reason_code"] == "binance_key_withdrawals_enabled"
-    assert logged["violation"] is True
+    assert logged["final"] is True
+    assert "violation" not in logged
     rendered = repr(events) + str(caught.value) + repr(caught.value)
     assert _FAKE_KEY not in rendered and _FAKE_SECRET not in rendered
 
@@ -1054,7 +1060,25 @@ async def test_a_failed_reading_keeps_the_live_start_retryable() -> None:
     assert engine.events == []
     assert store.events == ["load_state"]
     (logged,) = [e for e in events if e["event"] == "venue_credential_restrictions_refused"]
-    assert logged["violation"] is False
+    assert logged["final"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_check_that_answers_an_invalid_status_is_a_failed_reading() -> None:
+    engine = _RealVenueEngine([_ready(_verified(mode="live"))])
+    check = _RestrictionCheck(_restrictions("something_else"))
+
+    with pytest.raises(EngineLifecycleBlocked) as caught:
+        await _restriction_supervisor(_Store(), engine, check).apply(
+            delivery_id="live-invalid-status",
+            verified=_verified(mode="live"),
+            runtime_spec=_LIVE_PERPETUAL_SPEC,
+            credential=_SCOPED_CREDENTIAL,
+            artifact=_Artifact(),
+        )
+
+    assert caught.value.code.value == "venue_credential_restrictions_status_invalid"
+    assert engine.events == []
 
 
 @pytest.mark.asyncio
@@ -1093,11 +1117,6 @@ async def test_a_check_that_fails_unexpectedly_is_a_failed_reading() -> None:
             "not_read",
             "Not A Code",
             "venue_credential_rejected:venue_credential_reason_invalid",
-        ),
-        (
-            "something_else",
-            "test_reason",
-            "venue_credential_rejected:venue_credential_restrictions_status_invalid",
         ),
     ],
 )
@@ -1413,26 +1432,34 @@ async def test_a_crash_restart_with_a_confirmed_violation_is_quarantined() -> No
     ]
 
 
+_ENGINE_RESTART_BACKOFF = 0.001  # restart_backoff_initial_secs of the restriction supervisor
+_DELIVERY_BACKOFF = [10.0, 30.0, 60.0, 120.0]  # CommandDeliveryPolicy between five attempts
+
+
 @pytest.mark.asyncio
-async def test_a_crash_restart_whose_reading_fails_counts_a_restart_and_tries_again() -> None:
+async def test_a_crash_restart_whose_reading_fails_backs_off_like_a_delivery_and_keeps_its_budget() -> (
+    None
+):
     from custos.core.engine_lifecycle import VenueCredentialRestrictionsError
 
     verified = _verified(mode="live")
     store = _Store(state=_ready_state(verified))
     engine = _crashed_engine(verified, [_ready(verified)])
-    outcomes = [VenueCredentialRestrictionsError("binance_rate_limited", violation=False)]
+    failures = [
+        VenueCredentialRestrictionsError("binance_rate_limited", violation=False) for _ in range(4)
+    ]
 
-    class _FailsOnce(_RestrictionCheck):
+    class _FailsFourTimes(_RestrictionCheck):
         async def __call__(self, connector, trading_mode, credential):
             self.calls.append((connector, trading_mode, dict(credential)))
-            if outcomes:
-                raise outcomes.pop()
+            if failures:
+                raise failures.pop()
             return _restrictions("verified")
 
-    check = _FailsOnce()
-    supervisor = _restriction_supervisor(store, engine, check)
+    check = _FailsFourTimes()
+    sleeps: list[float] = []
 
-    receipt = await supervisor.supervise_once(
+    receipt = await _restriction_supervisor(store, engine, check, sleeps=sleeps).supervise_once(
         delivery_id="live-crash",
         verified=verified,
         runtime_spec=_LIVE_PERPETUAL_SPEC,
@@ -1441,14 +1468,19 @@ async def test_a_crash_restart_whose_reading_fails_counts_a_restart_and_tries_ag
     )
 
     assert receipt is not None
-    assert len(check.calls) == 2
-    assert store.events.count("restart") == 2
+    assert len(check.calls) == 5
+    assert sleeps == [_ENGINE_RESTART_BACKOFF, *_DELIVERY_BACKOFF]
+    # Only the crash itself is an engine restart; the failed readings are not.
+    assert store.events.count("restart") == 1
+    assert store.state.restart_count == 1
     assert engine.events.count("deploy") == 1
     assert store.terminal == []
 
 
 @pytest.mark.asyncio
-async def test_a_crash_restart_whose_reading_keeps_failing_exhausts_the_budget() -> None:
+async def test_a_crash_restart_whose_reading_keeps_failing_is_quarantined_after_the_attempts() -> (
+    None
+):
     from custos.core.engine_lifecycle import VenueCredentialRestrictionsError
 
     verified = _verified(mode="live")
@@ -1457,9 +1489,10 @@ async def test_a_crash_restart_whose_reading_keeps_failing_exhausts_the_budget()
     check = _RestrictionCheck(
         error=VenueCredentialRestrictionsError("binance_unreachable", violation=False)
     )
+    sleeps: list[float] = []
 
     with pytest.raises(EngineLifecycleQuarantined):
-        await _restriction_supervisor(store, engine, check).supervise_once(
+        await _restriction_supervisor(store, engine, check, sleeps=sleeps).supervise_once(
             delivery_id="live-crash",
             verified=verified,
             runtime_spec=_LIVE_PERPETUAL_SPEC,
@@ -1467,10 +1500,43 @@ async def test_a_crash_restart_whose_reading_keeps_failing_exhausts_the_budget()
             artifact=_Artifact(),
         )
 
+    assert len(check.calls) == 5
+    assert sleeps == [_ENGINE_RESTART_BACKOFF, *_DELIVERY_BACKOFF]
+    assert store.events.count("restart") == 1
     assert "deploy" not in engine.events
     assert store.terminal == [
-        ("retry_exhausted", "restart_budget_exhausted:venue_credential_unavailable")
+        ("retry_exhausted", "venue_credential_unavailable:binance_unreachable")
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_reading_after_earlier_crashes_does_not_spend_the_restart_budget() -> None:
+    from custos.core.engine_lifecycle import VenueCredentialRestrictionsError
+
+    verified = _verified(mode="live")
+    # One restart already spent; the crash below spends the second of two.
+    store = _Store(state=replace(_ready_state(verified), restart_count=1))
+    engine = _crashed_engine(verified, [_ready(verified)])
+    failures = [VenueCredentialRestrictionsError("binance_rate_limited", violation=False)]
+
+    class _FailsOnce(_RestrictionCheck):
+        async def __call__(self, connector, trading_mode, credential):
+            self.calls.append((connector, trading_mode, dict(credential)))
+            if failures:
+                raise failures.pop()
+            return _restrictions("verified")
+
+    receipt = await _restriction_supervisor(store, engine, _FailsOnce()).supervise_once(
+        delivery_id="live-crash",
+        verified=verified,
+        runtime_spec=_LIVE_PERPETUAL_SPEC,
+        credential=_SCOPED_CREDENTIAL,
+        artifact=_Artifact(),
+    )
+
+    assert receipt is not None
+    assert store.state.restart_count == 2
+    assert store.terminal == []
 
 
 def test_the_classifier_signs_a_refusal_as_final_and_a_failed_reading_as_retryable() -> None:

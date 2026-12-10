@@ -34,6 +34,30 @@ sidebar_position: 6
 
 检查签名/key id、subject 身份、精确摘要、generation、产物绑定、能力和凭据范围。无效输入终止处理，可恢复的本地依赖失败会重试。应在 ARX 修正目标状态，不向签名订阅注入未签名输入。
 
+## live API key 权限检查（Binance USDT 永续）
+
+live 的 Binance USDT 永续引擎在三个时点之前，runner 会向 Binance 读取这把 key 开了哪些权限：首次启动、新一代替换正在运行的一代、崩溃后重启。拒绝原因见运行日志事件 `binance_key_restrictions_refused`，本地拒绝原因码为 `venue_credential_rejected:<原因>`。
+
+| 原因 | 含义 | 处理 |
+|---|---|---|
+| `binance_key_rejected` | Binance 返回 `-2014` 或 `-2015`：key 格式错误或不存在、缺少权限，或请求来自 key 的 IP 白名单之外的地址 | 在 Binance 核对 key，并核对 runner 访问 Binance 的出口地址（见下文） |
+| `binance_signature_rejected` | `-1022`：secret 与 key 不匹配 | 重新封装 key 与 secret |
+| `binance_key_withdrawals_enabled` 及其他 `binance_key_*_enabled` | 开启了读取与合约交易以外的权限 | 在 Binance 关闭该权限 |
+| `binance_key_ip_unrestricted`、`binance_key_futures_disabled`、`binance_key_reading_disabled` | 必须开启的设置没有开 | 开启 IP 白名单、合约交易或读取 |
+| `binance_key_field_missing`、`binance_key_field_invalid`、`binance_key_unknown_field` | 返回内容与 runner 的判定不符 | 不要用这把 key 跑 live，并上报运行日志 |
+| `binance_rate_limited`、`binance_ip_banned`、`binance_clock_skew`、`binance_unreachable`、`binance_http_error`、`binance_read_deadline_exceeded`、`binance_response_unreadable`、`binance_response_unrecognised` | 读数没能取得 | 会重试：共五次，间隔 10、30、60、120 秒。请检查网络路径、主机时钟与请求权重 |
+
+确认拒绝是终局：这条指令被拒绝；崩溃的引擎被隔离而不再重启；若替换用的是同一把 key，在签出拒绝之前会先停掉它要替换的那一代。若替换换了 key，正在运行的那一代继续运行。
+
+### 出口地址漂移时
+
+`-2015` 也包括「请求来自 key 的 IP 白名单之外的地址」，所以主机出口地址或交易所代理的出口地址一旦变化，下一次启动或重启就会被终局拒绝。此时已有的持仓：若引擎被停止，按部署的停止策略处理；若引擎本就没在运行，持仓会留在交易所。恢复步骤：
+
+1. 确认 runner 访问 Binance 的出口地址：设置了 `CUSTOS_VENUE_PROXY_URL` 时是交易所代理的出口，否则是主机的出口。
+2. 在 Binance 核对持仓与挂单；若没有引擎在管理，请人工处理。
+3. 修正 IP 白名单或网络路径，使两者重新指向同一个地址。
+4. 在 ARX 发出新的签名指令；被拒绝或被隔离的那一代不会自行重新启动。
+
 ## 金库检查
 
 ```bash

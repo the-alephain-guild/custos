@@ -62,8 +62,8 @@ sidebar_position: 2
 交易所无法直连时，将 `CUSTOS_VENUE_PROXY_URL` 设为 `http://` 正向代理，例如 `http://proxy.internal:3128`。行情、下单执行、独立账户账本以及 live 下的 API key 权限检查都会经由该代理连接，不受 `NO_PROXY` 影响。`https://` 与 SOCKS 代理在启动时即被拒绝：账本与权限检查无法与代理本身建立 TLS 连接。
 
 - 代理地址可能包含凭据，请通过环境变量传入，不要写在命令行上。日志只显示其协议、主机和端口。
-- 可能启动 live 的 runner，只要设置了 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 或 `NO_PROXY`（不分大小写），就拒绝启动。交易所按它看到的来源地址核对 API key 的 IP 白名单，所以所有连接都必须从同一个出口发出；代理只在 `CUSTOS_VENUE_PROXY_URL` 中指定。
-- 非 live 时，这些通用变量不影响账本与权限检查。
-- Binance 支持经代理连接。OKX 与 SoDEX 暂不支持；配置了代理时，这两个交易所上的部署会被拒绝，而不是改为直连。
+- 可能启动 live 的 runner，只要设置了 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 或 `NO_PROXY`（不分大小写），就拒绝启动。交易所按它看到的来源地址核对 API key 的 IP 白名单，所以所有连接都必须从同一个出口发出；代理只在 `CUSTOS_VENUE_PROXY_URL` 中指定。在这样的 runner 上，控制面与策略制品下载也一律直连。
+- 非 live 时，这些通用变量不影响 Binance 账本与权限检查；OKX 与 SoDEX 的账本，以及未指定交易所代理时的行情与下单客户端，仍可能遵循它们。
+- Binance 支持经代理连接。OKX 与 SoDEX 暂不支持：配置了交易所代理时，这两个交易所上的部署会被拒绝，而不是改为直连；在可能启动 live 的 runner 上，它们完全不能使用任何代理。
 
 运行时从金库解密交易所秘密，不继承环境中的交易凭据。`vault put --api-secret-env` 仅用于配置输入，优先使用 stdin。策略配置见[部署指南](/operator-guide/deployment)，通道选择见[交易模式](/concepts/trading-modes)。
