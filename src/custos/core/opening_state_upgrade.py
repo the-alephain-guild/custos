@@ -12,6 +12,7 @@ from custos.core.platform_process_identity import (
     PLATFORM_HISTORY_TABLES,
     PLATFORM_STATE_TABLES,
     RECOVERED_OPENING_FACTS_TABLE,
+    RUNNER_STATE_EXTENSION_DDL,
     PlatformFenceError,
     platform_counter_triggers,
 )
@@ -55,6 +56,11 @@ def upgrade_known_opening_state(connection, validate_current):
     supported_extensions = opening_extensions | {
         extension | PLATFORM_HISTORY_TABLES for extension in opening_extensions
     }
+    # A store written before the later runner-state tables lacks them as well as
+    # whichever opening extensions it predates.
+    supported_extensions |= {
+        extension | frozenset(RUNNER_STATE_EXTENSION_DDL) for extension in supported_extensions
+    }
     if (
         not (actual_tables - current_tables)
         and current_tables - actual_tables in supported_extensions
@@ -75,7 +81,7 @@ def upgrade_known_opening_state(connection, validate_current):
                     raise PlatformFenceError("platform_storage_schema_differs")
                 validate_current(connection, omitted_opening_tables=omitted)
                 for table in sorted(omitted - PLATFORM_HISTORY_TABLES):
-                    connection.execute(OPENING_EXTENSION_DDL[table])
+                    connection.execute((OPENING_EXTENSION_DDL | RUNNER_STATE_EXTENSION_DDL)[table])
                 if PLATFORM_HISTORY_TABLES <= omitted:
                     from custos.core.platform_execution_history import install_platform_history
 
@@ -123,6 +129,8 @@ def upgrade_known_opening_state(connection, validate_current):
 
         install(connection)
         install_platform_history(connection)
+        for ddl in RUNNER_STATE_EXTENSION_DDL.values():
+            connection.execute(ddl)
         present = {
             row[0]
             for row in connection.execute("SELECT name FROM sqlite_master WHERE type='trigger'")

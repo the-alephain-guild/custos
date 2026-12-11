@@ -99,25 +99,55 @@ sequences.
     command is retried as any unavailable dependency is. A crashed engine retries
     the reading with the same five attempts, 10, 30, 60 and 120 seconds apart,
     without spending its engine restart budget, and is quarantined after the
-    last. Its lease is renewed for each wait before the wait, and a newer command
-    arriving meanwhile ends that supervision quietly instead of stopping the
-    runner.
+    last. Its lease is renewed for each wait before the wait. A newer command
+    recorded at any point of a crash restart ends that supervision quietly
+    instead of stopping the runner: the store reports every write of the restart
+    that finds a newer desired command as superseded.
   - A replacement generation refused for good stops the generation it was to
     replace before the refusal is signed, whatever refused it: a key violation
     on the same key or on a new one, a live start with no reading, readings that
     failed on every delivery, or any other refusal before or inside the
-    lifecycle that left the earlier engine running. Every refusal is signed as
-    `stopped`, and is signed only once the engine reports no node of the
-    instance (an engine that does not report its node: once its stop returned).
-    A stop that fails, or returns while the node still runs, is not signed over:
-    the earlier generation goes back under supervision and the stop is tried
-    again on the next delivery, without bound, each failure logged as the error
-    event `replaced_generation_stop_failed` and, from the fifth delivery on, also
-    as `replaced_generation_stop_stuck`; it never ends the runner. A failure that
-    may still pass keeps the earlier generation running and supervised meanwhile;
-    a crash in that window is not restarted, because the supervision then reads
-    the new command, and the window ends at the fifth delivery, at most 220
-    seconds of delivery back-off after the first.
+    lifecycle that left the earlier engine running.
+  - Every refusal the runner signs as `stopped` for a command it did not apply
+    waits for the engine first: a refused or exhausted command whatever
+    lifecycle state it asked for (a stop, pause or archive whose deliveries ran
+    out included), a command that conflicts with the one received for its
+    generation, a command whose deliveries ran out before it was recorded, and a
+    command refused by startup recovery. The instance's supervision ends, any
+    node of the instance is stopped, and the refusal is signed only once the
+    engine reports no node of the instance (an engine that does not report its
+    node: once its stop returned). A refusal the store could not commit stops
+    nothing. A refusal of an older generation than the desired one (`stale`)
+    concerns a generation already replaced and stops nothing.
+  - The stop before such a refusal is bounded (180 seconds) and keeps the
+    delivery alive while it runs; a node left
+    to a background reap counts as a stop that failed. A stop that fails is not
+    signed over and never ends the runner. Before the fifth delivery the stop is
+    tried again with the next one (error event
+    `replaced_generation_stop_failed`). From the fifth, the delivery is
+    acknowledged and nothing is signed: the refusal is kept in the runner state
+    (`runner_refusal_pending_stop`) and a background task keeps stopping the
+    node, five minutes apart (from ten seconds for a refusal by startup
+    recovery, which has no delivery), each failure logged as the error event
+    `replaced_generation_stop_stuck`, and signs the refusal once no node runs.
+    Redelivering it instead would hold every later command for the runner behind
+    it. A newer command for the instance takes over and the kept refusal is left
+    unsigned (`refusal_pending_stop_handed_over`). A restart ends the node: a
+    kept conflict is then signed before anything is recovered, and any other
+    kept refusal is cleared (`refusal_pending_stop_cleared_on_restart`) and its
+    command recovered again. A refusal whose node stopped but which cannot be
+    signed for the instance yet is kept the same way and signed by the
+    background task, instead of being acknowledged silently.
+  - While a failure that may still pass is retried, the earlier generation keeps
+    running and is supervised, but a crash of it is not restarted, because the
+    supervision then reads the new command. The window lasts five deliveries,
+    with 220 seconds of back-off between them in all; each delivery's own
+    processing comes on top (a reading takes up to 30 seconds), so 220 seconds is
+    not a wall-clock bound. A command kept for a capability that does not bind
+    it yet waits for a restart instead; while a node of its instance runs this is
+    logged as the error event `runner_command_deferred_while_node_runs`.
+  - A runner state directory written before this release is upgraded in place on
+    first start: the new table is created and the store keeps its identity.
   - Binance spot is not judged yet, so a live spot start is refused with
     `venue_credential_rejected:binance_spot_key_restrictions_unjudged`. OKX and
     SoDEX keep the declared scope alone. A runner composed without the reading

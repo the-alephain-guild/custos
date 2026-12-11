@@ -158,6 +158,9 @@ async def test_the_daemon_schedules_recoveries_instead_of_waiting_for_them() -> 
     )
 
     class StateStore:
+        async def list_refusal_pending_stops(self):
+            return ()
+
         async def list_recoverable_desired_command_identities(self):
             return (identity,)
 

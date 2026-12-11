@@ -489,7 +489,7 @@ async def test_same_generation_same_exact_bytes_is_idempotent_without_early_ack(
 
 
 @pytest.mark.asyncio
-async def test_same_generation_different_exact_bytes_commits_conflict_before_term() -> None:
+async def test_same_generation_different_exact_bytes_is_handed_on_unsigned_as_a_conflict() -> None:
     initial_bytes, subject = _signed_fixture()
     conflict_bytes, _ = _signed_fixture(
         mutate_event=lambda event: event.__setitem__(
@@ -504,8 +504,13 @@ async def test_same_generation_different_exact_bytes_commits_conflict_before_ter
 
     result = await _coordinator(durability).process(delivery)
 
-    assert result.status is CommandIntakeStatus.TERMINAL_CONFLICT
-    assert events == ["record_desired", "commit:conflict", "term"]
+    # Intake cannot see the engine: the conflict is signed stopped by the command
+    # runtime, once no node of the instance runs.
+    assert result.status is CommandIntakeStatus.PENDING_STOPPED_OUTCOME
+    assert result.pending_outcome is CommandTerminalOutcome.CONFLICT
+    assert result.reason_code == "same_generation_different_exact_bytes"
+    assert result.verified is not None
+    assert events == ["record_desired"]
 
 
 @pytest.mark.asyncio
@@ -526,7 +531,7 @@ async def test_older_generation_commits_stale_before_term() -> None:
 
 
 @pytest.mark.asyncio
-async def test_terminal_conflict_redelivery_replays_term_without_duplicate_apply() -> None:
+async def test_a_conflict_redelivery_is_handed_on_again_without_an_apply() -> None:
     initial_bytes, subject = _signed_fixture()
     conflict_bytes, _ = _signed_fixture(
         mutate_event=lambda event: event.__setitem__(
@@ -546,8 +551,9 @@ async def test_terminal_conflict_redelivery_replays_term_without_duplicate_apply
 
     result = await _coordinator(durability).process(redelivery)
 
-    assert result.status is CommandIntakeStatus.TERMINAL_CONFLICT
-    assert redelivery.events == ["term"]
+    assert result.status is CommandIntakeStatus.PENDING_STOPPED_OUTCOME
+    assert result.pending_outcome is CommandTerminalOutcome.CONFLICT
+    assert redelivery.events == []
 
 
 @pytest.mark.asyncio
@@ -564,7 +570,7 @@ async def test_transient_store_failure_naks_with_bounded_backoff() -> None:
 
 
 @pytest.mark.asyncio
-async def test_retry_exhaustion_commits_terminal_outcome_before_term() -> None:
+async def test_retry_exhaustion_is_handed_on_unsigned_as_exhausted() -> None:
     envelope_bytes, subject = _signed_fixture()
     events: list[str] = []
     durability = _DurabilityPort(events)
@@ -573,12 +579,14 @@ async def test_retry_exhaustion_commits_terminal_outcome_before_term() -> None:
 
     result = await _coordinator(durability).process(delivery)
 
-    assert result.status is CommandIntakeStatus.TERMINAL_RETRY_EXHAUSTED
-    assert events == ["record_desired", "commit:retry_exhausted", "term"]
+    assert result.status is CommandIntakeStatus.PENDING_STOPPED_OUTCOME
+    assert result.pending_outcome is CommandTerminalOutcome.RETRY_EXHAUSTED
+    assert result.reason_code == "desired_record_failed"
+    assert events == ["record_desired"]
 
 
 @pytest.mark.asyncio
-async def test_retry_exhaustion_commit_failure_still_naks_and_never_terms() -> None:
+async def test_retry_exhaustion_leaves_the_delivery_to_the_command_runtime() -> None:
     envelope_bytes, subject = _signed_fixture()
     durability = _DurabilityPort()
     durability.fail_record = True
@@ -587,8 +595,8 @@ async def test_retry_exhaustion_commit_failure_still_naks_and_never_terms() -> N
 
     result = await _coordinator(durability).process(delivery)
 
-    assert result.status is CommandIntakeStatus.RETRY_SCHEDULED
-    assert delivery.events == ["nak:300.0"]
+    assert result.status is CommandIntakeStatus.PENDING_STOPPED_OUTCOME
+    assert delivery.events == []
 
 
 @pytest.mark.asyncio

@@ -322,6 +322,7 @@ class _Scenario:
 
     async def close(self) -> None:
         assert self.coordinator._engine_supervision_failures.empty()
+        await self.coordinator.close_pending_stops()
         stop = asyncio.Event()
         stop.set()
         await self.coordinator.run_engine_supervision(stop)
@@ -543,8 +544,11 @@ async def test_the_unsupervised_crash_window_while_readings_are_retried_is_bound
     # While the new generation's reading is retried, the earlier generation is
     # supervised, but its supervision reads the new desired command and so does
     # not restart a crash (accepted until the earlier generation is kept as its
-    # own command). The window lasts until the local exhaustion boundary: the sum
-    # of the delivery back-offs before it, 10 + 30 + 60 + 120 = 220 seconds.
+    # own command). The window lasts five deliveries, with 10 + 30 + 60 + 120 =
+    # 220 seconds of back-off between them. That is not a wall-clock bound: each
+    # delivery's own processing (a reading takes up to 30 seconds) comes on top,
+    # and it does not cover a command kept for its capability binding, which waits
+    # for a restart.
     scenario = _Scenario(tmp_path)
     await scenario.start_first_generation()
     scenario.read_answers(EngineLifecycleCredentialUnavailable("binance_rate_limited"))
@@ -599,7 +603,7 @@ async def test_a_failed_stop_is_not_signed_keeps_supervising_and_is_retried_next
     (failed,) = _events(logs, "replaced_generation_stop_failed")
     assert failed["log_level"] == "error"
     assert failed["error_type"] == "RuntimeError"
-    assert failed["stop_failures"] == 1
+    assert failed["delivered_count"] == 1
     assert _events(logs, "replaced_generation_stop_stuck") == []
 
     second, _ = await scenario.deliver_once(2)
@@ -612,32 +616,29 @@ async def test_a_failed_stop_is_not_signed_keeps_supervising_and_is_retried_next
 
 
 @pytest.mark.asyncio
-async def test_a_stop_that_never_succeeds_is_reported_stuck_from_the_boundary_and_never_signed(
-    tmp_path,
-) -> None:
+async def test_a_stop_failing_below_the_boundary_is_retried_and_never_signed(tmp_path) -> None:
+    # From the boundary on the delivery is acknowledged and the stop continues in the
+    # background (test_runner_refusal_pending_stop); below it every delivery is retried.
     scenario = _Scenario(tmp_path)
     await scenario.start_first_generation()
     scenario.read_answers(EngineLifecycleCredentialRejected("binance_key_withdrawals_enabled"))
     scenario.engine.failing_stops = 1_000
-    deliveries = POLICY.max_deliver + 2
+    deliveries = POLICY.max_deliver - 1
 
     with capture_logs() as logs:
         for attempt in range(1, deliveries + 1):
             result, delivery = await scenario.deliver_once(attempt)
             assert result.status is RunnerCommandRuntimeStatus.RETRY_SCHEDULED
-            assert delivery.events == [f"nak:{POLICY.backoff_for(attempt)}"]
+            assert delivery.events[-1] == f"nak:{POLICY.backoff_for(attempt)}"
             assert scenario.engine.running is True
             assert scenario.supervised_generation == 1
 
-    assert len(_events(logs, "replaced_generation_stop_failed")) == deliveries
-    stuck = _events(logs, "replaced_generation_stop_stuck")
-    assert [entry["delivered_count"] for entry in stuck] == list(
-        range(POLICY.max_deliver, deliveries + 1)
-    )
-    assert all(entry["log_level"] == "error" for entry in stuck)
-    assert stuck[-1]["stop_failures"] == deliveries
-    assert stuck[-1]["generation"] == 2
-    assert stuck[-1]["error_type"] == "RuntimeError"
+    failed = _events(logs, "replaced_generation_stop_failed")
+    assert [entry["delivered_count"] for entry in failed] == list(range(1, deliveries + 1))
+    assert all(entry["log_level"] == "error" for entry in failed)
+    assert failed[-1]["generation"] == 2
+    assert failed[-1]["error_type"] == "RuntimeError"
+    assert _events(logs, "replaced_generation_stop_stuck") == []
     assert scenario.running_at_signing == []
     assert scenario.second_generation_facts() == []
     await scenario.close()

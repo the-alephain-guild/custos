@@ -126,6 +126,18 @@ class _Durability:
         self.events.append(f"commit:{kwargs['reason_code']}")
         return SimpleNamespace(committed=True)
 
+    async def check_terminal_outcome_committable(self, **kwargs):
+        return None
+
+    async def load_refusal_pending_stop(self, deployment_instance_id):
+        return None
+
+    async def record_refusal_pending_stop(self, **kwargs):
+        self.events.append(f"pending:{kwargs['stage']}")
+
+    async def delete_refusal_pending_stop(self, verified):
+        return False
+
 
 class _Resolver:
     def __init__(self, error: Exception | None = None) -> None:
@@ -187,6 +199,11 @@ class _Lifecycle:
 
     async def commit_refusal(self, **kwargs):
         self.events.append(f"refusal:{kwargs['reason_code']}")
+
+    async def stop_replaced_generation(self, verified):
+        # This engine does not report its node: a stop that returns is the evidence.
+        self.events.append("stop_before_refusal")
+        return True
 
     async def supervise_once(self, **kwargs):
         raise EngineLifecycleQuarantined("fixture supervision complete")
@@ -371,7 +388,12 @@ async def test_rejected_release_is_durable_before_term() -> None:
     ).process(delivery)
 
     assert result.status is RunnerCommandRuntimeStatus.TERMINAL_REJECTED
-    assert events == ["commit:artifact_authority_rejected:strategyreleaseresolutionrejected"]
+    # The refusal says the instance is stopped. This engine does not report its
+    # node, so a stop that returns is what the refusal is signed after.
+    assert events == [
+        "stop_before_refusal",
+        "commit:artifact_authority_rejected:strategyreleaseresolutionrejected",
+    ]
     assert delivery.events == ["term"]
 
 
@@ -686,7 +708,9 @@ async def test_a_confirmed_key_violation_is_committed_as_a_final_refusal() -> No
     assert result.reason_code == "venue_credential_rejected:binance_key_withdrawals_enabled"
     assert events == ["commit:venue_credential_rejected:binance_key_withdrawals_enabled"]
     assert delivery.events == ["term"]
-    assert engine.events == []
+    # Nothing was started; the one stop is the one a refusal signed as stopped
+    # takes on an engine that does not report its node.
+    assert engine.events == ["stop"]
     assert store.events == ["load_state"]
 
 

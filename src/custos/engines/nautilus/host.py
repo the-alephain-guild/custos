@@ -932,9 +932,11 @@ class NtTradingNodeHost:
             )
         for instance, runtime in self._active_nodes.items():
             if not runtime.task.done():
+                authority = self._lifecycle_authorities.get(instance)
                 return EngineNodeHolder(
                     deployment_instance_id=instance,
                     releasing=instance in self._stopping,
+                    generation=authority.generation if authority is not None else None,
                 )
         return None
 

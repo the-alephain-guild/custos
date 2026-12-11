@@ -60,6 +60,9 @@ async def test_daemon_shutdown_stops_deployments_flushes_facts_then_closes_trans
         async def close_recoveries(self) -> None:
             events.append("cancel_recoveries")
 
+        async def close_pending_stops(self) -> None:
+            events.append("cancel_pending_stops")
+
     await _shutdown_in_order(
         stop=stop,
         tasks=[],
@@ -72,9 +75,11 @@ async def test_daemon_shutdown_stops_deployments_flushes_facts_then_closes_trans
 
     assert stop.is_set()
     # A recovery still starting an engine is cancelled before the deployments
-    # are stopped, or it could start one after the host was closed.
+    # are stopped, or it could start one after the host was closed; so is a
+    # background stop still waiting to retry a refused replacement's stop.
     assert events == [
         "cancel_recoveries",
+        "cancel_pending_stops",
         "stop_deployments",
         "flush_facts",
         "close_publisher",

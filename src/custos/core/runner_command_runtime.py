@@ -37,7 +37,7 @@ from custos.core.engine_lifecycle import (
     EngineLifecycleRefused,
     EngineLifecycleSupervisor,
 )
-from custos.core.engine_protocol import EngineNodeCapacity, EngineReadyReceipt
+from custos.core.engine_protocol import EngineNodeCapacity, EngineNodeHolder, EngineReadyReceipt
 from custos.core.log import get_logger
 from custos.core.runner_command_intake import (
     CommandDeliveryPolicy,
@@ -45,10 +45,15 @@ from custos.core.runner_command_intake import (
     CommandIntakeDurability,
     CommandIntakeResult,
     CommandIntakeStatus,
+    CommandTerminalOutcome,
     InboundCommandDelivery,
     VerifiedRunnerCommand,
 )
-from custos.core.runner_fact import RunnerFactContractError, RunnerStateSupersededError
+from custos.core.runner_fact import (
+    RefusalPendingStop,
+    RunnerFactContractError,
+    RunnerStateSupersededError,
+)
 from custos.core.runtime_authority import RuntimeStopEvidencePending
 
 logger = logging.getLogger(__name__)
@@ -100,6 +105,37 @@ class RunnerCredentialResolverV1(Protocol):
     ) -> dict[str, Any]: ...
 
 
+class RefusalSettlementDurability(CommandIntakeDurability, Protocol):
+    """The store a refusal signed as stopped needs besides command intake."""
+
+    async def check_terminal_outcome_committable(
+        self,
+        *,
+        verified: VerifiedRunnerCommand,
+        outcome: Any,
+        reject_if_applied: bool = True,
+    ) -> None: ...
+
+    async def record_refusal_pending_stop(
+        self,
+        *,
+        delivery_id: str,
+        verified: VerifiedRunnerCommand,
+        outcome: Any,
+        reason_code: str,
+        stage: Any,
+        attempts: int,
+        running_generation: int | None = None,
+        running_command_fingerprint: str | None = None,
+    ) -> None: ...
+
+    async def load_refusal_pending_stop(
+        self, deployment_instance_id: Any
+    ) -> RefusalPendingStop | None: ...
+
+    async def delete_refusal_pending_stop(self, verified: VerifiedRunnerCommand) -> bool: ...
+
+
 class RunnerCommandRuntimeStatus(StrEnum):
     INTAKE_HANDLED = "intake_handled"
     APPLIED_ACKED = "applied_acked"
@@ -111,6 +147,10 @@ class RunnerCommandRuntimeStatus(StrEnum):
     # that binds it, and then recovers and reports it.
     DEFERRED_AWAITING_BINDING = "deferred_awaiting_binding"
     DEFERRED_AWAITING_STOP_EVIDENCE = "deferred_awaiting_stop_evidence"
+    # Acknowledged and refused, but not signed: the instance's node could not be
+    # stopped. The refusal is kept durably and signed by a background stop once
+    # no node runs; a newer command for the instance takes it over.
+    DEFERRED_AWAITING_REFUSAL_STOP = "deferred_awaiting_refusal_stop"
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,7 +169,7 @@ class RunnerCommandRuntimeCoordinator:
         self,
         *,
         intake: CommandIntakeCoordinator,
-        durability: CommandIntakeDurability,
+        durability: RefusalSettlementDurability,
         release_resolver: StrategyReleaseArtifactResolverV1,
         artifact_runtime: StrategyArtifactRuntimeV1 | None,
         development_artifact_runtime: DevelopmentStrategyArtifactRuntimeV1 | None = None,
@@ -141,6 +181,7 @@ class RunnerCommandRuntimeCoordinator:
         node_capacity: EngineNodeCapacity | None = None,
         papertrade_opening_verifier: Callable[[VerifiedRunnerCommand], Awaitable[None]]
         | None = None,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._intake = intake
         self._durability = durability
@@ -164,8 +205,9 @@ class RunnerCommandRuntimeCoordinator:
         self._papertrade_opening_verifier = papertrade_opening_verifier
         self._engine_supervisions: dict[object, asyncio.Task[None]] = {}
         self._engine_supervision_contexts: dict[object, dict[str, Any]] = {}
-        # Failed stops of an earlier generation, per refused command, in this process.
-        self._replacement_stop_failures: dict[tuple[object, int, str], int] = {}
+        # Background stops of refusals kept until their instance's node is stopped.
+        self._pending_stops: dict[object, asyncio.Task[None]] = {}
+        self._sleep = sleep
         self._engine_supervision_failures: asyncio.Queue[BaseException] = asyncio.Queue()
         # One lifecycle operation per deployment at a time, and the background
         # recovery a restarted runner started for it, if one is still running.
@@ -177,6 +219,7 @@ class RunnerCommandRuntimeCoordinator:
         if intake.status not in {
             CommandIntakeStatus.PREPARED_FOR_APPLY,
             CommandIntakeStatus.IDEMPOTENT_PENDING,
+            CommandIntakeStatus.PENDING_STOPPED_OUTCOME,
         }:
             return RunnerCommandRuntimeResult(
                 status=RunnerCommandRuntimeStatus.INTAKE_HANDLED,
@@ -187,11 +230,73 @@ class RunnerCommandRuntimeCoordinator:
         if verified is None:
             raise RuntimeError("applicable command intake result lost verified authority")
         instance = verified.command.deployment_instance_id
-        # A newer signed command supersedes a recovery still waiting on the venue;
-        # a stop must not queue behind every remaining recovery attempt.
-        await self._preempt_recovery(instance)
-        async with self._lifecycle_lock(instance):
-            return await self._apply_verified(delivery, intake, verified)
+        lock = self._lifecycle_lock(instance)
+        held = False
+
+        async def enter_instance() -> None:
+            nonlocal held
+            # A newer signed command supersedes a recovery still waiting on the venue;
+            # a stop must not queue behind every remaining recovery attempt.
+            await self._preempt_recovery(instance)
+            await lock.acquire()
+            held = True
+
+        try:
+            # A background stop can hold the instance for as long as a stop takes;
+            # the delivery is kept alive while it waits, or it would be redelivered.
+            await self._with_heartbeat(delivery, enter_instance())
+            return await self._process_held(delivery, intake, verified)
+        finally:
+            if held:
+                lock.release()
+
+    async def _process_held(
+        self,
+        delivery: InboundCommandDelivery,
+        intake: CommandIntakeResult,
+        verified: VerifiedRunnerCommand,
+    ) -> RunnerCommandRuntimeResult:
+        instance = verified.command.deployment_instance_id
+        try:
+            pending = await self._durability.load_refusal_pending_stop(instance)
+        except Exception as error:  # noqa: BLE001 - reported and redelivered
+            _slog.error(
+                "refusal_pending_stop_unreadable",
+                deployment_instance_id=str(instance),
+                generation=verified.command.generation,
+                error_type=type(error).__name__,
+            )
+            await delivery.nak(delay=self._policy.backoff_for(delivery.delivered_count))
+            return RunnerCommandRuntimeResult(
+                status=RunnerCommandRuntimeStatus.RETRY_SCHEDULED,
+                intake=intake,
+                reason_code=_reason_code("refusal_pending_stop_unreadable", error),
+            )
+        if pending is not None:
+            if _same_command(pending.verified, verified):
+                # The kept refusal itself, redelivered: its background stop owns it.
+                await delivery.ack()
+                return RunnerCommandRuntimeResult(
+                    status=RunnerCommandRuntimeStatus.DEFERRED_AWAITING_REFUSAL_STOP,
+                    intake=intake,
+                    reason_code="refusal_stop_pending",
+                )
+            await self._hand_pending_stop_over(pending, verified)
+        if intake.status is CommandIntakeStatus.PENDING_STOPPED_OUTCOME:
+            outcome = intake.pending_outcome
+            if (
+                outcome
+                not in {
+                    CommandTerminalOutcome.CONFLICT,
+                    CommandTerminalOutcome.RETRY_EXHAUSTED,
+                }
+                or intake.reason_code is None
+            ):
+                raise RuntimeError("pending stopped outcome lost its outcome or reason")
+            return await self._refuse_delivered(
+                delivery, intake, verified, intake.reason_code, outcome=outcome.value
+            )
+        return await self._apply_verified(delivery, intake, verified)
 
     async def _apply_verified(
         self,
@@ -213,14 +318,7 @@ class RunnerCommandRuntimeCoordinator:
             else:
                 activated = None
                 ready = None
-                await self._cancel_engine_supervision(verified.command.deployment_instance_id)
-                await self._with_heartbeat(
-                    delivery,
-                    self._engine_lifecycle.apply_non_running(
-                        delivery_id=delivery.delivery_id,
-                        verified=verified,
-                    ),
-                )
+                await self._apply_non_running_supervised(delivery, verified)
         except RuntimeStopEvidencePending:
             self.schedule_recovery(verified)
             await delivery.ack()
@@ -488,19 +586,32 @@ class RunnerCommandRuntimeCoordinator:
                 **_failure_detail(error, failure),
             )
             return
-        try:
+
+        async def commit_refusal() -> None:
             await self._engine_lifecycle.commit_refusal(
                 delivery_id=_recovery_delivery_id(verified),
                 verified=verified,
                 reason_code=reason_code,
             )
-        except Exception as commit_error:  # noqa: BLE001 - reported, runner continues
+
+        status = await self._settle_stopped_outcome(
+            verified=verified,
+            outcome="retry_exhausted",
+            reason_code=reason_code,
+            delivery_id=_recovery_delivery_id(verified),
+            sign=commit_refusal,
+            reject_if_applied=False,
+        )
+        if status is RunnerCommandRuntimeStatus.DEFERRED_AWAITING_REFUSAL_STOP:
+            # Its node could not be stopped; a background stop signs it later.
+            return
+        if status is not RunnerCommandRuntimeStatus.TERMINAL_REJECTED:
             _slog.error(
                 "durable_command_recovery_refusal_unrecorded",
                 deployment_instance_id=instance,
                 generation=verified.command.generation,
                 reason_code=reason_code,
-                error_type=type(commit_error).__name__,
+                status=status.value,
             )
             return
         _slog.warning(
@@ -707,100 +818,462 @@ class RunnerCommandRuntimeCoordinator:
         await asyncio.gather(task, return_exceptions=True)
         return context
 
-    def _instance_node_runs(self, instance_id: object) -> bool | None:
-        """Whether a node of this instance runs, by the engine's own account.
+    def _node_holder(self, instance_id: object) -> EngineNodeHolder | None | _NoCapacity:
+        """The engine's own account of a node of this instance.
 
-        None when the engine does not report its node holder (the sandbox
-        simulator): then the caller falls back to what it supervises, and to a stop
-        that returned.
+        The holder when the instance holds the node, None when it does not, and
+        NO_CAPACITY when the engine does not report its node (the sandbox
+        simulator): then a stop that returned is the only evidence there is.
         """
 
         capacity = self._node_capacity
         if capacity is None:
-            return None
+            return NO_CAPACITY
         holder = capacity.node_holder()
-        return holder is not None and holder.deployment_instance_id == str(instance_id)
+        if holder is None or holder.deployment_instance_id != str(instance_id):
+            return None
+        return holder
+
+    def _instance_has_running_node(self, instance_id: object) -> bool:
+        holder = self._node_holder(instance_id)
+        if holder is NO_CAPACITY:
+            return instance_id in self._engine_supervisions
+        return holder is not None
+
+    def _resume_supervision(self, context: dict[str, Any] | None) -> None:
+        """Put a suspended supervision back while the node it watched still runs.
+
+        Only for the node of that very generation: a newer generation's node left
+        running by a failed start is reported instead, since watching it with the
+        earlier generation's authority would fail and end the runner.
+        """
+
+        if context is None:
+            return
+        verified = context["verified"]
+        instance_id = verified.command.deployment_instance_id
+        holder = self._node_holder(instance_id)
+        if holder is None:
+            return
+        if (
+            isinstance(holder, EngineNodeHolder)
+            and holder.generation is not None
+            and holder.generation != verified.command.generation
+        ):
+            _slog.error(
+                "replacement_node_unsupervised",
+                deployment_instance_id=str(instance_id),
+                supervised_generation=verified.command.generation,
+                node_generation=holder.generation,
+            )
+            return
+        self._start_engine_supervision(**context)
 
     def _resume_earlier_generation(
         self, earlier: dict[str, Any] | None, verified: VerifiedRunnerCommand
     ) -> None:
-        """Put the earlier generation back under supervision while its node still runs.
+        """Put the earlier generation back under supervision after a failed replacement.
 
-        Called when a replacement fails, at whatever point: a failure before the
-        lifecycle stopped the earlier engine leaves it running, and it is never left
-        unsupervised. An engine whose node is gone is not watched again.
+        A failure before the lifecycle stopped the earlier engine leaves it running,
+        and it is never left unsupervised; a node that is gone, or that is now the
+        replacement's, is not watched as the earlier generation.
         """
 
         if earlier is None or earlier["verified"].command.generation >= verified.command.generation:
             return
-        if self._instance_node_runs(verified.command.deployment_instance_id) is False:
-            return
-        self._start_engine_supervision(**earlier)
+        self._resume_supervision(earlier)
 
-    async def _stop_node_before_refusal(self, verified: VerifiedRunnerCommand) -> str | None:
-        """Stop any node of the instance before a refusal that says it is stopped.
+    async def _apply_non_running_supervised(
+        self, delivery: InboundCommandDelivery, verified: VerifiedRunnerCommand
+    ) -> None:
+        earlier = await self._suspend_engine_supervision(verified.command.deployment_instance_id)
+        try:
+            await self._with_heartbeat(
+                delivery,
+                self._engine_lifecycle.apply_non_running(
+                    delivery_id=delivery.delivery_id,
+                    verified=verified,
+                ),
+            )
+        except RuntimeStopEvidencePending:
+            raise
+        except Exception:
+            # A stop, pause or archive that failed leaves the node it was to stop
+            # running: it stays supervised until the command passes or is refused.
+            self._resume_earlier_generation(earlier, verified)
+            raise
 
-        Returns None once nothing runs (or nothing ran), else why the stop failed:
-        the stop raised, or it returned while the engine still reports the
-        instance's node. A failed stop puts the earlier generation back under
-        supervision, so it is retried on the next delivery and never signed over.
+    async def _stop_node_for_refusal(
+        self, verified: VerifiedRunnerCommand, delivery: InboundCommandDelivery | None
+    ) -> str | None:
+        """Stop any node of the instance; None once none runs, else why not.
+
+        The stop is bounded by the lifecycle and, for a delivery, renews it while
+        it runs. It failed when it raised or timed out, when the engine left the
+        node to a background reap, or when the engine still reports the node.
         """
 
         instance_id = verified.command.deployment_instance_id
-        runs = self._instance_node_runs(instance_id)
-        if runs is False or (runs is None and instance_id not in self._engine_supervisions):
+        if self._node_holder(instance_id) is None:
             return None
-        earlier = await self._suspend_engine_supervision(instance_id)
-        failure: str
+        stop = self._engine_lifecycle.stop_replaced_generation(verified)
         try:
-            await self._engine_lifecycle.stop_replaced_generation(verified)
-        except Exception as error:  # noqa: BLE001 - reported and retried, never escapes
-            failure = type(error).__name__
-        else:
-            if not self._instance_node_runs(instance_id):
-                return None
-            failure = "node_still_held"
-        if earlier is not None:
-            self._start_engine_supervision(**earlier)
-        return failure
+            reaped = await (self._with_heartbeat(delivery, stop) if delivery is not None else stop)
+        except Exception as error:  # noqa: BLE001 - a failed stop is reported and retried
+            return type(error).__name__
+        if not reaped:
+            return "node_still_reaping"
+        if self._node_holder(instance_id) not in (None, NO_CAPACITY):
+            return "node_still_held"
+        return None
 
-    async def _retry_refusal_after_failed_stop(
+    async def _settle_stopped_outcome(
         self,
-        delivery: InboundCommandDelivery,
-        intake: CommandIntakeResult,
+        *,
         verified: VerifiedRunnerCommand,
-        failure: str,
-    ) -> RunnerCommandRuntimeResult:
-        """Leave a refusal unsigned while the instance's node still runs, and retry it.
+        outcome: str,
+        reason_code: str,
+        delivery_id: str,
+        sign: Callable[[], Awaitable[Any]],
+        delivery: InboundCommandDelivery | None = None,
+        reject_if_applied: bool = True,
+    ) -> RunnerCommandRuntimeStatus:
+        """The one way a refusal that says the instance is stopped is signed.
 
-        Redelivery has no upper bound. From the local exhaustion boundary on, every
-        delivery also reports the stop as stuck: one of the entries for handling the
-        instance by hand.
+        Every such refusal (a command refused or exhausted, whatever its lifecycle
+        state, a conflict, an exhausted intake, a refused startup recovery) is
+        signed only once the engine reports no node of the instance. In order:
+        a refusal the store could not commit stops nothing; the instance's
+        supervision ends; any node of the instance is stopped and checked; then
+        the refusal is signed. A stop that fails leaves the refusal unsigned and
+        the node supervised again: below the local exhaustion boundary the
+        delivery is retried, from it (or without a delivery) the refusal is kept
+        durably, the delivery acknowledged, and a background stop takes over.
+
+        Returns TERMINAL_REJECTED once signed (a delivery is then terminated),
+        RETRY_SCHEDULED when the delivery was retried or the refusal could not be
+        kept, and DEFERRED_AWAITING_REFUSAL_STOP when it was kept.
         """
 
-        key = (
-            verified.command.deployment_instance_id,
-            verified.command.generation,
-            verified.command_fingerprint,
-        )
-        failures = self._replacement_stop_failures.get(key, 0) + 1
-        self._replacement_stop_failures[key] = failures
+        instance_id = verified.command.deployment_instance_id
         fields = {
-            "deployment_instance_id": str(verified.command.deployment_instance_id),
+            "deployment_instance_id": str(instance_id),
             "generation": verified.command.generation,
-            "stop_failures": failures,
-            "error_type": failure,
-            "delivered_count": delivery.delivered_count,
+            "outcome": outcome,
         }
-        _slog.error("replaced_generation_stop_failed", **fields)
-        if delivery.delivered_count >= self._policy.max_deliver:
-            _slog.error("replaced_generation_stop_stuck", **fields)
-        await delivery.nak(delay=self._policy.backoff_for(delivery.delivered_count))
-        return RunnerCommandRuntimeResult(
-            status=RunnerCommandRuntimeStatus.RETRY_SCHEDULED,
-            intake=intake,
-            reason_code="replaced_generation_stop_failed",
+        try:
+            await self._durability.check_terminal_outcome_committable(
+                verified=verified, outcome=outcome, reject_if_applied=reject_if_applied
+            )
+        except Exception as error:  # noqa: BLE001 - nothing is stopped for it
+            _slog.error("refusal_not_committable", **fields, error_type=type(error).__name__)
+            if delivery is not None:
+                await delivery.nak(delay=self._policy.backoff_for(delivery.delivered_count))
+            return RunnerCommandRuntimeStatus.RETRY_SCHEDULED
+        earlier = await self._suspend_engine_supervision(instance_id)
+        failure = await self._stop_node_for_refusal(verified, delivery)
+        if failure is not None:
+            running = self._node_holder(instance_id)
+            self._resume_supervision(earlier)
+            if delivery is not None and delivery.delivered_count < self._policy.max_deliver:
+                _slog.error(
+                    "replaced_generation_stop_failed",
+                    **fields,
+                    error_type=failure,
+                    delivered_count=delivery.delivered_count,
+                )
+                await delivery.nak(delay=self._policy.backoff_for(delivery.delivered_count))
+                return RunnerCommandRuntimeStatus.RETRY_SCHEDULED
+            _slog.error(
+                "replaced_generation_stop_stuck",
+                **fields,
+                error_type=failure,
+                delivered_count=delivery.delivered_count if delivery is not None else None,
+            )
+            running_verified = earlier["verified"] if earlier is not None else None
+            return await self._keep_refusal_pending(
+                verified=verified,
+                outcome=outcome,
+                reason_code=reason_code,
+                delivery_id=delivery_id,
+                sign=sign,
+                stage="stop",
+                delivery=delivery,
+                reject_if_applied=reject_if_applied,
+                running_generation=(
+                    running.generation
+                    if isinstance(running, EngineNodeHolder) and running.generation is not None
+                    else (running_verified.command.generation if running_verified else None)
+                ),
+                running_command_fingerprint=(
+                    running_verified.command_fingerprint if running_verified else None
+                ),
+            )
+        try:
+            await sign()
+        except RunnerFactContractError as error:
+            # The node is stopped, but the refusal cannot be signed for the instance
+            # yet. Acknowledging it silently would leave the last signed fact saying
+            # the instance runs: it is kept, and signed by the background task.
+            _slog.error("refusal_signing_failed", **fields, binding_gap=str(error))
+            return await self._keep_refusal_pending(
+                verified=verified,
+                outcome=outcome,
+                reason_code=reason_code,
+                delivery_id=delivery_id,
+                sign=sign,
+                stage="sign",
+                delivery=delivery,
+                reject_if_applied=reject_if_applied,
+            )
+        except Exception as error:  # noqa: BLE001 - reported and retried
+            _slog.error("refusal_signing_failed", **fields, error_type=type(error).__name__)
+            if delivery is not None:
+                await delivery.nak(delay=self._policy.backoff_for(delivery.delivered_count))
+                return RunnerCommandRuntimeStatus.RETRY_SCHEDULED
+            return await self._keep_refusal_pending(
+                verified=verified,
+                outcome=outcome,
+                reason_code=reason_code,
+                delivery_id=delivery_id,
+                sign=sign,
+                stage="sign",
+                delivery=None,
+                reject_if_applied=reject_if_applied,
+            )
+        if delivery is not None:
+            await delivery.term()
+        return RunnerCommandRuntimeStatus.TERMINAL_REJECTED
+
+    async def _keep_refusal_pending(
+        self,
+        *,
+        verified: VerifiedRunnerCommand,
+        outcome: str,
+        reason_code: str,
+        delivery_id: str,
+        sign: Callable[[], Awaitable[Any]],
+        stage: str,
+        delivery: InboundCommandDelivery | None,
+        reject_if_applied: bool,
+        running_generation: int | None = None,
+        running_command_fingerprint: str | None = None,
+    ) -> RunnerCommandRuntimeStatus:
+        """Keep the refusal durably, end its delivery, and start its background stop.
+
+        No fact is signed. The delivery is acknowledged rather than retried: the
+        control plane allows one unacknowledged command per runner, so retrying it
+        would hold back every later command, a stop or an archive included.
+        """
+
+        attempts = delivery.delivered_count if delivery is not None else 1
+        try:
+            await self._durability.record_refusal_pending_stop(
+                delivery_id=delivery_id,
+                verified=verified,
+                outcome=outcome,
+                reason_code=reason_code,
+                stage=stage,
+                attempts=max(1, attempts),
+                running_generation=running_generation,
+                running_command_fingerprint=running_command_fingerprint,
+            )
+        except Exception as error:  # noqa: BLE001 - reported and redelivered
+            _slog.error(
+                "refusal_pending_stop_unrecorded",
+                deployment_instance_id=str(verified.command.deployment_instance_id),
+                generation=verified.command.generation,
+                error_type=type(error).__name__,
+            )
+            if delivery is not None:
+                await delivery.nak(delay=self._policy.backoff_for(delivery.delivered_count))
+            return RunnerCommandRuntimeStatus.RETRY_SCHEDULED
+        if delivery is not None:
+            await delivery.ack()
+        self._start_pending_stop(
+            verified=verified,
+            sign=sign,
+            attempts=max(1, attempts),
+            reject_if_applied=reject_if_applied,
         )
+        return RunnerCommandRuntimeStatus.DEFERRED_AWAITING_REFUSAL_STOP
+
+    def _start_pending_stop(
+        self,
+        *,
+        verified: VerifiedRunnerCommand,
+        sign: Callable[[], Awaitable[Any]],
+        attempts: int,
+        reject_if_applied: bool,
+    ) -> None:
+        instance_id = verified.command.deployment_instance_id
+        existing = self._pending_stops.get(instance_id)
+        if existing is not None and not existing.done():
+            existing.cancel()
+        task = asyncio.create_task(
+            self._stop_pending_refusal(
+                verified=verified,
+                sign=sign,
+                attempts=attempts,
+                reject_if_applied=reject_if_applied,
+            ),
+            name=f"runner-refusal-pending-stop:{instance_id}:{verified.command.generation}",
+        )
+        self._pending_stops[instance_id] = task
+        task.add_done_callback(
+            lambda done, instance=instance_id: self._forget_pending_stop(instance, done)
+        )
+
+    def _forget_pending_stop(self, instance_id: object, task: asyncio.Task[None]) -> None:
+        if self._pending_stops.get(instance_id) is task:
+            del self._pending_stops[instance_id]
+
+    async def _stop_pending_refusal(
+        self,
+        *,
+        verified: VerifiedRunnerCommand,
+        sign: Callable[[], Awaitable[Any]],
+        attempts: int,
+        reject_if_applied: bool,
+    ) -> None:
+        """Keep stopping the instance's node with back-off, then sign the kept refusal.
+
+        Each attempt holds the instance as a command does; the back-off is waited
+        without it, so a newer command can take the instance over meanwhile. Nothing
+        raised here reaches the runner's supervision: one stuck instance must not
+        end the others.
+        """
+
+        instance_id = verified.command.deployment_instance_id
+        while True:
+            await self._sleep(self._policy.backoff_for(attempts))
+            async with self._lifecycle_lock(instance_id):
+                try:
+                    settled = await self._retry_pending_refusal(
+                        verified, sign, attempts + 1, reject_if_applied
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:  # noqa: BLE001 - one instance must not end the runner
+                    _slog.error(
+                        "refusal_pending_stop_attempt_failed",
+                        deployment_instance_id=str(instance_id),
+                        generation=verified.command.generation,
+                        error_type=type(error).__name__,
+                    )
+                    settled = False
+            if settled:
+                return
+            attempts += 1
+
+    async def _retry_pending_refusal(
+        self,
+        verified: VerifiedRunnerCommand,
+        sign: Callable[[], Awaitable[Any]],
+        attempts: int,
+        reject_if_applied: bool,
+    ) -> bool:
+        """One attempt of a background stop; True once nothing is left for it to do."""
+
+        instance_id = verified.command.deployment_instance_id
+        pending = await self._durability.load_refusal_pending_stop(instance_id)
+        if pending is None or not _same_command(pending.verified, verified):
+            return True
+        fields = {
+            "deployment_instance_id": str(instance_id),
+            "generation": verified.command.generation,
+            "outcome": pending.outcome,
+            "attempts": attempts,
+        }
+        try:
+            await self._durability.check_terminal_outcome_committable(
+                verified=verified,
+                outcome=pending.outcome,
+                reject_if_applied=reject_if_applied,
+            )
+        except RunnerStateSupersededError:
+            return await self._drop_superseded_pending(pending)
+        earlier = await self._suspend_engine_supervision(instance_id)
+        failure = await self._stop_node_for_refusal(verified, None)
+        if failure is not None:
+            self._resume_supervision(earlier)
+            _slog.error("replaced_generation_stop_stuck", **fields, error_type=failure)
+            await self._note_pending_attempt(pending, stage="stop", attempts=attempts)
+            return False
+        try:
+            await sign()
+        except RunnerStateSupersededError:
+            return await self._drop_superseded_pending(pending)
+        except Exception as error:  # noqa: BLE001 - retried with back-off
+            _slog.error("refusal_signing_stuck", **fields, error_type=type(error).__name__)
+            await self._note_pending_attempt(pending, stage="sign", attempts=attempts)
+            return False
+        _slog.warning("refusal_pending_stop_settled", **fields)
+        return True
+
+    async def _note_pending_attempt(
+        self, pending: RefusalPendingStop, *, stage: str, attempts: int
+    ) -> None:
+        await self._durability.record_refusal_pending_stop(
+            delivery_id=pending.delivery_id,
+            verified=pending.verified,
+            outcome=pending.outcome,
+            reason_code=pending.reason_code,
+            stage=stage,
+            attempts=attempts,
+            running_generation=pending.running_generation,
+            running_command_fingerprint=pending.running_command_fingerprint,
+        )
+
+    async def _drop_superseded_pending(self, pending: RefusalPendingStop) -> bool:
+        # A newer command was recorded for the instance meanwhile; it owns the
+        # instance, and the refusal it replaced is left unsigned.
+        await self._durability.delete_refusal_pending_stop(pending.verified)
+        _slog.warning(
+            "refusal_pending_stop_superseded",
+            deployment_instance_id=str(pending.verified.command.deployment_instance_id),
+            refused_generation=pending.verified.command.generation,
+            refused_command_fingerprint=pending.verified.command_fingerprint,
+        )
+        return True
+
+    async def _hand_pending_stop_over(
+        self, pending: RefusalPendingStop, newer: VerifiedRunnerCommand
+    ) -> None:
+        """A newer command for the instance takes over from a kept refusal.
+
+        The background stop ends (it is waiting, since this command holds the
+        instance), the record goes, and the refused command is left unsigned: the
+        newer command's own path decides what happens to the instance, and signs
+        stopped, if it does, only once no node runs.
+        """
+
+        instance_id = newer.command.deployment_instance_id
+        task = self._pending_stops.pop(instance_id, None)
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await self._durability.delete_refusal_pending_stop(pending.verified)
+        _slog.warning(
+            "refusal_pending_stop_handed_over",
+            deployment_instance_id=str(instance_id),
+            refused_generation=pending.verified.command.generation,
+            refused_command_fingerprint=pending.verified.command_fingerprint,
+            generation=newer.command.generation,
+            command_fingerprint=newer.command_fingerprint,
+        )
+
+    def pending_stop_in_progress(self, instance: object) -> bool:
+        task = self._pending_stops.get(instance)
+        return task is not None and not task.done()
+
+    async def close_pending_stops(self) -> None:
+        """Cancel every background stop; their records are settled at the next startup."""
+
+        tasks = tuple(self._pending_stops.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     def _on_engine_supervision_done(
         self,
@@ -899,61 +1372,44 @@ class RunnerCommandRuntimeCoordinator:
         verified: VerifiedRunnerCommand,
         reason_code: str,
     ) -> RunnerCommandRuntimeResult:
-        # The refusal is signed as stopped, so it is signed only once no node of the
-        # instance runs: an earlier generation a refused replacement leaves behind
-        # is stopped first, whatever refused the replacement and wherever.
-        if verified.command.lifecycle_state == "running":
-            stop_failure = await self._stop_node_before_refusal(verified)
-            if stop_failure is not None:
-                return await self._retry_refusal_after_failed_stop(
-                    delivery, intake, verified, stop_failure
-                )
-            self._replacement_stop_failures.pop(
-                (
-                    verified.command.deployment_instance_id,
-                    verified.command.generation,
-                    verified.command_fingerprint,
-                ),
-                None,
-            )
-        try:
+        return await self._refuse_delivered(
+            delivery, intake, verified, reason_code, outcome="retry_exhausted"
+        )
+
+    async def _refuse_delivered(
+        self,
+        delivery: InboundCommandDelivery,
+        intake: CommandIntakeResult,
+        verified: VerifiedRunnerCommand,
+        reason_code: str,
+        *,
+        outcome: str,
+    ) -> RunnerCommandRuntimeResult:
+        delivery_id = delivery.delivery_id
+
+        async def sign() -> None:
             await self._durability.commit_verified_terminal_outcome(
-                delivery_id=delivery.delivery_id,
+                delivery_id=delivery_id,
                 verified=verified,
-                outcome="retry_exhausted",
+                outcome=outcome,
                 reason_code=reason_code,
             )
-        except RunnerFactContractError as error:
-            # The refusal cannot be signed for this instance. Redelivering it
-            # cannot change that before a restart and would hold every later
-            # command behind it, so it waits durably like an unbound command.
-            return await self._defer_awaiting_binding(
-                delivery,
-                intake,
-                verified,
-                str(error),
-                refused_reason_code=reason_code,
-            )
-        except Exception as error:
-            logger.exception(
-                "durable runner command rejection failed",
-                extra={
-                    "delivery_id": delivery.delivery_id,
-                    "deployment_instance_id": str(verified.command.deployment_instance_id),
-                    "generation": verified.command.generation,
-                },
-            )
-            await delivery.nak(delay=self._policy.backoff_for(delivery.delivered_count))
-            return RunnerCommandRuntimeResult(
-                status=RunnerCommandRuntimeStatus.RETRY_SCHEDULED,
-                intake=intake,
-                reason_code=_reason_code("durable_runtime_rejection_failed", error),
-            )
-        await delivery.term()
-        return RunnerCommandRuntimeResult(
-            status=RunnerCommandRuntimeStatus.TERMINAL_REJECTED,
-            intake=intake,
+
+        status = await self._settle_stopped_outcome(
+            verified=verified,
+            outcome=outcome,
             reason_code=reason_code,
+            delivery_id=delivery_id,
+            sign=sign,
+            delivery=delivery,
+        )
+        return RunnerCommandRuntimeResult(
+            status=status,
+            intake=intake,
+            reason_code={
+                RunnerCommandRuntimeStatus.TERMINAL_REJECTED: reason_code,
+                RunnerCommandRuntimeStatus.DEFERRED_AWAITING_REFUSAL_STOP: "refusal_stop_pending",
+            }.get(status, "refusal_unsigned"),
         )
 
     async def _defer_awaiting_binding(
@@ -962,27 +1418,34 @@ class RunnerCommandRuntimeCoordinator:
         intake: CommandIntakeResult,
         verified: VerifiedRunnerCommand,
         binding_gap: str,
-        *,
-        refused_reason_code: str | None = None,
     ) -> RunnerCommandRuntimeResult:
         """Acknowledge a command this runner cannot yet sign for, and keep it.
 
-        Intake has already recorded the command durably as the desired state,
-        and nothing has been activated or started for it: an instance the
-        capability does not bind was never started by this process. After a
-        restart with a capability that binds it, startup recovery applies or
-        refuses it and signs the outcome.
+        Intake has already recorded the command durably as the desired state, and
+        nothing is activated or started for it. After a restart with a capability
+        that binds it, startup recovery applies or refuses it and signs the
+        outcome. A node of the instance that is already running keeps running
+        until then, and a crash of it is not restarted (its supervision reads the
+        newer command): that window ends only with the process, so it is reported
+        as an error.
         """
 
-        _slog.warning(
-            "runner_command_awaiting_capability_binding",
-            delivery_id=delivery.delivery_id,
-            deployment_instance_id=str(verified.command.deployment_instance_id),
-            generation=verified.command.generation,
-            lifecycle_state=str(verified.command.lifecycle_state),
-            binding_gap=binding_gap,
-            refused_reason_code=refused_reason_code,
-        )
+        instance_id = verified.command.deployment_instance_id
+        fields = {
+            "delivery_id": delivery.delivery_id,
+            "deployment_instance_id": str(instance_id),
+            "generation": verified.command.generation,
+            "lifecycle_state": str(verified.command.lifecycle_state),
+            "binding_gap": binding_gap,
+        }
+        if self._instance_has_running_node(instance_id):
+            _slog.error(
+                "runner_command_deferred_while_node_runs",
+                **fields,
+                window_ends_at="process_restart",
+            )
+        else:
+            _slog.warning("runner_command_awaiting_capability_binding", **fields)
         await delivery.ack()
         return RunnerCommandRuntimeResult(
             status=RunnerCommandRuntimeStatus.DEFERRED_AWAITING_BINDING,
@@ -1100,6 +1563,21 @@ def _failure_detail(error: BaseException, failure: _Failure) -> dict[str, Any]:
     if failure.kind is _FailureKind.RETRYABLE:
         detail["error_message"] = str(error)[:200]
     return detail
+
+
+class _NoCapacity:
+    """The engine does not report which instance holds its node."""
+
+
+NO_CAPACITY = _NoCapacity()
+
+
+def _same_command(left: VerifiedRunnerCommand, right: VerifiedRunnerCommand) -> bool:
+    return (
+        left.command.deployment_instance_id == right.command.deployment_instance_id
+        and left.command.generation == right.command.generation
+        and left.command_fingerprint == right.command_fingerprint
+    )
 
 
 def _recovery_delivery_id(verified: VerifiedRunnerCommand) -> str:

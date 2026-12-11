@@ -47,7 +47,14 @@ Before a live Binance USDT-perpetual engine starts, before a new generation repl
 | `binance_key_field_missing`, `binance_key_field_invalid`, `binance_key_unknown_field` | The answer does not match what the runner judges | Keep the key out of live and report the runtime log |
 | `binance_rate_limited`, `binance_ip_banned`, `binance_clock_skew`, `binance_unreachable`, `binance_http_error`, `binance_read_deadline_exceeded`, `binance_response_unreadable`, `binance_response_unrecognised` | The reading could not be taken | Retried: five attempts, 10, 30, 60 and 120 seconds apart. Check the route, the host clock and the request weight |
 
-A refusal for good is final: the command is refused, a crashed engine is quarantined instead of restarted, and a replacement stops the generation it was to replace before the refusal is signed, with the same key or a new one. If that stop fails, nothing is signed: the earlier generation stays supervised and the stop is retried on every delivery, and from the fifth delivery on the runtime log reports `replaced_generation_stop_stuck` — handle the instance by hand.
+A refusal for good is final: the command is refused, a crashed engine is quarantined instead of restarted, and a replacement stops the generation it was to replace before the refusal is signed, with the same key or a new one.
+
+Every refusal that reports the instance as stopped is signed only once the engine reports that no node of the instance runs: a refused replacement, a stop, pause or archive whose deliveries ran out, a command that conflicts with the one already received for its generation, and a command refused when the runner starts again. If the stop before it fails, nothing is signed:
+
+- Until the fifth delivery the stop is tried again with the next delivery, and the runtime log reports `replaced_generation_stop_failed`. The running generation goes back under supervision, but that supervision does not restart a crash, because it already reads the newer command: a crash in this window leaves the node down.
+- From the fifth delivery the command is acknowledged and kept, and the runner keeps trying to stop the node in the background, every five minutes, each failure reported as `replaced_generation_stop_stuck`. Handle the instance by hand at the venue, then send the stop or archive command; a newer command for the instance takes over from the kept refusal. A restart ends the node and clears the kept refusal (a conflicting command is signed then).
+
+`runner_command_deferred_while_node_runs` means a command for an instance whose node is running waits for a runner capability that binds it. Until the runner restarts with that capability, the running node keeps running and a crash of it is not restarted.
 
 ### When the egress address drifts
 

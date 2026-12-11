@@ -1,0 +1,967 @@
+"""Every refusal signed as ``stopped`` is signed only once no node of the instance runs.
+
+Real RunnerStateStore (sqlite), real EngineLifecycleSupervisor and real
+RunnerCommandRuntimeCoordinator, driven through ``process()`` as in
+``test_runner_replacement_failure_modes``. These cases cover what happens when
+the node cannot be stopped in time: from the local exhaustion boundary on the
+delivery is acknowledged, nothing is signed, a pending record is kept durably
+and a background task keeps stopping the node; a newer command takes the
+instance over; a restart clears the record (a conflict is signed first). They
+also cover every other path that signs ``stopped``: a stop, pause or archive
+that is exhausted, a conflict and an exhausted intake, and a startup recovery
+that is refused.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+from datetime import UTC, datetime
+from types import SimpleNamespace
+
+import pytest
+from structlog.testing import capture_logs
+
+from custos.artifacts.release_resolver import StrategyReleaseResolutionRejected
+from custos.core.engine_lifecycle import (
+    EngineLifecycleConfig,
+    EngineLifecycleCredentialRejected,
+)
+from custos.core.engine_protocol import (
+    EngineDependencyUnavailable,
+    EngineNodeHolder,
+    EngineStopBoundary,
+)
+from custos.core.runner_command_intake import (
+    CommandIntakeResult,
+    CommandIntakeStatus,
+    CommandTerminalOutcome,
+    InboundCommandDisposition,
+)
+from custos.core.runner_command_runtime import RunnerCommandRuntimeStatus
+from custos.core.runner_fact import RunnerFactContractError, RunnerStateSupersededError
+from tests.test_runner_command_runtime import _ArtifactRuntime, _Delivery
+from tests.test_runner_fact_store import _verified_command
+from tests.test_runner_replacement_failure_modes import (
+    POLICY,
+    _applied_row,
+    _events,
+    _lifecycle_facts,
+    _next_generation,
+    _NodeEngine,
+    _Resolver,
+    _Scenario,
+)
+
+REJECTED = EngineLifecycleCredentialRejected("binance_key_withdrawals_enabled")
+
+
+class _ThirdArtifactRuntime(_ArtifactRuntime):
+    async def activate(self, prepared, *, loader):
+        return SimpleNamespace(activation_id="activation-3", strategy=object())
+
+
+class _ScriptedIntake:
+    """Hands the coordinator one prepared result per delivery, as the real intake would."""
+
+    def __init__(self, verified, status=CommandIntakeStatus.PREPARED_FOR_APPLY, **extra):
+        self.result = CommandIntakeResult(
+            status=status,
+            disposition=InboundCommandDisposition.NONE,
+            verified=verified,
+            **extra,
+        )
+
+    async def process(self, delivery):
+        return self.result
+
+
+class _GenerationEngine(_NodeEngine):
+    """Knows which generation its node runs, and refuses a terminal wait for another one."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.generation: int | None = None
+        self.fail_ready_for: set[int] = set()
+        self.fail_stop_of: set[int] = set()
+        self.fail_deploy_for: set[int] = set()
+
+    async def deploy(self, spec, credential, artifact):
+        generation = int(spec["generation"])
+        if generation in self.fail_deploy_for:
+            self.events.append("deploy_unavailable")
+            raise EngineDependencyUnavailable("venue gateway unavailable")
+        handle = await super().deploy(spec, credential, artifact)
+        self.generation = generation
+        return handle
+
+    async def stop(self, instance):
+        if self.running and self.generation in self.fail_stop_of:
+            self.events.append("stop")
+            raise RuntimeError("shutdown preserve confirmation timed out")
+        await super().stop(instance)
+
+    async def wait_ready(self, authority, *, timeout_secs):
+        if authority.generation in self.fail_ready_for:
+            raise RuntimeError("engine did not become ready")
+        return await super().wait_ready(authority, timeout_secs=timeout_secs)
+
+    async def wait_terminal(self, authority):
+        if self.running and self.generation != authority.generation:
+            raise RuntimeError("engine terminal authority differs from deployed instance")
+        return await super().wait_terminal(authority)
+
+    def node_holder(self) -> EngineNodeHolder | None:
+        if not self.running or self.instance is None:
+            return None
+        fields = {"deployment_instance_id": self.instance, "releasing": False}
+        if "generation" in EngineNodeHolder.__dataclass_fields__:
+            fields["generation"] = self.generation
+        return EngineNodeHolder(**fields)
+
+
+class _BoundaryEngine(_NodeEngine):
+    """Stops as NtTradingNodeHost does: a node that outlives its cancellation is reaped
+    in the background, and a plain stop waits for that reap."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.reap: asyncio.Future | None = None
+
+    async def stop_at_boundary(self, instance):
+        self.events.append("stop_at_boundary")
+        if self.reap is None:
+            self.reap = asyncio.get_running_loop().create_future()
+        return EngineStopBoundary(
+            stop_requested_at=datetime.now(UTC),
+            node_was_running=True,
+            stopped_gracefully=False,
+            run_task_failed=False,
+            reaped=False,
+            stop_effective_at=None,
+            reap=self.reap,
+        )
+
+    async def stop(self, instance):
+        boundary = await self.stop_at_boundary(instance)
+        await boundary.reap
+
+
+class _PendingScenario(_Scenario):
+    """The replacement scenario, with the background stop's back-off under the test's control."""
+
+    def __init__(self, tmp_path, *, engine=None, config=None, **kwargs) -> None:
+        super().__init__(tmp_path, **kwargs)
+        if engine is not None:
+            self.engine = engine
+            self.supervisor._engine = engine
+        if config is not None:
+            self.supervisor._config = config
+        self.back_offs: list[float] = []
+        self.release_back_off = asyncio.Event()
+        self.release_back_off.set()
+
+    async def background_sleep(self, delay: float) -> None:
+        self.back_offs.append(delay)
+        await self.release_back_off.wait()
+        await asyncio.sleep(0)
+
+    def _coordinator(self, verified):
+        coordinator = super()._coordinator(verified)
+        coordinator._sleep = self.background_sleep
+        return coordinator
+
+    def hold_background(self) -> None:
+        self.release_back_off.clear()
+
+    def use_intake(self, intake) -> None:
+        self.coordinator._intake = intake
+
+    @property
+    def instance(self):
+        return self.first.command.deployment_instance_id
+
+    async def pending(self):
+        return await self.store.load_refusal_pending_stop(self.instance)
+
+    def pending_task(self):
+        return self.coordinator._pending_stops.get(self.instance)
+
+    async def until(self, predicate, timeout: float = 2.0) -> None:
+        async def wait():
+            while not predicate():
+                await asyncio.sleep(0.001)
+
+        await asyncio.wait_for(wait(), timeout)
+
+    async def start_first_generation_without_successor(self) -> None:
+        _, _, self.first = _verified_command()
+        await self._record(self.first, "activation-1", "c")
+        self.spec = self.first.command.to_runtime_spec().model_dump(mode="python")
+        self.artifact = SimpleNamespace(activation_id="activation-1", strategy=object())
+        await self.supervisor.apply(
+            delivery_id="delivery-gen1",
+            verified=self.first,
+            runtime_spec=self.spec,
+            credential=dict(self.old_credential),
+            artifact=self.artifact,
+        )
+        self.second = self.first
+        self.coordinator = self._coordinator(self.first)
+        self.coordinator._start_engine_supervision(
+            delivery_id="delivery-gen1",
+            verified=self.first,
+            runtime_spec=self.spec,
+            credential=dict(self.old_credential),
+            artifact=self.artifact,
+            artifact_policy_id=None,
+        )
+        await asyncio.sleep(0)
+        self.engine.events.clear()
+
+    async def reach_boundary_with_a_stuck_stop(self):
+        self.read_answers(REJECTED)
+        self.engine.failing_stops = 1_000
+        for attempt in range(1, POLICY.max_deliver):
+            result, _ = await self.deliver_once(attempt)
+            assert result.status is RunnerCommandRuntimeStatus.RETRY_SCHEDULED
+        return await self.deliver_once(POLICY.max_deliver)
+
+    async def close(self) -> None:
+        await self.coordinator.close_pending_stops()
+        await super().close()
+
+
+def _non_running(lifecycle_state: str):
+    def mutate(event):
+        _next_generation(event)
+        event["payload"]["lifecycle_state"] = lifecycle_state
+
+    return mutate
+
+
+def _conflicting(event):
+    event["occurred_at"] = "2026-07-15T00:00:01.000000000Z"
+
+
+def _pending_rows(database) -> list[tuple]:
+    with sqlite3.connect(database) as connection:
+        return connection.execute(
+            "SELECT generation, outcome, stage FROM runner_refusal_pending_stop"
+        ).fetchall()
+
+
+# --- a stop that keeps failing: acknowledged, recorded, stopped in the background
+
+
+@pytest.mark.asyncio
+async def test_a_stop_still_failing_at_the_boundary_is_acknowledged_recorded_and_unsigned(
+    tmp_path,
+) -> None:
+    scenario = _PendingScenario(tmp_path)
+    await scenario.start_first_generation()
+    scenario.hold_background()
+
+    with capture_logs() as logs:
+        result, delivery = await scenario.reach_boundary_with_a_stuck_stop()
+
+    assert result.status is RunnerCommandRuntimeStatus.DEFERRED_AWAITING_REFUSAL_STOP
+    assert "ack" in delivery.events
+    assert not [event for event in delivery.events if event.startswith(("nak", "term"))]
+    assert scenario.second_generation_facts() == []
+    assert scenario.running_at_signing == []
+    assert scenario.engine.running is True
+    assert scenario.supervised_generation == 1
+    pending = await scenario.pending()
+    assert pending.verified.command.generation == 2
+    assert pending.outcome == "retry_exhausted"
+    assert pending.stage == "stop"
+    assert pending.running_generation == 1
+    assert pending.reason_code == "venue_credential_rejected:binance_key_withdrawals_enabled"
+    (stuck,) = _events(logs, "replaced_generation_stop_stuck")
+    assert stuck["log_level"] == "error"
+    assert stuck["generation"] == 2
+    assert stuck["delivered_count"] == POLICY.max_deliver
+    assert len(_events(logs, "replaced_generation_stop_failed")) == POLICY.max_deliver - 1
+    assert scenario.pending_task() is not None
+    await scenario.close()
+
+
+@pytest.mark.asyncio
+async def test_the_background_task_keeps_stopping_and_signs_once_the_node_is_gone(
+    tmp_path,
+) -> None:
+    scenario = _PendingScenario(tmp_path)
+    await scenario.start_first_generation()
+    scenario.hold_background()
+    await scenario.reach_boundary_with_a_stuck_stop()
+    scenario.engine.events.clear()
+
+    with capture_logs() as logs:
+        scenario.release_back_off.set()
+        await scenario.until(lambda: scenario.engine.events.count("stop") >= 3)
+        scenario.engine.failing_stops = 0
+        await scenario.until(lambda: scenario.pending_task() is None)
+
+    assert scenario.back_offs[0] == POLICY.backoff_for(POLICY.max_deliver)
+    stuck = _events(logs, "replaced_generation_stop_stuck")
+    assert len(stuck) >= 3
+    assert all(entry["log_level"] == "error" for entry in stuck)
+    assert scenario.running_at_signing == [False]
+    assert scenario.engine.running is False
+    assert scenario.second_generation_facts() == [("retry_exhausted", "stopped")]
+    assert await scenario.pending() is None
+    assert _pending_rows(scenario.database) == []
+    assert scenario.supervised_generation is None
+    await scenario.close()
+
+
+@pytest.mark.asyncio
+async def test_a_redelivery_of_the_recorded_refusal_is_acknowledged_without_stopping_again(
+    tmp_path,
+) -> None:
+    scenario = _PendingScenario(tmp_path)
+    await scenario.start_first_generation()
+    scenario.hold_background()
+    await scenario.reach_boundary_with_a_stuck_stop()
+    scenario.engine.events.clear()
+
+    result, delivery = await scenario.deliver_once(POLICY.max_deliver + 1)
+
+    assert result.status is RunnerCommandRuntimeStatus.DEFERRED_AWAITING_REFUSAL_STOP
+    assert delivery.events[-1] == "ack"
+    assert scenario.engine.events == []
+    assert scenario.second_generation_facts() == []
+    assert (await scenario.pending()).verified.command.generation == 2
+    await scenario.close()
+
+
+@pytest.mark.asyncio
+async def test_a_newer_command_takes_the_instance_over_and_the_refusal_is_left_unsigned(
+    tmp_path,
+) -> None:
+    scenario = _PendingScenario(tmp_path)
+    await scenario.start_first_generation()
+    scenario.hold_background()
+    await scenario.reach_boundary_with_a_stuck_stop()
+    background = scenario.pending_task()
+    _, _, third = _verified_command(
+        mutate_event=lambda event: (_next_generation(event), _next_generation(event))
+    )
+    await scenario._record(third, "activation-3", "f")
+    scenario.use_intake(_ScriptedIntake(third))
+    scenario.coordinator._artifact_runtime = _ThirdArtifactRuntime()
+    scenario.read_answers(None)
+    scenario.engine.failing_stops = 0
+    scenario.engine.events.clear()
+
+    with capture_logs() as logs:
+        result = await scenario.coordinator.process(
+            _Delivery(delivered_count=1, delivery_id="delivery-gen3")
+        )
+
+    assert result.status is RunnerCommandRuntimeStatus.APPLIED_ACKED
+    assert background.done()
+    assert await scenario.pending() is None
+    (handed_over,) = _events(logs, "refusal_pending_stop_handed_over")
+    assert handed_over["log_level"] == "warning"
+    assert handed_over["refused_generation"] == 2
+    assert handed_over["refused_command_fingerprint"] == scenario.second.command_fingerprint
+    assert handed_over["generation"] == 3
+    assert scenario.second_generation_facts() == []
+    assert scenario.facts_for(3) == [("applied", "running")]
+    assert scenario.engine.events == ["stop", "deploy"]
+    await scenario.close()
+
+
+@pytest.mark.asyncio
+async def test_a_new_command_waiting_behind_a_background_stop_keeps_its_delivery_alive(
+    tmp_path,
+) -> None:
+    scenario = _PendingScenario(tmp_path)
+    await scenario.start_first_generation()
+    scenario.hold_background()
+    await scenario.reach_boundary_with_a_stuck_stop()
+    stop_started = asyncio.Event()
+    finish_stop = asyncio.Event()
+    plain_stop = scenario.engine.stop
+
+    async def slow_stop(instance):
+        stop_started.set()
+        await finish_stop.wait()
+        scenario.engine.failing_stops = 0
+        await plain_stop(instance)
+
+    scenario.engine.stop = slow_stop
+    scenario.release_back_off.set()
+    await asyncio.wait_for(stop_started.wait(), 2)
+    _, _, third = _verified_command(
+        mutate_event=lambda event: (_next_generation(event), _next_generation(event))
+    )
+    await scenario._record(third, "activation-3", "f")
+    scenario.use_intake(_ScriptedIntake(third))
+    scenario.coordinator._artifact_runtime = _ThirdArtifactRuntime()
+    scenario.read_answers(None)
+    delivery = _Delivery(delivered_count=1, delivery_id="delivery-gen3")
+    processing = asyncio.create_task(scenario.coordinator.process(delivery))
+    await scenario.until(lambda: delivery.events.count("in_progress") >= 3)
+    finish_stop.set()
+    result = await asyncio.wait_for(processing, 2)
+
+    assert result.status is RunnerCommandRuntimeStatus.APPLIED_ACKED
+    assert delivery.events.count("ack") == 1
+    assert not [event for event in delivery.events if event.startswith(("nak", "term"))]
+    # The newer command was recorded while the background stop ran, so the refusal it
+    # replaced is left unsigned, as at a takeover.
+    assert scenario.second_generation_facts() == []
+    assert await scenario.pending() is None
+    assert scenario.facts_for(3) == [("applied", "running")]
+    await scenario.close()
+
+
+# --- a restart: the record is cleared; a conflict is signed before recovery ---------
+
+
+@pytest.mark.asyncio
+async def test_a_restart_clears_an_exhausted_refusal_and_recovers_the_recorded_generation(
+    tmp_path,
+) -> None:
+    from custos.cli._daemon import _settle_refusal_pending_stops
+
+    scenario = _PendingScenario(tmp_path)
+    await scenario.start_first_generation()
+    scenario.hold_background()
+    await scenario.reach_boundary_with_a_stuck_stop()
+    await scenario.coordinator.close_pending_stops()
+
+    with capture_logs() as logs:
+        held = await _settle_refusal_pending_stops(scenario.store)
+
+    assert held == frozenset()
+    assert await scenario.pending() is None
+    (cleared,) = _events(logs, "refusal_pending_stop_cleared_on_restart")
+    assert cleared["log_level"] == "error"
+    assert cleared["generation"] == 2
+    identities = await scenario.store.list_recoverable_desired_command_identities()
+    assert [identity.generation for identity in identities] == [2]
+    assert scenario.second_generation_facts() == []
+    await scenario.close()
+
+
+async def _record_a_stuck_conflict(scenario: _PendingScenario):
+    _, _, conflicting = _verified_command(mutate_event=_conflicting)
+    assert conflicting.command.generation == scenario.first.command.generation
+    scenario.use_intake(
+        _ScriptedIntake(
+            conflicting,
+            status=CommandIntakeStatus.PENDING_STOPPED_OUTCOME,
+            reason_code="same_generation_different_exact_bytes",
+            pending_outcome=CommandTerminalOutcome.CONFLICT,
+        )
+    )
+    scenario.engine.failing_stops = 1_000
+    result, delivery = await scenario.deliver_once(POLICY.max_deliver)
+    assert result.status is RunnerCommandRuntimeStatus.DEFERRED_AWAITING_REFUSAL_STOP
+    return conflicting
+
+
+@pytest.mark.asyncio
+async def test_a_restart_signs_a_pending_conflict_before_anything_is_recovered(tmp_path) -> None:
+    from custos.cli._daemon import _recover_durable_commands
+
+    scenario = _PendingScenario(tmp_path)
+    await scenario.start_first_generation_without_successor()
+    scenario.hold_background()
+    conflicting = await _record_a_stuck_conflict(scenario)
+    await scenario.coordinator.close_pending_stops()
+    scheduled: list = []
+    runtime = SimpleNamespace(schedule_recoveries=scheduled.extend)
+
+    await _recover_durable_commands(
+        state_store=scenario.store, command_runtime=runtime, capability=None
+    )
+
+    assert scheduled == []
+    assert await scenario.pending() is None
+    conflict_facts = [
+        (fact["outcome"], fact["lifecycle_state"])
+        for fact in _lifecycle_facts(scenario.database)
+        if fact["command_fingerprint"] == conflicting.command_fingerprint
+    ]
+    assert conflict_facts == [("conflict", "stopped")]
+    assert _applied_row(scenario.database)["observed_status"] == "quarantined"
+    assert await scenario.store.list_recoverable_desired_command_identities() == ()
+    await scenario.close()
+
+
+@pytest.mark.asyncio
+async def test_a_conflict_that_cannot_be_signed_after_a_restart_keeps_its_instance_down(
+    tmp_path,
+) -> None:
+    from custos.cli._daemon import _recover_durable_commands
+
+    scenario = _PendingScenario(tmp_path)
+    await scenario.start_first_generation_without_successor()
+    scenario.hold_background()
+    await _record_a_stuck_conflict(scenario)
+    await scenario.coordinator.close_pending_stops()
+
+    async def refuse(**kwargs):
+        raise RunnerFactContractError("instance is not bound by the runner capability")
+
+    scenario.store.commit_verified_terminal_outcome = refuse
+    scheduled: list = []
+    runtime = SimpleNamespace(schedule_recoveries=scheduled.extend)
+
+    with capture_logs() as logs:
+        await _recover_durable_commands(
+            state_store=scenario.store, command_runtime=runtime, capability=None
+        )
+
+    assert scheduled == []
+    (unsigned,) = _events(logs, "refusal_pending_conflict_unsigned_after_restart")
+    assert unsigned["log_level"] == "error"
+    assert (await scenario.pending()).outcome == "conflict"
+    await scenario.close()
+
+
+# --- the other paths that sign stopped ------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lifecycle_state", ["stopped", "paused", "archived"])
+async def test_an_exhausted_non_running_command_stops_the_node_before_it_is_signed(
+    tmp_path, lifecycle_state
+) -> None:
+    scenario = _PendingScenario(tmp_path)
+    await scenario.start_first_generation_without_successor()
+    _, _, command = _verified_command(mutate_event=_non_running(lifecycle_state))
+    await scenario._record(command, "activation-2", "e")
+    scenario.second = command
+    scenario.use_intake(_ScriptedIntake(command))
+    # Every attempt to apply it fails, as a stop whose shutdown policy times out does.
+    scenario.engine.failing_stops = POLICY.max_deliver
+
+    for attempt in range(1, POLICY.max_deliver):
+        result, _ = await scenario.deliver_once(attempt)
+        assert result.status is RunnerCommandRuntimeStatus.RETRY_SCHEDULED
+        assert scenario.engine.running is True
+        assert scenario.supervised_generation == 1
+    result, _ = await scenario.deliver_once(POLICY.max_deliver)
+
+    assert result.status is RunnerCommandRuntimeStatus.TERMINAL_REJECTED
+    assert scenario.engine.running is False
+    assert scenario.running_at_signing == [False]
+    assert scenario.second_generation_facts() == [("retry_exhausted", "stopped")]
+    await scenario.close()
+
+
+@pytest.mark.asyncio
+async def test_an_exhausted_stop_whose_node_cannot_be_stopped_is_not_signed(tmp_path) -> None:
+    scenario = _PendingScenario(tmp_path)
+    await scenario.start_first_generation_without_successor()
+    scenario.hold_background()
+    _, _, command = _verified_command(mutate_event=_non_running("stopped"))
+    await scenario._record(command, "activation-2", "e")
+    scenario.second = command
+    scenario.use_intake(_ScriptedIntake(command))
+    scenario.engine.failing_stops = 1_000
+
+    for attempt in range(1, POLICY.max_deliver):
+        await scenario.deliver_once(attempt)
+    result, delivery = await scenario.deliver_once(POLICY.max_deliver)
+
+    assert result.status is RunnerCommandRuntimeStatus.DEFERRED_AWAITING_REFUSAL_STOP
+    assert "ack" in delivery.events
+    assert scenario.engine.running is True
+    assert scenario.supervised_generation == 1
+    assert scenario.second_generation_facts() == []
+    assert str((await scenario.pending()).verified.command.lifecycle_state) == "stopped"
+    await scenario.close()
+
+
+@pytest.mark.asyncio
+async def test_a_conflict_stops_the_running_node_before_it_is_signed(tmp_path) -> None:
+    scenario = _PendingScenario(tmp_path)
+    await scenario.start_first_generation_without_successor()
+    _, _, conflicting = _verified_command(mutate_event=_conflicting)
+    scenario.use_intake(
+        _ScriptedIntake(
+            conflicting,
+            status=CommandIntakeStatus.PENDING_STOPPED_OUTCOME,
+            reason_code="same_generation_different_exact_bytes",
+            pending_outcome=CommandTerminalOutcome.CONFLICT,
+        )
+    )
+
+    result, delivery = await scenario.deliver_once(1)
+
+    assert result.status is RunnerCommandRuntimeStatus.TERMINAL_REJECTED
+    assert result.reason_code == "same_generation_different_exact_bytes"
+    assert delivery.events[-1] == "term"
+    assert scenario.engine.events == ["stop"]
+    assert scenario.running_at_signing == [False]
+    assert scenario.supervised_generation is None
+    conflict_facts = [
+        (fact["outcome"], fact["lifecycle_state"])
+        for fact in _lifecycle_facts(scenario.database)
+        if fact["command_fingerprint"] == conflicting.command_fingerprint
+    ]
+    assert conflict_facts == [("conflict", "stopped")]
+    assert _applied_row(scenario.database)["observed_status"] == "quarantined"
+    await scenario.close()
+
+
+@pytest.mark.asyncio
+async def test_an_exhausted_intake_stops_the_earlier_generation_before_it_is_signed(
+    tmp_path,
+) -> None:
+    scenario = _PendingScenario(tmp_path)
+    await scenario.start_first_generation()
+    scenario.use_intake(
+        _ScriptedIntake(
+            scenario.second,
+            status=CommandIntakeStatus.PENDING_STOPPED_OUTCOME,
+            reason_code="desired_record_failed",
+            pending_outcome=CommandTerminalOutcome.RETRY_EXHAUSTED,
+        )
+    )
+
+    result, delivery = await scenario.deliver_once(POLICY.max_deliver)
+
+    assert result.status is RunnerCommandRuntimeStatus.TERMINAL_REJECTED
+    assert delivery.events[-1] == "term"
+    assert scenario.engine.events == ["stop"]
+    assert scenario.running_at_signing == [False]
+    assert scenario.second_generation_facts() == [("retry_exhausted", "stopped")]
+    await scenario.close()
+
+
+@pytest.mark.asyncio
+async def test_an_exhausted_intake_that_cannot_be_committed_leaves_the_node_running(
+    tmp_path,
+) -> None:
+    scenario = _PendingScenario(tmp_path)
+    await scenario.start_first_generation()
+    # The third generation never reached the store: its refusal cannot be committed,
+    # so stopping the running generation for it would only take that one down.
+    _, _, third = _verified_command(
+        mutate_event=lambda event: (_next_generation(event), _next_generation(event))
+    )
+    scenario.use_intake(
+        _ScriptedIntake(
+            third,
+            status=CommandIntakeStatus.PENDING_STOPPED_OUTCOME,
+            reason_code="desired_record_failed",
+            pending_outcome=CommandTerminalOutcome.RETRY_EXHAUSTED,
+        )
+    )
+
+    with capture_logs() as logs:
+        result, delivery = await scenario.deliver_once(POLICY.max_deliver)
+
+    assert result.status is RunnerCommandRuntimeStatus.RETRY_SCHEDULED
+    assert delivery.events[-1].startswith("nak")
+    assert scenario.engine.events == []
+    assert scenario.engine.running is True
+    assert scenario.supervised_generation == 1
+    (refused,) = _events(logs, "refusal_not_committable")
+    assert refused["log_level"] == "error"
+    await scenario.close()
+
+
+@pytest.mark.asyncio
+async def test_a_refused_recovery_whose_node_still_runs_is_not_signed(tmp_path) -> None:
+    scenario = _PendingScenario(tmp_path)
+    await scenario.start_first_generation()
+    scenario.hold_background()
+    scenario.engine.failing_stops = 1_000
+
+    with capture_logs() as logs:
+        await scenario.coordinator._report_recovery_failure(
+            scenario.second, StrategyReleaseResolutionRejected("release refused")
+        )
+
+    assert scenario.engine.running is True
+    assert scenario.second_generation_facts() == []
+    pending = await scenario.pending()
+    assert pending.verified.command.generation == 2
+    assert pending.delivery_id.startswith("startup-recovery:")
+    assert _events(logs, "replaced_generation_stop_stuck")
+    await scenario.close()
+
+
+@pytest.mark.asyncio
+async def test_a_refused_recovery_stops_the_node_before_it_is_signed(tmp_path) -> None:
+    scenario = _PendingScenario(tmp_path)
+    await scenario.start_first_generation()
+
+    await scenario.coordinator._report_recovery_failure(
+        scenario.second, StrategyReleaseResolutionRejected("release refused")
+    )
+
+    assert scenario.engine.events == ["stop"]
+    assert scenario.engine.running is False
+    assert scenario.second_generation_facts() == [("retry_exhausted", "stopped")]
+    await scenario.close()
+
+
+# --- supervision around the refusal ---------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_with_no_node_left_still_ends_the_earlier_supervision(tmp_path) -> None:
+    scenario = _PendingScenario(
+        tmp_path,
+        release_resolver=_Resolver(StrategyReleaseResolutionRejected("release refused")),
+    )
+    await scenario.start_first_generation()
+    # The node is gone, but its supervision has not seen it end yet.
+    scenario.engine.running = False
+    assert scenario.supervised_generation == 1
+
+    result = await scenario.deliver()
+
+    assert result.status is RunnerCommandRuntimeStatus.TERMINAL_REJECTED
+    assert scenario.engine.events == []
+    assert scenario.supervised_generation is None
+    assert scenario.second_generation_facts() == [("retry_exhausted", "stopped")]
+    await scenario.close()
+
+
+@pytest.mark.asyncio
+async def test_a_new_generation_failing_after_the_old_one_stopped_is_not_watched_as_the_old_one(
+    tmp_path,
+) -> None:
+    engine = _GenerationEngine()
+    scenario = _PendingScenario(tmp_path, engine=engine)
+    await scenario.start_first_generation()
+    engine.generation = 1
+    scenario.read_answers(None)
+    engine.fail_ready_for = {2}
+    engine.fail_stop_of = {2}
+
+    with capture_logs() as logs:
+        result, _ = await scenario.deliver_once(1)
+        await asyncio.sleep(0.01)
+
+    assert result.status is RunnerCommandRuntimeStatus.RETRY_SCHEDULED
+    assert engine.running is True and engine.generation == 2
+    assert scenario.supervised_generation is None
+    (unsupervised,) = _events(logs, "replacement_node_unsupervised")
+    assert unsupervised["log_level"] == "error"
+    assert unsupervised["node_generation"] == 2
+    await scenario.close()
+
+
+@pytest.mark.asyncio
+async def test_a_replacement_failing_once_the_old_node_is_gone_does_not_watch_it_again(
+    tmp_path,
+) -> None:
+    engine = _GenerationEngine()
+    scenario = _PendingScenario(tmp_path, engine=engine)
+    await scenario.start_first_generation()
+    engine.generation = 1
+    scenario.read_answers(None)
+    engine.fail_deploy_for = {2}
+
+    result, _ = await scenario.deliver_once(1)
+
+    assert result.status is RunnerCommandRuntimeStatus.RETRY_SCHEDULED
+    assert engine.events == ["stop", "deploy_unavailable"]
+    assert engine.running is False
+    assert scenario.supervised_generation is None
+    await scenario.close()
+
+
+@pytest.mark.asyncio
+async def test_a_running_node_without_supervision_is_still_stopped_before_signing(
+    tmp_path,
+) -> None:
+    scenario = _PendingScenario(tmp_path)
+    await scenario.start_first_generation()
+    await scenario.coordinator._suspend_engine_supervision(scenario.instance)
+    scenario.read_answers(REJECTED)
+
+    result = await scenario.deliver()
+
+    assert result.status is RunnerCommandRuntimeStatus.TERMINAL_REJECTED
+    assert scenario.engine.events == ["stop"]
+    assert scenario.running_at_signing == [False]
+    await scenario.close()
+
+
+# --- the stop before a refusal is bounded and keeps the delivery alive -----------
+
+
+def _bounded_config(seconds: float) -> EngineLifecycleConfig:
+    return EngineLifecycleConfig(
+        readiness_timeout_secs=1,
+        restart_budget=2,
+        restart_backoff_initial_secs=0.001,
+        restart_backoff_max_secs=0.001,
+        refusal_stop_timeout_secs=seconds,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_stop_that_never_returns_is_a_failed_stop_once_its_bound_passes(tmp_path) -> None:
+    scenario = _PendingScenario(tmp_path, config=_bounded_config(0.05))
+    await scenario.start_first_generation()
+    scenario.read_answers(REJECTED)
+    never = asyncio.Event()
+
+    async def hanging_stop(instance):
+        scenario.engine.events.append("stop")
+        await never.wait()
+
+    scenario.engine.stop = hanging_stop
+
+    with capture_logs() as logs:
+        result, _ = await asyncio.wait_for(scenario.deliver_once(1), 2)
+
+    assert result.status is RunnerCommandRuntimeStatus.RETRY_SCHEDULED
+    (failed,) = _events(logs, "replaced_generation_stop_failed")
+    assert failed["error_type"] == "TimeoutError"
+    assert scenario.second_generation_facts() == []
+    assert scenario.supervised_generation == 1
+    await scenario.close()
+
+
+@pytest.mark.asyncio
+async def test_the_stop_before_a_refusal_renews_the_delivery(tmp_path) -> None:
+    scenario = _PendingScenario(tmp_path)
+    await scenario.start_first_generation()
+    scenario.read_answers(REJECTED)
+    plain_stop = scenario.engine.stop
+
+    async def slow_stop(instance):
+        await asyncio.sleep(0.05)
+        await plain_stop(instance)
+
+    scenario.engine.stop = slow_stop
+
+    result, delivery = await scenario.deliver_once(1)
+
+    assert result.status is RunnerCommandRuntimeStatus.TERMINAL_REJECTED
+    assert delivery.events.count("in_progress") >= 2
+    assert delivery.events[-1] == "term"
+    await scenario.close()
+
+
+@pytest.mark.asyncio
+async def test_a_node_left_to_its_background_reap_is_a_failed_stop(tmp_path) -> None:
+    engine = _BoundaryEngine()
+    scenario = _PendingScenario(tmp_path, engine=engine, config=_bounded_config(1.0))
+    await scenario.start_first_generation()
+    scenario.read_answers(REJECTED)
+
+    with capture_logs() as logs:
+        result, _ = await asyncio.wait_for(scenario.deliver_once(1), 2)
+
+    assert result.status is RunnerCommandRuntimeStatus.RETRY_SCHEDULED
+    assert engine.events == ["stop_at_boundary"]
+    (failed,) = _events(logs, "replaced_generation_stop_failed")
+    assert failed["error_type"] == "node_still_reaping"
+    assert scenario.second_generation_facts() == []
+    engine.reap.set_result(datetime.now(UTC))
+    await scenario.close()
+
+
+# --- commands the runner cannot yet sign for --------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_replacement_kept_for_its_binding_while_the_node_runs_is_an_error(
+    tmp_path,
+) -> None:
+    scenario = _PendingScenario(tmp_path)
+    await scenario.start_first_generation()
+    scenario.coordinator._capability_binding = lambda verified: (
+        "deployment_spec_digest_unbound" if verified.command.generation == 2 else None
+    )
+
+    with capture_logs() as logs:
+        result, delivery = await scenario.deliver_once(1)
+
+    assert result.status is RunnerCommandRuntimeStatus.DEFERRED_AWAITING_BINDING
+    assert delivery.events == ["ack"]
+    (deferred,) = _events(logs, "runner_command_deferred_while_node_runs")
+    assert deferred["log_level"] == "error"
+    assert deferred["window_ends_at"] == "process_restart"
+    assert deferred["generation"] == 2
+    await scenario.close()
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_the_contract_cannot_sign_yet_is_recorded_and_signed_in_the_background(
+    tmp_path,
+) -> None:
+    scenario = _PendingScenario(tmp_path)
+    await scenario.start_first_generation()
+    scenario.hold_background()
+    scenario.read_answers(REJECTED)
+    signing = scenario.store.commit_verified_terminal_outcome
+    refusals = {"left": 2}
+
+    async def refuse_then_sign(**kwargs):
+        if refusals["left"]:
+            refusals["left"] -= 1
+            raise RunnerFactContractError("instance is not bound by the runner capability")
+        return await signing(**kwargs)
+
+    scenario.store.commit_verified_terminal_outcome = refuse_then_sign
+
+    with capture_logs() as logs:
+        result, delivery = await scenario.deliver_once(1)
+
+    assert result.status is RunnerCommandRuntimeStatus.DEFERRED_AWAITING_REFUSAL_STOP
+    assert "ack" in delivery.events
+    assert scenario.engine.running is False
+    pending = await scenario.pending()
+    assert pending.stage == "sign"
+    (failed,) = _events(logs, "refusal_signing_failed")
+    assert failed["log_level"] == "error"
+
+    scenario.release_back_off.set()
+    await scenario.until(lambda: scenario.pending_task() is None)
+
+    assert await scenario.pending() is None
+    assert scenario.second_generation_facts() == [("retry_exhausted", "stopped")]
+    assert scenario.engine.events.count("stop") == 1
+    await scenario.close()
+
+
+# --- the store reports a superseded command where it finds one --------------------
+
+
+@pytest.mark.asyncio
+async def test_the_store_reports_a_superseded_command_wherever_it_finds_one(tmp_path) -> None:
+    scenario = _PendingScenario(tmp_path)
+    await scenario.start_first_generation()
+    # Generation 2 is the desired command now; generation 1 is still the applied one.
+
+    with pytest.raises(RunnerStateSupersededError):
+        await scenario.store.record_engine_restart(
+            delivery_id="delivery-gen1",
+            verified=scenario.first,
+            reason_code="zombie_disconnect",
+            lease_until_ns=10**20,
+        )
+    with pytest.raises(RunnerStateSupersededError):
+        await scenario.store.commit_verified_command_outcome_and_enqueue_fact(
+            delivery_id="delivery-gen1",
+            verified=scenario.first,
+            outcome="retry_exhausted",
+            reason_code="restart_budget_exhausted:zombie_disconnect",
+            engine_handle=None,
+            observed_status="quarantined",
+            lifecycle_state="stopped",
+        )
+    with pytest.raises(RunnerStateSupersededError):
+        await scenario.store.commit_recovered_engine_ready(
+            verified=scenario.first,
+            engine_handle="handle",
+            observed_status="ready",
+        )
+    await scenario.close()

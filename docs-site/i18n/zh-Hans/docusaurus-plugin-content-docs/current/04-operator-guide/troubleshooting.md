@@ -47,7 +47,14 @@ live 的 Binance USDT 永续引擎在三个时点之前，runner 会向 Binance 
 | `binance_key_field_missing`、`binance_key_field_invalid`、`binance_key_unknown_field` | 返回内容与 runner 的判定不符 | 不要用这把 key 跑 live，并上报运行日志 |
 | `binance_rate_limited`、`binance_ip_banned`、`binance_clock_skew`、`binance_unreachable`、`binance_http_error`、`binance_read_deadline_exceeded`、`binance_response_unreadable`、`binance_response_unrecognised` | 读数没能取得 | 会重试：共五次，间隔 10、30、60、120 秒。请检查网络路径、主机时钟与请求权重 |
 
-确认拒绝是终局：这条指令被拒绝；崩溃的引擎被隔离而不再重启；替换无论用的是同一把 key 还是新 key，在签出拒绝之前都会先停掉它要替换的那一代。如果停机失败，就什么都不签：旧一代继续受监督，每次重投都再试一次停机；从第五次投递起，运行日志会报 `replaced_generation_stop_stuck`，此时请人工处理该实例。
+确认拒绝是终局：这条指令被拒绝；崩溃的引擎被隔离而不再重启；替换无论用的是同一把 key 还是新 key，在签出拒绝之前都会先停掉它要替换的那一代。
+
+凡是报告实例「已停止」的拒绝，都要等引擎确认该实例没有节点在运行之后才签出，包括：被拒的替换；投递次数用尽的停止、暂停或归档指令；与同一代次已收到的指令内容不一致的指令；runner 重启时被拒的指令。如果签出之前的停机失败，就什么都不签：
+
+- 第五次投递之前，停机随下一次投递再试，运行日志报 `replaced_generation_stop_failed`。正在运行的那一代会重新纳入监督，但这段监督不会重启崩溃的引擎，因为它读到的已是更新的指令：这段时间里引擎崩溃，节点就停在那里。
+- 从第五次投递起，这条指令被确认并保留下来，runner 在后台每五分钟再试一次停机，每次失败报 `replaced_generation_stop_stuck`。请到交易所人工处理该实例，然后发停止或归档指令；该实例更新的指令会接手这条保留的拒绝。runner 重启会结束这个节点并清掉保留的拒绝（内容不一致的指令会在那时签出）。
+
+`runner_command_deferred_while_node_runs` 表示：某个实例的节点正在运行，而发给它的指令在等待能绑定它的 runner 能力。在 runner 带着该能力重启之前，正在运行的节点继续运行，崩溃了也不会被重启。
 
 ### 出口地址漂移时
 

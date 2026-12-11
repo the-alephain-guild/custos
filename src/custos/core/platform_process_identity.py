@@ -29,6 +29,33 @@ PLATFORM_HISTORY_TABLES = frozenset(
     "execution_history_writer execution_history_platform_grant".split()
 )
 PLATFORM_HISTORY_MARKER = "platform_execution_history_required"
+# A refusal signed as stopped waits here while the node of its instance cannot be
+# stopped. Kept only for the life of the process that wrote it: a restart ends
+# the node, so the next startup settles or clears every row.
+REFUSAL_PENDING_STOP_TABLE = "runner_refusal_pending_stop"
+REFUSAL_PENDING_STOP_DDL = """
+    CREATE TABLE IF NOT EXISTS runner_refusal_pending_stop (
+      deployment_instance_id TEXT PRIMARY KEY,
+      generation INTEGER NOT NULL CHECK (generation > 0),
+      command_fingerprint TEXT NOT NULL,
+      delivery_id TEXT NOT NULL,
+      outcome TEXT NOT NULL CHECK (outcome IN ('retry_exhausted', 'conflict')),
+      reason_code TEXT NOT NULL,
+      stage TEXT NOT NULL CHECK (stage IN ('stop', 'sign')),
+      running_generation INTEGER CHECK (running_generation IS NULL OR running_generation > 0),
+      running_command_fingerprint TEXT,
+      exact_subject TEXT NOT NULL,
+      verification_receipt TEXT NOT NULL,
+      canonical_command TEXT NOT NULL,
+      exact_event_bytes BLOB NOT NULL,
+      attempts INTEGER NOT NULL CHECK (attempts > 0),
+      recorded_at_ns INTEGER NOT NULL,
+      updated_at_ns INTEGER NOT NULL
+    )
+"""
+# Tables added to the runner state after the opening extensions, by DDL. A store
+# written before one of them existed is upgraded in place by creating it.
+RUNNER_STATE_EXTENSION_DDL = {REFUSAL_PENDING_STOP_TABLE: REFUSAL_PENDING_STOP_DDL}
 
 PLATFORM_STATE_TABLES = (
     frozenset(
@@ -49,6 +76,7 @@ PLATFORM_STATE_TABLES = (
     )
     | frozenset(OPENING_EXTENSION_MARKERS)
     | PLATFORM_HISTORY_TABLES
+    | frozenset(RUNNER_STATE_EXTENSION_DDL)
 )
 
 

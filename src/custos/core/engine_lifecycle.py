@@ -152,6 +152,11 @@ class EngineLifecycleConfig:
     # command delivery gets, so a restart tolerates a venue outage as long as a
     # first start does. These attempts do not spend the engine restart budget.
     credential_read_policy: CommandDeliveryPolicy = field(default_factory=CommandDeliveryPolicy)
+    # The longest a stop before a refusal may take, shutdown policy included. A
+    # stop past it counts as a failed stop: the refusal is not signed and the
+    # stop is tried again later. NtTradingNodeHost's own bounds add up to at most
+    # 160 seconds (a 120 second shutdown confirmation, 30 to stop, 10 to reap).
+    refusal_stop_timeout_secs: float = 180.0
 
     def __post_init__(self) -> None:
         if self.readiness_timeout_secs <= 0:
@@ -162,6 +167,8 @@ class EngineLifecycleConfig:
             raise ValueError("restart backoff must be positive")
         if self.restart_backoff_max_secs < self.restart_backoff_initial_secs:
             raise ValueError("restart backoff maximum must not be smaller than its initial value")
+        if self.refusal_stop_timeout_secs <= 0:
+            raise ValueError("refusal stop timeout must be positive")
 
 
 class EngineLifecycleStateStore(Protocol):
@@ -588,6 +595,43 @@ class EngineLifecycleSupervisor:
         if not self._matches_ready_applied(state, verified):
             return None
         await self._engine.stop(str(authority.deployment_instance_id))
+        try:
+            return await self._restart_after_terminal(
+                delivery_id=delivery_id,
+                verified=verified,
+                authority=authority,
+                event=event,
+                runtime_spec=runtime_spec,
+                credential=credential,
+                artifact=artifact,
+                artifact_activation_id=artifact_activation_id,
+                artifact_policy_id=artifact_policy_id,
+            )
+        except RunnerStateSupersededError:
+            # A newer command was recorded while the restart was under way: it owns
+            # the instance now. Every write of the restart checks for that, and a
+            # start it interrupts stops what it deployed (_start_with_budget), so
+            # the supervision ends here, as it does when the engine ends for good.
+            log.info(
+                "engine_supervision_superseded",
+                deployment_instance_id=str(authority.deployment_instance_id),
+                generation=authority.generation,
+            )
+            return None
+
+    async def _restart_after_terminal(
+        self,
+        *,
+        delivery_id: str,
+        verified: Any,
+        authority: EngineLifecycleAuthority,
+        event: EngineTerminalEvent,
+        runtime_spec: dict[str, Any],
+        credential: dict[str, Any],
+        artifact: ActivatedEngineArtifactV1,
+        artifact_activation_id: str,
+        artifact_policy_id: str | None,
+    ) -> EngineReadyReceipt:
         if not event.retryable:
             await self._quarantine(
                 delivery_id=delivery_id,
@@ -615,27 +659,16 @@ class EngineLifecycleSupervisor:
                 artifact_policy_id=artifact_policy_id,
             )
         await self._sleep(self._backoff(restart_count))
-        try:
-            restart_count = await self._read_before_supervised_restart(
-                delivery_id=delivery_id,
-                verified=verified,
-                authority=authority,
-                runtime_spec=runtime_spec,
-                credential=credential,
-                artifact_activation_id=artifact_activation_id,
-                artifact_policy_id=artifact_policy_id,
-                restart_count=restart_count,
-            )
-        except RunnerStateSupersededError:
-            # A newer command arrived while the reading was retried. It owns the
-            # instance now, and this generation's engine is already stopped: the
-            # supervision ends here, as it does when the engine ends for good.
-            log.info(
-                "engine_supervision_superseded",
-                deployment_instance_id=str(authority.deployment_instance_id),
-                generation=authority.generation,
-            )
-            return None
+        restart_count = await self._read_before_supervised_restart(
+            delivery_id=delivery_id,
+            verified=verified,
+            authority=authority,
+            runtime_spec=runtime_spec,
+            credential=credential,
+            artifact_activation_id=artifact_activation_id,
+            artifact_policy_id=artifact_policy_id,
+            restart_count=restart_count,
+        )
         return await self._start_with_budget(
             delivery_id=delivery_id,
             verified=verified,
@@ -1047,12 +1080,17 @@ class EngineLifecycleSupervisor:
                 )
                 await self._sleep(delay)
 
-    async def stop_replaced_generation(self, verified: Any) -> None:
-        """Stop the running earlier generation that a refused replacement leaves behind.
+    async def stop_replaced_generation(self, verified: Any) -> bool:
+        """Stop the instance's node before a refusal that says it is stopped is signed.
 
-        Called by the command runtime before it commits a refusal that says the
-        instance is stopped, so that what is signed is true. The engine's own stop
-        runs the shutdown policy the running generation's spec declared.
+        The engine runs the shutdown policy of the generation that is running, as a
+        plain stop does. Unlike a plain stop this does not wait for a node that
+        outlives its cancellation to be reaped: it returns False, a stop that has
+        not finished, and the engine reaps the node in the background. The stop
+        signs and records nothing itself. It is bounded by
+        ``refusal_stop_timeout_secs`` and raises TimeoutError past it; an engine
+        stop is single-flight per instance, so the next attempt joins a stop that
+        is still running.
         """
 
         instance_id = str(verified.command.deployment_instance_id)
@@ -1061,7 +1099,11 @@ class EngineLifecycleSupervisor:
             deployment_instance_id=instance_id,
             refused_generation=verified.command.generation,
         )
-        await self._engine.stop(instance_id)
+        boundary = await asyncio.wait_for(
+            self._stop_at_boundary(instance_id),
+            timeout=self._config.refusal_stop_timeout_secs,
+        )
+        return boundary.reaped
 
     @staticmethod
     def _matches_ready_applied(state: EngineLifecycleDurableState, verified: Any) -> bool:

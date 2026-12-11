@@ -1662,3 +1662,79 @@ async def test_a_crash_restart_superseded_while_its_reading_is_retried_ends_quie
     assert store.terminal == []
     assert "deploy" not in engine.events
     assert [e for e in logs if e["event"] == "engine_supervision_superseded"]
+
+
+class _SupersedingStore(_Store):
+    """A newer command replaces this one at the named store write; every write from
+    there on finds the desired command changed, as the real store does."""
+
+    def __init__(self, *, at: str, after: int = 0, **kwargs):
+        super().__init__(**kwargs)
+        self.at = at
+        self.after = after
+        self.calls: dict[str, int] = {}
+        self.superseded = False
+
+    def _write(self, name: str) -> None:
+        from custos.core.runner_fact import RunnerStateSupersededError
+
+        self.calls[name] = self.calls.get(name, 0) + 1
+        if name == self.at and self.calls[name] > self.after:
+            self.superseded = True
+        if self.superseded:
+            raise RunnerStateSupersededError("a newer command replaced this one")
+
+    async def record_in_progress_lease(self, **kwargs):
+        self._write("lease")
+        await super().record_in_progress_lease(**kwargs)
+
+    async def record_engine_restart(self, **kwargs):
+        self._write("restart")
+        return await super().record_engine_restart(**kwargs)
+
+    async def commit_recovered_engine_ready(self, **kwargs):
+        self._write("ready")
+        await super().commit_recovered_engine_ready(**kwargs)
+
+    async def commit_verified_command_outcome_and_enqueue_fact(self, **kwargs):
+        self._write("terminal")
+        await super().commit_verified_command_outcome_and_enqueue_fact(**kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("at", "after"),
+    [
+        # The crash restart's own lease, before anything else is written.
+        ("lease", 0),
+        # Recording the restart.
+        ("restart", 0),
+        # The lease the start takes once the reading has passed.
+        ("lease", 1),
+        # Recording the restarted engine as ready, after it was deployed.
+        ("ready", 0),
+    ],
+)
+async def test_a_crash_restart_superseded_at_any_store_write_ends_quietly(at, after) -> None:
+    from structlog.testing import capture_logs
+
+    verified = _verified(mode="live")
+    store = _SupersedingStore(at=at, after=after, state=_ready_state(verified))
+    engine = _crashed_engine(verified, [_ready(verified)])
+    check = _RestrictionCheck(outcome=_restrictions("verified"))
+
+    with capture_logs() as logs:
+        receipt = await _restriction_supervisor(store, engine, check).supervise_once(
+            delivery_id="live-crash",
+            verified=verified,
+            runtime_spec=_LIVE_PERPETUAL_SPEC,
+            credential=_SCOPED_CREDENTIAL,
+            artifact=_Artifact(),
+        )
+
+    assert receipt is None
+    assert store.terminal == []
+    assert [e for e in logs if e["event"] == "engine_supervision_superseded"]
+    # Whatever the restart deployed before it learnt it was replaced was stopped again.
+    if "deploy" in engine.events:
+        assert engine.events[-1] == "stop"

@@ -1154,7 +1154,9 @@ async def test_the_node_holder_is_named_and_marked_releasing_while_it_stops(monk
     assert host.node_holder() is None
     holder = _deployment_instance_id("holder")
     await host.deploy(_spec("holder"), _credential(), _Artifact())
-    assert host.node_holder() == EngineNodeHolder(deployment_instance_id=holder, releasing=False)
+    assert host.node_holder() == EngineNodeHolder(
+        deployment_instance_id=holder, releasing=False, generation=1
+    )
 
     shutdown_entered = asyncio.Event()
     shutdown_may_finish = asyncio.Event()
@@ -1169,7 +1171,9 @@ async def test_the_node_holder_is_named_and_marked_releasing_while_it_stops(monk
     stopping = asyncio.create_task(host.stop(holder))
     await asyncio.wait_for(shutdown_entered.wait(), timeout=1)
 
-    assert host.node_holder() == EngineNodeHolder(deployment_instance_id=holder, releasing=True)
+    assert host.node_holder() == EngineNodeHolder(
+        deployment_instance_id=holder, releasing=True, generation=1
+    )
     shutdown_may_finish.set()
     await asyncio.wait_for(stopping, timeout=5)
     assert host.node_holder() is None
@@ -1728,7 +1732,7 @@ async def test_a_node_awaiting_its_reap_holds_the_runner_as_releasing(monkeypatc
 
     assert boundary.reaped is False
     assert host.node_holder() == EngineNodeHolder(
-        deployment_instance_id=deployment_instance_id, releasing=True
+        deployment_instance_id=deployment_instance_id, releasing=True, generation=1
     )
 
     node.released.set()

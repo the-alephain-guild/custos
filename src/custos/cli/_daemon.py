@@ -570,15 +570,72 @@ def _compose_host_and_lifecycle(
     return host, lifecycle
 
 
+async def _settle_refusal_pending_stops(state_store) -> frozenset[str]:
+    """Settle the refusals the last process kept while their node could not be stopped.
+
+    That node ended with its process, so nothing of the instance runs now. A kept
+    conflict is signed here, before anything is recovered: its instance's desired
+    command is still the earlier one, which recovery would otherwise start again
+    under a fact that says it is stopped. Signing it quarantines the instance, so
+    recovery passes it over. A conflict that cannot be signed stays kept and its
+    instance is returned, to be left alone until the next startup. Any other kept
+    refusal is cleared: its command is the desired one and recovery takes it again.
+    """
+
+    held: set[str] = set()
+    for pending in await state_store.list_refusal_pending_stops():
+        command = pending.verified.command
+        fields = {
+            "deployment_instance_id": str(command.deployment_instance_id),
+            "generation": command.generation,
+            "command_fingerprint": pending.verified.command_fingerprint,
+            "outcome": pending.outcome,
+            "reason_code": pending.reason_code,
+            "stage": pending.stage,
+            "attempts": pending.attempts,
+        }
+        if pending.outcome == "conflict":
+            try:
+                await state_store.commit_verified_terminal_outcome(
+                    delivery_id=pending.delivery_id,
+                    verified=pending.verified,
+                    outcome="conflict",
+                    reason_code=pending.reason_code,
+                )
+            except Exception as error:  # noqa: BLE001 - the instance is kept down instead
+                _slog.error(
+                    "refusal_pending_conflict_unsigned_after_restart",
+                    **fields,
+                    error_type=type(error).__name__,
+                )
+                held.add(str(command.deployment_instance_id))
+                continue
+            _slog.warning("refusal_pending_conflict_signed_after_restart", **fields)
+            continue
+        await state_store.delete_refusal_pending_stop(pending.verified)
+        _slog.error("refusal_pending_stop_cleared_on_restart", **fields)
+    return frozenset(held)
+
+
 async def _recover_durable_commands(
     *,
     state_store,
     command_runtime,
     capability,
 ) -> None:
+    held = await _settle_refusal_pending_stops(state_store)
     identities = await state_store.list_recoverable_desired_command_identities()
     recoverable: list[tuple[int, VerifiedRunnerCommand]] = []
     for identity in identities:
+        if str(identity.deployment_instance_id) in held:
+            _slog.error(
+                "durable_command_recovery_skipped",
+                deployment_instance_id=str(identity.deployment_instance_id),
+                generation=identity.generation,
+                lifecycle_state=identity.lifecycle_state,
+                reason="refusal_pending_conflict_unsigned",
+            )
+            continue
         # The same criterion a fresh command meets before anything is activated:
         # a command acknowledged while unbound waits here for a capability that
         # binds it, and is applied or refused, and reported, once it does. That
@@ -990,6 +1047,10 @@ async def _shutdown_in_order(
     close_recoveries = getattr(command_runtime, "close_recoveries", None)
     if callable(close_recoveries):
         await close_recoveries()
+    # So is a background stop of a kept refusal; the next startup settles its record.
+    close_pending_stops = getattr(command_runtime, "close_pending_stops", None)
+    if callable(close_pending_stops):
+        await close_pending_stops()
     try:
         close_host = getattr(host, "close", None)
         if callable(close_host):
