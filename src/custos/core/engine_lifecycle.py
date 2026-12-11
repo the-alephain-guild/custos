@@ -27,6 +27,7 @@ from custos.core.runner_fact import (
     CommandOutcomeCommitResult,
     EngineLifecycleDurableState,
     PendingStopReap,
+    RunnerStateSupersededError,
 )
 from custos.core.runtime_log_fact import RuntimeLogFactError, RuntimeLogRedactor
 
@@ -614,16 +615,27 @@ class EngineLifecycleSupervisor:
                 artifact_policy_id=artifact_policy_id,
             )
         await self._sleep(self._backoff(restart_count))
-        restart_count = await self._read_before_supervised_restart(
-            delivery_id=delivery_id,
-            verified=verified,
-            authority=authority,
-            runtime_spec=runtime_spec,
-            credential=credential,
-            artifact_activation_id=artifact_activation_id,
-            artifact_policy_id=artifact_policy_id,
-            restart_count=restart_count,
-        )
+        try:
+            restart_count = await self._read_before_supervised_restart(
+                delivery_id=delivery_id,
+                verified=verified,
+                authority=authority,
+                runtime_spec=runtime_spec,
+                credential=credential,
+                artifact_activation_id=artifact_activation_id,
+                artifact_policy_id=artifact_policy_id,
+                restart_count=restart_count,
+            )
+        except RunnerStateSupersededError:
+            # A newer command arrived while the reading was retried. It owns the
+            # instance now, and this generation's engine is already stopped: the
+            # supervision ends here, as it does when the engine ends for good.
+            log.info(
+                "engine_supervision_superseded",
+                deployment_instance_id=str(authority.deployment_instance_id),
+                generation=authority.generation,
+            )
+            return None
         return await self._start_with_budget(
             delivery_id=delivery_id,
             verified=verified,
@@ -1024,12 +1036,16 @@ class EngineLifecycleSupervisor:
                     max_attempts=policy.max_deliver,
                     retry_in_seconds=delay,
                 )
-                await self._sleep(delay)
+                # Renewed before the wait, and for the wait as well as the reading
+                # after it, so the lease never lapses while the restart is pending. A
+                # newer command replacing this one raises RunnerStateSupersededError,
+                # which ends the supervision in supervise_once.
                 await self._store.record_in_progress_lease(
                     delivery_id=delivery_id,
                     verified=verified,
-                    lease_until_ns=self._lease_deadline_ns(),
+                    lease_until_ns=self._lease_deadline_ns(extra_secs=delay),
                 )
+                await self._sleep(delay)
 
     async def stop_replaced_generation(self, verified: Any) -> None:
         """Stop the running earlier generation that a refused replacement leaves behind.
@@ -1082,8 +1098,10 @@ class EngineLifecycleSupervisor:
                 "engine terminal event differs from signed command authority"
             )
 
-    def _lease_deadline_ns(self) -> int:
-        seconds = self._config.readiness_timeout_secs + self._config.restart_backoff_max_secs
+    def _lease_deadline_ns(self, extra_secs: float = 0.0) -> int:
+        seconds = (
+            self._config.readiness_timeout_secs + self._config.restart_backoff_max_secs + extra_secs
+        )
         return self._clock_ns() + max(1, int(seconds * 1_000_000_000))
 
     def _backoff(self, restart_count: int) -> float:

@@ -6541,33 +6541,22 @@ class RunnerStateStore:
         verified: VerifiedRunnerCommand,
         outcome: Literal["conflict", "stale", "retry_exhausted"],
         reason_code: str,
-        earlier_generation_running: bool = False,
     ) -> DurableCommandOutcome:
         """Commit and sign a command that will not be applied.
 
-        Ordinarily nothing runs for the instance afterwards, so the fact says it is
-        stopped and the applied row is quarantined. ``earlier_generation_running``
-        is for a refused replacement whose earlier generation is still running and
-        supervised: the fact says the instance is running, and that generation's
-        applied row is left as it is.
+        Nothing runs for the instance afterwards: the caller has stopped any
+        earlier generation first. The fact says the instance is stopped and the
+        applied row is quarantined.
         """
-        if earlier_generation_running and outcome != "retry_exhausted":
-            raise RunnerStateDurabilityError(
-                "only a refused replacement leaves its earlier generation running"
-            )
-        result = await self._commit_outcome(
+        result = await self.commit_verified_command_outcome_and_enqueue_fact(
             delivery_id=delivery_id,
             verified=verified,
             outcome=outcome,
             reason_code=reason_code,
             engine_handle=None,
             observed_status="quarantined" if outcome != "stale" else "stale_rejected",
-            lifecycle_state="running" if earlier_generation_running else "stopped",
-            artifact_activation_id=None,
-            artifact_policy_id=None,
+            lifecycle_state="stopped",
             reject_if_applied=True,
-            stop_terminal=None,
-            leave_applied_generation=earlier_generation_running,
         )
         return DurableCommandOutcome(
             outcome_id=result.outcome_id,
@@ -6795,7 +6784,6 @@ class RunnerStateStore:
         artifact_policy_id: str | None,
         reject_if_applied: bool,
         stop_terminal: _StopTerminalRequest | None,
-        leave_applied_generation: bool = False,
     ) -> CommandOutcomeCommitResult:
         authority = self._authority_for_verified(verified)
         lifecycle_fact = _command_lifecycle_fact(
@@ -6818,7 +6806,6 @@ class RunnerStateStore:
             artifact_policy_id,
             reject_if_applied,
             stop_terminal,
-            leave_applied_generation,
         )
 
     def _commit_verified_command_outcome_and_enqueue_fact(
@@ -6835,7 +6822,6 @@ class RunnerStateStore:
         artifact_policy_id: str | None,
         reject_if_applied: bool,
         stop_terminal: _StopTerminalRequest | None = None,
-        leave_applied_generation: bool = False,
     ) -> CommandOutcomeCommitResult:
         if outcome not in {"applied", "conflict", "stale", "retry_exhausted"}:
             raise RunnerStateDurabilityError("verified command outcome is invalid")
@@ -7039,18 +7025,15 @@ class RunnerStateStore:
                     """,
                     (reason, time.time_ns(), str(command.deployment_instance_id)),
                 )
-                if not leave_applied_generation:
-                    # The applied row describes what runs; a refused replacement whose
-                    # earlier generation is still running leaves that row as it is.
-                    connection.execute(
-                        """
-                        UPDATE applied_deployments
-                        SET observed_status = 'quarantined', quarantine_reason = ?,
-                            updated_at_ns = ?
-                        WHERE deployment_instance_id = ?
-                        """,
-                        (reason, time.time_ns(), str(command.deployment_instance_id)),
-                    )
+                connection.execute(
+                    """
+                    UPDATE applied_deployments
+                    SET observed_status = 'quarantined', quarantine_reason = ?,
+                        updated_at_ns = ?
+                    WHERE deployment_instance_id = ?
+                    """,
+                    (reason, time.time_ns(), str(command.deployment_instance_id)),
+                )
             batch_facts: tuple[Mapping[str, Any], ...] = (lifecycle_fact,)
             if stop_terminal is not None:
                 self._enqueue_owed_month_close(connection, authority)

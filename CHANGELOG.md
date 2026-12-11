@@ -99,15 +99,25 @@ sequences.
     command is retried as any unavailable dependency is. A crashed engine retries
     the reading with the same five attempts, 10, 30, 60 and 120 seconds apart,
     without spending its engine restart budget, and is quarantined after the
-    last.
+    last. Its lease is renewed for each wait before the wait, and a newer command
+    arriving meanwhile ends that supervision quietly instead of stopping the
+    runner.
   - A replacement generation refused for good stops the generation it was to
-    replace before the refusal is signed, when both use the same key or the
-    running one's key is not known; with a different key the running generation
-    keeps running under supervision, and the refusal is signed for the new
-    generation with the instance still running. A reading that could not be
-    taken leaves the running generation running and supervised; once the
-    attempts are spent it is stopped before the refusal is signed. Signed
-    refusals now say `stopped` only when nothing runs.
+    replace before the refusal is signed, whatever refused it: a key violation
+    on the same key or on a new one, a live start with no reading, readings that
+    failed on every delivery, or any other refusal before or inside the
+    lifecycle that left the earlier engine running. Every refusal is signed as
+    `stopped`, and is signed only once the engine reports no node of the
+    instance (an engine that does not report its node: once its stop returned).
+    A stop that fails, or returns while the node still runs, is not signed over:
+    the earlier generation goes back under supervision and the stop is tried
+    again on the next delivery, without bound, each failure logged as the error
+    event `replaced_generation_stop_failed` and, from the fifth delivery on, also
+    as `replaced_generation_stop_stuck`; it never ends the runner. A failure that
+    may still pass keeps the earlier generation running and supervised meanwhile;
+    a crash in that window is not restarted, because the supervision then reads
+    the new command, and the window ends at the fifth delivery, at most 220
+    seconds of delivery back-off after the first.
   - Binance spot is not judged yet, so a live spot start is refused with
     `venue_credential_rejected:binance_spot_key_restrictions_unjudged`. OKX and
     SoDEX keep the declared scope alone. A runner composed without the reading

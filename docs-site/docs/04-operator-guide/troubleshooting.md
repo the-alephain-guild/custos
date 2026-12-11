@@ -47,7 +47,7 @@ Before a live Binance USDT-perpetual engine starts, before a new generation repl
 | `binance_key_field_missing`, `binance_key_field_invalid`, `binance_key_unknown_field` | The answer does not match what the runner judges | Keep the key out of live and report the runtime log |
 | `binance_rate_limited`, `binance_ip_banned`, `binance_clock_skew`, `binance_unreachable`, `binance_http_error`, `binance_read_deadline_exceeded`, `binance_response_unreadable`, `binance_response_unrecognised` | The reading could not be taken | Retried: five attempts, 10, 30, 60 and 120 seconds apart. Check the route, the host clock and the request weight |
 
-A refusal for good is final: the command is refused, a crashed engine is quarantined instead of restarted, and a replacement that uses the same key stops the generation it was to replace before the refusal is signed. A replacement with a different key leaves the running generation running.
+A refusal for good is final: the command is refused, a crashed engine is quarantined instead of restarted, and a replacement stops the generation it was to replace before the refusal is signed, with the same key or a new one. If that stop fails, nothing is signed: the earlier generation stays supervised and the stop is retried on every delivery, and from the fifth delivery on the runtime log reports `replaced_generation_stop_stuck` — handle the instance by hand.
 
 ### When the egress address drifts
 

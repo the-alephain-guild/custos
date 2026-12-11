@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import hmac
 import logging
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Protocol
@@ -35,8 +33,6 @@ from custos.artifacts.runtime import (
 )
 from custos.core.engine_lifecycle import (
     EngineLifecycleBlocked,
-    EngineLifecycleCredentialRejected,
-    EngineLifecycleCredentialUnavailable,
     EngineLifecycleQuarantined,
     EngineLifecycleRefused,
     EngineLifecycleSupervisor,
@@ -168,6 +164,8 @@ class RunnerCommandRuntimeCoordinator:
         self._papertrade_opening_verifier = papertrade_opening_verifier
         self._engine_supervisions: dict[object, asyncio.Task[None]] = {}
         self._engine_supervision_contexts: dict[object, dict[str, Any]] = {}
+        # Failed stops of an earlier generation, per refused command, in this process.
+        self._replacement_stop_failures: dict[tuple[object, int, str], int] = {}
         self._engine_supervision_failures: asyncio.Queue[BaseException] = asyncio.Queue()
         # One lifecycle operation per deployment at a time, and the background
         # recovery a restarted runner started for it, if one is still running.
@@ -253,9 +251,7 @@ class RunnerCommandRuntimeCoordinator:
                         "generation": verified.command.generation,
                     },
                 )
-            return await self._retry_or_exhaust(
-                delivery, intake, verified, failure.reason_code, error=error
-            )
+            return await self._retry_or_exhaust(delivery, intake, verified, failure.reason_code)
 
         await delivery.ack()
         return RunnerCommandRuntimeResult(
@@ -613,8 +609,11 @@ class RunnerCommandRuntimeCoordinator:
                 artifact=activated,
                 artifact_policy_id=artifact_policy_id,
             )
-        except (EngineLifecycleCredentialRejected, EngineLifecycleCredentialUnavailable) as error:
-            await self._settle_refused_replacement(earlier, verified, credential, error)
+        except Exception:
+            # Whatever failed, an earlier generation whose node still runs goes back
+            # under supervision until the command either passes or is refused for
+            # good; a refusal stops it before it is signed (_terminal_rejection).
+            self._resume_earlier_generation(earlier, verified)
             raise
         self._start_engine_supervision(
             delivery_id=delivery_id,
@@ -708,51 +707,100 @@ class RunnerCommandRuntimeCoordinator:
         await asyncio.gather(task, return_exceptions=True)
         return context
 
-    def _supervises_earlier_generation(self, verified: VerifiedRunnerCommand) -> bool:
-        """Whether an earlier generation of this instance runs here under supervision."""
+    def _instance_node_runs(self, instance_id: object) -> bool | None:
+        """Whether a node of this instance runs, by the engine's own account.
 
-        instance_id = verified.command.deployment_instance_id
-        task = self._engine_supervisions.get(instance_id)
-        context = self._engine_supervision_contexts.get(instance_id)
-        return (
-            task is not None
-            and not task.done()
-            and context is not None
-            and context["verified"].command.generation < verified.command.generation
-        )
+        None when the engine does not report its node holder (the sandbox
+        simulator): then the caller falls back to what it supervises, and to a stop
+        that returned.
+        """
 
-    async def _settle_refused_replacement(
-        self,
-        earlier: dict[str, Any] | None,
-        verified: VerifiedRunnerCommand,
-        credential: Mapping[str, Any],
-        error: Exception,
+        capacity = self._node_capacity
+        if capacity is None:
+            return None
+        holder = capacity.node_holder()
+        return holder is not None and holder.deployment_instance_id == str(instance_id)
+
+    def _resume_earlier_generation(
+        self, earlier: dict[str, Any] | None, verified: VerifiedRunnerCommand
     ) -> None:
-        """Decide what happens to the running earlier generation a replacement could not use.
+        """Put the earlier generation back under supervision while its node still runs.
 
-        The venue's reading fails or refuses before the lifecycle touches the running
-        engine. A key the venue refused for good stops that engine when it is the
-        same key it runs with (or the key it runs with is unknown here): the refusal
-        about to be signed then says truthfully that the instance is stopped. A
-        refused new key, or a reading that could not be taken, leaves the earlier
-        generation running and puts it back under supervision; the refusal, if one
-        follows, is then recorded for the new generation alone.
+        Called when a replacement fails, at whatever point: a failure before the
+        lifecycle stopped the earlier engine leaves it running, and it is never left
+        unsupervised. An engine whose node is gone is not watched again.
         """
 
         if earlier is None or earlier["verified"].command.generation >= verified.command.generation:
             return
-        if isinstance(error, EngineLifecycleCredentialRejected) and _same_venue_key(
-            earlier["credential"], credential
-        ):
-            await self._engine_lifecycle.stop_replaced_generation(verified)
+        if self._instance_node_runs(verified.command.deployment_instance_id) is False:
             return
         self._start_engine_supervision(**earlier)
 
-    async def _stop_earlier_generation(self, verified: VerifiedRunnerCommand) -> None:
-        if not self._supervises_earlier_generation(verified):
-            return
-        await self._suspend_engine_supervision(verified.command.deployment_instance_id)
-        await self._engine_lifecycle.stop_replaced_generation(verified)
+    async def _stop_node_before_refusal(self, verified: VerifiedRunnerCommand) -> str | None:
+        """Stop any node of the instance before a refusal that says it is stopped.
+
+        Returns None once nothing runs (or nothing ran), else why the stop failed:
+        the stop raised, or it returned while the engine still reports the
+        instance's node. A failed stop puts the earlier generation back under
+        supervision, so it is retried on the next delivery and never signed over.
+        """
+
+        instance_id = verified.command.deployment_instance_id
+        runs = self._instance_node_runs(instance_id)
+        if runs is False or (runs is None and instance_id not in self._engine_supervisions):
+            return None
+        earlier = await self._suspend_engine_supervision(instance_id)
+        failure: str
+        try:
+            await self._engine_lifecycle.stop_replaced_generation(verified)
+        except Exception as error:  # noqa: BLE001 - reported and retried, never escapes
+            failure = type(error).__name__
+        else:
+            if not self._instance_node_runs(instance_id):
+                return None
+            failure = "node_still_held"
+        if earlier is not None:
+            self._start_engine_supervision(**earlier)
+        return failure
+
+    async def _retry_refusal_after_failed_stop(
+        self,
+        delivery: InboundCommandDelivery,
+        intake: CommandIntakeResult,
+        verified: VerifiedRunnerCommand,
+        failure: str,
+    ) -> RunnerCommandRuntimeResult:
+        """Leave a refusal unsigned while the instance's node still runs, and retry it.
+
+        Redelivery has no upper bound. From the local exhaustion boundary on, every
+        delivery also reports the stop as stuck: one of the entries for handling the
+        instance by hand.
+        """
+
+        key = (
+            verified.command.deployment_instance_id,
+            verified.command.generation,
+            verified.command_fingerprint,
+        )
+        failures = self._replacement_stop_failures.get(key, 0) + 1
+        self._replacement_stop_failures[key] = failures
+        fields = {
+            "deployment_instance_id": str(verified.command.deployment_instance_id),
+            "generation": verified.command.generation,
+            "stop_failures": failures,
+            "error_type": failure,
+            "delivered_count": delivery.delivered_count,
+        }
+        _slog.error("replaced_generation_stop_failed", **fields)
+        if delivery.delivered_count >= self._policy.max_deliver:
+            _slog.error("replaced_generation_stop_stuck", **fields)
+        await delivery.nak(delay=self._policy.backoff_for(delivery.delivered_count))
+        return RunnerCommandRuntimeResult(
+            status=RunnerCommandRuntimeStatus.RETRY_SCHEDULED,
+            intake=intake,
+            reason_code="replaced_generation_stop_failed",
+        )
 
     def _on_engine_supervision_done(
         self,
@@ -851,20 +899,29 @@ class RunnerCommandRuntimeCoordinator:
         verified: VerifiedRunnerCommand,
         reason_code: str,
     ) -> RunnerCommandRuntimeResult:
-        # An earlier generation still running here under supervision was not
-        # touched by this refusal, so the fact must not say the instance stopped.
-        earlier_running = (
-            {"earlier_generation_running": True}
-            if self._supervises_earlier_generation(verified)
-            else {}
-        )
+        # The refusal is signed as stopped, so it is signed only once no node of the
+        # instance runs: an earlier generation a refused replacement leaves behind
+        # is stopped first, whatever refused the replacement and wherever.
+        if verified.command.lifecycle_state == "running":
+            stop_failure = await self._stop_node_before_refusal(verified)
+            if stop_failure is not None:
+                return await self._retry_refusal_after_failed_stop(
+                    delivery, intake, verified, stop_failure
+                )
+            self._replacement_stop_failures.pop(
+                (
+                    verified.command.deployment_instance_id,
+                    verified.command.generation,
+                    verified.command_fingerprint,
+                ),
+                None,
+            )
         try:
             await self._durability.commit_verified_terminal_outcome(
                 delivery_id=delivery.delivery_id,
                 verified=verified,
                 outcome="retry_exhausted",
                 reason_code=reason_code,
-                **earlier_running,
             )
         except RunnerFactContractError as error:
             # The refusal cannot be signed for this instance. Redelivering it
@@ -939,15 +996,8 @@ class RunnerCommandRuntimeCoordinator:
         intake: CommandIntakeResult,
         verified: VerifiedRunnerCommand,
         reason_code: str,
-        *,
-        error: Exception | None = None,
     ) -> RunnerCommandRuntimeResult:
         if delivery.delivered_count >= self._policy.max_deliver:
-            if isinstance(error, EngineLifecycleCredentialUnavailable):
-                # The new generation's key could not be read for the whole delivery
-                # budget: the earlier generation it was to replace is stopped before
-                # the refusal says the instance stopped.
-                await self._stop_earlier_generation(verified)
             return await self._terminal_rejection(
                 delivery,
                 intake,
@@ -984,23 +1034,6 @@ def _reason_code(prefix: str, error: BaseException) -> str:
     value = getattr(code, "value", None)
     suffix = str(value or type(error).__name__).lower()
     return f"{prefix}:{suffix}"
-
-
-def _same_venue_key(earlier: Mapping[str, Any], current: Mapping[str, Any]) -> bool:
-    """Whether two credentials hold the same venue API key.
-
-    A key missing from either side counts as the same: stopping the running
-    generation is the safer side when it cannot be told apart. The keys are
-    compared by digest, in constant time.
-    """
-
-    old, new = earlier.get("api_key"), current.get("api_key")
-    if not (isinstance(old, str) and old and isinstance(new, str) and new):
-        return True
-    return hmac.compare_digest(
-        hashlib.sha256(old.encode("utf-8")).digest(),
-        hashlib.sha256(new.encode("utf-8")).digest(),
-    )
 
 
 def _classify_failure(error: Exception) -> _Failure:

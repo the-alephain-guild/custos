@@ -1576,3 +1576,89 @@ def test_a_final_refusal_is_generic_over_its_kind() -> None:
 
     assert failure.kind is _FailureKind.REFUSED
     assert failure.reason_code == "live_admission_refused:receipt_stale"
+
+
+class _LeaseRecordingStore(_Store):
+    """Records each lease deadline into a timeline shared with the supervisor's sleeps."""
+
+    def __init__(self, *, timeline: list, superseded_after: int | None = None, **kwargs):
+        super().__init__(**kwargs)
+        self.timeline = timeline
+        self.leases = 0
+        self.superseded_after = superseded_after
+
+    async def record_in_progress_lease(self, **kwargs):
+        from custos.core.runner_fact import RunnerStateSupersededError
+
+        self.leases += 1
+        if self.superseded_after is not None and self.leases > self.superseded_after:
+            raise RunnerStateSupersededError("a newer command replaced this one")
+        self.timeline.append(("lease", kwargs["lease_until_ns"]))
+        await super().record_in_progress_lease(**kwargs)
+
+
+@pytest.mark.asyncio
+async def test_a_crash_restart_reading_renews_its_lease_for_the_back_off_before_sleeping() -> None:
+    from custos.core.engine_lifecycle import VenueCredentialRestrictionsError
+
+    verified = _verified(mode="live")
+    timeline: list = []
+    store = _LeaseRecordingStore(timeline=timeline, state=_ready_state(verified))
+    engine = _crashed_engine(verified, [_ready(verified)])
+    failures = [
+        VenueCredentialRestrictionsError("binance_rate_limited", violation=False) for _ in range(4)
+    ]
+
+    class _FailsFourTimes(_RestrictionCheck):
+        async def __call__(self, connector, trading_mode, credential):
+            if failures:
+                raise failures.pop()
+            return _restrictions("verified")
+
+    receipt = await _restriction_supervisor(
+        store, engine, _FailsFourTimes(), sleeps=timeline
+    ).supervise_once(
+        delivery_id="live-crash",
+        verified=verified,
+        runtime_spec=_LIVE_PERPETUAL_SPEC,
+        credential=_SCOPED_CREDENTIAL,
+        artifact=_Artifact(),
+    )
+
+    assert receipt is not None
+    now_ns = 10  # the restriction supervisor's clock
+    for delay in _DELIVERY_BACKOFF:
+        index = timeline.index(delay)
+        kind, lease_until_ns = timeline[index - 1]
+        assert kind == "lease", f"no lease renewed before the {delay}s back-off"
+        assert lease_until_ns >= now_ns + int(delay * 1_000_000_000)
+
+
+@pytest.mark.asyncio
+async def test_a_crash_restart_superseded_while_its_reading_is_retried_ends_quietly() -> None:
+    from structlog.testing import capture_logs
+
+    from custos.core.engine_lifecycle import VenueCredentialRestrictionsError
+
+    verified = _verified(mode="live")
+    # The first lease is the crash restart's own; the second is the renewal
+    # after the first failed reading, by which time a newer command has arrived.
+    store = _LeaseRecordingStore(timeline=[], superseded_after=1, state=_ready_state(verified))
+    engine = _crashed_engine(verified, [_ready(verified)])
+    check = _RestrictionCheck(
+        error=VenueCredentialRestrictionsError("binance_rate_limited", violation=False)
+    )
+
+    with capture_logs() as logs:
+        receipt = await _restriction_supervisor(store, engine, check).supervise_once(
+            delivery_id="live-crash",
+            verified=verified,
+            runtime_spec=_LIVE_PERPETUAL_SPEC,
+            credential=_SCOPED_CREDENTIAL,
+            artifact=_Artifact(),
+        )
+
+    assert receipt is None
+    assert store.terminal == []
+    assert "deploy" not in engine.events
+    assert [e for e in logs if e["event"] == "engine_supervision_superseded"]

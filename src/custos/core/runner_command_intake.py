@@ -236,7 +236,6 @@ class CommandIntakeDurability(Protocol):
         verified: VerifiedRunnerCommand,
         outcome: Literal["conflict", "stale", "retry_exhausted"],
         reason_code: str,
-        earlier_generation_running: bool = False,
     ) -> DurableCommandOutcome: ...
 
     async def commit_untrusted_command_rejection(
