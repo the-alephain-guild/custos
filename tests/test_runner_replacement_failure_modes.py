@@ -596,7 +596,8 @@ async def test_a_failed_stop_is_not_signed_keeps_supervising_and_is_retried_next
         first, delivery = await scenario.deliver_once(1)
 
     assert first.status is RunnerCommandRuntimeStatus.RETRY_SCHEDULED
-    assert delivery.events == ["nak:10.0"]
+    # Heartbeats may renew the delivery while it is processed; what it ends with is the retry.
+    assert [event for event in delivery.events if event != "in_progress"] == ["nak:10.0"]
     assert scenario.engine.running is True
     assert scenario.supervised_generation == 1
     assert scenario.second_generation_facts() == []

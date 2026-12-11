@@ -1180,6 +1180,29 @@ async def test_the_node_holder_is_named_and_marked_releasing_while_it_stops(monk
 
 
 @pytest.mark.asyncio
+async def test_the_node_holder_carries_its_generation_while_a_platform_lease_is_held(
+    monkeypatch,
+) -> None:
+    """With a platform process fence every deployment holds a lease until its node is
+    released, and the holder is reported from that lease: it names the generation too."""
+    from custos.core.engine_protocol import EngineNodeHolder
+
+    monkeypatch.setattr(nautilus_host, "LiveNode", FakeLiveNodeType)
+    host = NtTradingNodeHost()
+    holder = _deployment_instance_id("leased")
+    await host.deploy(_spec("leased"), _credential(), _Artifact())
+    # What a fenced deployment claims; the lease object itself is not read here.
+    host._platform_process_leases[holder] = object()
+    try:
+        assert host.node_holder() == EngineNodeHolder(
+            deployment_instance_id=holder, releasing=False, generation=1
+        )
+    finally:
+        host._platform_process_leases.pop(holder)
+        await host.stop(holder)
+
+
+@pytest.mark.asyncio
 async def test_an_occupied_refusal_from_the_host_is_final_and_spends_no_restart(
     monkeypatch,
 ) -> None:

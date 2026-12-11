@@ -137,6 +137,21 @@ class EngineLifecycleCredentialUnavailable(EngineLifecycleBlocked):
         self.code = _ClosedReasonCode(code)
 
 
+class EngineStopIncomplete(EngineLifecycleBlocked):
+    """A stop that did not finish within its bound; the command is tried again later.
+
+    ``reason_code`` is ``node_still_reaping`` when the engine left a node that
+    outlived its cancellation to a background reap, and ``stop_timeout`` when the
+    stop had not returned by ``refusal_stop_timeout_secs``. The engine's stop goes
+    on either way; the next attempt joins it.
+    """
+
+    def __init__(self, reason_code: Literal["node_still_reaping", "stop_timeout"]) -> None:
+        super().__init__(f"engine stop incomplete: {reason_code}")
+        self.reason_code = reason_code
+        self.code = _ClosedReasonCode(reason_code)
+
+
 @dataclass(frozen=True, slots=True)
 class EngineLifecycleConfig:
     # Nautilus owns a 60 second connection deadline by default.  Custos must
@@ -152,10 +167,12 @@ class EngineLifecycleConfig:
     # command delivery gets, so a restart tolerates a venue outage as long as a
     # first start does. These attempts do not spend the engine restart budget.
     credential_read_policy: CommandDeliveryPolicy = field(default_factory=CommandDeliveryPolicy)
-    # The longest a stop before a refusal may take, shutdown policy included. A
-    # stop past it counts as a failed stop: the refusal is not signed and the
-    # stop is tried again later. NtTradingNodeHost's own bounds add up to at most
-    # 160 seconds (a 120 second shutdown confirmation, 30 to stop, 10 to reap).
+    # The longest a stop a command waits for may take, shutdown policy included:
+    # the stop before a refusal, and the stop of a pause, an archive or the
+    # generation a replacement replaces. A stop past it counts as a failed stop
+    # and the command is tried again later. NtTradingNodeHost's own bounds add up
+    # to at most 160 seconds (a 120 second shutdown confirmation, 30 to stop, 10 to
+    # reap).
     refusal_stop_timeout_secs: float = 180.0
 
     def __post_init__(self) -> None:
@@ -287,6 +304,9 @@ class EngineLifecycleSupervisor:
         # its process, so one that is absent at a stop and was never started here
         # ended when an earlier process did.
         self._started_here: set[str] = set()
+        # instance -> (generation, fingerprint) of the replacement whose apply last
+        # stopped the instance's earlier generation in this process.
+        self._replaced_earlier: dict[str, tuple[int, str]] = {}
 
     async def apply(
         self,
@@ -345,7 +365,12 @@ class EngineLifecycleSupervisor:
                     verified=verified,
                     lease_until_ns=self._lease_deadline_ns(),
                 )
-                await self._engine.stop(str(authority.deployment_instance_id))
+                instance_id = str(authority.deployment_instance_id)
+                await self._stop_within_bound(instance_id)
+                self._replaced_earlier[instance_id] = (
+                    verified.command.generation,
+                    verified.command_fingerprint,
+                )
         if restart_count > self._config.restart_budget:
             await self._quarantine(
                 delivery_id=delivery_id,
@@ -394,7 +419,7 @@ class EngineLifecycleSupervisor:
             verified=verified,
             lease_until_ns=self._lease_deadline_ns(),
         )
-        await self._engine.stop(str(authority.deployment_instance_id))
+        await self._stop_within_bound(str(authority.deployment_instance_id))
         await self._store.commit_applied_and_enqueue_lifecycle(
             delivery_id=delivery_id,
             verified=verified,
@@ -1080,6 +1105,40 @@ class EngineLifecycleSupervisor:
                 )
                 await self._sleep(delay)
 
+    async def _stop_within_bound(self, instance_id: str) -> None:
+        """Stop the instance's node for a command, or raise EngineStopIncomplete.
+
+        A plain stop waits for a node that outlives its cancellation without bound,
+        and a command waiting on it holds the runner's one unacknowledged control
+        message. This stop runs the same shutdown policy, but a node left to the
+        engine's background reap, or a stop still running at the bound, is a stop
+        that did not finish: the command is retried, and the next attempt joins the
+        engine's stop that is still going on.
+        """
+
+        try:
+            boundary = await asyncio.wait_for(
+                self._stop_at_boundary(instance_id),
+                timeout=self._config.refusal_stop_timeout_secs,
+            )
+        except TimeoutError as error:
+            raise EngineStopIncomplete("stop_timeout") from error
+        if not boundary.reaped:
+            raise EngineStopIncomplete("node_still_reaping")
+
+    def stopped_earlier_generation_for(self, verified: Any) -> bool:
+        """Whether an apply of this very command stopped the instance's earlier
+        generation in this process.
+
+        Once it has, any node of the instance is the replacement's, whatever the
+        engine can say about its generation.
+        """
+
+        return self._replaced_earlier.get(str(verified.command.deployment_instance_id)) == (
+            verified.command.generation,
+            verified.command_fingerprint,
+        )
+
     async def stop_replaced_generation(self, verified: Any) -> bool:
         """Stop the instance's node before a refusal that says it is stopped is signed.
 
@@ -1161,6 +1220,7 @@ __all__ = [
     "EngineLifecycleQuarantined",
     "EngineLifecycleRefused",
     "EngineLifecycleSupervisor",
+    "EngineStopIncomplete",
     "VenueCredentialRestrictions",
     "VenueCredentialRestrictionsCheck",
     "VenueCredentialRestrictionsError",

@@ -281,3 +281,51 @@ async def test_only_a_kept_stop_bound_for_its_own_instance_and_spec_is_reported(
         )
         assert restarted.engine.stop_calls == 0
         assert (await store.load_engine_lifecycle_state(bound)).desired_status == "recorded"
+
+
+@pytest.mark.asyncio
+async def test_kept_refusals_are_settled_before_any_command_is_taken() -> None:
+    """A command taken before the kept refusals are settled could find the last
+    process's record: a redelivery would be acknowledged with no background stop
+    left to sign it, and a kept conflict could be recovered before it is signed."""
+    from custos.cli._daemon import _start_command_intake
+
+    events: list[str] = []
+
+    class StateStore:
+        async def list_refusal_pending_stops(self):
+            await asyncio.sleep(0)
+            events.append("settle")
+            return ()
+
+        async def list_recoverable_desired_command_identities(self):
+            events.append("list_recoverable")
+            return ()
+
+    class Client:
+        async def subscribe_control(self):
+            events.append("subscribe")
+            return object()
+
+    class Consumer:
+        async def run(self, *, client, subscription, stop):
+            events.append("consume")
+
+    class Runtime:
+        def schedule_recoveries(self, verified_commands) -> None:
+            events.append("schedule")
+
+    tasks = await _start_command_intake(
+        state_store=StateStore(),
+        command_runtime=Runtime(),
+        capability=None,
+        control_consumer=Consumer(),
+        clients={"sandbox": Client()},
+        enabled_modes=("sandbox",),
+        stop=asyncio.Event(),
+    )
+    await asyncio.gather(*tasks)
+
+    assert events[0] == "settle"
+    assert events.index("settle") < events.index("subscribe") < events.index("consume")
+    assert events.index("settle") < events.index("list_recoverable")

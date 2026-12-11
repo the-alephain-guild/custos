@@ -112,13 +112,18 @@ sequences.
     waits for the engine first: a refused or exhausted command whatever
     lifecycle state it asked for (a stop, pause or archive whose deliveries ran
     out included), a command that conflicts with the one received for its
-    generation, a command whose deliveries ran out before it was recorded, and a
-    command refused by startup recovery. The instance's supervision ends, any
-    node of the instance is stopped, and the refusal is signed only once the
-    engine reports no node of the instance (an engine that does not report its
-    node: once its stop returned). A refusal the store could not commit stops
-    nothing. A refusal of an older generation than the desired one (`stale`)
-    concerns a generation already replaced and stops nothing.
+    generation, a command whose deliveries ran out at intake after an earlier
+    delivery had recorded it, and a command refused by startup recovery. The
+    instance's supervision ends, any node of the instance is stopped, and the
+    refusal is signed only once the engine reports no node of the instance (an
+    engine that does not report its node: once its stop returned). A refusal the
+    store could not commit stops nothing and its delivery is retried; that
+    includes a command whose deliveries ran out before it was ever recorded. A
+    refusal of an older generation than the desired one (`stale`) concerns a
+    generation already replaced and stops nothing. The engine lifecycle's own
+    quarantine (a start whose restart budget ran out, a crash with a final
+    reason) also signs `stopped` without this step: its evidence is the stop
+    that returned before it, or a node that was never deployed.
   - The stop before such a refusal is bounded (180 seconds) and keeps the
     delivery alive while it runs; a node left
     to a background reap counts as a stop that failed. A stop that fails is not
@@ -132,22 +137,54 @@ sequences.
     `replaced_generation_stop_stuck`, and signs the refusal once no node runs.
     Redelivering it instead would hold every later command for the runner behind
     it. A newer command for the instance takes over and the kept refusal is left
-    unsigned (`refusal_pending_stop_handed_over`). A restart ends the node: a
-    kept conflict is then signed before anything is recovered, and any other
-    kept refusal is cleared (`refusal_pending_stop_cleared_on_restart`) and its
-    command recovered again. A refusal whose node stopped but which cannot be
-    signed for the instance yet is kept the same way and signed by the
-    background task, instead of being acknowledged silently.
+    unsigned (`refusal_pending_stop_handed_over`), once that command can stand in
+    for it: one that is the desired command, or a refusal the store would commit;
+    a command that never became desired leaves the kept refusal in place. A
+    restart ends the node: before any command is taken, a kept conflict is
+    signed and any other kept refusal is cleared
+    (`refusal_pending_stop_cleared_on_restart`), and its command is recovered
+    again. A refusal whose node stopped but which cannot be signed for the
+    instance yet is kept the same way and signed by the background task, instead
+    of being acknowledged silently.
   - While a failure that may still pass is retried, the earlier generation keeps
     running and is supervised, but a crash of it is not restarted, because the
-    supervision then reads the new command. The window lasts five deliveries,
+    supervision then reads the new command. A conflict is the exception: the
+    desired command is still the running one, so its supervision restarts a
+    crash, and also a node that ends after a stop that timed out; the next
+    attempt stops it again before anything is signed. The window lasts five deliveries,
     with 220 seconds of back-off between them in all; each delivery's own
     processing comes on top (a reading takes up to 30 seconds), so 220 seconds is
     not a wall-clock bound. A command kept for a capability that does not bind
     it yet waits for a restart instead; while a node of its instance runs this is
     logged as the error event `runner_command_deferred_while_node_runs`.
   - A runner state directory written before this release is upgraded in place on
-    first start: the new table is created and the store keeps its identity.
+    first start: the new table is created and the store keeps its identity. A
+    directory this release has written is refused by an earlier release
+    (`platform_storage_schema_differs`); going back means dropping the table.
+  - The engine reports which generation holds its node on every path, the
+    platform process lease included, so a failed replacement never puts the
+    earlier generation's supervision on the newer generation's node. The command
+    runtime also remembers which replacement stopped the earlier generation, and
+    does not put that generation's supervision back once it has, whatever the
+    engine can say: a node left by the failed replacement runs unsupervised and
+    is reported as the error event `replacement_node_unsupervised`.
+  - A pause, an archive and the stop of the generation a replacement replaces are
+    bounded like the stop before a refusal (180 seconds, no wait for a node left
+    to a background reap). A stop that does not finish is logged as the error
+    event `engine_stop_incomplete` (instance, generation, command kind `pause`,
+    `archive` or `replacement`, reason `node_still_reaping` or `stop_timeout`,
+    delivery count) and the command is retried; from the fifth delivery it is
+    kept and stopped in the background, so it no longer holds the runner's
+    control channel. Plain stops that stay unbounded, and why: the stop after a
+    ready engine was found missing and after a terminal event (the node has
+    already ended); the stop that cleans up a start cancelled by a command ending
+    the instance's supervision (it now runs inside that command's delivery
+    heartbeat); and the stops that clean up a start that failed. Those last run
+    while the starting command's delivery waits, so a new node that outlives its
+    cancellation there still holds the control channel; bounding them needs a
+    decision on what a start that cannot clean up does next, and is left for
+    later. A deployment that fails before it returns a handle is not stopped, as
+    before.
   - Binance spot is not judged yet, so a live spot start is refused with
     `venue_credential_rejected:binance_spot_key_restrictions_unjudged`. OKX and
     SoDEX keep the declared scope alone. A runner composed without the reading

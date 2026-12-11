@@ -51,10 +51,24 @@ A refusal for good is final: the command is refused, a crashed engine is quarant
 
 Every refusal that reports the instance as stopped is signed only once the engine reports that no node of the instance runs: a refused replacement, a stop, pause or archive whose deliveries ran out, a command that conflicts with the one already received for its generation, and a command refused when the runner starts again. If the stop before it fails, nothing is signed:
 
-- Until the fifth delivery the stop is tried again with the next delivery, and the runtime log reports `replaced_generation_stop_failed`. The running generation goes back under supervision, but that supervision does not restart a crash, because it already reads the newer command: a crash in this window leaves the node down.
-- From the fifth delivery the command is acknowledged and kept, and the runner keeps trying to stop the node in the background, every five minutes, each failure reported as `replaced_generation_stop_stuck`. Handle the instance by hand at the venue, then send the stop or archive command; a newer command for the instance takes over from the kept refusal. A restart ends the node and clears the kept refusal (a conflicting command is signed then).
+- Until the fifth delivery the stop is tried again with the next delivery, and the runtime log reports `replaced_generation_stop_failed`. The running generation goes back under supervision. For a refused replacement, stop, pause or archive that supervision does not restart a crash, because it already reads the newer command: a crash in this window leaves the node down. A conflicting command is the exception: the instance's command is still the running one, so its supervision restarts a crash, and also restarts a node that ends late after a stop that timed out; the next attempt stops it again before anything is signed.
+- From the fifth delivery the command is acknowledged and kept, and the runner keeps trying to stop the node in the background, every five minutes, each failure reported as `replaced_generation_stop_stuck`. A newer command for the instance takes over from the kept refusal. A restart ends the node and clears the kept refusal (a conflicting command is signed then).
+
+A pause, an archive, and the stop of the generation a replacement replaces are bounded the same way: when the node is left to a background reap or the stop has not returned after 180 seconds, the runtime log reports `engine_stop_incomplete` (with the command kind `pause`, `archive` or `replacement` and the reason `node_still_reaping` or `stop_timeout`) and the command is retried; from the fifth delivery it is kept as above.
+
+#### When a stop is stuck
+
+You see `replaced_generation_stop_stuck`, `engine_stop_incomplete`, `nt_stop_reap_timeout` or `node_still_reaping` for an instance. Its node may still be trading.
+
+1. At the venue, cancel the instance's open orders and handle its positions by hand.
+2. Send the **stop** command for the instance. A stop does not wait for the reap: it is acknowledged once the node has been asked to stop, and its outcome is signed when the node is gone. Do not send an archive or a new generation for an instance in this state: they wait for the node to stop like the command that is stuck.
+3. If the node does not end, restart the runner on its host: the node ends with the process.
+
+While a stop is being retried, other commands for the runner may wait: before the fifth delivery each attempt can hold the runner's control channel for up to 180 seconds, with up to 220 seconds of retry back-off in all; after it, each background attempt holds the instance for up to 180 seconds every five minutes. A stop command can therefore take minutes to be taken.
 
 `runner_command_deferred_while_node_runs` means a command for an instance whose node is running waits for a runner capability that binds it. Until the runner restarts with that capability, the running node keeps running and a crash of it is not restarted.
+
+`replacement_node_unsupervised` means a replacement started its node after the earlier generation was stopped, then failed, and the node could not be stopped: it runs with nobody supervising it. Handle it as a stuck stop above.
 
 ### When the egress address drifts
 

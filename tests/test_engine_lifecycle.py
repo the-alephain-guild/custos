@@ -829,7 +829,9 @@ async def test_pause_and_archive_keep_the_plain_applied_commit() -> None:
 
 
 async def test_replacement_restart_and_quarantine_never_produce_a_terminal_stop() -> None:
-    """Only a signed stop ends an instance: other stops keep the plain engine stop."""
+    """Only a signed stop ends an instance. A replacement stops the earlier generation
+    within its bound, through the engine's unsigned boundary stop, and commits no
+    terminal stop for it."""
     from datetime import UTC, datetime
 
     from custos.core.engine_protocol import EngineStopBoundary
@@ -867,7 +869,7 @@ async def test_replacement_restart_and_quarantine_never_produce_a_terminal_stop(
         artifact=_Artifact(),
     )
 
-    assert "stop" in engine.events and "stop_at_boundary" not in engine.events
+    assert engine.events == ["stop_at_boundary", "deploy", "wait_ready"]
     assert store.stop_commits == []
 
 
@@ -1738,3 +1740,33 @@ async def test_a_crash_restart_superseded_at_any_store_write_ends_quietly(at, af
     # Whatever the restart deployed before it learnt it was replaced was stopped again.
     if "deploy" in engine.events:
         assert engine.events[-1] == "stop"
+
+
+@pytest.mark.asyncio
+async def test_a_crash_restart_superseded_when_a_violation_quarantines_it_ends_quietly() -> None:
+    from structlog.testing import capture_logs
+
+    from custos.core.engine_lifecycle import VenueCredentialRestrictionsError
+
+    verified = _verified(mode="live")
+    # The reading confirms a violation; recording the quarantine finds a newer command.
+    store = _SupersedingStore(at="terminal", state=_ready_state(verified))
+    engine = _crashed_engine(verified, [_ready(verified)])
+    check = _RestrictionCheck(
+        error=VenueCredentialRestrictionsError("binance_key_withdrawals_enabled", violation=True)
+    )
+
+    with capture_logs() as logs:
+        receipt = await _restriction_supervisor(store, engine, check).supervise_once(
+            delivery_id="live-crash",
+            verified=verified,
+            runtime_spec=_LIVE_PERPETUAL_SPEC,
+            credential=_SCOPED_CREDENTIAL,
+            artifact=_Artifact(),
+        )
+
+    assert receipt is None
+    assert store.calls.get("terminal") == 1
+    assert store.terminal == []
+    assert "deploy" not in engine.events
+    assert [e for e in logs if e["event"] == "engine_supervision_superseded"]

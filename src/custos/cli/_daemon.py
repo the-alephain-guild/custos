@@ -617,13 +617,55 @@ async def _settle_refusal_pending_stops(state_store) -> frozenset[str]:
     return frozenset(held)
 
 
+async def _start_command_intake(
+    *,
+    state_store,
+    command_runtime,
+    capability,
+    control_consumer,
+    clients,
+    enabled_modes,
+    stop: asyncio.Event,
+) -> list[asyncio.Task]:
+    """Settle the kept refusals, then take commands, then schedule recoveries.
+
+    The refusals are settled first: a command taken before then could find a record
+    the last process left, and acknowledge a redelivery that no background stop is
+    left to sign, or take an instance over whose conflict is still unsigned.
+    Returns the control consumers' tasks.
+    """
+
+    held = await _settle_refusal_pending_stops(state_store)
+    subscriptions = {mode: await clients[mode].subscribe_control() for mode in enabled_modes}
+    tasks = [
+        asyncio.create_task(
+            control_consumer.run(client=clients[mode], subscription=subscription, stop=stop),
+            name=f"crucible-runner-control-{mode}",
+        )
+        for mode, subscription in subscriptions.items()
+    ]
+    await _recover_durable_commands(
+        state_store=state_store,
+        command_runtime=command_runtime,
+        capability=capability,
+        held=held,
+    )
+    return tasks
+
+
 async def _recover_durable_commands(
     *,
     state_store,
     command_runtime,
     capability,
+    held: frozenset[str] = frozenset(),
 ) -> None:
-    held = await _settle_refusal_pending_stops(state_store)
+    """Schedule the recovery of every recoverable desired command.
+
+    ``held`` names instances left down on purpose: a conflict that could not be
+    signed after the restart (see _settle_refusal_pending_stops).
+    """
+
     identities = await state_store.list_recoverable_desired_command_identities()
     recoverable: list[tuple[int, VerifiedRunnerCommand]] = []
     for identity in identities:
@@ -1629,24 +1671,16 @@ async def run_daemon(args: argparse.Namespace) -> int:
                     safety_policy_resolver=safety_policy_resolver,
                 ),
             )
-            subscriptions = {
-                mode: await clients[mode].subscribe_control() for mode in args.enabled_modes
-            }
-            for mode, subscription in subscriptions.items():
-                tasks.append(
-                    asyncio.create_task(
-                        control_consumer.run(
-                            client=clients[mode],
-                            subscription=subscription,
-                            stop=stop,
-                        ),
-                        name=f"crucible-runner-control-{mode}",
-                    )
+            tasks.extend(
+                await _start_command_intake(
+                    state_store=state_store,
+                    command_runtime=command_runtime,
+                    capability=capability,
+                    control_consumer=control_consumer,
+                    clients=clients,
+                    enabled_modes=args.enabled_modes,
+                    stop=stop,
                 )
-            await _recover_durable_commands(
-                state_store=state_store,
-                command_runtime=command_runtime,
-                capability=capability,
             )
             source_options = getattr(args, "source_runner_options", None)
             if source_options is not None:
