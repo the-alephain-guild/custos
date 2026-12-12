@@ -37,6 +37,12 @@ sidebar_position: 1
 
 能力回执声明的运行时与当前运行的不一致时，`start` 拒绝启动签名通道。更换镜像或引擎之后，在新的运行环境里重新发布能力并重启。详见[运行时身份](/operator-guide/production-preparation#runtime-identity)。
 
+## 核对本机接入状态
+
+在 testnet 镜像中执行 `nats-transport verify` 时加上 `--onboarding-readback`，可以核对本机身份、能力回执、实际镜像运行时和当前传输状态。使用同一状态根下的 `runner.toml`、`vault/runner-machine.enc`、`runner-capability.json` 和 `vault/runner-nats-transport`，镜像索引摘要设置须与发布能力时一致。
+
+成功时输出一行 JSON，包含 `tenant_id`、`runner_id`、`capability_version`、`enabled_mode` 和 `nats_credential_generation`。状态不一致或传输操作尚未完成时失败，不输出摘要。该命令只在本机核对，不连接控制面，也不启动 Runner。启动前应另行取得控制面的读回结果并逐项比较。
+
 ## 配置要点
 
 - `vault put` 要求选择一种秘密输入方式。优先使用 `--api-secret-stdin`，命令行秘密可能出现在进程列表和历史记录中。
@@ -467,6 +473,7 @@ sidebar_position: 1
 | `--nats-server-name` | 必填 | — | — |
 | `--verification-timeout-secs` | 可选 | `30.0` | — |
 | `--issuer-public-key` | 可选 | — | — |
+| `--onboarding-readback` | 可选 | `False` | — |
 
 ### start
 

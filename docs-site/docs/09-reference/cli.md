@@ -37,6 +37,12 @@ See [signed sandbox](/getting-started/first-sandbox-run), [standalone sandbox](/
 
 `start` refuses the signed lane when the capability receipt declares a different runtime from the one running. After changing the image or the engine, publish the capability again from the new runtime and restart. See [runtime identity](/operator-guide/production-preparation#runtime-identity).
 
+## Checking local onboarding state
+
+On a testnet image, add `--onboarding-readback` to `nats-transport verify` to compare the local identity, capability receipt, image runtime and active transport. Use the standard `runner.toml`, `vault/runner-machine.enc`, `runner-capability.json` and `vault/runner-nats-transport` under one state root. Keep the same image index digest setting used for publication.
+
+Success prints one JSON line containing `tenant_id`, `runner_id`, `capability_version`, `enabled_mode` and `nats_credential_generation`. A mismatch or pending operation fails without a summary. This local check does not contact the control plane or start the runner. Compare the result with a separate control-plane readback before starting the runner.
+
 ## Provisioning notes
 
 - `vault put` requires exactly one secret input method. Prefer `--api-secret-stdin`; command-line secrets can appear in process listings/history.
@@ -467,6 +473,7 @@ The following tables are generated from the actual parser. Defaults are shown wi
 | `--nats-server-name` | required | — | — |
 | `--verification-timeout-secs` | optional | `30.0` | — |
 | `--issuer-public-key` | optional | — | — |
+| `--onboarding-readback` | optional | `False` | — |
 
 ### start
 

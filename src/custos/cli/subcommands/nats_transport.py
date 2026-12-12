@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
+import json
 import os
 import sys
 from pathlib import Path
@@ -13,6 +15,7 @@ from uuid import UUID
 from custos.cli.subcommands.start import DEFAULT_RUNNER_TOML
 from custos.cli.validators import validate_backend_url
 from custos.core.machine_credential_vault import (
+    MachineCredential,
     MachineCredentialError,
     MachineCredentialTransportError,
     MachineCredentialVault,
@@ -25,11 +28,17 @@ from custos.core.nats_transport import (
     RunnerNatsTransportVault,
     assert_old_generation_reconnect_denied,
 )
+from custos.core.runner_fact import RunnerCapabilityReceipt, RunnerFactError
 from custos.core.runner_nats_authority import (
     RunnerNatsTransportAuthorityClient,
     RunnerNatsTransportOperationCompletion,
 )
 from custos.core.runner_toml import RunnerToml, require_attested
+from custos.core.runtime_identity import (
+    OCI_IMAGE,
+    observe_runtime_identity,
+    require_declared_runtime,
+)
 
 DEFAULT_TRANSPORT_VAULT_DIR = Path.home() / ".arx" / "vault" / "runner-nats-transport"
 DEFAULT_NATS_CA = Path.home() / ".arx" / "certs" / "crucible-nats-ca.pem"
@@ -53,6 +62,11 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     resume.set_defaults(handler=run)
     verify = actions.add_parser("verify")
     _add_local_arguments(verify)
+    verify.add_argument(
+        "--onboarding-readback",
+        action="store_true",
+        help="Check the testnet image and capability receipt and print only public onboarding metadata.",
+    )
     verify.set_defaults(handler=run)
 
 
@@ -127,12 +141,65 @@ def _add_identity_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _onboarding_readback(
+    args: argparse.Namespace,
+    metadata: RunnerToml,
+    machine: MachineCredential,
+    profile: RunnerNatsTransportConnectionProfile,
+) -> dict[str, str | int]:
+    from custos.cli._daemon import _require_opening_release_transport
+
+    active = profile.credential
+    if (
+        args.trading_mode != "testnet"
+        or active.trading_mode != args.trading_mode
+        or active.tenant_id != metadata.tenant_id
+        or str(active.runner_id) != metadata.runner_id
+    ):
+        raise RunnerNatsTransportError("transport does not match the enrolled identity")
+    receipt = RunnerCapabilityReceipt.load(
+        args.runner_toml.expanduser().parent / "runner-capability.json"
+    )
+    if (
+        receipt.tenant_id != metadata.tenant_id
+        or str(receipt.runner_id) != metadata.runner_id
+        or receipt.key_id != machine.machine_key_id
+        or receipt.public_key_digest != hashlib.sha256(machine.public_key_bytes).hexdigest()
+    ):
+        raise RunnerNatsTransportError("capability does not match the enrolled identity")
+    runtime = observe_runtime_identity(os.environ)
+    if runtime["distribution"] != OCI_IMAGE:
+        raise RunnerNatsTransportError("onboarding readback requires an image runtime")
+    require_declared_runtime(receipt.capability_manifest, runtime, admission=None)
+    _require_opening_release_transport(receipt, {args.trading_mode: profile})
+    return {
+        "tenant_id": receipt.tenant_id,
+        "runner_id": str(receipt.runner_id),
+        "enabled_mode": active.trading_mode,
+        "capability_version": receipt.capability_version,
+        "nats_credential_generation": active.credential_generation,
+    }
+
+
 def run(args: argparse.Namespace) -> int:
+    readback = args.transport_action == "verify" and getattr(args, "onboarding_readback", False)
     try:
         metadata = require_attested(
             RunnerToml.read(args.runner_toml), action="load a transport authority"
         )
         machine_vault_path = Path(metadata.machine_vault_path).expanduser().resolve()
+        if readback:
+            runner_path = args.runner_toml.expanduser()
+            root = runner_path.parent.resolve()
+            capability_path = root / "runner-capability.json"
+            if (
+                runner_path.resolve() != root / "runner.toml"
+                or machine_vault_path != root / "vault/runner-machine.enc"
+                or args.transport_vault_dir.expanduser().resolve()
+                != root / "vault/runner-nats-transport"
+                or capability_path.resolve() != capability_path
+            ):
+                raise RunnerNatsTransportError("unexpected onboarding state path")
         if (
             args.machine_vault is not None
             and args.machine_vault.expanduser().resolve() != machine_vault_path
@@ -151,13 +218,17 @@ def run(args: argparse.Namespace) -> int:
             if bundle.pending_operation is not None:
                 raise RunnerNatsTransportError("NATS transport has a pending operation; run resume")
             issuer = _bound_issuer(args.issuer_public_key, bundle)
-            RunnerNatsTransportConnectionProfile(
+            profile = RunnerNatsTransportConnectionProfile(
                 credential=bundle.active,
                 nats_url=args.nats_url,
                 ca_path=args.nats_ca,
                 server_name=args.nats_server_name,
                 pinned_issuer_public_key=issuer,
             )
+            if readback:
+                summary = _onboarding_readback(args, metadata, machine_credential, profile)
+                print(json.dumps(summary, sort_keys=True, separators=(",", ":")))
+                return 0
             print(
                 "NATS transport verified: "
                 f"tenant_id={bundle.active.tenant_id} "
@@ -250,9 +321,13 @@ def run(args: argparse.Namespace) -> int:
         MachineCredentialError,
         MachineCredentialTransportError,
         RunnerNatsTransportError,
+        RunnerFactError,
         OSError,
         ValueError,
     ) as exc:
+        if readback:
+            print("Runner onboarding readback unavailable.", file=sys.stderr)
+            return 1
         print(f"NATS transport operation failed closed: {exc}", file=sys.stderr)
         return 1
 
