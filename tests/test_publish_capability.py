@@ -108,7 +108,9 @@ class Publication:
                 ).hexdigest(),
                 "valid_from": "2026-10-03T00:00:00Z",
                 "key_authority_digest": "c" * 64,
-                "proof_digest": "d" * 64,
+                "proof_digest": hashlib.sha256(
+                    base64.b64decode(body["proof_signature_base64"], validate=True)
+                ).hexdigest(),
                 "binding_status": "validated",
                 "binding_evidence_digest": capability_binding_evidence_digest(
                     TENANT_ID, RUNNER_ID, bindings
@@ -131,7 +133,7 @@ def publication(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Publication:
         tenant_id=TENANT_ID,
         runner_id=RUNNER_ID,
         backend_url="https://crucible.invalid",
-        machine_vault_path=str(tmp_path / "vault"),
+        machine_vault_path=str(tmp_path / "vault" / "runner-machine.enc"),
     )
     credential = SimpleNamespace(
         private_key_bytes=PRIVATE_KEY_BYTES,

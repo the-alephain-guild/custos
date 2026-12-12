@@ -37,6 +37,14 @@ sidebar_position: 1
 
 能力回执声明的运行时与当前运行的不一致时，`start` 拒绝启动签名通道。更换镜像或引擎之后，在新的运行环境里重新发布能力并重启。详见[运行时身份](/operator-guide/production-preparation#runtime-identity)。
 
+### 首次发布镜像能力
+
+已接入但尚无部署实例的 testnet Runner 使用 `publish-capability --initial-onboarding TENANT RUNNER REVISION`。三个参数依次为租户、Runner 标识和镜像源码的完整提交号。按普通发布方式设置镜像索引摘要，在同一状态根下使用默认文件名。该选项与清单、代次和幂等参数互斥。
+
+首次发布声明开账放行通道，实例绑定和已合格账户模型均为空。能力版本固定为 1。进程丢失响应时，重试沿用同一组操作标识。本地回执完全匹配时返回 `state=existing`，不再发请求。回执不符时停止。首次发布和续跑均需另行核对后端重启及消费者就绪。不要删除已有回执来申请新版本。
+
+重启后只读核对时，在 `--initial-onboarding` 后加 `--existing-only`。回执缺失时命令失败，不会重新发布。首次发布和普通发布使用同一把目录排他锁，已有发布操作时应等其结束后再试。
+
 ## 核对本机接入状态
 
 在 testnet 镜像中执行 `nats-transport verify` 时加上 `--onboarding-readback`，可以核对本机身份、能力回执、实际镜像运行时和当前传输状态。使用同一状态根下的 `runner.toml`、`vault/runner-machine.enc`、`runner-capability.json` 和 `vault/runner-nats-transport`，镜像索引摘要设置须与发布能力时一致。
@@ -149,7 +157,9 @@ sidebar_position: 1
 
 | 参数 | 要求 | 默认值 | 可选值 / 重复 |
 |---|---|---|---|
-| `--manifest` | 必填 | — | — |
+| `--manifest` | 同组选一 | — | — |
+| `--initial-onboarding` | 同组选一 | — | — |
+| `--existing-only` | 可选 | `False` | — |
 | `--runner-toml` | 可选 | `~/.arx/runner.toml` | — |
 | `--authority-path` | 可选 | `~/.arx/runner-capability.json` | — |
 | `--idempotency-key` | 可选 | — | — |

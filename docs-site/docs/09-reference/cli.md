@@ -37,6 +37,14 @@ See [signed sandbox](/getting-started/first-sandbox-run), [standalone sandbox](/
 
 `start` refuses the signed lane when the capability receipt declares a different runtime from the one running. After changing the image or the engine, publish the capability again from the new runtime and restart. See [runtime identity](/operator-guide/production-preparation#runtime-identity).
 
+### First image publication
+
+For an enrolled testnet runner with no deployment yet, use `publish-capability --initial-onboarding TENANT RUNNER REVISION` instead of supplying a manifest. REVISION is the full image source commit. The image digest must be set as for regular publication. Use the default state filenames under one root. Do not combine this option with version or idempotency overrides.
+
+This operation declares the opening release channel but no instance bindings or qualified account models. It fixes version 1 and uses stable operation identifiers if the process loses the response. An exact local receipt returns `state=existing` without another request. A mismatch stops the operation. Both results require separate confirmation of the backend restart and consumer readiness. Do not delete an existing receipt to request a new version.
+
+Use `--existing-only` with `--initial-onboarding` for a read-only restart check. It refuses a missing receipt and never publishes. Both publication modes take the same exclusive directory lock. Wait for an in-progress publication to finish before retrying.
+
 ## Checking local onboarding state
 
 On a testnet image, add `--onboarding-readback` to `nats-transport verify` to compare the local identity, capability receipt, image runtime and active transport. Use the standard `runner.toml`, `vault/runner-machine.enc`, `runner-capability.json` and `vault/runner-nats-transport` under one state root. Keep the same image index digest setting used for publication.
@@ -149,7 +157,9 @@ The following tables are generated from the actual parser. Defaults are shown wi
 
 | Option | Requirement | Default | Choices / repetition |
 |---|---|---|---|
-| `--manifest` | required | — | — |
+| `--manifest` | one in group | — | — |
+| `--initial-onboarding` | one in group | — | — |
+| `--existing-only` | optional | `False` | — |
 | `--runner-toml` | optional | `~/.arx/runner.toml` | — |
 | `--authority-path` | optional | `~/.arx/runner-capability.json` | — |
 | `--idempotency-key` | optional | — | — |
