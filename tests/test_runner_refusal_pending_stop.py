@@ -1516,6 +1516,14 @@ async def test_a_first_start_whose_cleanup_stop_fails_is_never_signed_stopped_wh
     assert engine.running is True
     assert scenario.facts_for(1) == []
     assert (await scenario.pending()).verified.command.generation == 1
+    # Every refused redeploy is followed by a stop of the instance, handle or not,
+    # and nothing is deployed again after a stop that failed; the last stop is the
+    # one before the refusal.
+    retries = POLICY.max_deliver - 1
+    assert engine.events == ["deploy", "stop"] + [
+        "deploy_refused_already_deployed",
+        "stop",
+    ] * retries + ["stop"]
     await scenario.close()
 
 
