@@ -900,6 +900,7 @@ async def test_restart_stops_when_a_pending_refusal_cannot_be_attributed(tmp_pat
     class Client:
         async def subscribe_control(self):
             subscribed.append(True)
+            pytest.fail("unattributed pending refusal must stop startup before subscription")
 
     error = sqlite3.OperationalError if damage == "table_missing" else RunnerStateDurabilityError
     with pytest.raises(error):
