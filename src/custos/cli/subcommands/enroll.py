@@ -42,6 +42,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 def register(subparsers: argparse._SubParsersAction) -> None:
     parser = subparsers.add_parser(
         "enroll",
+        allow_abbrev=False,
         help="Enroll a runner with nonce-bound Ed25519 proof of possession.",
     )
     parser.add_argument(
@@ -86,9 +87,13 @@ def run(args: argparse.Namespace) -> int:
         )
         return 1
     try:
-        enrollment_token = _read_enrollment_token(args.token_file)
-        age_recipient = resolve_age_recipient(args.age_recipient)
         _require_secure_backend(args.backend)
+        age_recipient = resolve_age_recipient(args.age_recipient)
+    except (MachineCredentialError, ValueError) as exc:
+        print(f"Runner enrollment failed: {exc}", file=sys.stderr)
+        return 1
+    try:
+        enrollment_token = _read_enrollment_token(args.token_file)
         private_key, machine_key_id = generate_machine_identity()
         public_key = private_key.public_key().public_bytes(
             encoding=serialization.Encoding.Raw,
