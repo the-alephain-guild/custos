@@ -1513,10 +1513,15 @@ async def test_a_first_start_whose_cleanup_stop_fails_is_never_signed_stopped_wh
     engine.fail_stop_of = {1}
 
     statuses = []
-    for attempt in range(1, POLICY.max_deliver + 1):
-        result, _ = await asyncio.wait_for(scenario.deliver_once(attempt), 5)
-        statuses.append(result.status)
+    with capture_logs() as logs:
+        for attempt in range(1, POLICY.max_deliver + 1):
+            result, _ = await asyncio.wait_for(scenario.deliver_once(attempt), 5)
+            statuses.append(result.status)
 
+    incomplete = _events(logs, "engine_stop_incomplete")
+    assert len(incomplete) == POLICY.max_deliver
+    assert all(event["command_kind"] == "start_cleanup" for event in incomplete)
+    assert all(event["reason_code"] == "cleanup_stop_failed" for event in incomplete)
     assert statuses == [RunnerCommandRuntimeStatus.RETRY_SCHEDULED] * (POLICY.max_deliver - 1) + [
         RunnerCommandRuntimeStatus.DEFERRED_AWAITING_REFUSAL_STOP
     ]

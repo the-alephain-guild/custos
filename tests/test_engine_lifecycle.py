@@ -1773,9 +1773,10 @@ async def test_a_crash_restart_superseded_when_a_violation_quarantines_it_ends_q
 
 
 @pytest.mark.asyncio
-async def test_a_crash_restart_whose_cleanup_cannot_stop_the_node_ends_supervision_quietly() -> (
-    None
-):
+@pytest.mark.parametrize("reason", ["node_still_reaping", "cleanup_stop_failed"])
+async def test_a_crash_restart_whose_cleanup_cannot_stop_the_node_ends_supervision_quietly(
+    reason,
+) -> None:
     """The cleanup stop of a restart is bounded now: one that does not finish ends the
     supervision with an error, instead of quarantining with the node still there or
     ending the runner."""
@@ -1791,6 +1792,8 @@ async def test_a_crash_restart_whose_cleanup_cannot_stop_the_node_ends_supervisi
     class _UnreapedEngine(_RealVenueEngine):
         async def stop_at_boundary(self, deployment_instance_id: str):
             self.events.append("stop_at_boundary")
+            if reason == "cleanup_stop_failed":
+                raise RuntimeError("host cleanup detail")
             return EngineStopBoundary(
                 stop_requested_at=datetime.now(UTC),
                 node_was_running=True,
@@ -1822,4 +1825,5 @@ async def test_a_crash_restart_whose_cleanup_cannot_stop_the_node_ends_supervisi
     assert engine.events[-1] == "stop_at_boundary"
     (ended,) = [e for e in logs if e["event"] == "engine_supervision_ended_with_node_running"]
     assert ended["log_level"] == "error"
-    assert ended["reason_code"] == "node_still_reaping"
+    assert ended["reason_code"] == reason
+    assert "host cleanup detail" not in str(logs)

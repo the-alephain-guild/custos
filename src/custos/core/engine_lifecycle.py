@@ -144,14 +144,17 @@ class EngineStopIncomplete(EngineLifecycleBlocked):
     ``reason_code`` is ``node_still_reaping`` when the engine left a node that
     outlived its cancellation to a background reap, ``stop_timeout`` when the stop
     had not returned by ``refusal_stop_timeout_secs``, and ``node_still_held`` when
-    a quarantine found the instance still holding the engine's node. The engine's
-    stop goes on either way; the next attempt joins it. ``cleanup`` marks the stop
+    a quarantine found the instance still holding the engine's node.
+    ``cleanup_stop_failed`` means the host raised during cleanup, so the node's
+    final state is unknown. ``cleanup`` marks the stop
     of a start that failed, as opposed to the stop a command asked for.
     """
 
     def __init__(
         self,
-        reason_code: Literal["node_still_reaping", "stop_timeout", "node_still_held"],
+        reason_code: Literal[
+            "node_still_reaping", "stop_timeout", "node_still_held", "cleanup_stop_failed"
+        ],
         *,
         cleanup: bool = False,
     ) -> None:
@@ -1176,6 +1179,10 @@ class EngineLifecycleSupervisor:
             await self._stop_within_bound(str(authority.deployment_instance_id))
         except EngineStopIncomplete as error:
             raise EngineStopIncomplete(error.reason_code, cleanup=True) from error
+        except Exception as error:  # noqa: BLE001 - failure of this instance's cleanup only
+            # A host failure cannot confirm a stop. Keep the supervised restart
+            # on the same instance-local path as a timeout, without host text.
+            raise EngineStopIncomplete("cleanup_stop_failed", cleanup=True) from error
 
     def stopped_earlier_generation_for(self, verified: Any) -> bool:
         """Whether an apply of this very command stopped the instance's earlier

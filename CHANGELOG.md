@@ -189,14 +189,17 @@ sequences.
     next deploy without one. A stop that does not finish is logged as the error
     event `engine_stop_incomplete` (instance, generation, command kind `pause`,
     `archive`, `replacement` or `start_cleanup`, reason `node_still_reaping`,
-    `stop_timeout` or `node_still_held`, delivery count, or the recovery attempt
+    `stop_timeout`, `cleanup_stop_failed` or `node_still_held`, delivery count, or the recovery attempt
     for a startup recovery) and the command is retried. A start whose cleanup
     does not finish records no restart, deploys nothing again and quarantines
     nothing; from the fifth delivery the command is kept and stopped in the
     background, so it no longer holds the runner's control channel, and its
     refusal is signed only once the node is gone. A crash restart whose cleanup
     does not finish ends the supervision with the error event
-    `engine_supervision_ended_with_node_running`; the node is left unsupervised.
+    `engine_supervision_ended_with_node_running`. A host exception during start
+    cleanup now follows this same path. The node may still be running without
+    supervision. The 180-second timeout applies separately to each bounded
+    stop, and one delivery can require several stops.
     Plain stops that stay unbounded: the stop after a ready engine was found
     missing on a redelivery or a startup recovery (after a restart there is no
     node; on a redelivery the node may still be there, which is left for
