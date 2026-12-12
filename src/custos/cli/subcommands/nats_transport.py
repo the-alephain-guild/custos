@@ -10,6 +10,7 @@ import os
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from custos.cli.subcommands.start import DEFAULT_RUNNER_TOML
@@ -56,6 +57,13 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     for action in ("enroll", "rotate", "revoke"):
         child = actions.add_parser(action)
         _add_authority_arguments(child, require_intent=True)
+        if action == "enroll":
+            child.add_argument(
+                "--initial-onboarding",
+                nargs=2,
+                metavar=("TENANT", "RUNNER"),
+                help="Issue or resume the first testnet transport for this enrolled image.",
+            )
         child.set_defaults(handler=run)
     resume = actions.add_parser("resume")
     _add_authority_arguments(resume, require_intent=False)
@@ -141,6 +149,28 @@ def _add_identity_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _onboarding_receipt(
+    args: argparse.Namespace,
+    metadata: RunnerToml,
+    machine: MachineCredential,
+) -> RunnerCapabilityReceipt:
+    receipt = RunnerCapabilityReceipt.load(
+        args.runner_toml.expanduser().parent / "runner-capability.json"
+    )
+    if (
+        receipt.tenant_id != metadata.tenant_id
+        or str(receipt.runner_id) != metadata.runner_id
+        or receipt.key_id != machine.machine_key_id
+        or receipt.public_key_digest != hashlib.sha256(machine.public_key_bytes).hexdigest()
+    ):
+        raise RunnerNatsTransportError("capability does not match the enrolled identity")
+    runtime = observe_runtime_identity(os.environ)
+    if runtime["distribution"] != OCI_IMAGE:
+        raise RunnerNatsTransportError("onboarding readback requires an image runtime")
+    require_declared_runtime(receipt.capability_manifest, runtime, admission=None)
+    return receipt
+
+
 def _onboarding_readback(
     args: argparse.Namespace,
     metadata: RunnerToml,
@@ -157,20 +187,7 @@ def _onboarding_readback(
         or str(active.runner_id) != metadata.runner_id
     ):
         raise RunnerNatsTransportError("transport does not match the enrolled identity")
-    receipt = RunnerCapabilityReceipt.load(
-        args.runner_toml.expanduser().parent / "runner-capability.json"
-    )
-    if (
-        receipt.tenant_id != metadata.tenant_id
-        or str(receipt.runner_id) != metadata.runner_id
-        or receipt.key_id != machine.machine_key_id
-        or receipt.public_key_digest != hashlib.sha256(machine.public_key_bytes).hexdigest()
-    ):
-        raise RunnerNatsTransportError("capability does not match the enrolled identity")
-    runtime = observe_runtime_identity(os.environ)
-    if runtime["distribution"] != OCI_IMAGE:
-        raise RunnerNatsTransportError("onboarding readback requires an image runtime")
-    require_declared_runtime(receipt.capability_manifest, runtime, admission=None)
+    receipt = _onboarding_receipt(args, metadata, machine)
     _require_opening_release_transport(receipt, {args.trading_mode: profile})
     return {
         "tenant_id": receipt.tenant_id,
@@ -182,13 +199,40 @@ def _onboarding_readback(
 
 
 def run(args: argparse.Namespace) -> int:
+    if getattr(args, "initial_onboarding", None) is None:
+        return _run(args, initial=False)
+    import fcntl
+
+    try:
+        descriptor = os.open(args.runner_toml.expanduser().parent, os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return _run(args, initial=True)
+        finally:
+            os.close(descriptor)
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+        print("Initial transport onboarding unavailable.", file=sys.stderr)
+        return 1
+
+
+def _initial_result(args, metadata, machine, bundle, state: str) -> int:
+    active = bundle.active
+    if active is None or bundle.pending_operation is not None or active.credential_generation != 1:
+        raise RunnerNatsTransportError("expected the completed first generation")
+    profile = _connection_profile(args, active, _bound_issuer(args.issuer_public_key, bundle))
+    summary = _onboarding_readback(args, metadata, machine, profile)
+    print(json.dumps({"state": state, **summary}, sort_keys=True, separators=(",", ":")))
+    return 0
+
+
+def _run(args: argparse.Namespace, *, initial: bool) -> int:
     readback = args.transport_action == "verify" and getattr(args, "onboarding_readback", False)
     try:
         metadata = require_attested(
             RunnerToml.read(args.runner_toml), action="load a transport authority"
         )
         machine_vault_path = Path(metadata.machine_vault_path).expanduser().resolve()
-        if readback:
+        if readback or initial:
             runner_path = args.runner_toml.expanduser()
             root = runner_path.parent.resolve()
             capability_path = root / "runner-capability.json"
@@ -200,6 +244,15 @@ def run(args: argparse.Namespace) -> int:
                 or capability_path.resolve() != capability_path
             ):
                 raise RunnerNatsTransportError("unexpected onboarding state path")
+        if initial and (
+            args.transport_action != "enroll"
+            or args.trading_mode != "testnet"
+            or args.initial_onboarding != [metadata.tenant_id, metadata.runner_id]
+            or args.authorization_intent_id.int == 0
+            or urlsplit(args.crucible_url).scheme != "https"
+            or args.crucible_url.rstrip("/") != metadata.backend_url
+        ):
+            raise RunnerNatsTransportError("initial transport differs from enrollment")
         if (
             args.machine_vault is not None
             and args.machine_vault.expanduser().resolve() != machine_vault_path
@@ -238,12 +291,45 @@ def run(args: argparse.Namespace) -> int:
             )
             return 0
 
+        resume = None
+        if initial:
+            from custos.cli._daemon import _advertises_opening_release
+
+            receipt = _onboarding_receipt(args, metadata, machine_credential)
+            if (
+                receipt.capability_version != 1
+                or receipt.scope_bindings
+                or not _advertises_opening_release(receipt)
+            ):
+                raise RunnerNatsTransportError("expected the first unbound capability")
+            if os.path.lexists(vault.path):
+                if not vault.path.is_file() or vault.path.is_symlink():
+                    raise RunnerNatsTransportError("unexpected transport state path")
+                resume = vault.load()
+                pending = resume.pending_operation
+                if pending is None:
+                    return _initial_result(args, metadata, machine_credential, resume, "existing")
+                if (
+                    resume.active is not None
+                    or pending.operation_kind != "issue"
+                    or pending.expected_active_generation is not None
+                    or pending.tenant_id != metadata.tenant_id
+                    or str(pending.runner_id) != metadata.runner_id
+                    or pending.trading_mode != args.trading_mode
+                    or pending.authorization_intent_id != args.authorization_intent_id
+                ):
+                    raise RunnerNatsTransportError(
+                        "pending issuance differs from the approved intent"
+                    )
+                _bound_issuer(args.issuer_public_key, resume)
         age_recipient = resolve_age_recipient(args.age_recipient)
         authority = RunnerNatsTransportAuthorityClient(
             args.crucible_url,
             machine_credential,
         )
-        if args.transport_action == "enroll":
+        if resume is not None:
+            bundle = resume
+        elif args.transport_action == "enroll":
             if vault.path.exists():
                 raise RunnerNatsTransportError("NATS transport vault already exists")
             operation = authority.prepare_initial(
@@ -299,8 +385,19 @@ def run(args: argparse.Namespace) -> int:
                 bundle=bundle,
                 completion=completion,
                 age_recipient=age_recipient,
+                initial_receipt=receipt if initial else None,
             )
         )
+        if initial:
+            if completed is None:
+                raise RunnerNatsTransportError("initial issuance did not activate transport")
+            return _initial_result(
+                args,
+                metadata,
+                machine_credential,
+                completed,
+                "resumed" if resume is not None else "issued",
+            )
         if completed is None:
             print(
                 "NATS transport revoked: "
@@ -325,6 +422,8 @@ def run(args: argparse.Namespace) -> int:
         OSError,
         ValueError,
     ) as exc:
+        if initial:
+            raise
         if readback:
             print("Runner onboarding readback unavailable.", file=sys.stderr)
             return 1
@@ -339,6 +438,7 @@ async def _verify_and_commit(
     bundle: RunnerNatsTransportBundle,
     completion: RunnerNatsTransportOperationCompletion,
     age_recipient: str,
+    initial_receipt: RunnerCapabilityReceipt | None = None,
 ) -> RunnerNatsTransportBundle | None:
     operation = bundle.pending_operation
     if operation is None or completion.operation_id != operation.operation_id:
@@ -348,7 +448,14 @@ async def _verify_and_commit(
         credential = completion.credential
         if credential is None:
             raise RunnerNatsTransportError("completed NATS operation has no credential")
+        completed = bundle.complete_with(credential)
         profile = _connection_profile(args, credential, issuer)
+        if initial_receipt is not None:
+            from custos.cli._daemon import _require_opening_release_transport
+
+            if credential.credential_generation != 1 or operation.operation_kind != "issue":
+                raise RunnerNatsTransportError("expected the first transport generation")
+            _require_opening_release_transport(initial_receipt, {args.trading_mode: profile})
         connection = await _connect(
             profile,
             name=f"custos-transport-activate-{credential.runner_id}",
@@ -358,7 +465,6 @@ async def _verify_and_commit(
         await _close(connection)
         if bundle.active is not None:
             await _assert_denied(args, bundle.active, issuer)
-        completed = bundle.complete_with(credential)
         vault.persist(completed, age_recipient=age_recipient)
         return completed
 

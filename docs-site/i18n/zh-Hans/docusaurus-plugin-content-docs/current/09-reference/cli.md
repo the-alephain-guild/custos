@@ -45,6 +45,14 @@ sidebar_position: 1
 
 重启后只读核对时，在 `--initial-onboarding` 后加 `--existing-only`。回执缺失时命令失败，不会重新发布。首次发布和普通发布使用同一把目录排他锁，已有发布操作时应等其结束后再试。
 
+## 首次接入 testnet 传输
+
+确认后端重启后，在 `nats-transport enroll` 命令中加上 `--initial-onboarding TENANT RUNNER`，使用接入时记录的同一个 HTTPS 地址和已批准的首次签发授权编号。该选项要求标准状态路径和支持开账放行、尚未绑定实例的第一代镜像能力。它不适用于轮换、撤销或 live 模式。
+
+中断后重复原命令。只有同一授权编号、租户、Runner 和 testnet 模式的首次签发才能续跑。第一代已经生效时只返回本地状态 `existing`，不提交本次提供的授权编号。不能据此认定新的授权已被消费。须另行向运维人员核对当前代次并执行下方的只读检查。另两种成功状态为首次签发 `issued` 和续跑完成 `resumed`。
+
+返回的传输配置无法承载已声明的开账通道时，本机保留原来的待办。停止接入，请运维人员向服务端核对同一笔授权的状态。不要删除待办或再次发起签发。如果服务端已完成，须先由运维人员处理两侧差异，再决定何时继续原操作。
+
 ## 核对本机接入状态
 
 在 testnet 镜像中执行 `nats-transport verify` 时加上 `--onboarding-readback`，可以核对本机身份、能力回执、实际镜像运行时和当前传输状态。使用同一状态根下的 `runner.toml`、`vault/runner-machine.enc`、`runner-capability.json` 和 `vault/runner-nats-transport`，镜像索引摘要设置须与发布能力时一致。
@@ -416,6 +424,7 @@ sidebar_position: 1
 | `--authorization-intent-id` | 必填 | — | — |
 | `--operation-timeout-secs` | 可选 | `300.0` | — |
 | `--age-recipient` | 可选 | — | — |
+| `--initial-onboarding` | 可选 | — | — |
 
 ### nats-transport rotate
 

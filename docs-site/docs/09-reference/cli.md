@@ -45,6 +45,14 @@ This operation declares the opening release channel but no instance bindings or 
 
 Use `--existing-only` with `--initial-onboarding` for a read-only restart check. It refuses a missing receipt and never publishes. Both publication modes take the same exclusive directory lock. Wait for an in-progress publication to finish before retrying.
 
+## First testnet transport
+
+After confirming the backend restart, add `--initial-onboarding TENANT RUNNER` to `nats-transport enroll`. Supply the same HTTPS endpoint recorded at enrollment and the approved issue intent. This option requires the unbound first image capability with opening release support and the standard state paths. It does not apply to rotation, revocation, or live mode.
+
+On interruption, repeat the same command. Only a pending initial issue with the same intent, tenant, runner and testnet mode can resume. A completed first generation returns local metadata with state `existing` without submitting the supplied intent. This is not evidence that a new intent was consumed. Confirm the current generation separately with the operator and run the read-only check below. The other success states are `issued` and `resumed`.
+
+If the returned transport cannot support the declared opening channel, the original issue stays pending locally. Stop onboarding and ask the operator to reconcile the same intent with the service. Do not remove pending state or begin a second issue. A completed remote operation may need separate operator resolution before the same command can succeed.
+
 ## Checking local onboarding state
 
 On a testnet image, add `--onboarding-readback` to `nats-transport verify` to compare the local identity, capability receipt, image runtime and active transport. Use the standard `runner.toml`, `vault/runner-machine.enc`, `runner-capability.json` and `vault/runner-nats-transport` under one state root. Keep the same image index digest setting used for publication.
@@ -416,6 +424,7 @@ The following tables are generated from the actual parser. Defaults are shown wi
 | `--authorization-intent-id` | required | — | — |
 | `--operation-timeout-secs` | optional | `300.0` | — |
 | `--age-recipient` | optional | — | — |
+| `--initial-onboarding` | optional | — | — |
 
 ### nats-transport rotate
 
