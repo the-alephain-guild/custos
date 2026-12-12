@@ -826,7 +826,7 @@ class StrategyArtifactPreImportVerificationReceiptV1(_StrictFrozenModel):
 
 
 class DevelopmentSourceRefV1(_StrictFrozenModel):
-    """Explicit non-promotable source reference for sandbox development only."""
+    """Explicit non-promotable source reference for sandbox or testnet development."""
 
     model_config = ConfigDict(
         extra="forbid",
@@ -840,7 +840,7 @@ class DevelopmentSourceRefV1(_StrictFrozenModel):
     schema_version: Literal[1] = 1
     source_path: NonEmptyString
     source_sha256: Sha256Hex
-    trading_mode: Literal["sandbox"]
+    trading_mode: Literal["sandbox", "testnet"]
     promotable: Literal[False] = False
 
 

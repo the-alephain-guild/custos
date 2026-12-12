@@ -17,7 +17,7 @@ Which producers are trusted is decided by whoever operates Crucible and the
 runner, in their trust policies: Crucible's strategy attestation policy and the
 runner's signed release trust policy each list the accepted source repositories
 and signing workflow identities, and the runner lists the repositories whose
-sandbox-only development sources it accepts. No code names a producer. Schema
+non-promotable development sources it accepts in sandbox and testnet. No code names a producer. Schema
 identifiers keep their existing names, including those that carry a
 producer's name, so published evidence stays valid.
 

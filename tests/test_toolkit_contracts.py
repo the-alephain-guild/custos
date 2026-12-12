@@ -30,6 +30,19 @@ SOURCE_GENERATED_SCHEMA_MODELS = {
 }
 
 
+@pytest.mark.parametrize("mode", ["sandbox", "testnet"])
+def test_development_source_mode_contract(mode: str) -> None:
+    value = {"source_path": "/local", "source_sha256": "a" * 64, "trading_mode": mode}
+    assert DevelopmentSourceRefV1.model_validate(value).trading_mode == mode
+    for denied in (
+        dict(value, trading_mode="live"),
+        dict(value, promotable=True),
+        dict(value, trading_mode=None),
+    ):
+        with pytest.raises(ValidationError):
+            DevelopmentSourceRefV1.model_validate(denied)
+
+
 def _artifact_ref_golden() -> dict[str, object]:
     path = ROOT / "docs/authority/strategy-artifact-ref-v1.golden.json"
     return json.loads(path.read_text(encoding="utf-8"))["artifact_ref"]

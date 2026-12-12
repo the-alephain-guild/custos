@@ -172,8 +172,8 @@
     "source_models": [
       {
         "path": "packages/custos-strategy-toolkit/src/custos_toolkit/contracts/strategy_execution.py",
-        "sha256": "c1e833b964f9a0bc8f0c73ee811a63613fe5d217957bded62e8bc7fd5d377825",
-        "size_bytes": 40676
+        "sha256": "70d38c0ca304ecc897e7ae2a1c8f646cac719d3de3a6a75e09caa7d730fced67",
+        "size_bytes": 40693
       },
       {
         "path": "packages/custos-strategy-toolkit/src/custos_toolkit/contracts/strategy_capital.py",
@@ -182,7 +182,7 @@
       }
     ],
     "source_path": "packages/custos-strategy-toolkit/src/custos_toolkit/contracts/strategy_execution.py",
-    "source_sha256": "c1e833b964f9a0bc8f0c73ee811a63613fe5d217957bded62e8bc7fd5d377825"
+    "source_sha256": "70d38c0ca304ecc897e7ae2a1c8f646cac719d3de3a6a75e09caa7d730fced67"
   },
   "status": "CANONICAL_V1_CONTRACT_ASSETS_PUBLISHED"
 }

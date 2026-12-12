@@ -1,7 +1,7 @@
 {
   "$id": "https://custos.the-alephain-guild/contracts/development-source-ref-v1.schema.json",
   "additionalProperties": false,
-  "description": "Explicit non-promotable source reference for sandbox development only.",
+  "description": "Explicit non-promotable source reference for sandbox or testnet development.",
   "properties": {
     "promotable": {
       "const": false,
@@ -26,7 +26,10 @@
       "type": "string"
     },
     "trading_mode": {
-      "const": "sandbox",
+      "enum": [
+        "sandbox",
+        "testnet"
+      ],
       "title": "Trading Mode",
       "type": "string"
     }
