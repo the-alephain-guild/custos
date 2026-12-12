@@ -871,18 +871,25 @@ async def test_the_stop_before_a_refusal_renews_the_delivery(tmp_path) -> None:
     scenario.read_answers(REJECTED)
     plain_stop = scenario.engine.stop
 
+    delivery = _Delivery(delivered_count=1, delivery_id="delivery-gen2-1")
+    renewals_during_stop = []
+
     async def slow_stop(instance):
-        await asyncio.sleep(0.05)
+        # Earlier phases can renew this same delivery before the engine starts stopping.
+        start = len(delivery.events)
+        await scenario.until(lambda: delivery.events[start:].count("in_progress") >= 2)
+        renewals_during_stop.extend(delivery.events[start:])
         await plain_stop(instance)
 
     scenario.engine.stop = slow_stop
 
-    result, delivery = await scenario.deliver_once(1)
-
-    assert result.status is RunnerCommandRuntimeStatus.TERMINAL_REJECTED
-    assert delivery.events.count("in_progress") >= 2
-    assert delivery.events[-1] == "term"
-    await scenario.close()
+    try:
+        result = await scenario.coordinator.process(delivery)
+        assert renewals_during_stop.count("in_progress") >= 2
+        assert result.status is RunnerCommandRuntimeStatus.TERMINAL_REJECTED
+        assert delivery.events[-1] == "term"
+    finally:
+        await scenario.close()
 
 
 @pytest.mark.asyncio
