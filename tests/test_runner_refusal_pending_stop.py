@@ -615,15 +615,30 @@ async def _restart_with_unsigned_conflict(tmp_path):
         raise RunnerFactContractError("instance is not bound by the runner capability")
 
     scenario.store.commit_verified_terminal_outcome = temporarily_unbound
-    await _start_command_intake(
+    subscriptions = []
+
+    class Client:
+        async def subscribe_control(self):
+            subscriptions.append(scenario.coordinator.pending_stop_in_progress(scenario.instance))
+            return object()
+
+    class Consumer:
+        async def run(self, *, client, subscription, stop):
+            await stop.wait()
+
+    stop = asyncio.Event()
+    tasks = await _start_command_intake(
         state_store=scenario.store,
         command_runtime=scenario.coordinator,
         capability=None,
-        control_consumer=None,
-        clients={},
-        enabled_modes=(),
-        stop=asyncio.Event(),
+        control_consumer=Consumer(),
+        clients={"sandbox": Client()},
+        enabled_modes=("sandbox",),
+        stop=stop,
     )
+    stop.set()
+    await asyncio.gather(*tasks)
+    assert subscriptions == [True]
     assert scheduled == []
     assert len(attempts) == 1
     assert (
@@ -694,6 +709,35 @@ async def test_redelivery_restarts_a_missing_conflict_worker_before_ack(tmp_path
         await scenario.run_background_attempts(1)
         assert await scenario.pending() is None
         assert scenario.running_at_signing == [False]
+    finally:
+        await scenario.close()
+
+
+@pytest.mark.asyncio
+async def test_restored_conflict_worker_still_waits_for_the_running_node(tmp_path):
+    scenario = _PendingScenario(tmp_path)
+    await scenario.start_first_generation_without_successor()
+    scenario.hold_background()
+    try:
+        conflicting = await _record_a_stuck_conflict(scenario)
+        await scenario.coordinator.close_pending_stops()
+        assert scenario.engine.running
+        scenario.engine.failing_stops = 1
+        _, delivery = await scenario.deliver_once(POLICY.max_deliver + 1)
+        assert delivery.events[-1] == "ack"
+        await scenario.run_background_attempts(1)
+        assert scenario.engine.running
+        assert scenario.running_at_signing == []
+        assert (await scenario.pending()).stage == "stop"
+        await scenario.run_background_attempts(1)
+        assert not scenario.engine.running
+        assert scenario.running_at_signing == [False]
+        assert await scenario.pending() is None
+        assert [
+            fact["outcome"]
+            for fact in _lifecycle_facts(scenario.database)
+            if fact["command_fingerprint"] == conflicting.command_fingerprint
+        ] == ["conflict"]
     finally:
         await scenario.close()
 
