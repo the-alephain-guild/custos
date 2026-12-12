@@ -30,6 +30,17 @@ Engine stop follows the supplied shutdown policy. With the default `preserve` po
 
 If the normal stop path is unavailable, process termination removes local supervision. Use it only with an explicit plan for outstanding venue orders and positions; the runner cannot guarantee containment after it exits.
 
+## Reconcile a fill outside the instance
+
+On the signed lane, an account stream can report a trade placed through the venue's website. When a fill carries a client order ID outside the instance's tracked orders, the runner logs `runner_fact_fill_for_unowned_order_dropped` and leaves the fill and its fee out of that instance's signed facts. The trade still affects the venue account.
+
+The warning alone cannot identify who placed the order. Attribution for canceled and expired orders is retained for 24 hours to handle late fills. An old fill can also trigger the warning once that record is removed. A runner that was offline may have missed the event entirely.
+
+1. Start with the venue's order history, trade history and account statement. Save the interval from the last verified balance through the last late fill and the final position check. Record the time zone, account, instrument and affected instance.
+2. Match each trade ID to its venue order ID and client order ID. For triggered orders, retain both the conditional order ID and the resulting order ID. Compare with the instance's signed fills. Keep uncertain matches open.
+3. Recompute positions from the starting quantities and each distinct fill. Compare realized profit and loss, fees, funding and confirmed transfers by currency against the closing balances. Check remaining orders separately.
+4. Send unresolved differences and the supporting records to the operator responsible for reconciliation. Keep the original records intact. Never assign a manual trade to the strategy to make the totals agree. A flat position alone cannot confirm settlement.
+
 ## Offline breaker trip
 
 A trip latches the guard, attempts flattening and stops the deployment. Further generations are refused while the latch remains. Inspect the failure reason, close results, outstanding orders and any residual exposure.

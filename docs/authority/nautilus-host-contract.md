@@ -117,12 +117,11 @@ Read-only opening diagnostics are separately defined in
 typed SoDEX observations retain partial and unknown coverage, and cannot release
 the signed opening gate or replace actual venue acceptance.
 
-`supports_venue(venue, mode)` answers from one allow-list per trading mode, not
-from a single set. Listing a connector for a mode is a claim that this runner can
-take it all the way to that mode, and the modes do not cost the same: sandbox and
-testnet need a data feed and an execution config, while live additionally needs
-signed promotion evidence, live credential handling and real-venue evidence. A
-single set would make listing a connector at all a claim that it can run live.
+`supports_venue(venue, mode)` checks the host's connector allow-list for that
+mode. A positive result describes wiring. The host still checks the runtime,
+signed deployment, credentials and risk policy. Trading also depends on the
+opening gate. A connector can be listed while its account inventory is still
+unproven.
 
 Every listed connector resolves to a venue module that builds its NT client
 configs. The allow-list is plain strings with no venue code behind it, so the two
@@ -132,8 +131,21 @@ each listed pairing must actually build. A venue module refuses the modes it doe
 not deliver on its own, so widening the allow-list alone cannot open an execution
 path.
 
-Currently wired: Binance (spot and USDT-perpetual) in all three modes; SoDEX
-(spot and perpetuals) in sandbox and testnet only.
+The sandbox, testnet and live lists each contain `binance`, `binance_perpetual`,
+`sodex`, `sodex_perpetual`, `okx` and `okx_perpetual`. See the mode sets in
+`src/custos/engines/nautilus/host.py` and the configuration tests in
+`tests/test_nt_venue_wiring.py`. These declarations alone do not establish
+that a deployment is eligible for live trading.
+
+Binance Demo is the target environment for Binance testnet deployments.
+The current adapter still selects `BinanceEnvironment.TESTNET` for market data
+and execution in `venue_binance.py`. The independent ledger in
+`binance_ledger.py` reads perpetuals from `demo-fapi.binance.com` and spot
+from `testnet.binance.vision`. A successful perpetual ledger read cannot
+establish where orders went. Before counting a Demo run, verify the actual
+market data, user stream, order transport and ledger destinations together.
+Keep the run unqualified if they do not refer to the same environment.
+Sandbox uses simulated execution and a live price feed.
 
 The same connector answers three further questions, each from one place: the venue
 named in signed RunnerFacts (and therefore scoping every fill event id), the
