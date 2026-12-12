@@ -29,7 +29,7 @@ sidebar_position: 3
 | RunnerFact batch | 集成方消费的签名观测批次 |
 | 策略信号 | 单独签名、在自己的主题上发布的一次策略决策 |
 | 策略产物、manifest、context 和导入前收据 | 执行 ABI 与本地验证边界 |
-| Development source | 签名通道中显式的 sandbox 开发材料 |
+| Development source | 签名通道的开发材料，仅用于 sandbox 和 testnet |
 | Offline deployment spec | 操作者持有的未签名 sandbox/testnet 输入 |
 
 离线 schema 不替代正式签名 DeploymentSpec，其 validate/publish CLI 不能创建 ARX 签名指令。

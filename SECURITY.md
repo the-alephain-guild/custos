@@ -8,11 +8,9 @@ prioritised.
 
 ## Supported versions
 
-Only the current minor line receives security patches inside the SLA
-window. The full LTS commitment (which minor lines are still supported
-and until when) lives in
-[`docs/lts-commitment.md`](docs/lts-commitment.md) — that document is
-authoritative; this section is a pointer.
+The [EOL Window](docs-site/docs/10-release-governance/semver-lts.md#eol-window)
+lists the supported minor lines and the date through which each receives
+security patches.
 
 ## Reporting a vulnerability
 
@@ -39,10 +37,8 @@ recommended path).
 ## What we commit to
 
 - Acknowledge receipt within **72 hours** of the advisory being filed.
-- Coordinate a fix and, if feasible, ship a patch release within
-  **30 days** of confirmation (best-effort; see
-  [`docs/lts-commitment.md`](docs/lts-commitment.md) §Security Patch
-  SLA).
+- Coordinate a fix and aim to ship a patch within the window set out
+  in the [Security Patch SLA](docs-site/docs/10-release-governance/semver-lts.md#security-patch-sla).
 - Publish a corresponding GitHub Security Advisory within **24 hours**
   of the patch release.
 - Give credit to the reporter in the advisory (unless requested

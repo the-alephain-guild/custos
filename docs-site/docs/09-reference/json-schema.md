@@ -29,7 +29,7 @@ The following schemas describe supported operator and integration inputs and out
 | RunnerFact batch | Signed observation batch consumed by integrations |
 | Strategy signal | One separately signed strategy decision, published on its own subject |
 | Strategy artifact, manifest, context and pre-import receipt | Execution ABI and local verification boundary |
-| Development source | Explicit sandbox-only signed-lane development material |
+| Development source | Signed development material for sandbox and testnet only |
 | Offline deployment spec | Operator-owned unsigned sandbox/testnet input |
 
 The offline schema does not replace the canonical signed DeploymentSpec. Its validate/publish CLI cannot create signed ARX commands.

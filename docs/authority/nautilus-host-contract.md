@@ -209,12 +209,10 @@ no class-discovery or legacy factory fallback.
 ## Toolkit sync discipline
 
 The Custos toolkit packages are the sole execution authority for the v1.team
-runner. Philosophers-Stone may retain its research source and the independent
-legacy Crucible Python image lane, but Custos never imports either as a runtime
-fallback and they are not evidence for the team release.
+runner. A research checkout cannot supply a missing toolkit at runtime.
 
-The crucible Docker preservation window keeps the existing
-`deploy/nautilus/Dockerfile` and `deploy/hummingbot/Dockerfile.image` publication
-and deployment paths available for the legacy Python product. Removing or
-migrating those paths belongs to a future `crucible-runtime-migration` plan and
-is not a prerequisite for v1.team.
+The former Crucible Docker preservation window covered
+`deploy/nautilus/Dockerfile` and `deploy/hummingbot/Dockerfile.image`.
+The proposed `crucible-runtime-migration` described that earlier arrangement.
+Philosophers-Stone retired its Python image lane and its shared research copy
+on 2026-09-28. Neither path supplies a fallback or evidence for a team release.
