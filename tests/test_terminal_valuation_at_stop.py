@@ -809,7 +809,7 @@ async def test_a_failed_persist_is_retried_without_stopping_again(tmp_path: Path
 )
 @pytest.mark.asyncio
 async def test_signed_stop_deadline_does_not_cancel_the_host_or_fabricate_a_terminal(
-    tmp_path: Path, finish_first: bool, pending_reap: bool
+    tmp_path: Path, finish_first: bool, pending_reap: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from custos.core.engine_lifecycle import EngineStopIncomplete
 
@@ -818,6 +818,9 @@ async def test_signed_stop_deadline_does_not_cancel_the_host_or_fabricate_a_term
     finished = asyncio.Event()
 
     class Host(_BoundaryEngine):
+        async def stop_at_boundary(self, deployment_instance_id):
+            raise AssertionError("a signed stop must use the verified command")
+
         async def stop_at_signed_boundary(self, verified):
             assert verified is stop
             self.boundary_calls += 1
@@ -866,10 +869,19 @@ async def test_signed_stop_deadline_does_not_cancel_the_host_or_fabricate_a_term
         assert _outcomes(database, 2) == []
         await supervisor.apply_non_running(delivery_id="retry", verified=stop)
     else:
+        retry_waiting = asyncio.Event()
+        original = supervisor._signed_stop_boundary
+
+        async def join_existing(instance_id, verified):
+            assert not result.done()
+            retry_waiting.set()
+            return await original(instance_id, verified)
+
+        monkeypatch.setattr(supervisor, "_signed_stop_boundary", join_existing)
         retry = asyncio.create_task(
             supervisor.apply_non_running(delivery_id="retry", verified=stop)
         )
-        await asyncio.sleep(0)
+        await asyncio.wait_for(retry_waiting.wait(), 1)
         result.set_result(boundary)
         await retry
     if pending_reap:
