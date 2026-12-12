@@ -459,7 +459,7 @@ async def test_a_restart_clears_an_exhausted_refusal_and_recovers_the_recorded_g
     await scenario.coordinator.close_pending_stops()
 
     with capture_logs() as logs:
-        held = await _settle_refusal_pending_stops(scenario.store)
+        held = await _settle_refusal_pending_stops(scenario.store, scenario.coordinator)
 
     assert held == frozenset()
     assert await scenario.pending() is None
@@ -541,7 +541,8 @@ async def test_a_conflict_that_cannot_be_signed_after_a_restart_keeps_its_instan
 
     scenario.store.commit_verified_terminal_outcome = refuse
     scheduled: list = []
-    runtime = SimpleNamespace(schedule_recoveries=scheduled.extend)
+    runtime = scenario.coordinator
+    runtime.schedule_recoveries = scheduled.extend
 
     with capture_logs() as logs:
         await _start_command_intake(
@@ -559,6 +560,167 @@ async def test_a_conflict_that_cannot_be_signed_after_a_restart_keeps_its_instan
     assert unsigned["log_level"] == "error"
     assert (await scenario.pending()).outcome == "conflict"
     await scenario.close()
+
+
+@pytest.mark.asyncio
+async def test_durable_refusal_keeps_a_worker_if_acknowledgement_fails(tmp_path):
+    scenario = _PendingScenario(tmp_path)
+    await scenario.start_first_generation()
+    scenario.hold_background()
+    scenario.read_answers(REJECTED)
+    scenario.engine.failing_stops = 1
+    delivery = _Delivery(delivered_count=POLICY.max_deliver)
+
+    async def lost_ack():
+        raise OSError("acknowledgement failed")
+
+    delivery.ack = lost_ack
+    try:
+        with pytest.raises(OSError, match="acknowledgement failed"):
+            await scenario.coordinator.process(delivery)
+        assert (await scenario.pending()).delivery_id == delivery.delivery_id
+        assert scenario.coordinator.pending_stop_in_progress(scenario.instance)
+        assert scenario.running_at_signing == []
+        await scenario.run_background_attempts(1)
+        assert await scenario.pending() is None
+        assert scenario.running_at_signing == [False]
+        assert scenario.second_generation_facts() == [("retry_exhausted", "stopped")]
+    finally:
+        await scenario.close()
+
+
+async def _restart_with_unsigned_conflict(tmp_path):
+    from custos.cli._daemon import _start_command_intake
+
+    previous = _PendingScenario(tmp_path)
+    await previous.start_first_generation_without_successor()
+    previous.hold_background()
+    conflicting = await _record_a_stuck_conflict(previous)
+    pending = await previous.pending()
+    await previous.close()
+
+    # Only the database survives. The old process has no node or tasks here.
+    scenario = _PendingScenario(tmp_path)
+    scenario.first = previous.first
+    scenario.coordinator = scenario._coordinator(conflicting)
+    scenario.use_intake(previous.coordinator._intake)
+    scenario.hold_background()
+    scheduled = []
+    scenario.coordinator.schedule_recoveries = scheduled.extend
+    commit = scenario.store.commit_verified_terminal_outcome
+    attempts = []
+
+    async def temporarily_unbound(**kwargs):
+        attempts.append(kwargs)
+        raise RunnerFactContractError("instance is not bound by the runner capability")
+
+    scenario.store.commit_verified_terminal_outcome = temporarily_unbound
+    await _start_command_intake(
+        state_store=scenario.store,
+        command_runtime=scenario.coordinator,
+        capability=None,
+        control_consumer=None,
+        clients={},
+        enabled_modes=(),
+        stop=asyncio.Event(),
+    )
+    assert scheduled == []
+    assert len(attempts) == 1
+    assert (
+        await scenario.pending()
+    ).verified.command_fingerprint == conflicting.command_fingerprint
+    return scenario, pending, attempts, commit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("redeliver", [False, True])
+async def test_restart_retries_the_original_conflict_once_binding_returns(tmp_path, redeliver):
+    scenario, pending, attempts, commit = await _restart_with_unsigned_conflict(tmp_path)
+    try:
+        worker = scenario.pending_task()
+        if redeliver:
+            result, delivery = await scenario.deliver_once(POLICY.max_deliver + 1)
+            assert result.status is RunnerCommandRuntimeStatus.DEFERRED_AWAITING_REFUSAL_STOP
+            assert delivery.events[-1] == "ack"
+            assert scenario.pending_task() is worker
+        assert worker is not None and not worker.done()
+        await scenario.run_background_attempts(1)
+        assert len(attempts) == 2
+        assert attempts[1]["delivery_id"] == pending.delivery_id
+        assert attempts[1]["reason_code"] == pending.reason_code
+        assert attempts[1]["outcome"] == "conflict"
+        assert attempts[1]["verified"].command_fingerprint == pending.verified.command_fingerprint
+        kept = await scenario.pending()
+        assert kept.attempts == pending.attempts + 1
+        assert kept.stage == "sign"
+        assert scenario.back_offs[0] == POLICY.backoff_for(pending.attempts)
+        assert not scenario.engine.running
+        assert not scenario.running_at_signing
+
+        scenario.store.commit_verified_terminal_outcome = commit
+        await scenario.run_background_attempts(1)
+        assert scenario.running_at_signing == [False]
+        assert scenario.engine.events == []
+        assert await scenario.pending() is None
+        assert _applied_row(scenario.database)["observed_status"] == "quarantined"
+        assert await scenario.store.list_recoverable_desired_command_identities() == ()
+        assert [
+            (fact["outcome"], fact["lifecycle_state"])
+            for fact in _lifecycle_facts(scenario.database)
+            if fact["command_fingerprint"] == pending.verified.command_fingerprint
+        ] == [("conflict", "stopped")]
+    finally:
+        await scenario.close()
+
+
+@pytest.mark.asyncio
+async def test_redelivery_restarts_a_missing_conflict_worker_before_ack(tmp_path):
+    scenario, pending, _, commit = await _restart_with_unsigned_conflict(tmp_path)
+    try:
+        await scenario.coordinator.close_pending_stops()
+        assert not scenario.coordinator.pending_stop_in_progress(scenario.instance)
+        scenario.store.commit_verified_terminal_outcome = commit
+        delivery = _Delivery(delivered_count=1, delivery_id="redelivered")
+        ack = delivery.ack
+
+        async def acknowledge():
+            assert scenario.coordinator.pending_stop_in_progress(scenario.instance)
+            assert (await scenario.pending()).delivery_id == pending.delivery_id
+            await ack()
+
+        delivery.ack = acknowledge
+        await scenario.coordinator.process(delivery)
+        assert delivery.events[-1] == "ack"
+        await scenario.run_background_attempts(1)
+        assert await scenario.pending() is None
+        assert scenario.running_at_signing == [False]
+    finally:
+        await scenario.close()
+
+
+@pytest.mark.asyncio
+async def test_newer_command_cancels_restarted_conflict_without_signing_it(tmp_path):
+    scenario, pending, _, commit = await _restart_with_unsigned_conflict(tmp_path)
+    try:
+        worker = scenario.pending_task()
+        assert worker is not None and not worker.done()
+        scenario.store.commit_verified_terminal_outcome = commit
+        _, _, newer = _verified_command(mutate_event=_next_generation)
+        await scenario._record(newer, "activation-2", "e")
+        scenario.use_intake(_ScriptedIntake(newer))
+        scenario.read_answers(None)
+        result, _ = await scenario.deliver_once(1)
+        assert result.status is RunnerCommandRuntimeStatus.APPLIED_ACKED
+        assert worker.done()
+        assert await scenario.pending() is None
+        assert not scenario.running_at_signing
+        assert not any(
+            fact["command_fingerprint"] == pending.verified.command_fingerprint
+            for fact in _lifecycle_facts(scenario.database)
+        )
+        assert scenario.facts_for(2) == [("applied", "running")]
+    finally:
+        await scenario.close()
 
 
 # --- the other paths that sign stopped ------------------------------------------

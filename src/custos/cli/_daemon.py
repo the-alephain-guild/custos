@@ -570,7 +570,7 @@ def _compose_host_and_lifecycle(
     return host, lifecycle
 
 
-async def _settle_refusal_pending_stops(state_store) -> frozenset[str]:
+async def _settle_refusal_pending_stops(state_store, command_runtime) -> frozenset[str]:
     """Settle the refusals the last process kept while their node could not be stopped.
 
     That node ended with its process, so nothing of the instance runs now. A kept
@@ -578,7 +578,7 @@ async def _settle_refusal_pending_stops(state_store) -> frozenset[str]:
     command is still the earlier one, which recovery would otherwise start again
     under a fact that says it is stopped. Signing it quarantines the instance, so
     recovery passes it over. A conflict that cannot be signed stays kept and its
-    instance is returned, to be left alone until the next startup. Any other kept
+    instance stays out of recovery while the runtime retries it. Any other kept
     refusal is cleared: its command is the desired one and recovery takes it again.
     """
 
@@ -609,6 +609,7 @@ async def _settle_refusal_pending_stops(state_store) -> frozenset[str]:
                     error_type=type(error).__name__,
                 )
                 held.add(str(command.deployment_instance_id))
+                command_runtime.resume_pending_conflict(pending)
                 continue
             _slog.warning("refusal_pending_conflict_signed_after_restart", **fields)
             continue
@@ -635,7 +636,7 @@ async def _start_command_intake(
     Returns the control consumers' tasks.
     """
 
-    held = await _settle_refusal_pending_stops(state_store)
+    held = await _settle_refusal_pending_stops(state_store, command_runtime)
     subscriptions = {mode: await clients[mode].subscribe_control() for mode in enabled_modes}
     tasks = [
         asyncio.create_task(

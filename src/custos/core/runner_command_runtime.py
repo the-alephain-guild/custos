@@ -288,7 +288,9 @@ class RunnerCommandRuntimeCoordinator:
                 raise RuntimeError("pending stopped outcome lost its outcome or reason")
         if pending is not None:
             if _same_command(pending.verified, verified):
-                # The kept refusal itself, redelivered: its background stop owns it.
+                # A redelivery can outlive the task that owned the original conflict.
+                if pending.outcome == "conflict":
+                    self.resume_pending_conflict(pending)
                 await delivery.ack()
                 return RunnerCommandRuntimeResult(
                     status=RunnerCommandRuntimeStatus.DEFERRED_AWAITING_REFUSAL_STOP,
@@ -1203,15 +1205,38 @@ class RunnerCommandRuntimeCoordinator:
             if delivery is not None:
                 await delivery.nak(delay=self._policy.backoff_for(delivery.delivered_count))
             return RunnerCommandRuntimeStatus.RETRY_SCHEDULED
-        if delivery is not None:
-            await delivery.ack()
         self._start_pending_stop(
             verified=verified,
             sign=sign,
             attempts=max(1, attempts),
             reject_if_applied=reject_if_applied,
         )
+        if delivery is not None:
+            await delivery.ack()
         return RunnerCommandRuntimeStatus.DEFERRED_AWAITING_REFUSAL_STOP
+
+    def resume_pending_conflict(self, pending: RefusalPendingStop) -> None:
+        """Own a durable conflict before intake starts or while holding its instance lock."""
+
+        if pending.outcome != "conflict":
+            raise ValueError("only a kept conflict survives restart")
+        if self.pending_stop_in_progress(pending.verified.command.deployment_instance_id):
+            return
+
+        async def sign() -> None:
+            await self._durability.commit_verified_terminal_outcome(
+                delivery_id=pending.delivery_id,
+                verified=pending.verified,
+                outcome="conflict",
+                reason_code=pending.reason_code,
+            )
+
+        self._start_pending_stop(
+            verified=pending.verified,
+            sign=sign,
+            attempts=pending.attempts,
+            reject_if_applied=True,
+        )
 
     def _start_pending_stop(
         self,

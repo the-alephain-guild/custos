@@ -143,8 +143,12 @@ sequences.
     unsigned (`refusal_pending_stop_handed_over`), once that command can stand in
     for it: one that is the desired command, or a refusal the store would commit;
     a command that never became desired leaves the kept refusal in place. A
-    restart ends the node: before any command is taken, a kept conflict is
-    signed and any other kept refusal is cleared
+    restart ends the node. Before intake the runner tries to sign a kept
+    conflict. If signing fails, the instance stays down and one background
+    task retries using the stored command and delivery identity. Redelivery
+    keeps that task or restores it before acknowledging. A failed acknowledgement
+    after a durable write also leaves the background task in place.
+    Any other kept refusal is cleared
     (`refusal_pending_stop_cleared_on_restart`), and its command is recovered
     again. A refusal whose node stopped but which cannot be signed for the
     instance yet is kept the same way and signed by the background task, instead
@@ -205,10 +209,8 @@ sequences.
     node; on a redelivery the node may still be there, which is left for
     later), the stop after a terminal event (the node has ended), and the stop
     a stop command makes, which joins a host stop that is still going on.
-  - Still open, with the stage they are registered for: a kept conflict that
-    could not be signed after a restart is acknowledged if the same bytes
-    arrive again, and nothing in that process signs it until the next restart
-    (before the first live run); one kept refusal that cannot be decoded stops
+  - Still open, with the stage they are registered for: one kept refusal that
+    cannot be decoded stops
     the runner from starting (before the first live run); the stop command's
     own stop has no bound in the lifecycle and waits for a hanging host stop
     (before the first live run; the operator guide says to restart the runner);
