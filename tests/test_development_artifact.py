@@ -131,6 +131,35 @@ def test_development_artifact_mode_binding(tmp_path: Path, mode: str, other: str
     assert verified.publication_receipt["trading_mode"] == mode
 
 
+@pytest.mark.parametrize("mode", ["sandbox", "testnet"])
+def test_cli_checks_selected_mode_and_explicit_producer(tmp_path: Path, mode: str) -> None:
+    import os
+    import subprocess
+    import sys
+
+    ref, digest, _ = _store(tmp_path, mode=mode)
+    command = [
+        sys.executable,
+        "scripts/verify_development_artifact.py",
+        "--artifact-root",
+        str(tmp_path),
+        "--source-sha256",
+        ref.source_sha256,
+        "--publication-receipt-digest",
+        digest,
+        "--mode",
+        mode,
+    ]
+    env = {**os.environ, "CUSTOS_DEVELOPMENT_PRODUCER_REPOSITORIES": ""}
+    rejected = subprocess.run(command, capture_output=True, text=True, env=env)
+    assert rejected.returncode == 1 and "no producer" in rejected.stderr
+    env["CUSTOS_DEVELOPMENT_PRODUCER_REPOSITORIES"] = PS_PRODUCER
+    run = subprocess.run(command, capture_output=True, text=True, env=env, check=True)
+    assert json.loads(run.stdout)["trading_mode"] == mode
+    for other in ["live", "sandbox" if mode == "testnet" else "testnet"]:
+        assert subprocess.run([*command[:-1], other], capture_output=True, env=env).returncode != 0
+
+
 def test_development_artifact_verifies_minimal_local_manifest(tmp_path: Path) -> None:
     source_ref, receipt_digest, _ = _store(tmp_path)
 

@@ -150,7 +150,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
                 str(DEFAULT_DEVELOPMENT_ARTIFACT_ROOT),
             )
         ),
-        help="Shared sandbox-only content-addressed artifact store.",
+        help="Shared content-addressed artifact store for sandbox and testnet.",
     )
     parser.add_argument(
         "--development-producer-repository",

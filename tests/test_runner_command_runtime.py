@@ -27,6 +27,7 @@ from custos.core.runtime_authority import RuntimeStopEvidencePending
 
 
 class _RuntimeSpec:
+    trading_mode = "sandbox"
     credential_scope = SimpleNamespace(scope_id=UUID(int=1), scope_digest="a" * 64)
 
     def model_dump(self, *, mode: str) -> dict:
@@ -36,7 +37,7 @@ class _RuntimeSpec:
             "deployment_spec_id": UUID(int=3),
             "deployment_spec_digest": "d" * 64,
             "generation": 1,
-            "trading_mode": "sandbox",
+            "trading_mode": self.trading_mode,
             "connector": "binance",
         }
 
@@ -58,6 +59,11 @@ VERIFIED = SimpleNamespace(command=_Command(), command_fingerprint="f" * 64)
 
 class _DevelopmentCommand(_Command):
     is_development_source = True
+
+    def to_runtime_spec(self) -> _RuntimeSpec:
+        runtime = _RuntimeSpec()
+        runtime.trading_mode = self.trading_mode
+        return runtime
 
 
 class _PapertradeSpec(_RuntimeSpec):
@@ -389,7 +395,11 @@ async def test_idempotent_pending_redelivery_resumes_the_same_runtime_path() -> 
 
 
 @pytest.mark.asyncio
-async def test_development_source_uses_local_runtime_and_shared_apply_path() -> None:
+@pytest.mark.parametrize("mode", ["sandbox", "testnet"])
+async def test_development_source_uses_local_runtime_and_shared_apply_path(mode: str) -> None:
+    command = _DevelopmentCommand()
+    command.trading_mode = mode
+    lifecycle = _Lifecycle([])
     events: list[str] = []
     delivery = _Delivery()
     development_runtime = _DevelopmentArtifactRuntime()
@@ -398,14 +408,16 @@ async def test_development_source_uses_local_runtime_and_shared_apply_path() -> 
     result = await _coordinator(
         events,
         resolver,
-        intake=_Intake(verified=VERIFIED_DEVELOPMENT),
+        intake=_Intake(verified=SimpleNamespace(command=command, command_fingerprint="e" * 64)),
         development_artifact_runtime=development_runtime,
+        lifecycle=lifecycle,
     ).process(delivery)
 
     assert result.status is RunnerCommandRuntimeStatus.APPLIED_ACKED
     assert result.activation_id == "development-activation-1"
     assert development_runtime.prepared_for == UUID(int=2)
-    assert events == ["apply"]
+    assert lifecycle.events == ["apply"]
+    assert lifecycle.runtime_specs[0]["trading_mode"] == mode
     assert delivery.events == ["ack"]
 
 

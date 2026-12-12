@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify one sandbox-only, content-addressed development strategy artifact."""
+"""Verify one non-live, content-addressed development strategy artifact."""
 
 from __future__ import annotations
 
@@ -27,7 +27,8 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Verify a PS development artifact and its exact publication receipt. "
-            "This lane is sandbox-only and cannot be promoted."
+            "Sandbox and testnet only. Set CUSTOS_DEVELOPMENT_PRODUCER_REPOSITORIES to the "
+            "comma-separated list of accepted producers. No promotion."
         )
     )
     parser.add_argument(
@@ -40,6 +41,7 @@ def _parser() -> argparse.ArgumentParser:
             )
         ),
     )
+    parser.add_argument("--mode", choices=("sandbox", "testnet"), default="sandbox")
     parser.add_argument("--source-sha256", required=True, type=_required_digest)
     parser.add_argument(
         "--publication-receipt-digest",
@@ -57,7 +59,7 @@ def main() -> int:
         schema_version=1,
         source_path=str(source_path),
         source_sha256=args.source_sha256,
-        trading_mode="sandbox",
+        trading_mode=args.mode,
         promotable=False,
     )
     try:
@@ -65,7 +67,14 @@ def main() -> int:
             source_ref,
             publication_receipt_digest=args.publication_receipt_digest,
             configured_root=root,
-            runtime_mode="sandbox",
+            runtime_mode=args.mode,
+            accepted_producers=frozenset(
+                item.strip()
+                for item in os.environ.get("CUSTOS_DEVELOPMENT_PRODUCER_REPOSITORIES", "").split(
+                    ","
+                )
+                if item.strip()
+            ),
         )
     except (DevelopmentSourceVerificationError, FileNotFoundError, OSError, ValueError) as exc:
         print(f"Development artifact verification failed: {exc}", file=sys.stderr)
@@ -76,7 +85,7 @@ def main() -> int:
             {
                 "schema_version": 1,
                 "verification_status": "verified",
-                "trading_mode": "sandbox",
+                "trading_mode": args.mode,
                 "promotable": False,
                 "source_sha256": args.source_sha256,
                 "publication_receipt_digest": args.publication_receipt_digest,

@@ -554,7 +554,7 @@ class RunnerCommandRuntimeCoordinator:
             development_artifact_runtime = self._development_artifact_runtime
             if development_artifact_runtime is None:
                 raise DevelopmentArtifactRuntimeBlocked(
-                    "sandbox development artifact runtime is not composed"
+                    "development artifact runtime is not composed"
                 )
             prepared = await development_artifact_runtime.prepare(
                 deployment_instance_id=verified.command.deployment_instance_id,

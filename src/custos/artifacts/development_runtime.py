@@ -1,4 +1,4 @@
-"""Sandbox-only runtime for pathless, Crucible-signed development snapshots."""
+"""Non-live runtime for pathless, Crucible-signed development snapshots."""
 
 from __future__ import annotations
 
@@ -63,7 +63,7 @@ class DevelopmentArtifactVerificationReceiptV1:
     publication_receipt_digest: str
     snapshot_digest: str
     verified_at: datetime
-    artifact_policy_id: str = "custos-sandbox-development-source-v1"
+    artifact_policy_id: str
     promotable: bool = False
 
 
@@ -192,6 +192,7 @@ class DevelopmentStrategyArtifactRuntimeV1:
                 publication_receipt_digest=snapshot.publication_receipt_digest,
                 snapshot_digest=snapshot.snapshot_digest,
                 verified_at=datetime.now(UTC),
+                artifact_policy_id=f"custos-{command.mode}-development-source-v1",
             ),
             verified_artifact=verified_artifact,
             quarantine_root=quarantined.root,
