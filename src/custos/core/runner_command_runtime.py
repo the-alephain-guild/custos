@@ -946,7 +946,7 @@ class RunnerCommandRuntimeCoordinator:
         delivered_count: int | None,
         recovery_attempt: int | None = None,
     ) -> None:
-        """Say that a pause, an archive or a replacement could not stop the node.
+        """Report which command could not stop the node.
 
         The command is retried, and from the local exhaustion boundary kept with a
         background stop; until then nothing outside the runner would show it.
@@ -959,7 +959,9 @@ class RunnerCommandRuntimeCoordinator:
             generation=verified.command.generation,
             command_kind="start_cleanup"
             if error.cleanup
-            else {"paused": "pause", "archived": "archive"}.get(lifecycle_state, "replacement"),
+            else {"paused": "pause", "archived": "archive", "stopped": "stop"}.get(
+                lifecycle_state, "replacement"
+            ),
             reason_code=error.reason_code,
             delivered_count=delivered_count,
             recovery_attempt=recovery_attempt,
@@ -1001,6 +1003,12 @@ class RunnerCommandRuntimeCoordinator:
         """
 
         instance_id = verified.command.deployment_instance_id
+        retire = getattr(self._engine_lifecycle, "retire_signed_stop", None)
+        if retire is not None:
+            try:
+                retire(str(instance_id))
+            except EngineStopIncomplete as error:
+                return error.reason_code
         if self._node_holder(instance_id) is None:
             return None
         stop = self._engine_lifecycle.stop_replaced_generation(verified)

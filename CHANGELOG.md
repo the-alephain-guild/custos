@@ -191,7 +191,7 @@ sequences.
     was refused or was cancelled, and they now stop by instance whether or not
     the deploy returned a handle: a host that still holds a node refuses the
     next deploy without one. A stop that does not finish is logged as the error
-    event `engine_stop_incomplete` (instance, generation, command kind `pause`,
+    event `engine_stop_incomplete` (instance, generation, command kind `stop`, `pause`,
     `archive`, `replacement` or `start_cleanup`, reason `node_still_reaping`,
     `stop_timeout`, `cleanup_stop_failed` or `node_still_held`, delivery count, or the recovery attempt
     for a startup recovery) and the command is retried. A start whose cleanup
@@ -204,20 +204,26 @@ sequences.
     cleanup now follows this same path. The node may still be running without
     supervision. The 180-second timeout applies separately to each bounded
     stop, and one delivery can require several stops.
+  - A signed stop now bounds each wait for the host's stop result to 180 seconds
+    by default. On timeout it reports `stop_timeout` and retries without
+    committing an applied stop or a terminal valuation. A retry in that process
+    joins the same signed Nautilus stop or consumes the result that arrived
+    between deliveries. A different command cannot reuse the result. A refusal
+    waits for the stop and any late reap even if the node is not visible yet.
+    If the host instead reports a pending
+    reap, the runner records it and acknowledges delivery without waiting for
+    that reap. A stopped refusal after exhaustion is not a terminal valuation.
     Plain stops that stay unbounded: the stop after a ready engine was found
     missing on a redelivery or a startup recovery (after a restart there is no
     node; on a redelivery the node may still be there, which is left for
-    later), the stop after a terminal event (the node has ended), and the stop
-    a stop command makes, which joins a host stop that is still going on.
+    later), and the stop after a terminal event (the node has ended).
   - At startup a damaged pending refusal now keeps its own instance down
     when a stored command copy corroborates the instance, tenant and runner.
     The runner reports `refusal_pending_stop_unreadable` and preserves the
     record. Missing or conflicting ownership evidence or an unreadable table
     still stops startup.
-  - Still open, with the stage they are registered for: the stop command's
-    own stop has no bound in the lifecycle and waits for a hanging host stop
-    (before the first live run; the operator guide says to restart the runner);
-    the ready-lost stop on a redelivery may wait for a reap (after); at
+  - Still open after the first live run: the ready-lost stop on a redelivery
+    may wait for a reap. At
     shutdown, a background stop in progress can put a supervision back after
     the supervisions were cancelled (after); a supervision is put back on a node
     that is already being stopped (after); a commit that finds the outcome

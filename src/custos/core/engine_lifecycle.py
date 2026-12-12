@@ -180,7 +180,7 @@ class EngineLifecycleConfig:
     # first start does. These attempts do not spend the engine restart budget.
     credential_read_policy: CommandDeliveryPolicy = field(default_factory=CommandDeliveryPolicy)
     # The longest a stop a command waits for may take, shutdown policy included:
-    # the stop before a refusal, and the stop of a pause, an archive or the
+    # a signed stop, the stop before a refusal, and the stop of a pause, an archive or the
     # generation a replacement replaces. A stop past it counts as a failed stop
     # and the command is tried again later. NtTradingNodeHost's own bounds add up
     # to at most 160 seconds (a 120 second shutdown confirmation, 30 to stop, 10 to
@@ -310,6 +310,10 @@ class EngineLifecycleSupervisor:
         self._uncommitted_stops: dict[
             tuple[str, int, str], tuple[EngineStopBoundary, frozenset[str]]
         ] = {}
+        # A signed host stop can finish after a delivery times out but before
+        # its retry. The host forgets completed stops, so keep the original
+        # result here until that exact command consumes it or is superseded.
+        self._signed_stops: dict[str, tuple[int, str, asyncio.Task[EngineStopBoundary]]] = {}
         # Background commits for stops whose node outlived its cancellation.
         self._reaps: set[asyncio.Task[None]] = set()
         # Instances whose node this process has started. A node lives and dies with
@@ -333,6 +337,7 @@ class EngineLifecycleSupervisor:
         authority = self._require_authorized_runtime(verified, runtime_spec, credential)
         artifact_activation_id = artifact.activation_id
         state = await self._store.load_engine_lifecycle_state(verified)
+        self.retire_signed_stop(str(authority.deployment_instance_id))
         recovered_applied = (
             state.desired_status == "applied"
             and state.applied_generation == verified.command.generation
@@ -426,6 +431,7 @@ class EngineLifecycleSupervisor:
             await self._apply_stop(delivery_id=delivery_id, verified=verified, authority=authority)
             return
         await self._store.load_engine_lifecycle_state(verified)
+        self.retire_signed_stop(str(authority.deployment_instance_id))
         await self._store.record_in_progress_lease(
             delivery_id=delivery_id,
             verified=verified,
@@ -477,7 +483,7 @@ class EngineLifecycleSupervisor:
         if remembered is not None:
             boundary, causes = remembered
         else:
-            boundary = await self._stop_at_boundary(instance_id, verified)
+            boundary = await self._bounded_stop_boundary(instance_id, verified)
             causes = boundary.stop_causes()
             if not boundary.node_was_running and (
                 state.in_progress_before
@@ -1151,6 +1157,75 @@ class EngineLifecycleSupervisor:
                 )
                 await self._sleep(delay)
 
+    def retire_signed_stop(self, instance_id: str) -> None:
+        """Require any earlier signed stop to finish before another action takes over.
+
+        A host can still be preparing stop recovery when it reports no node.
+        A refusal must also wait for a reap returned after the last timeout.
+        """
+        pending = self._signed_stops.get(instance_id)
+        if pending is None:
+            return
+        task = pending[2]
+        if not task.done():
+            raise EngineStopIncomplete("stop_timeout")
+        if not task.cancelled() and task.exception() is None:
+            boundary = task.result()
+            if not boundary.reaped:
+                reap = boundary.reap
+                if (
+                    not asyncio.isfuture(reap)
+                    or not reap.done()
+                    or reap.cancelled()
+                    or reap.exception() is not None
+                ):
+                    raise EngineStopIncomplete("node_still_reaping")
+        del self._signed_stops[instance_id]
+
+    async def _capture_signed_stop(self, instance_id: str, verified) -> EngineStopBoundary:
+        boundary = await self._stop_at_boundary(instance_id, verified)
+        if boundary.reap is not None and not asyncio.isfuture(boundary.reap):
+            # The engine contract allows any awaitable. A late result must be
+            # observable both by a retry and by the exhaustion path.
+            boundary = replace(boundary, reap=asyncio.ensure_future(boundary.reap))
+        return boundary
+
+    async def _signed_stop_boundary(self, instance_id: str, verified) -> EngineStopBoundary:
+        identity = (verified.command.generation, verified.command_fingerprint)
+        pending = self._signed_stops.get(instance_id)
+        if pending is None or pending[:2] != identity:
+            self.retire_signed_stop(instance_id)
+            task = asyncio.create_task(self._capture_signed_stop(instance_id, verified))
+            # A cancelled delivery can be the last waiter in this process.
+            # Observe errors even then. A retry still receives the original result.
+            task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+            self._signed_stops[instance_id] = (*identity, task)
+        else:
+            task = pending[2]
+        done, _ = await asyncio.wait({task}, timeout=self._config.refusal_stop_timeout_secs)
+        if not done:
+            raise EngineStopIncomplete("stop_timeout")
+        del self._signed_stops[instance_id]
+        return task.result()
+
+    async def _bounded_stop_boundary(self, instance_id: str, verified=None) -> EngineStopBoundary:
+        """Bound the caller's wait, keeping the host's single-flight stop intact.
+
+        A timeout gives us no boundary to commit. An actual boundary with a
+        pending reap must still reach the signed stop's durable recovery path.
+        """
+        try:
+            if verified is not None and callable(
+                getattr(self._engine, "stop_at_signed_boundary", None)
+            ):
+                return await self._signed_stop_boundary(instance_id, verified)
+            return await asyncio.wait_for(
+                self._stop_at_boundary(instance_id, verified),
+                timeout=self._config.refusal_stop_timeout_secs,
+            )
+        except TimeoutError as error:
+            raise EngineStopIncomplete("stop_timeout") from error
+
     async def _stop_within_bound(self, instance_id: str) -> None:
         """Stop the instance's node for a command, or raise EngineStopIncomplete.
 
@@ -1162,13 +1237,7 @@ class EngineLifecycleSupervisor:
         engine's stop that is still going on.
         """
 
-        try:
-            boundary = await asyncio.wait_for(
-                self._stop_at_boundary(instance_id),
-                timeout=self._config.refusal_stop_timeout_secs,
-            )
-        except TimeoutError as error:
-            raise EngineStopIncomplete("stop_timeout") from error
+        boundary = await self._bounded_stop_boundary(instance_id)
         if not boundary.reaped:
             raise EngineStopIncomplete("node_still_reaping")
 

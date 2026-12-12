@@ -1722,7 +1722,7 @@ async def test_a_new_generation_failing_after_the_old_one_stopped_is_not_watched
 # --- pause, archive and replacement stops are bounded too ---------------------------
 
 
-_KIND = {"paused": "pause", "archived": "archive"}
+_KIND = {"paused": "pause", "archived": "archive", "stopped": "stop"}
 
 
 async def _non_running_scenario(tmp_path, lifecycle_state: str, *, engine=None, config=None):
@@ -1767,8 +1767,8 @@ async def test_a_pause_or_archive_whose_node_is_left_to_its_reap_is_retried_not_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("lifecycle_state", ["paused", "archived"])
-async def test_a_pause_or_archive_whose_stop_never_returns_is_retried_once_its_bound_passes(
+@pytest.mark.parametrize("lifecycle_state", ["paused", "archived", "stopped"])
+async def test_a_non_running_command_whose_stop_never_returns_is_retried_once_its_bound_passes(
     tmp_path, lifecycle_state
 ) -> None:
     scenario = await _non_running_scenario(tmp_path, lifecycle_state, config=_bounded_config(0.05))
@@ -1781,14 +1781,101 @@ async def test_a_pause_or_archive_whose_stop_never_returns_is_retried_once_its_b
     scenario.engine.stop = hanging_stop
 
     with capture_logs() as logs:
-        result, _ = await asyncio.wait_for(scenario.deliver_once(1), 2)
+        result, delivery = await asyncio.wait_for(scenario.deliver_once(1), 2)
 
     assert result.status is RunnerCommandRuntimeStatus.RETRY_SCHEDULED
+    assert delivery.events[-1].startswith("nak:")
+    assert not {"ack", "term"}.intersection(delivery.events)
+    assert scenario.second_generation_facts() == []
     assert scenario.supervised_generation == 1
     (incomplete,) = _events(logs, "engine_stop_incomplete")
     assert incomplete["reason_code"] == "stop_timeout"
     assert incomplete["command_kind"] == _KIND[lifecycle_state]
     await scenario.close()
+
+
+@pytest.mark.asyncio
+async def test_stop_in_flight_without_a_holder_cannot_be_refused_as_stopped(tmp_path):
+    scenario = await _non_running_scenario(tmp_path, "stopped", config=_bounded_config(0.05))
+    scenario.hold_background()
+    scenario.engine.running = False
+    result = asyncio.get_running_loop().create_future()
+    reap = asyncio.get_running_loop().create_future()
+
+    async def preparing_stop(verified):
+        assert verified is scenario.second
+        return await asyncio.shield(result)
+
+    scenario.engine.stop_at_signed_boundary = preparing_stop
+    try:
+        assert scenario.engine.node_holder() is None
+        outcome, delivery = await asyncio.wait_for(scenario.deliver_once(POLICY.max_deliver), 2)
+        assert outcome.status is RunnerCommandRuntimeStatus.DEFERRED_AWAITING_REFUSAL_STOP
+        assert delivery.events[-1] == "ack"
+        assert scenario.second_generation_facts() == []
+        await scenario.run_background_attempts(1)
+        assert scenario.running_at_signing == []
+        result.set_result(
+            EngineStopBoundary(
+                stop_requested_at=datetime.now(UTC),
+                node_was_running=True,
+                stopped_gracefully=False,
+                run_task_failed=False,
+                reaped=False,
+                stop_effective_at=None,
+                reap=reap,
+            )
+        )
+        await scenario.run_background_attempts(1)
+        assert scenario.running_at_signing == []
+        assert (await scenario.pending()).stage == "stop"
+        reap.set_result(datetime.now(UTC))
+        await scenario.run_background_attempts(1)
+        assert scenario.running_at_signing == [False]
+        assert scenario.second_generation_facts() == [("retry_exhausted", "stopped")]
+        assert await scenario.pending() is None
+    finally:
+        if not result.done():
+            result.cancel()
+        if not reap.done():
+            reap.cancel()
+        await scenario.close()
+
+
+@pytest.mark.asyncio
+async def test_a_hung_stop_at_exhaustion_keeps_the_node_supervised_and_unsigned(tmp_path):
+    scenario = await _non_running_scenario(tmp_path, "stopped", config=_bounded_config(0.05))
+    scenario.hold_background()
+    can_finish = asyncio.Event()
+    stop = scenario.engine.stop
+
+    async def blocked(instance):
+        await can_finish.wait()
+        await stop(instance)
+
+    scenario.engine.stop = blocked
+    try:
+        with capture_logs() as logs:
+            result, delivery = await asyncio.wait_for(scenario.deliver_once(POLICY.max_deliver), 2)
+        assert result.status is RunnerCommandRuntimeStatus.DEFERRED_AWAITING_REFUSAL_STOP
+        assert delivery.events[-1] == "ack"
+        assert (await scenario.pending()).stage == "stop"
+        assert scenario.supervised_generation == 1
+        assert scenario.engine.running
+        assert scenario.running_at_signing == []
+        assert scenario.second_generation_facts() == []
+        (incomplete,) = _events(logs, "engine_stop_incomplete")
+        assert incomplete["command_kind"] == "stop"
+        assert incomplete["reason_code"] == "stop_timeout"
+        can_finish.set()
+        await scenario.run_background_attempts(1)
+        assert not scenario.engine.running
+        assert scenario.running_at_signing == [False]
+        assert scenario.second_generation_facts() == [("retry_exhausted", "stopped")]
+        assert await scenario.pending() is None
+    finally:
+        can_finish.set()
+        await scenario.close()
 
 
 @pytest.mark.asyncio
