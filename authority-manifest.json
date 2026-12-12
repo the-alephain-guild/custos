@@ -132,6 +132,21 @@
       "ready_receipt_published": true
     },
     {
+      "role": "runtime_admission_vectors_v1",
+      "path": "docs/authority/runtime-admission-vectors-v1.json",
+      "contract_only": true
+    },
+    {
+      "role": "runtime_candidate_declaration_schema_v1",
+      "path": "docs/gateway-contract/v1/runtime_candidate_declaration_v1.schema.json",
+      "contract_only": true
+    },
+    {
+      "role": "runtime_admission_revocation_list_schema_v1",
+      "path": "docs/gateway-contract/v1/runtime_admission_revocation_list_v1.schema.json",
+      "contract_only": true
+    },
+    {
       "role": "runtime_candidate_acceptance_schema_v1",
       "path": "docs/gateway-contract/v1/runtime_candidate_acceptance_v1.schema.json",
       "contract_only": true
