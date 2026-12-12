@@ -312,7 +312,8 @@ def parse_development_material_resolution(
     if (
         source_document.get("schema_version") != 1
         or source_document.get("source_sha256") != snapshot.source_sha256
-        or source_document.get("trading_mode") != "sandbox"
+        or command.mode not in ("sandbox", "testnet")
+        or source_document.get("trading_mode") != command.mode
         or source_document.get("promotable") is not False
         or not isinstance(source_document.get("source_path"), str)
         or not Path(source_document["source_path"]).is_absolute()

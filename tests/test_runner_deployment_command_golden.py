@@ -135,6 +135,44 @@ def test_crucible_golden_commands_parse_through_real_signature_verifier(
         assert spec.promotion_evidence_digest is None
 
 
+def _development_case(mode: str, **fields: object) -> dict:
+    from custos.contracts.deployment import canonical_deployment_spec_digest
+
+    case = next(case for case in _fixture()["cases"] if case["name"].endswith("development_source"))
+    event = case["event_document"]
+    payload = event["payload"]
+    spec = payload["deployment_spec"]
+    event["event_plane"]["trading_mode"] = payload["mode"] = spec["trading_mode"] = mode
+    case["subject"] = case["subject"].rsplit(".", 1)[0] + "." + mode
+    if mode == "testnet":
+        spec["execution_channel"]["channel_type"] = "testnet_venue"
+        spec["execution_config"]["sandbox"] = None
+    spec.update(fields)
+    payload["deployment_spec_digest"] = canonical_deployment_spec_digest(spec)
+    return case
+
+
+def _parse_signed(case: dict) -> CrucibleRunnerDeploymentCommandV1:
+    data, verifier = _signed(case)
+    verifier.verify(subject=case["subject"], data=data)
+    return CrucibleRunnerDeploymentCommandV1.from_verified_signed_envelope(
+        signed_envelope_bytes=data, subject=case["subject"]
+    )
+
+
+def test_testnet_development_command_checks_mode_and_rejects_promotion() -> None:
+    for mode in ("sandbox", "testnet"):
+        command = _parse_signed(_development_case(mode))
+        assert command.to_runtime_spec().trading_mode.value == mode
+        for field in ("promotion_id", "promotion_evidence_digest"):
+            with pytest.raises(ValueError, match="cannot be promoted"):
+                _parse_signed(_development_case(mode, **{field: "x"}))
+    with pytest.raises(ValueError, match="development source"):
+        _parse_signed(_development_case("live"))
+    with pytest.raises(ValueError, match="trading_mode"):
+        _parse_signed(_development_case("testnet", trading_mode="sandbox"))
+
+
 def test_outer_trading_mode_alias_is_rejected_without_fallback() -> None:
     case = deepcopy(_fixture()["cases"][0])
     payload = case["event_document"]["payload"]

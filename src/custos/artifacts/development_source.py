@@ -1,4 +1,4 @@
-"""Custos-owned verification for sandbox-only content-addressed development artifacts."""
+"""Custos-owned verification for non-promotable content-addressed development artifacts."""
 
 from __future__ import annotations
 
@@ -125,9 +125,9 @@ def verify_development_source(
 ) -> VerifiedDevelopmentSourceV1:
     """Resolve and verify a local ref without permitting production fallback."""
 
-    if runtime_mode != "sandbox" or source_ref.trading_mode != "sandbox":
+    if runtime_mode not in ("sandbox", "testnet") or source_ref.trading_mode != runtime_mode:
         raise DevelopmentSourceVerificationError(
-            "development source is restricted to sandbox runtime"
+            "development source is restricted to sandbox or testnet with matching mode"
         )
     if source_ref.promotable:
         raise DevelopmentSourceVerificationError("development source must not be promotable")
@@ -222,7 +222,7 @@ def verify_development_artifact(
         or receipt["publication_kind"] != _PUBLICATION_KIND
         or receipt["source_digest_profile"] != DEVELOPMENT_SOURCE_DIGEST_PROFILE
         or receipt["source_sha256"] != source_ref.source_sha256
-        or receipt["trading_mode"] != "sandbox"
+        or receipt["trading_mode"] != source_ref.trading_mode
         or receipt["promotable"] is not False
         or receipt["external_publication_completed"] is not False
         or not isinstance(receipt["strategy_coordinate"], str)

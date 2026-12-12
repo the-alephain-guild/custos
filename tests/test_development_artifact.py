@@ -35,7 +35,9 @@ def _descriptor(path: str, content: bytes) -> dict[str, object]:
     }
 
 
-def _store(root: Path, producer: str = PS_PRODUCER) -> tuple[DevelopmentSourceRefV1, str, Path]:
+def _store(
+    root: Path, producer: str = PS_PRODUCER, *, mode: str = "sandbox"
+) -> tuple[DevelopmentSourceRefV1, str, Path]:
     wheel = b"deterministic development wheel"
     strategy_manifest = _canonical(
         {
@@ -93,7 +95,7 @@ def _store(root: Path, producer: str = PS_PRODUCER) -> tuple[DevelopmentSourceRe
             "strategy_source_tree_sha256": source_tree_digest,
             "toolkit_source_sha256": toolkit_digest,
             "toolkit_version": "0.1.0",
-            "trading_mode": "sandbox",
+            "trading_mode": mode,
         }
     )
     receipt_digest = hashlib.sha256(receipt).hexdigest()
@@ -105,12 +107,28 @@ def _store(root: Path, producer: str = PS_PRODUCER) -> tuple[DevelopmentSourceRe
             schema_version=1,
             source_path=str(source_root),
             source_sha256=source_digest,
-            trading_mode="sandbox",
+            trading_mode=mode,
             promotable=False,
         ),
         receipt_digest,
         source_root,
     )
+
+
+@pytest.mark.parametrize(("mode", "other"), [("testnet", "sandbox"), ("sandbox", "testnet")])
+def test_development_artifact_mode_binding(tmp_path: Path, mode: str, other: str) -> None:
+    ref, digest, _ = _store(tmp_path, mode=mode)
+    options = dict(
+        publication_receipt_digest=digest, configured_root=tmp_path, accepted_producers=ACCEPTED
+    )
+    with pytest.raises(DevelopmentSourceVerificationError):
+        verify_development_artifact(ref, runtime_mode=other, **options)
+    with pytest.raises(DevelopmentSourceVerificationError, match="receipt authority differs"):
+        verify_development_artifact(
+            ref.model_copy(update={"trading_mode": other}), runtime_mode=other, **options
+        )
+    verified = verify_development_artifact(ref, runtime_mode=mode, **options)
+    assert verified.publication_receipt["trading_mode"] == mode
 
 
 def test_development_artifact_verifies_minimal_local_manifest(tmp_path: Path) -> None:

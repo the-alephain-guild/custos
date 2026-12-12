@@ -205,11 +205,13 @@ class CrucibleRunnerDeploymentCommandV1(BaseModel):
         if source.snapshot.definition_id != strategy_id:
             raise ValueError("deployment_spec artifact source differs from strategy_id")
         if isinstance(source, DevelopmentArtifactSourceV1) and (
-            self.mode != "sandbox"
+            self.mode not in ("sandbox", "testnet")
             or spec.get("promotion_id") is not None
             or spec.get("promotion_evidence_digest") is not None
         ):
-            raise ValueError("development source is sandbox-only and cannot be promoted")
+            raise ValueError(
+                "development source requires sandbox or testnet and cannot be promoted"
+            )
         _required_timestamp(self.issued_at, "issued_at")
         return self
 

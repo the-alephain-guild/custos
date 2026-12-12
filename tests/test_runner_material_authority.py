@@ -363,6 +363,23 @@ def _strategy_material_fixture() -> tuple[
     return command, response
 
 
+@pytest.mark.parametrize("mode", ["sandbox", "testnet"])
+def test_material_ref_must_match_development_mode(mode: str) -> None:
+    command = _command().model_copy(update={"mode": mode})
+    response = _response(command)
+    for invalid in ("live", None, "sandbox" if mode == "testnet" else "testnet"):
+        response["development_source_ref"]["trading_mode"] = invalid
+        with pytest.raises(RunnerMaterialResolutionError, match="development source ref"):
+            parse_development_material_resolution(
+                response, command=command, command_fingerprint=command.command_fingerprint
+            )
+    response["development_source_ref"]["trading_mode"] = mode
+    material = parse_development_material_resolution(
+        response, command=command, command_fingerprint=command.command_fingerprint
+    )
+    assert material.source_ref.trading_mode == mode
+
+
 def test_development_material_resolution_accepts_exact_instance_binding() -> None:
     command = _command()
 
