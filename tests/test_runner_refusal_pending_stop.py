@@ -1430,3 +1430,53 @@ async def test_ending_the_supervision_before_a_pause_renews_the_delivery(tmp_pat
     assert delivery.events.count("in_progress") >= 2
     assert delivery.events[-1] == "ack"
     await scenario.close()
+
+
+# --- putting a supervision back, after a stop that failed -----------------------
+
+
+@pytest.mark.asyncio
+async def test_a_stop_that_fails_once_the_node_is_gone_does_not_put_its_supervision_back(
+    tmp_path,
+) -> None:
+    scenario = _PendingScenario(tmp_path)
+    await scenario.start_first_generation()
+    scenario.read_answers(REJECTED)
+
+    async def stops_then_raises(instance):
+        scenario.engine.events.append("stop")
+        scenario.engine.running = False
+        raise RuntimeError("shutdown preserve confirmation timed out")
+
+    scenario.engine.stop = stops_then_raises
+
+    result, _ = await scenario.deliver_once(1)
+
+    assert result.status is RunnerCommandRuntimeStatus.RETRY_SCHEDULED
+    assert scenario.engine.running is False
+    # Nothing is left to watch: a supervision put back now would wait on a node that
+    # no longer exists.
+    assert scenario.supervised_generation is None
+    assert scenario.second_generation_facts() == []
+    await scenario.close()
+
+
+@pytest.mark.asyncio
+async def test_a_supervision_is_not_put_back_on_a_node_of_another_generation(tmp_path) -> None:
+    engine = _GenerationEngine()
+    scenario = _PendingScenario(tmp_path, engine=engine)
+    await scenario.start_first_generation()
+    engine.generation = 1
+    context = await scenario.coordinator._suspend_engine_supervision(scenario.instance)
+    # The node the engine reports now runs another generation than the one watched.
+    engine.generation = 2
+
+    with capture_logs() as logs:
+        scenario.coordinator._resume_supervision(context)
+        await asyncio.sleep(0.01)
+
+    assert scenario.supervised_generation is None
+    (unsupervised,) = _events(logs, "replacement_node_unsupervised")
+    assert unsupervised["supervised_generation"] == 1
+    assert unsupervised["node_generation"] == 2
+    await scenario.close()
