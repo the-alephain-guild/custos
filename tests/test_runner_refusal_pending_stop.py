@@ -1480,3 +1480,146 @@ async def test_a_supervision_is_not_put_back_on_a_node_of_another_generation(tmp
     assert unsupervised["supervised_generation"] == 1
     assert unsupervised["node_generation"] == 2
     await scenario.close()
+
+
+# --- a first start whose cleanup cannot stop its node -----------------------------
+
+
+async def _first_start_scenario(tmp_path, *, engine, config=None):
+    scenario = _PendingScenario(tmp_path, engine=engine, config=config)
+    await scenario.record_first_generation_only()
+    # The first generation's own activation, which a quarantine is committed with.
+    scenario.coordinator._artifact_runtime = _ArtifactRuntime()
+    return scenario
+
+
+@pytest.mark.asyncio
+async def test_a_first_start_whose_cleanup_stop_fails_is_never_signed_stopped_while_it_runs(
+    tmp_path,
+) -> None:
+    engine = _GenerationEngine()
+    scenario = await _first_start_scenario(tmp_path, engine=engine)
+    scenario.hold_background()
+    # The node starts but never becomes ready, and its stop cannot be confirmed:
+    # the host keeps it registered and refuses to deploy the instance again.
+    engine.fail_ready_for = {1}
+    engine.fail_stop_of = {1}
+
+    statuses = []
+    for attempt in range(1, POLICY.max_deliver + 1):
+        result, _ = await asyncio.wait_for(scenario.deliver_once(attempt), 5)
+        statuses.append(result.status)
+
+    assert statuses == [RunnerCommandRuntimeStatus.RETRY_SCHEDULED] * (POLICY.max_deliver - 1) + [
+        RunnerCommandRuntimeStatus.DEFERRED_AWAITING_REFUSAL_STOP
+    ]
+    assert engine.running is True
+    assert scenario.facts_for(1) == []
+    assert (await scenario.pending()).verified.command.generation == 1
+    await scenario.close()
+
+
+@pytest.mark.asyncio
+async def test_a_first_start_cleanup_stop_that_never_returns_is_bounded(tmp_path) -> None:
+    engine = _GenerationEngine()
+    scenario = await _first_start_scenario(tmp_path, engine=engine, config=_bounded_config(0.05))
+    engine.fail_ready_for = {1}
+    never = asyncio.Event()
+
+    async def hanging_stop(instance):
+        engine.events.append("stop")
+        await never.wait()
+
+    engine.stop = hanging_stop
+
+    with capture_logs() as logs:
+        result, _ = await asyncio.wait_for(scenario.deliver_once(1), 2)
+
+    assert result.status is RunnerCommandRuntimeStatus.RETRY_SCHEDULED
+    assert engine.running is True
+    assert scenario.facts_for(1) == []
+    (incomplete,) = _events(logs, "engine_stop_incomplete")
+    assert incomplete["command_kind"] == "start_cleanup"
+    assert incomplete["reason_code"] == "stop_timeout"
+    await scenario.close()
+
+
+@pytest.mark.asyncio
+async def test_a_quarantine_is_not_signed_while_the_instance_still_holds_the_node(
+    tmp_path,
+) -> None:
+    engine = _GenerationEngine()
+    scenario = await _first_start_scenario(tmp_path, engine=engine)
+    engine.fail_ready_for = {1}
+    # Every stop returns, but the node stays: the restart budget runs out with it held.
+    engine.stop_leaves_node = True
+
+    with capture_logs() as logs:
+        result, _ = await asyncio.wait_for(scenario.deliver_once(1), 5)
+
+    assert result.status is RunnerCommandRuntimeStatus.RETRY_SCHEDULED
+    assert engine.running is True
+    assert scenario.facts_for(1) == []
+    (incomplete,) = _events(logs, "engine_stop_incomplete")
+    assert incomplete["reason_code"] == "node_still_held"
+    await scenario.close()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_handover_keeps_the_refusal_and_retries_the_newer_command(
+    tmp_path,
+) -> None:
+    scenario = _PendingScenario(tmp_path)
+    await scenario.start_first_generation()
+    scenario.hold_background()
+    await scenario.reach_boundary_with_a_stuck_stop()
+    background = scenario.pending_task()
+    third = _third_generation()
+    await scenario._record(third, "activation-3", "f")
+    scenario.use_intake(_ScriptedIntake(third))
+    delete = scenario.store.delete_refusal_pending_stop
+    failures = {"left": 1}
+
+    async def fail_once(verified):
+        if failures["left"]:
+            failures["left"] -= 1
+            raise sqlite3.OperationalError("database is locked")
+        return await delete(verified)
+
+    scenario.store.delete_refusal_pending_stop = fail_once
+    delivery = _Delivery(delivered_count=1, delivery_id="delivery-gen3")
+
+    with capture_logs() as logs:
+        result = await scenario.coordinator.process(delivery)
+
+    assert result.status is RunnerCommandRuntimeStatus.RETRY_SCHEDULED
+    assert delivery.events[-1].startswith("nak")
+    assert not background.done()
+    assert (await scenario.pending()).verified.command.generation == 2
+    (failed,) = _events(logs, "refusal_pending_stop_handover_failed")
+    assert failed["log_level"] == "error"
+    await scenario.close()
+
+
+@pytest.mark.asyncio
+async def test_a_recovery_whose_stop_does_not_finish_reports_it(tmp_path) -> None:
+    engine = _BoundaryEngine()
+    scenario = _PendingScenario(tmp_path, engine=engine, config=_bounded_config(1.0))
+    await scenario.start_first_generation()
+    scenario.read_answers(None)
+
+    try:
+        with capture_logs() as logs:
+            scenario.coordinator.schedule_recovery(scenario.second)
+            await scenario.until(lambda: bool(_events(logs, "engine_stop_incomplete")))
+        await scenario.coordinator.close_recoveries()
+
+        (incomplete,) = _events(logs, "engine_stop_incomplete")
+        assert incomplete["command_kind"] == "replacement"
+        assert incomplete["recovery_attempt"] == 1
+        assert incomplete["delivered_count"] is None
+        assert incomplete["reason_code"] == "node_still_reaping"
+    finally:
+        if engine.reap is not None and not engine.reap.done():
+            engine.reap.set_result(datetime.now(UTC))
+    await scenario.close()

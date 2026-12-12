@@ -329,3 +329,48 @@ async def test_kept_refusals_are_settled_before_any_command_is_taken() -> None:
     assert events[0] == "settle"
     assert events.index("settle") < events.index("subscribe") < events.index("consume")
     assert events.index("settle") < events.index("list_recoverable")
+
+
+@pytest.mark.asyncio
+async def test_a_failed_startup_recovery_leaves_no_command_consumer_running() -> None:
+    """The daemon cancels only the tasks it was handed; a consumer started before the
+    recovery step failed must not outlive the startup."""
+    import sqlite3
+
+    from custos.cli._daemon import _start_command_intake
+
+    stop = asyncio.Event()
+
+    class StateStore:
+        async def list_refusal_pending_stops(self):
+            return ()
+
+        async def list_recoverable_desired_command_identities(self):
+            raise sqlite3.OperationalError("database is locked")
+
+    class Client:
+        async def subscribe_control(self):
+            return object()
+
+    class Consumer:
+        async def run(self, *, client, subscription, stop):
+            await stop.wait()
+
+    with pytest.raises(sqlite3.OperationalError):
+        await _start_command_intake(
+            state_store=StateStore(),
+            command_runtime=None,
+            capability=None,
+            control_consumer=Consumer(),
+            clients={"sandbox": Client()},
+            enabled_modes=("sandbox",),
+            stop=stop,
+        )
+
+    running = [
+        task
+        for task in asyncio.all_tasks()
+        if task.get_name().startswith("crucible-runner-control-") and not task.done()
+    ]
+    stop.set()
+    assert running == []

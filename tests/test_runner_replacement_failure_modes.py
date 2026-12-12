@@ -570,7 +570,13 @@ async def test_the_unsupervised_crash_window_while_readings_are_retried_is_bound
         delays.append(delivery.events)
     result, _ = await scenario.deliver_once(POLICY.max_deliver)
 
-    assert delays == [["nak:10.0"], ["nak:30.0"], ["nak:60.0"], ["nak:120.0"]]
+    # Heartbeats may renew a delivery while it is processed; each ends with its retry.
+    assert [[event for event in events if event != "in_progress"] for events in delays] == [
+        ["nak:10.0"],
+        ["nak:30.0"],
+        ["nak:60.0"],
+        ["nak:120.0"],
+    ]
     assert sum(POLICY.backoff_for(n) for n in range(1, POLICY.max_deliver)) == 220.0
     assert result.status is RunnerCommandRuntimeStatus.TERMINAL_REJECTED
     # Nothing ran any more, so nothing was stopped before the refusal was signed.

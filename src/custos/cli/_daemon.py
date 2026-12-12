@@ -644,12 +644,20 @@ async def _start_command_intake(
         )
         for mode, subscription in subscriptions.items()
     ]
-    await _recover_durable_commands(
-        state_store=state_store,
-        command_runtime=command_runtime,
-        capability=capability,
-        held=held,
-    )
+    try:
+        await _recover_durable_commands(
+            state_store=state_store,
+            command_runtime=command_runtime,
+            capability=capability,
+            held=held,
+        )
+    except BaseException:
+        # The caller never receives these tasks, so it could not cancel them: a
+        # consumer must not go on taking commands while the runner shuts down.
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
     return tasks
 
 

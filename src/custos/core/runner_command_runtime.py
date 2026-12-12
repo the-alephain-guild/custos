@@ -307,7 +307,22 @@ class RunnerCommandRuntimeCoordinator:
                     intake=intake,
                     reason_code="refusal_unsigned",
                 )
-            await self._hand_pending_stop_over(pending, verified)
+            try:
+                await self._hand_pending_stop_over(pending, verified)
+            except Exception as error:  # noqa: BLE001 - reported and redelivered
+                _slog.error(
+                    "refusal_pending_stop_handover_failed",
+                    deployment_instance_id=str(instance),
+                    refused_generation=pending.verified.command.generation,
+                    generation=verified.command.generation,
+                    error_type=type(error).__name__,
+                )
+                await delivery.nak(delay=self._policy.backoff_for(delivery.delivered_count))
+                return RunnerCommandRuntimeResult(
+                    status=RunnerCommandRuntimeStatus.RETRY_SCHEDULED,
+                    intake=intake,
+                    reason_code=_reason_code("refusal_pending_stop_handover_failed", error),
+                )
         if pending_outcome is not None and pending_reason is not None:
             return await self._refuse_delivered(
                 delivery, intake, verified, pending_reason, outcome=pending_outcome.value
@@ -940,9 +955,9 @@ class RunnerCommandRuntimeCoordinator:
             "engine_stop_incomplete",
             deployment_instance_id=str(verified.command.deployment_instance_id),
             generation=verified.command.generation,
-            command_kind={"paused": "pause", "archived": "archive"}.get(
-                lifecycle_state, "replacement"
-            ),
+            command_kind="start_cleanup"
+            if error.cleanup
+            else {"paused": "pause", "archived": "archive"}.get(lifecycle_state, "replacement"),
             reason_code=error.reason_code,
             delivered_count=delivered_count,
             recovery_attempt=recovery_attempt,
@@ -1349,11 +1364,13 @@ class RunnerCommandRuntimeCoordinator:
         """
 
         instance_id = newer.command.deployment_instance_id
+        # The record goes first: if it cannot, the kept refusal and its background
+        # stop stay as they were and the newer command is retried.
+        await self._durability.delete_refusal_pending_stop(pending.verified)
         task = self._pending_stops.pop(instance_id, None)
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        await self._durability.delete_refusal_pending_stop(pending.verified)
         _slog.warning(
             "refusal_pending_stop_handed_over",
             deployment_instance_id=str(instance_id),

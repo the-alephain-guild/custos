@@ -122,8 +122,11 @@ sequences.
     refusal of an older generation than the desired one (`stale`) concerns a
     generation already replaced and stops nothing. The engine lifecycle's own
     quarantine (a start whose restart budget ran out, a crash with a final
-    reason) also signs `stopped` without this step: its evidence is the stop
-    that returned before it, or a node that was never deployed.
+    reason) also signs `stopped` without this step. It follows a stop that
+    returned, or a start that never deployed; before it signs, an engine that
+    reports its node is asked, and a quarantine that finds the instance still
+    holding the node signs nothing and is retried (`engine_stop_incomplete`,
+    reason `node_still_held`).
   - The stop before such a refusal is bounded (180 seconds) and keeps the
     delivery alive while it runs; a node left
     to a background reap counts as a stop that failed. A stop that fails is not
@@ -160,9 +163,19 @@ sequences.
   - A runner state directory written before this release is upgraded in place on
     first start: the new table is created and the store keeps its identity. A
     directory this release has written is refused by an earlier release
-    (`platform_storage_schema_differs`); going back means dropping the table.
-  - The engine reports which generation holds its node on every path, the
-    platform process lease included, so a failed replacement never puts the
+    (`platform_storage_schema_differs`). To go back, first make sure the table
+    `runner_refusal_pending_stop` is empty: start this release once more, which
+    signs a kept conflict and clears every other kept refusal before it takes
+    any command, and resolve any conflict it reports as
+    `refusal_pending_conflict_unsigned_after_restart`. With the runner stopped
+    and `SELECT count(*) FROM runner_refusal_pending_stop` returning 0 in the
+    database named by `--runner-fact-outbox`, run
+    `DROP TABLE runner_refusal_pending_stop`; the table's triggers go with it.
+    Dropping a kept conflict instead would let the earlier release start the
+    generation the conflict was refusing.
+  - The engine reports which generation holds its node on every path once the
+    deployment's authority is recorded, the platform process lease included, so
+    a failed replacement never puts the
     earlier generation's supervision on the newer generation's node. The command
     runtime also remembers which replacement stopped the earlier generation, and
     does not put that generation's supervision back once it has, whatever the
@@ -170,21 +183,38 @@ sequences.
     is reported as the error event `replacement_node_unsupervised`.
   - A pause, an archive and the stop of the generation a replacement replaces are
     bounded like the stop before a refusal (180 seconds, no wait for a node left
-    to a background reap). A stop that does not finish is logged as the error
+    to a background reap). So are the stops that clean up a start that failed,
+    was refused or was cancelled, and they now stop by instance whether or not
+    the deploy returned a handle: a host that still holds a node refuses the
+    next deploy without one. A stop that does not finish is logged as the error
     event `engine_stop_incomplete` (instance, generation, command kind `pause`,
-    `archive` or `replacement`, reason `node_still_reaping` or `stop_timeout`,
-    delivery count) and the command is retried; from the fifth delivery it is
-    kept and stopped in the background, so it no longer holds the runner's
-    control channel. Plain stops that stay unbounded, and why: the stop after a
-    ready engine was found missing and after a terminal event (the node has
-    already ended); the stop that cleans up a start cancelled by a command ending
-    the instance's supervision (it now runs inside that command's delivery
-    heartbeat); and the stops that clean up a start that failed. Those last run
-    while the starting command's delivery waits, so a new node that outlives its
-    cancellation there still holds the control channel; bounding them needs a
-    decision on what a start that cannot clean up does next, and is left for
-    later. A deployment that fails before it returns a handle is not stopped, as
-    before.
+    `archive`, `replacement` or `start_cleanup`, reason `node_still_reaping`,
+    `stop_timeout` or `node_still_held`, delivery count, or the recovery attempt
+    for a startup recovery) and the command is retried. A start whose cleanup
+    does not finish records no restart, deploys nothing again and quarantines
+    nothing; from the fifth delivery the command is kept and stopped in the
+    background, so it no longer holds the runner's control channel, and its
+    refusal is signed only once the node is gone. A crash restart whose cleanup
+    does not finish ends the supervision with the error event
+    `engine_supervision_ended_with_node_running`; the node is left unsupervised.
+    Plain stops that stay unbounded: the stop after a ready engine was found
+    missing on a redelivery or a startup recovery (after a restart there is no
+    node; on a redelivery the node may still be there, which is left for
+    later), the stop after a terminal event (the node has ended), and the stop
+    a stop command makes, which joins a host stop that is still going on.
+  - Still open, with the stage they are registered for: a kept conflict that
+    could not be signed after a restart is acknowledged if the same bytes
+    arrive again, and nothing in that process signs it until the next restart
+    (before the first live run); one kept refusal that cannot be decoded stops
+    the runner from starting (before the first live run); the stop command's
+    own stop has no bound in the lifecycle and waits for a hanging host stop
+    (before the first live run; the operator guide says to restart the runner);
+    the ready-lost stop on a redelivery may wait for a reap (after); at
+    shutdown, a background stop in progress can put a supervision back after
+    the supervisions were cancelled (after); a supervision is put back on a node
+    that is already being stopped (after); a commit that finds the outcome
+    already recorded returns before it removes the kept refusal, with no path
+    found to reach it (after).
   - Binance spot is not judged yet, so a live spot start is refused with
     `venue_credential_rejected:binance_spot_key_restrictions_unjudged`. OKX and
     SoDEX keep the declared scope alone. A runner composed without the reading

@@ -1770,3 +1770,56 @@ async def test_a_crash_restart_superseded_when_a_violation_quarantines_it_ends_q
     assert store.terminal == []
     assert "deploy" not in engine.events
     assert [e for e in logs if e["event"] == "engine_supervision_superseded"]
+
+
+@pytest.mark.asyncio
+async def test_a_crash_restart_whose_cleanup_cannot_stop_the_node_ends_supervision_quietly() -> (
+    None
+):
+    """The cleanup stop of a restart is bounded now: one that does not finish ends the
+    supervision with an error, instead of quarantining with the node still there or
+    ending the runner."""
+    from datetime import UTC, datetime
+
+    from structlog.testing import capture_logs
+
+    from custos.core.engine_protocol import EngineStopBoundary
+
+    verified = _verified(mode="live")
+    store = _Store(state=_ready_state(verified))
+
+    class _UnreapedEngine(_RealVenueEngine):
+        async def stop_at_boundary(self, deployment_instance_id: str):
+            self.events.append("stop_at_boundary")
+            return EngineStopBoundary(
+                stop_requested_at=datetime.now(UTC),
+                node_was_running=True,
+                stopped_gracefully=False,
+                run_task_failed=False,
+                reaped=False,
+                stop_effective_at=None,
+                reap=asyncio.get_running_loop().create_future(),
+            )
+
+    engine = _UnreapedEngine(
+        [RuntimeError("engine did not become ready") for _ in range(5)],
+        terminal_events=_crashed_engine(verified, []).terminal_events,
+    )
+    check = _RestrictionCheck(outcome=_restrictions("verified"))
+
+    with capture_logs() as logs:
+        receipt = await _restriction_supervisor(store, engine, check).supervise_once(
+            delivery_id="live-crash",
+            verified=verified,
+            runtime_spec=_LIVE_PERPETUAL_SPEC,
+            credential=_SCOPED_CREDENTIAL,
+            artifact=_Artifact(),
+        )
+
+    assert receipt is None
+    assert store.terminal == []
+    assert engine.events.count("deploy") == 1
+    assert engine.events[-1] == "stop_at_boundary"
+    (ended,) = [e for e in logs if e["event"] == "engine_supervision_ended_with_node_running"]
+    assert ended["log_level"] == "error"
+    assert ended["reason_code"] == "node_still_reaping"

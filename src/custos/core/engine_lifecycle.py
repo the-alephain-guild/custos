@@ -16,6 +16,7 @@ from custos.core.engine_protocol import (
     EngineDependencyUnavailable,
     EngineDeploymentRefused,
     EngineLifecycleAuthority,
+    EngineNodeCapacity,
     EngineReadyReceipt,
     EngineStopBoundary,
     EngineTerminalEvent,
@@ -141,14 +142,22 @@ class EngineStopIncomplete(EngineLifecycleBlocked):
     """A stop that did not finish within its bound; the command is tried again later.
 
     ``reason_code`` is ``node_still_reaping`` when the engine left a node that
-    outlived its cancellation to a background reap, and ``stop_timeout`` when the
-    stop had not returned by ``refusal_stop_timeout_secs``. The engine's stop goes
-    on either way; the next attempt joins it.
+    outlived its cancellation to a background reap, ``stop_timeout`` when the stop
+    had not returned by ``refusal_stop_timeout_secs``, and ``node_still_held`` when
+    a quarantine found the instance still holding the engine's node. The engine's
+    stop goes on either way; the next attempt joins it. ``cleanup`` marks the stop
+    of a start that failed, as opposed to the stop a command asked for.
     """
 
-    def __init__(self, reason_code: Literal["node_still_reaping", "stop_timeout"]) -> None:
+    def __init__(
+        self,
+        reason_code: Literal["node_still_reaping", "stop_timeout", "node_still_held"],
+        *,
+        cleanup: bool = False,
+    ) -> None:
         super().__init__(f"engine stop incomplete: {reason_code}")
         self.reason_code = reason_code
+        self.cleanup = cleanup
         self.code = _ClosedReasonCode(reason_code)
 
 
@@ -632,6 +641,18 @@ class EngineLifecycleSupervisor:
                 artifact_activation_id=artifact_activation_id,
                 artifact_policy_id=artifact_policy_id,
             )
+        except EngineStopIncomplete as incomplete:
+            # The restart could not stop what it deployed, or would quarantine an
+            # instance that still holds the node. Nothing is signed and the node is
+            # left as it is, unsupervised: reported, and not raised, since an error
+            # here would end the runner's supervision of every instance.
+            log.error(
+                "engine_supervision_ended_with_node_running",
+                deployment_instance_id=str(authority.deployment_instance_id),
+                generation=authority.generation,
+                reason_code=incomplete.reason_code,
+            )
+            return None
         except RunnerStateSupersededError:
             # A newer command was recorded while the restart was under way: it owns
             # the instance now. Every write of the restart checks for that, and a
@@ -756,8 +777,7 @@ class EngineLifecycleSupervisor:
                     reason_code=exc.reason_code,
                     detail=str(exc),
                 )
-                if handle is not None:
-                    await self._engine.stop(str(authority.deployment_instance_id))
+                await self._stop_start_leftover(authority)
                 await self._quarantine(
                     delivery_id=delivery_id,
                     verified=verified,
@@ -771,7 +791,20 @@ class EngineLifecycleSupervisor:
                 # instance also covers a deploy cancelled before it returned a
                 # handle. A cancellation is not a failed attempt, so nothing is
                 # recorded and the restart budget is untouched.
-                await self._engine.stop(str(authority.deployment_instance_id))
+                try:
+                    await self._stop_start_leftover(authority)
+                except Exception as stop_error:  # noqa: BLE001 - the cancellation goes on
+                    log.error(
+                        "engine_start_cancel_stop_incomplete",
+                        deployment_instance_id=str(authority.deployment_instance_id),
+                        generation=authority.generation,
+                        error_type=type(stop_error).__name__,
+                        reason_code=(
+                            stop_error.reason_code
+                            if isinstance(stop_error, EngineStopIncomplete)
+                            else None
+                        ),
+                    )
                 raise
             except Exception as exc:  # noqa: BLE001 - typed terminal mapping below
                 try:
@@ -794,8 +827,12 @@ class EngineLifecycleSupervisor:
                     error=error,
                     restart_count=restart_count,
                 )
-                if handle is not None:
-                    await self._engine.stop(str(authority.deployment_instance_id))
+                # By instance, whatever this attempt got back: a deploy can fail after
+                # its node was registered, and a host that still holds a node refuses
+                # the next deploy without a handle. A stop that does not finish ends
+                # the start here, unrecorded: nothing is deployed again and nothing
+                # is quarantined while the node may run.
+                await self._stop_start_leftover(authority)
                 reason_code = (
                     "engine_ready_timeout"
                     if isinstance(exc, TimeoutError)
@@ -856,6 +893,14 @@ class EngineLifecycleSupervisor:
         artifact_activation_id: str,
         artifact_policy_id: str | None,
     ) -> None:
+        # The quarantine says the instance is stopped. Every path here has stopped
+        # the engine or never started it; an engine that reports its node is still
+        # asked, and a node it still reports is not signed over.
+        instance_id = str(verified.command.deployment_instance_id)
+        if isinstance(self._engine, EngineNodeCapacity):
+            holder = self._engine.node_holder()
+            if holder is not None and holder.deployment_instance_id == instance_id:
+                raise EngineStopIncomplete("node_still_held")
         await self._store.commit_verified_command_outcome_and_enqueue_fact(
             delivery_id=delivery_id,
             verified=verified,
@@ -863,8 +908,6 @@ class EngineLifecycleSupervisor:
             reason_code=reason_code,
             engine_handle=None,
             observed_status="quarantined",
-            # Every path here has stopped the engine or never started it, so the
-            # instance is observed stopped whatever the command asked for.
             lifecycle_state="stopped",
             artifact_activation_id=artifact_activation_id,
             artifact_policy_id=artifact_policy_id,
@@ -1125,6 +1168,14 @@ class EngineLifecycleSupervisor:
             raise EngineStopIncomplete("stop_timeout") from error
         if not boundary.reaped:
             raise EngineStopIncomplete("node_still_reaping")
+
+    async def _stop_start_leftover(self, authority: EngineLifecycleAuthority) -> None:
+        """Stop what a failed start may have left running, within the same bound."""
+
+        try:
+            await self._stop_within_bound(str(authority.deployment_instance_id))
+        except EngineStopIncomplete as error:
+            raise EngineStopIncomplete(error.reason_code, cleanup=True) from error
 
     def stopped_earlier_generation_for(self, verified: Any) -> bool:
         """Whether an apply of this very command stopped the instance's earlier
