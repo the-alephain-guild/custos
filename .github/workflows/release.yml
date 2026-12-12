@@ -52,6 +52,23 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Check release source against main
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C "$GITHUB_WORKSPACE" fetch --no-tags origin refs/heads/main:refs/remotes/origin/main || exit 2
+          case "$GITHUB_EVENT_NAME" in
+            push)
+              [[ "$GITHUB_REF" == "refs/tags/$GITHUB_REF_NAME" ]] || exit 2
+              git -C "$GITHUB_WORKSPACE" fetch --no-tags origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME" || exit 2
+              ;;
+            workflow_dispatch)
+              [[ "$GITHUB_REF" == refs/heads/main ]] || exit 2
+              ;;
+            *) exit 2 ;;
+          esac
+          python3 scripts/check_main_ancestry.py --source-revision "$GITHUB_SHA" --source-ref "$GITHUB_REF" --check-head
+
       - name: Install pinned uv action
         uses: astral-sh/setup-uv@8d55fbecc275b1c35dbe060458839f8d30439ccf # v3
 

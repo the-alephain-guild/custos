@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
+import shutil
 import subprocess
 import tomllib
 from pathlib import Path
 
+import yaml
+
 from custos.cli.subcommands import _build_parser
+from tests.test_main_ancestry import commit, git
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "release.yml"
@@ -70,6 +75,98 @@ def test_production_gate_checks_out_history_for_extraction_baseline() -> None:
     history = text.index("fetch-depth: 0", checkout)
     extraction = text.index("scripts/check-toolkit-extraction.py", history)
     assert checkout < history < extraction
+
+
+def test_release_source_is_checked_on_every_trigger_before_any_build() -> None:
+    workflow = yaml.load(_read(), Loader=yaml.BaseLoader)
+    assert set(workflow["on"]) == {"push", "workflow_dispatch"}
+    assert workflow["on"]["push"]["tags"] == ["v[0-9]+.[0-9]+.[0-9]+"]
+    job = workflow["jobs"]["build-docker"]
+    steps = job["steps"]
+    assert [step["name"] for step in steps[:3]] == [
+        "Validate source and immutable discovery tag",
+        "Check out exact source",
+        "Check release source against main",
+    ]
+    checkout, check = steps[1:3]
+    assert checkout["uses"].startswith("actions/checkout@")
+    assert checkout["with"]["fetch-depth"] == "0"
+    assert set(check) == {"name", "shell", "run"}
+    assert check["shell"] == "bash"
+    assert "continue-on-error" not in job
+    assert "if" not in job
+    assert "main_ancestry" not in _read().split("receipt = {", 1)[1].split("receipt_path", 1)[0]
+    run = check["run"]
+    assert run.startswith("set -euo pipefail\n")
+    main = 'git -C "$GITHUB_WORKSPACE" fetch --no-tags origin refs/heads/main:refs/remotes/origin/main || exit 2'
+    tag = 'git -C "$GITHUB_WORKSPACE" fetch --no-tags origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME" || exit 2'
+    assert run.index(main) < run.index("push)") < run.index(tag) < run.index("workflow_dispatch)")
+    assert run.strip().endswith(
+        'python3 scripts/check_main_ancestry.py --source-revision "$GITHUB_SHA" --source-ref "$GITHUB_REF" --check-head'
+    )
+
+
+def test_release_step_uses_fresh_history_for_manual_and_tag_builds(tmp_path: Path) -> None:
+    workflow = yaml.load(_read(), Loader=yaml.BaseLoader)
+    step = workflow["jobs"]["build-docker"]["steps"][2]
+    assert step["name"] == "Check release source against main"
+    origin = tmp_path / "origin"
+    checkout = tmp_path / "release checkout"
+    origin.mkdir()
+    git(origin, "init", "--quiet", "--initial-branch=main")
+    git(origin, "config", "user.name", "Workflow Fixture")
+    git(origin, "config", "user.email", "workflow@example.invalid")
+    scripts = origin / "scripts"
+    scripts.mkdir()
+    shutil.copyfile(ROOT / "scripts/check_main_ancestry.py", scripts / "check_main_ancestry.py")
+    assert git(origin, "status", "--short") == "?? scripts/"
+    git(origin, "add", "--", "scripts/check_main_ancestry.py")
+    git(origin, "commit", "--quiet", "-m", "initial", "--", "scripts/check_main_ancestry.py")
+    baseline = git(origin, "rev-parse", "HEAD")
+    git(tmp_path, "clone", "--quiet", "--no-tags", str(origin), str(checkout))
+    released = commit(origin, "release commit")
+    git(origin, "tag", "-a", "-m", "release", "v1.2.3", released)
+    assert not git(origin, "status", "--short")
+    git(origin, "switch", "--quiet", "-c", "topic", baseline)
+    side = commit(origin, "side branch")
+    git(origin, "tag", "v1.2.4", side)
+    git(checkout, "fetch", "--quiet", "--no-tags", "origin", "refs/heads/topic")
+    assert git(checkout, "rev-parse", "refs/remotes/origin/main") == baseline
+    assert not git(checkout, "status", "--short")
+    git(checkout, "switch", "--quiet", "--detach", "FETCH_HEAD")
+
+    def execute(event: str, ref: str, source: str) -> int:
+        result = subprocess.run(
+            ["bash", "-c", step["run"]],
+            cwd=checkout,
+            env={
+                "PATH": os.environ["PATH"],
+                "GIT_ALLOW_PROTOCOL": "file",
+                "GITHUB_WORKSPACE": str(checkout),
+                "GITHUB_EVENT_NAME": event,
+                "GITHUB_REF": ref,
+                "GITHUB_REF_NAME": ref.rsplit("/", 1)[1],
+                "GITHUB_SHA": source,
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return result.returncode
+
+    assert execute("push", "refs/tags/v1.2.4", side) == 2
+    assert git(checkout, "rev-parse", "refs/remotes/origin/main") == released
+    assert git(checkout, "rev-parse", "refs/tags/v1.2.4") == side
+    assert execute("workflow_dispatch", "refs/heads/main", side) == 2
+    assert execute("workflow_dispatch", "refs/heads/main", released) == 2
+    assert not git(checkout, "status", "--short")
+    git(checkout, "switch", "--quiet", "--detach", released)
+    assert execute("workflow_dispatch", "refs/heads/main", released) == 0
+    assert execute("push", "refs/tags/v1.2.3", released) == 0
+    assert execute("push", "refs/tags/v1.2.4", released) == 2
+    assert execute("push", "refs/tags/v1.2.5", released) == 2
+    assert execute("workflow_dispatch", "refs/tags/v1.2.3", released) == 2
+    assert execute("push", "refs/heads/main", released) == 2
 
 
 def test_runtime_is_fully_tested_before_wheels_and_image_publication() -> None:
