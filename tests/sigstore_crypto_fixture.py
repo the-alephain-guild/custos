@@ -14,6 +14,8 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID, ObjectIdentifier
+from pyasn1.codec.der.encoder import encode as der_encode
+from pyasn1.type.char import UTF8String
 from sigstore._internal.sct import _pack_digitally_signed
 from sigstore._utils import KeyID
 from sigstore_protobuf_specs.dev.sigstore.bundle import v1 as bundle_v1
@@ -149,6 +151,7 @@ def _leaf_certificate(
     identity: str,
     issuer: str,
     repository_coordinate: str = _GITHUB_REPOSITORY_COORDINATE,
+    workflow_claims: dict[ObjectIdentifier, str] | None = None,
 ) -> x509.Certificate:
     leaf_public_key = leaf_key.public_key()
     base_builder = (
@@ -200,6 +203,10 @@ def _leaf_certificate(
         )
     )
 
+    for oid, value in (workflow_claims or {}).items():
+        base_builder = base_builder.add_extension(
+            x509.UnrecognizedExtension(oid, der_encode(UTF8String(value))), critical=False
+        )
     ct_log_id = _key_id(ct_key.public_key())
     timestamp_ms = int(now.timestamp() * 1000)
     placeholder_signature = ct_key.sign(b"placeholder", ec.ECDSA(hashes.SHA256()))
@@ -571,7 +578,11 @@ def tamper_bundle(
 
 
 def build_offline_blob_fixture(
-    root: Path, payload: bytes, identity: SigstoreIdentityV1
+    root: Path,
+    payload: bytes,
+    identity: SigstoreIdentityV1,
+    *,
+    workflow_claims: dict[ObjectIdentifier, str] | None = None,
 ) -> tuple[Path, bytes]:
     root.mkdir(parents=True, exist_ok=True)
     now = datetime.now(UTC).replace(microsecond=0)
@@ -588,6 +599,7 @@ def build_offline_blob_fixture(
         identity=identity.workflow_identity,
         issuer=identity.issuer,
         repository_coordinate=identity.source_repository.removeprefix("https://github.com/"),
+        workflow_claims=workflow_claims,
     )
     bundle = root / "blob.sigstore.json"
     bundle.write_bytes(
