@@ -110,6 +110,7 @@ from custos.core.runner_fact import (
     RunnerRuntimeEnvironmentMetricsV1,
     RunnerStateStore,
     TerminalValuationSettings,
+    UnreadableRefusalPendingStop,
     runner_command_binding_gap,
     runner_instance_binding_gap,
 )
@@ -570,7 +571,7 @@ def _compose_host_and_lifecycle(
     return host, lifecycle
 
 
-async def _settle_refusal_pending_stops(state_store, command_runtime) -> frozenset[str]:
+async def _settle_refusal_pending_stops(state_store, command_runtime) -> dict[str, str]:
     """Settle the refusals the last process kept while their node could not be stopped.
 
     That node ended with its process, so nothing of the instance runs now. A kept
@@ -582,8 +583,13 @@ async def _settle_refusal_pending_stops(state_store, command_runtime) -> frozens
     refusal is cleared: its command is the desired one and recovery takes it again.
     """
 
-    held: set[str] = set()
+    held: dict[str, str] = {}
     for pending in await state_store.list_refusal_pending_stops():
+        if isinstance(pending, UnreadableRefusalPendingStop):
+            instance = str(pending.deployment_instance_id)
+            held[instance] = "refusal_pending_stop_unreadable"
+            _slog.error("refusal_pending_stop_unreadable", deployment_instance_id=instance)
+            continue
         command = pending.verified.command
         fields = {
             "deployment_instance_id": str(command.deployment_instance_id),
@@ -608,14 +614,14 @@ async def _settle_refusal_pending_stops(state_store, command_runtime) -> frozens
                     **fields,
                     error_type=type(error).__name__,
                 )
-                held.add(str(command.deployment_instance_id))
+                held[str(command.deployment_instance_id)] = "refusal_pending_conflict_unsigned"
                 command_runtime.resume_pending_conflict(pending)
                 continue
             _slog.warning("refusal_pending_conflict_signed_after_restart", **fields)
             continue
         await state_store.delete_refusal_pending_stop(pending.verified)
         _slog.error("refusal_pending_stop_cleared_on_restart", **fields)
-    return frozenset(held)
+    return held
 
 
 async def _start_command_intake(
@@ -667,24 +673,24 @@ async def _recover_durable_commands(
     state_store,
     command_runtime,
     capability,
-    held: frozenset[str] = frozenset(),
+    held: Mapping[str, str] | None = None,
 ) -> None:
     """Schedule the recovery of every recoverable desired command.
 
-    ``held`` names instances left down on purpose: a conflict that could not be
-    signed after the restart (see _settle_refusal_pending_stops).
+    ``held`` names each instance left down because a pending refusal was
+    unreadable or a conflict could not be signed after the restart.
     """
 
     identities = await state_store.list_recoverable_desired_command_identities()
     recoverable: list[tuple[int, VerifiedRunnerCommand]] = []
     for identity in identities:
-        if str(identity.deployment_instance_id) in held:
+        if held and str(identity.deployment_instance_id) in held:
             _slog.error(
                 "durable_command_recovery_skipped",
                 deployment_instance_id=str(identity.deployment_instance_id),
                 generation=identity.generation,
                 lifecycle_state=identity.lifecycle_state,
-                reason="refusal_pending_conflict_unsigned",
+                reason=held[str(identity.deployment_instance_id)],
             )
             continue
         # The same criterion a fresh command meets before anything is activated:

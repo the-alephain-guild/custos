@@ -5637,6 +5637,24 @@ class PendingStopReap:
     stop_requested_at: datetime
 
 
+_INVALID_PENDING_TEXT = object()
+
+
+def _pending_stop_text(data: bytes) -> object:
+    """Keep a malformed TEXT field local to its row during the startup scan."""
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return _INVALID_PENDING_TEXT
+
+
+@dataclass(frozen=True, slots=True)
+class UnreadableRefusalPendingStop:
+    """Startup may hold this instance down, never act on its damaged record."""
+
+    deployment_instance_id: UUID
+
+
 @dataclass(frozen=True, slots=True)
 class RefusalPendingStop:
     """A refusal signed as stopped that waits for its instance's node to stop.
@@ -5778,6 +5796,9 @@ class RunnerStateStore:
         connection = self._outbox._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
+            # An unreadable refusal must stop intake before it changes desired
+            # generation or classifies a redelivery as a signable stale command.
+            self._pending_stop_on(connection, command.deployment_instance_id)
             row = connection.execute(
                 "SELECT * FROM desired_deployments WHERE deployment_instance_id = ?",
                 (str(command.deployment_instance_id),),
@@ -10339,24 +10360,86 @@ class RunnerStateStore:
         return await asyncio.to_thread(self._load_refusal_pending_stop, deployment_instance_id)
 
     def _load_refusal_pending_stop(self, deployment_instance_id: UUID) -> RefusalPendingStop | None:
-        instance_id = _uuid(deployment_instance_id, "deployment_instance_id")
         with self._outbox._connect() as connection:
-            row = connection.execute(
-                f"SELECT * FROM {REFUSAL_PENDING_STOP_TABLE} WHERE deployment_instance_id = ?",
-                (instance_id,),
-            ).fetchone()
+            return self._pending_stop_on(connection, deployment_instance_id)
+
+    def _pending_stop_on(
+        self, connection: sqlite3.Connection, deployment_instance_id: UUID
+    ) -> RefusalPendingStop | None:
+        instance_id = _uuid(deployment_instance_id, "deployment_instance_id")
+        row = connection.execute(
+            f"SELECT * FROM {REFUSAL_PENDING_STOP_TABLE} WHERE deployment_instance_id = ?",
+            (instance_id,),
+        ).fetchone()
         return None if row is None else self._decode_refusal_pending_stop(row)
 
-    async def list_refusal_pending_stops(self) -> tuple[RefusalPendingStop, ...]:
+    async def list_refusal_pending_stops(
+        self,
+    ) -> tuple[RefusalPendingStop | UnreadableRefusalPendingStop, ...]:
         return await asyncio.to_thread(self._list_refusal_pending_stops)
 
-    def _list_refusal_pending_stops(self) -> tuple[RefusalPendingStop, ...]:
+    def _list_refusal_pending_stops(
+        self,
+    ) -> tuple[RefusalPendingStop | UnreadableRefusalPendingStop, ...]:
         with self._outbox._connect() as connection:
+            # This connection belongs only to this scan. Leave SQL failures fatal.
+            connection.text_factory = _pending_stop_text
             rows = connection.execute(
                 f"SELECT * FROM {REFUSAL_PENDING_STOP_TABLE} "
                 "ORDER BY recorded_at_ns, deployment_instance_id"
             ).fetchall()
-        return tuple(self._decode_refusal_pending_stop(row) for row in rows)
+        pending: list[RefusalPendingStop | UnreadableRefusalPendingStop] = []
+        for row in rows:
+            try:
+                pending.append(self._decode_refusal_pending_stop(row))
+            except RunnerStateDurabilityError:
+                pending.append(self._unreadable_refusal_pending_stop(row))
+        return tuple(pending)
+
+    def _unreadable_refusal_pending_stop(self, row: sqlite3.Row) -> UnreadableRefusalPendingStop:
+        """Corroborate the row key before excluding a single instance from recovery.
+
+        These identities can only prevent recovery. They never reconstruct a command,
+        permit a signature or authorize removal of the row. A disagreement or the
+        loss of both copies still stops startup before any pending outcome is settled.
+        """
+
+        instance = row["deployment_instance_id"]
+        try:
+            parsed = UUID(str(instance))
+        except ValueError as error:
+            raise RunnerStateDurabilityError("pending refusal instance is invalid") from error
+        if not parsed.int or str(parsed) != instance:
+            raise RunnerStateDurabilityError("pending refusal instance is invalid")
+        expected = {
+            "deployment_instance_id": instance,
+            "tenant_id": self._tenant_id,
+            "runner_id": str(self._runner_id),
+        }
+        found = False
+        for field in ("canonical_command", "exact_event_bytes"):
+            try:
+                document = json.loads(row[field])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(document, dict):
+                continue
+            if field == "exact_event_bytes":
+                if (
+                    document.get("aggregate_id", instance) != instance
+                    or document.get("tenant_id", self._tenant_id) != self._tenant_id
+                ):
+                    raise RunnerStateDurabilityError("pending refusal event ownership differs")
+                document = document.get("payload")
+            if not isinstance(document, dict):
+                continue
+            if any(key in document and document[key] != value for key, value in expected.items()):
+                raise RunnerStateDurabilityError("pending refusal ownership differs")
+            if expected.keys() <= document.keys():
+                found = True
+        if not found:
+            raise RunnerStateDurabilityError("pending refusal ownership is unknown")
+        return UnreadableRefusalPendingStop(parsed)
 
     async def delete_refusal_pending_stop(self, verified: VerifiedRunnerCommand) -> bool:
         """Drop the instance's pending refusal if it is this command's; True if it was."""
@@ -10382,6 +10465,16 @@ class RunnerStateStore:
     def _decode_refusal_pending_stop(self, row: sqlite3.Row) -> RefusalPendingStop:
         from custos.contracts.crucible_runner_command import CrucibleRunnerDeploymentCommandV1
 
+        if any(value is _INVALID_PENDING_TEXT for value in row):
+            raise RunnerStateDurabilityError("pending refusal contains unreadable text")
+        for field in ("delivery_id", "reason_code"):
+            if not isinstance(row[field], str) or not row[field].strip():
+                raise RunnerStateDurabilityError("pending refusal metadata is corrupt")
+        if row["outcome"] not in {"retry_exhausted", "conflict"} or row["stage"] not in {
+            "stop",
+            "sign",
+        }:
+            raise RunnerStateDurabilityError("pending refusal disposition is corrupt")
         try:
             receipt = CommandVerificationReceipt(**json.loads(row["verification_receipt"]))
             command = CrucibleRunnerDeploymentCommandV1.model_validate_json(
@@ -10389,12 +10482,20 @@ class RunnerStateStore:
             )
         except (TypeError, ValueError, json.JSONDecodeError) as error:
             raise RunnerStateDurabilityError("pending refusal command is corrupt") from error
-        exact_event_bytes = bytes(row["exact_event_bytes"])
+        exact_event_bytes = row["exact_event_bytes"]
+        if not isinstance(exact_event_bytes, bytes):
+            raise RunnerStateDurabilityError("pending refusal event is corrupt")
+        for field in ("generation", "running_generation", "attempts"):
+            value = row[field]
+            if field == "running_generation" and value is None:
+                continue
+            if type(value) is not int or value < 1:
+                raise RunnerStateDurabilityError("pending refusal counter is corrupt")
         if (
             command.tenant_id != self._tenant_id
             or command.runner_id != self._runner_id
             or str(command.deployment_instance_id) != row["deployment_instance_id"]
-            or command.generation != int(row["generation"])
+            or command.generation != row["generation"]
             or receipt.command_fingerprint != row["command_fingerprint"]
             or receipt.exact_subject != row["exact_subject"]
             or receipt.verified_event_bytes_sha256 != _sha256_hex(exact_event_bytes)
@@ -10413,11 +10514,9 @@ class RunnerStateStore:
             outcome=row["outcome"],
             reason_code=row["reason_code"],
             stage=row["stage"],
-            running_generation=(
-                int(row["running_generation"]) if row["running_generation"] is not None else None
-            ),
+            running_generation=row["running_generation"],
             running_command_fingerprint=row["running_command_fingerprint"],
-            attempts=int(row["attempts"]),
+            attempts=row["attempts"],
         )
 
     async def check_terminal_outcome_committable(

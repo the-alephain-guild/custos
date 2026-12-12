@@ -461,7 +461,7 @@ async def test_a_restart_clears_an_exhausted_refusal_and_recovers_the_recorded_g
     with capture_logs() as logs:
         held = await _settle_refusal_pending_stops(scenario.store, scenario.coordinator)
 
-    assert held == frozenset()
+    assert held == {}
     assert await scenario.pending() is None
     (cleared,) = _events(logs, "refusal_pending_stop_cleared_on_restart")
     assert cleared["log_level"] == "error"
@@ -763,6 +763,249 @@ async def test_newer_command_cancels_restarted_conflict_without_signing_it(tmp_p
             for fact in _lifecycle_facts(scenario.database)
         )
         assert scenario.facts_for(2) == [("applied", "running")]
+    finally:
+        await scenario.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("column", "corrupt"),
+    [
+        ("canonical_command", "{unreadable-command"),
+        ("verification_receipt", "{unreadable-receipt"),
+        ("verification_receipt", b"\xff"),
+        ("exact_event_bytes", b"unreadable-event"),
+        ("exact_event_bytes", "unreadable-text"),
+        ("attempts", "unreadable-count"),
+        ("running_generation", 1.5),
+    ],
+)
+async def test_restart_isolates_one_unreadable_refusal_and_keeps_the_other_instance(
+    tmp_path, column, corrupt
+):
+    from custos.cli._daemon import _start_command_intake
+    from tests.test_runner_command_runtime_failure_modes import (
+        SECOND_INSTANCE,
+        _InstanceCapability,
+        _lifecycle_command,
+    )
+
+    previous = _PendingScenario(tmp_path)
+    await previous.start_first_generation_without_successor()
+    previous.hold_background()
+    conflict = await _record_a_stuck_conflict(previous)
+    await previous.close()
+
+    other = _lifecycle_command("running", 1, instance=SECOND_INSTANCE)
+    await previous._record(other, "other-activation", "d")
+    await previous.store.record_refusal_pending_stop(
+        delivery_id="other-delivery",
+        verified=other,
+        outcome="retry_exhausted",
+        reason_code="other-refusal",
+        stage="stop",
+        attempts=5,
+    )
+    with sqlite3.connect(previous.database) as connection:
+        value_sql = "CAST(? AS TEXT)" if corrupt == b"\xff" else "?"
+        connection.execute(
+            f"UPDATE runner_refusal_pending_stop SET {column}={value_sql} WHERE deployment_instance_id=?",
+            (corrupt, str(previous.instance)),
+        )
+    scenario = _PendingScenario(tmp_path)
+    scenario.first = previous.first
+    scenario.coordinator = scenario._coordinator(conflict)
+    scheduled = []
+    scenario.coordinator.schedule_recoveries = scheduled.extend
+    capability = _InstanceCapability(
+        {
+            item.command.deployment_instance_id: item.command.deployment_spec_digest
+            for item in (previous.first, other)
+        }
+    )
+
+    try:
+        with capture_logs() as logs:
+            await _start_command_intake(
+                state_store=scenario.store,
+                command_runtime=scenario.coordinator,
+                capability=capability,
+                control_consumer=None,
+                clients={},
+                enabled_modes=(),
+                stop=asyncio.Event(),
+            )
+        assert [item.command.deployment_instance_id for item in scheduled] == [SECOND_INSTANCE]
+        (unreadable,) = _events(logs, "refusal_pending_stop_unreadable")
+        assert unreadable["deployment_instance_id"] == str(scenario.instance)
+        assert unreadable["log_level"] == "error"
+        assert "unreadable-" not in str(logs)
+        (skipped,) = _events(logs, "durable_command_recovery_skipped")
+        assert skipped["reason"] == "refusal_pending_stop_unreadable"
+        assert scenario.pending_task() is None
+        assert await scenario.store.load_refusal_pending_stop(SECOND_INSTANCE) is None
+        result, delivery = await scenario.deliver_once(1)
+        assert result.status is RunnerCommandRuntimeStatus.RETRY_SCHEDULED
+        assert delivery.events[-1].startswith("nak:")
+        assert "ack" not in delivery.events
+        assert scenario.running_at_signing == []
+        assert scenario.engine.events == []
+        assert _pending_rows(scenario.database) == [(1, "conflict", "stop")]
+        with sqlite3.connect(scenario.database) as connection:
+            stored = f"CAST({column} AS BLOB)" if corrupt == b"\xff" else column
+            assert connection.execute(
+                f"SELECT {stored} FROM runner_refusal_pending_stop"
+            ).fetchone() == (corrupt,)
+    finally:
+        await scenario.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "damage",
+    ["missing_identity", "contradictory_identity", "foreign_copy", "invalid_id", "table_missing"],
+)
+async def test_restart_stops_when_a_pending_refusal_cannot_be_attributed(tmp_path, damage):
+    from custos.cli._daemon import _start_command_intake
+    from custos.core.runner_fact import RunnerStateDurabilityError
+
+    scenario = _PendingScenario(tmp_path)
+    await scenario.start_first_generation_without_successor()
+    scenario.hold_background()
+    await _record_a_stuck_conflict(scenario)
+    await scenario.close()
+    with sqlite3.connect(scenario.database) as connection:
+        if damage == "table_missing":
+            connection.execute("ALTER TABLE runner_refusal_pending_stop RENAME TO unavailable")
+        elif damage == "missing_identity":
+            connection.execute(
+                "UPDATE runner_refusal_pending_stop SET canonical_command='{}', exact_event_bytes=X'00'"
+            )
+        elif damage == "foreign_copy":
+            connection.execute(
+                """UPDATE runner_refusal_pending_stop
+                   SET canonical_command=json_set(canonical_command, '$.tenant_id', 'other')"""
+            )
+        elif damage == "invalid_id":
+            connection.execute(
+                "UPDATE runner_refusal_pending_stop SET deployment_instance_id='invalid'"
+            )
+        else:
+            connection.execute(
+                "UPDATE runner_refusal_pending_stop SET deployment_instance_id=?",
+                ("20000000-0000-4000-8000-0000000000b2",),
+            )
+    subscribed = []
+
+    class Client:
+        async def subscribe_control(self):
+            subscribed.append(True)
+
+    error = sqlite3.OperationalError if damage == "table_missing" else RunnerStateDurabilityError
+    with pytest.raises(error):
+        await _start_command_intake(
+            state_store=scenario.store,
+            command_runtime=scenario.coordinator,
+            capability=None,
+            control_consumer=None,
+            clients={"sandbox": Client()},
+            enabled_modes=("sandbox",),
+            stop=asyncio.Event(),
+        )
+    assert subscribed == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("column", "sql_value"),
+    [
+        ("verification_receipt", "CAST(X'FF' AS TEXT)"),
+        ("canonical_command", "CAST(X'FF' AS TEXT)"),
+        ("reason_code", "CAST(X'FF' AS TEXT)"),
+        ("delivery_id", "''"),
+        ("reason_code", "'   '"),
+        ("delivery_id", "X'00'"),
+        ("reason_code", "X'FF'"),
+    ],
+)
+async def test_restart_never_clears_a_damaged_exhausted_refusal(tmp_path, column, sql_value):
+    from custos.cli._daemon import _settle_refusal_pending_stops
+
+    scenario = _PendingScenario(tmp_path)
+    await scenario.start_first_generation()
+    scenario.hold_background()
+    await scenario.reach_boundary_with_a_stuck_stop()
+    await scenario.close()
+    with sqlite3.connect(scenario.database) as connection:
+        connection.execute(f"UPDATE runner_refusal_pending_stop SET {column}={sql_value}")
+    held = await _settle_refusal_pending_stops(scenario.store, scenario.coordinator)
+    assert held == {str(scenario.instance): "refusal_pending_stop_unreadable"}
+    assert scenario.pending_task() is None
+    assert _pending_rows(scenario.database) == [(2, "retry_exhausted", "stop")]
+
+
+@pytest.mark.asyncio
+async def test_intake_cannot_supersede_or_sign_away_a_damaged_conflict(tmp_path):
+    from custos.cli._daemon import _start_command_intake
+    from custos.core.runner_command_intake import CommandIntakeCoordinator
+    from tests.test_runner_fact_store import _command_authenticator
+
+    previous = _PendingScenario(tmp_path)
+    await previous.start_first_generation_without_successor()
+    previous.hold_background()
+    conflict = await _record_a_stuck_conflict(previous)
+    await previous.close()
+    with sqlite3.connect(previous.database) as connection:
+        connection.execute("UPDATE runner_refusal_pending_stop SET verification_receipt='{'")
+
+    scenario = _PendingScenario(tmp_path)
+    scenario.first = previous.first
+    scenario.coordinator = scenario._coordinator(conflict)
+    scenario.use_intake(
+        CommandIntakeCoordinator(
+            authenticator=_command_authenticator(), durability=scenario.store, policy=POLICY
+        )
+    )
+    scheduled = []
+    scenario.coordinator.schedule_recoveries = scheduled.extend
+    try:
+        await _start_command_intake(
+            state_store=scenario.store,
+            command_runtime=scenario.coordinator,
+            capability=None,
+            control_consumer=None,
+            clients={},
+            enabled_modes=(),
+            stop=asyncio.Event(),
+        )
+        assert scheduled == []
+        before = _lifecycle_facts(scenario.database)
+        deliveries = []
+        for index, (mutate, count) in enumerate(
+            [
+                (_next_generation, 1),
+                (_conflicting, POLICY.max_deliver),
+                (_next_generation, POLICY.max_deliver + 1),
+            ]
+        ):
+            raw, subject, _ = _verified_command(mutate_event=mutate)
+            delivery = _Delivery(
+                subject=subject, data=raw, delivered_count=count, delivery_id=f"kept-{index}"
+            )
+            await scenario.coordinator.process(delivery)
+            deliveries.append(delivery.events)
+        with sqlite3.connect(scenario.database) as connection:
+            assert connection.execute(
+                "SELECT generation,command_fingerprint FROM desired_deployments WHERE deployment_instance_id=?",
+                (str(scenario.instance),),
+            ).fetchone() == (1, scenario.first.command_fingerprint)
+        assert _pending_rows(scenario.database) == [(1, "conflict", "stop")]
+        assert _lifecycle_facts(scenario.database) == before
+        assert scenario.engine.events == []
+        assert not scenario.running_at_signing
+        for events in deliveries:
+            assert events[-1].startswith("nak:")
+            assert not {"ack", "term"}.intersection(events)
     finally:
         await scenario.close()
 

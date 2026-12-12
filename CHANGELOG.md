@@ -209,9 +209,12 @@ sequences.
     node; on a redelivery the node may still be there, which is left for
     later), the stop after a terminal event (the node has ended), and the stop
     a stop command makes, which joins a host stop that is still going on.
-  - Still open, with the stage they are registered for: one kept refusal that
-    cannot be decoded stops
-    the runner from starting (before the first live run); the stop command's
+  - At startup a damaged pending refusal now keeps its own instance down
+    when a stored command copy corroborates the instance, tenant and runner.
+    The runner reports `refusal_pending_stop_unreadable` and preserves the
+    record. Missing or conflicting ownership evidence or an unreadable table
+    still stops startup.
+  - Still open, with the stage they are registered for: the stop command's
     own stop has no bound in the lifecycle and waits for a hanging host stop
     (before the first live run; the operator guide says to restart the runner);
     the ready-lost stop on a redelivery may wait for a reap (after); at
