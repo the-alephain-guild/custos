@@ -53,6 +53,10 @@ verify-authenticated-runtime-projection:  ## Full service-issued authority, arti
 	@test -n "$(CRUCIBLE_REPO)" || { echo "CRUCIBLE_REPO is required" >&2; exit 2; }
 	CUSTOS_DAEMON_REPO="$(CURDIR)" $(MAKE) -C "$(CRUCIBLE_REPO)" verify-runner-transport-service-process
 
+.PHONY: verify-refusal-stop-jetstream
+verify-refusal-stop-jetstream:  ## Exercise real command lease renewal, lost ACK and pending stop recovery
+	CUSTOS_RUN_REAL_REFUSAL_STOP=1 uv run --no-sync python -m pytest -v tests/integration/test_refusal_stop_jetstream.py
+
 verify-runner-fact-publication:  ## Run opt-in real JetStream RunnerFact outbox/PubAck gate
 	CUSTOS_RUN_REAL_RUNNER_FACT_PUBLICATION=1 uv run pytest tests/integration/test_runner_fact_publication.py -v
 
