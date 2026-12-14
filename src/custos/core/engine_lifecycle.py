@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, replace
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
 
@@ -15,17 +16,19 @@ from custos.core.engine_protocol import (
     EngineDependencyUnavailable,
     EngineDeploymentRefused,
     EngineLifecycleAuthority,
+    EngineNodeCapacity,
     EngineReadyReceipt,
     EngineStopBoundary,
     EngineTerminalEvent,
     ExecutionEngineProtocol,
 )
 from custos.core.log import get_logger
-from custos.core.runner_command_intake import VerifiedRunnerCommand
+from custos.core.runner_command_intake import CommandDeliveryPolicy, VerifiedRunnerCommand
 from custos.core.runner_fact import (
     CommandOutcomeCommitResult,
     EngineLifecycleDurableState,
     PendingStopReap,
+    RunnerStateSupersededError,
 )
 from custos.core.runtime_log_fact import RuntimeLogFactError, RuntimeLogRedactor
 
@@ -44,6 +47,123 @@ class EngineLifecycleQuarantined(EngineLifecycleError):
     """The durable restart budget is exhausted or a terminal event is final."""
 
 
+_CLOSED_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+
+
+def _closed_reason(value: object) -> str:
+    # A check's reason code is committed with the outcome; only a closed code is.
+    if isinstance(value, str) and _CLOSED_CODE.fullmatch(value):
+        return value
+    return "venue_credential_reason_invalid"
+
+
+@dataclass(frozen=True, slots=True)
+class _ClosedReasonCode:
+    # The runner command classifier renders ``error.code.value`` into the reason
+    # code it commits, as it does for every other closed-code error.
+    value: str
+
+
+class EngineLifecycleRefused(EngineLifecycleError):
+    """A start refused for good: a decision about the command, not a passing condition.
+
+    The runner command classifier commits it as a final refusal with the reason
+    code ``<refusal_kind>:<code>`` and never retries it. Both parts are closed
+    codes, so a refusal carries no free text into what is signed; the message is
+    the reason code alone. ``refusal_kind`` names the gate that refused, for
+    example ``venue_credential_rejected``.
+    """
+
+    def __init__(self, refusal_kind: str, code: str) -> None:
+        for part in (refusal_kind, code):
+            if not isinstance(part, str) or not _CLOSED_CODE.fullmatch(part):
+                raise ValueError("a final refusal takes closed lowercase codes only")
+        super().__init__(f"{refusal_kind}:{code}")
+        self.refusal_kind = refusal_kind
+        self.code = _ClosedReasonCode(code)
+
+    @property
+    def reason_code(self) -> str:
+        return f"{self.refusal_kind}:{self.code.value}"
+
+
+@dataclass(frozen=True, slots=True)
+class VenueCredentialRestrictions:
+    """What the venue's reading of a credential's restrictions came to.
+
+    ``verified``: the venue was asked and the answer passed its closed judgement.
+    ``not_read``: no reading was taken for this connector and mode, so only the
+    operator's declared scope stands; never presented as verified, and refused in
+    live. ``not_applicable``: no reading is implemented for this venue yet; the
+    declared scope alone admits it.
+    """
+
+    status: Literal["verified", "not_read", "not_applicable"]
+    reason_code: str
+
+
+class VenueCredentialRestrictionsError(RuntimeError):
+    """The venue's reading refused a credential, or the reading could not be taken.
+
+    ``violation`` is true when the answer settles the matter (an enabled
+    permission, a key the venue rejects): the start is refused for good. It is
+    false when the reading failed and may pass on a later attempt. The message is
+    fixed text and the reason code only: it never carries the credential, a
+    request URL or a venue response body.
+    """
+
+    def __init__(self, reason_code: str, *, violation: bool) -> None:
+        super().__init__(f"venue credential restrictions refused: {reason_code}")
+        self.reason_code = reason_code
+        self.violation = violation
+
+
+VenueCredentialRestrictionsCheck = Callable[
+    [str, str, Mapping[str, Any]], Awaitable[VenueCredentialRestrictions]
+]
+
+
+class EngineLifecycleCredentialRejected(EngineLifecycleRefused):
+    """The venue's reading, or its absence in live, refuses the start for good."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__("venue_credential_rejected", code)
+
+
+class EngineLifecycleCredentialUnavailable(EngineLifecycleBlocked):
+    """The venue's reading of the credential could not be taken; the start may pass later."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(f"venue credential restrictions unavailable: {code}")
+        self.code = _ClosedReasonCode(code)
+
+
+class EngineStopIncomplete(EngineLifecycleBlocked):
+    """A stop that did not finish within its bound; the command is tried again later.
+
+    ``reason_code`` is ``node_still_reaping`` when the engine left a node that
+    outlived its cancellation to a background reap, ``stop_timeout`` when the stop
+    had not returned by ``refusal_stop_timeout_secs``, and ``node_still_held`` when
+    a quarantine found the instance still holding the engine's node.
+    ``cleanup_stop_failed`` means the host raised during cleanup, so the node's
+    final state is unknown. ``cleanup`` marks the stop
+    of a start that failed, as opposed to the stop a command asked for.
+    """
+
+    def __init__(
+        self,
+        reason_code: Literal[
+            "node_still_reaping", "stop_timeout", "node_still_held", "cleanup_stop_failed"
+        ],
+        *,
+        cleanup: bool = False,
+    ) -> None:
+        super().__init__(f"engine stop incomplete: {reason_code}")
+        self.reason_code = reason_code
+        self.cleanup = cleanup
+        self.code = _ClosedReasonCode(reason_code)
+
+
 @dataclass(frozen=True, slots=True)
 class EngineLifecycleConfig:
     # Nautilus owns a 60 second connection deadline by default.  Custos must
@@ -54,6 +174,18 @@ class EngineLifecycleConfig:
     restart_backoff_initial_secs: float = 1.0
     restart_backoff_max_secs: float = 30.0
     live_execution_enabled: bool = False
+    # How often, and how far apart, a crashed engine's restart retries a venue
+    # credential reading that could not be taken: the attempts and back-off a
+    # command delivery gets, so a restart tolerates a venue outage as long as a
+    # first start does. These attempts do not spend the engine restart budget.
+    credential_read_policy: CommandDeliveryPolicy = field(default_factory=CommandDeliveryPolicy)
+    # The longest a stop a command waits for may take, shutdown policy included:
+    # a signed stop, the stop before a refusal, and the stop of a pause, an archive or the
+    # generation a replacement replaces. A stop past it counts as a failed stop
+    # and the command is tried again later. NtTradingNodeHost's own bounds add up
+    # to at most 160 seconds (a 120 second shutdown confirmation, 30 to stop, 10 to
+    # reap).
+    refusal_stop_timeout_secs: float = 180.0
 
     def __post_init__(self) -> None:
         if self.readiness_timeout_secs <= 0:
@@ -64,6 +196,8 @@ class EngineLifecycleConfig:
             raise ValueError("restart backoff must be positive")
         if self.restart_backoff_max_secs < self.restart_backoff_initial_secs:
             raise ValueError("restart backoff maximum must not be smaller than its initial value")
+        if self.refusal_stop_timeout_secs <= 0:
+            raise ValueError("refusal stop timeout must be positive")
 
 
 class EngineLifecycleStateStore(Protocol):
@@ -159,11 +293,16 @@ class EngineLifecycleSupervisor:
         config: EngineLifecycleConfig | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock_ns: Callable[[], int] = time.time_ns,
+        venue_credential_restrictions: VenueCredentialRestrictionsCheck | None = None,
     ) -> None:
         self._engine = engine
         self._store = state_store
         self._artifact_capability = artifact_capability
         self._config = config or EngineLifecycleConfig()
+        # Asks the venue itself which permissions a real-venue credential carries.
+        # Without it a live start is refused: the operator's declared scope alone
+        # does not admit live.
+        self._venue_credential_restrictions = venue_credential_restrictions
         self._sleep = sleep
         self._clock_ns = clock_ns
         # (instance, generation, fingerprint) -> a stop whose node already stopped
@@ -171,12 +310,19 @@ class EngineLifecycleSupervisor:
         self._uncommitted_stops: dict[
             tuple[str, int, str], tuple[EngineStopBoundary, frozenset[str]]
         ] = {}
+        # A signed host stop can finish after a delivery times out but before
+        # its retry. The host forgets completed stops, so keep the original
+        # result here until that exact command consumes it or is superseded.
+        self._signed_stops: dict[str, tuple[int, str, asyncio.Task[EngineStopBoundary]]] = {}
         # Background commits for stops whose node outlived its cancellation.
         self._reaps: set[asyncio.Task[None]] = set()
         # Instances whose node this process has started. A node lives and dies with
         # its process, so one that is absent at a stop and was never started here
         # ended when an earlier process did.
         self._started_here: set[str] = set()
+        # instance -> (generation, fingerprint) of the replacement whose apply last
+        # stopped the instance's earlier generation in this process.
+        self._replaced_earlier: dict[str, tuple[int, str]] = {}
 
     async def apply(
         self,
@@ -191,6 +337,7 @@ class EngineLifecycleSupervisor:
         authority = self._require_authorized_runtime(verified, runtime_spec, credential)
         artifact_activation_id = artifact.activation_id
         state = await self._store.load_engine_lifecycle_state(verified)
+        self.retire_signed_stop(str(authority.deployment_instance_id))
         recovered_applied = (
             state.desired_status == "applied"
             and state.applied_generation == verified.command.generation
@@ -212,9 +359,19 @@ class EngineLifecycleSupervisor:
                 )
                 recovered_applied = True
             else:
+                # A running instance's redelivery starts nothing and reads nothing,
+                # so a transient read can never refuse it.
                 self._require_ready_identity(receipt, authority)
                 return receipt
+            # The prior engine is already gone; the reading follows the budget check
+            # below and precedes the restart.
+            read_before_start = True
         else:
+            # Read before the lease and before a running earlier generation is
+            # stopped: a reading that fails leaves that generation running. No store
+            # write is open while the venue answers.
+            await self._require_venue_credential_restrictions(authority, runtime_spec, credential)
+            read_before_start = False
             restart_count = state.restart_count
             if (
                 state.applied_generation is not None
@@ -225,7 +382,12 @@ class EngineLifecycleSupervisor:
                     verified=verified,
                     lease_until_ns=self._lease_deadline_ns(),
                 )
-                await self._engine.stop(str(authority.deployment_instance_id))
+                instance_id = str(authority.deployment_instance_id)
+                await self._stop_within_bound(instance_id)
+                self._replaced_earlier[instance_id] = (
+                    verified.command.generation,
+                    verified.command_fingerprint,
+                )
         if restart_count > self._config.restart_budget:
             await self._quarantine(
                 delivery_id=delivery_id,
@@ -234,6 +396,8 @@ class EngineLifecycleSupervisor:
                 artifact_activation_id=artifact_activation_id,
                 artifact_policy_id=artifact_policy_id,
             )
+        if read_before_start:
+            await self._require_venue_credential_restrictions(authority, runtime_spec, credential)
         return await self._start_with_budget(
             delivery_id=delivery_id,
             verified=verified,
@@ -267,12 +431,13 @@ class EngineLifecycleSupervisor:
             await self._apply_stop(delivery_id=delivery_id, verified=verified, authority=authority)
             return
         await self._store.load_engine_lifecycle_state(verified)
+        self.retire_signed_stop(str(authority.deployment_instance_id))
         await self._store.record_in_progress_lease(
             delivery_id=delivery_id,
             verified=verified,
             lease_until_ns=self._lease_deadline_ns(),
         )
-        await self._engine.stop(str(authority.deployment_instance_id))
+        await self._stop_within_bound(str(authority.deployment_instance_id))
         await self._store.commit_applied_and_enqueue_lifecycle(
             delivery_id=delivery_id,
             verified=verified,
@@ -318,7 +483,7 @@ class EngineLifecycleSupervisor:
         if remembered is not None:
             boundary, causes = remembered
         else:
-            boundary = await self._stop_at_boundary(instance_id, verified)
+            boundary = await self._bounded_stop_boundary(instance_id, verified)
             causes = boundary.stop_causes()
             if not boundary.node_was_running and (
                 state.in_progress_before
@@ -473,6 +638,55 @@ class EngineLifecycleSupervisor:
         if not self._matches_ready_applied(state, verified):
             return None
         await self._engine.stop(str(authority.deployment_instance_id))
+        try:
+            return await self._restart_after_terminal(
+                delivery_id=delivery_id,
+                verified=verified,
+                authority=authority,
+                event=event,
+                runtime_spec=runtime_spec,
+                credential=credential,
+                artifact=artifact,
+                artifact_activation_id=artifact_activation_id,
+                artifact_policy_id=artifact_policy_id,
+            )
+        except EngineStopIncomplete as incomplete:
+            # The restart could not stop what it deployed, or would quarantine an
+            # instance that still holds the node. Nothing is signed and the node is
+            # left as it is, unsupervised: reported, and not raised, since an error
+            # here would end the runner's supervision of every instance.
+            log.error(
+                "engine_supervision_ended_with_node_running",
+                deployment_instance_id=str(authority.deployment_instance_id),
+                generation=authority.generation,
+                reason_code=incomplete.reason_code,
+            )
+            return None
+        except RunnerStateSupersededError:
+            # A newer command was recorded while the restart was under way: it owns
+            # the instance now. Every write of the restart checks for that, and a
+            # start it interrupts stops what it deployed (_start_with_budget), so
+            # the supervision ends here, as it does when the engine ends for good.
+            log.info(
+                "engine_supervision_superseded",
+                deployment_instance_id=str(authority.deployment_instance_id),
+                generation=authority.generation,
+            )
+            return None
+
+    async def _restart_after_terminal(
+        self,
+        *,
+        delivery_id: str,
+        verified: Any,
+        authority: EngineLifecycleAuthority,
+        event: EngineTerminalEvent,
+        runtime_spec: dict[str, Any],
+        credential: dict[str, Any],
+        artifact: ActivatedEngineArtifactV1,
+        artifact_activation_id: str,
+        artifact_policy_id: str | None,
+    ) -> EngineReadyReceipt:
         if not event.retryable:
             await self._quarantine(
                 delivery_id=delivery_id,
@@ -500,6 +714,16 @@ class EngineLifecycleSupervisor:
                 artifact_policy_id=artifact_policy_id,
             )
         await self._sleep(self._backoff(restart_count))
+        restart_count = await self._read_before_supervised_restart(
+            delivery_id=delivery_id,
+            verified=verified,
+            authority=authority,
+            runtime_spec=runtime_spec,
+            credential=credential,
+            artifact_activation_id=artifact_activation_id,
+            artifact_policy_id=artifact_policy_id,
+            restart_count=restart_count,
+        )
         return await self._start_with_budget(
             delivery_id=delivery_id,
             verified=verified,
@@ -562,8 +786,7 @@ class EngineLifecycleSupervisor:
                     reason_code=exc.reason_code,
                     detail=str(exc),
                 )
-                if handle is not None:
-                    await self._engine.stop(str(authority.deployment_instance_id))
+                await self._stop_start_leftover(authority)
                 await self._quarantine(
                     delivery_id=delivery_id,
                     verified=verified,
@@ -577,7 +800,20 @@ class EngineLifecycleSupervisor:
                 # instance also covers a deploy cancelled before it returned a
                 # handle. A cancellation is not a failed attempt, so nothing is
                 # recorded and the restart budget is untouched.
-                await self._engine.stop(str(authority.deployment_instance_id))
+                try:
+                    await self._stop_start_leftover(authority)
+                except Exception as stop_error:  # noqa: BLE001 - the cancellation goes on
+                    log.error(
+                        "engine_start_cancel_stop_incomplete",
+                        deployment_instance_id=str(authority.deployment_instance_id),
+                        generation=authority.generation,
+                        error_type=type(stop_error).__name__,
+                        reason_code=(
+                            stop_error.reason_code
+                            if isinstance(stop_error, EngineStopIncomplete)
+                            else None
+                        ),
+                    )
                 raise
             except Exception as exc:  # noqa: BLE001 - typed terminal mapping below
                 try:
@@ -600,8 +836,12 @@ class EngineLifecycleSupervisor:
                     error=error,
                     restart_count=restart_count,
                 )
-                if handle is not None:
-                    await self._engine.stop(str(authority.deployment_instance_id))
+                # By instance, whatever this attempt got back: a deploy can fail after
+                # its node was registered, and a host that still holds a node refuses
+                # the next deploy without a handle. A stop that does not finish ends
+                # the start here, unrecorded: nothing is deployed again and nothing
+                # is quarantined while the node may run.
+                await self._stop_start_leftover(authority)
                 reason_code = (
                     "engine_ready_timeout"
                     if isinstance(exc, TimeoutError)
@@ -662,6 +902,14 @@ class EngineLifecycleSupervisor:
         artifact_activation_id: str,
         artifact_policy_id: str | None,
     ) -> None:
+        # The quarantine says the instance is stopped. Every path here has stopped
+        # the engine or never started it; an engine that reports its node is still
+        # asked, and a node it still reports is not signed over.
+        instance_id = str(verified.command.deployment_instance_id)
+        if isinstance(self._engine, EngineNodeCapacity):
+            holder = self._engine.node_holder()
+            if holder is not None and holder.deployment_instance_id == instance_id:
+                raise EngineStopIncomplete("node_still_held")
         await self._store.commit_verified_command_outcome_and_enqueue_fact(
             delivery_id=delivery_id,
             verified=verified,
@@ -669,8 +917,6 @@ class EngineLifecycleSupervisor:
             reason_code=reason_code,
             engine_handle=None,
             observed_status="quarantined",
-            # Every path here has stopped the engine or never started it, so the
-            # instance is observed stopped whatever the command asked for.
             lifecycle_state="stopped",
             artifact_activation_id=artifact_activation_id,
             artifact_policy_id=artifact_policy_id,
@@ -763,6 +1009,288 @@ class EngineLifecycleSupervisor:
                 )
         return authority
 
+    async def _require_venue_credential_restrictions(
+        self,
+        authority: EngineLifecycleAuthority,
+        runtime_spec: dict[str, Any],
+        credential: dict[str, Any],
+    ) -> None:
+        """Admit a real-venue start only on the venue's own reading of its credential.
+
+        The declared ``permission_scope`` check in :meth:`_require_authorized_runtime`
+        stays as a second layer. A live start needs a reading that passed, or a venue
+        with no reading implemented; a testnet start proceeds and is logged as not
+        read. A refusal the reading settles, a live start with no reading taken and a
+        supervisor composed without a check raise :class:`EngineLifecycleRefused`,
+        which is final; a reading that could not be taken raises a retryable
+        :class:`EngineLifecycleBlocked`.
+        """
+
+        mode = authority.trading_mode
+        if mode not in {"testnet", "live"}:
+            return
+        connector = str(runtime_spec.get("connector") or "")
+        context = {
+            "deployment_instance_id": str(authority.deployment_instance_id),
+            "generation": authority.generation,
+            "connector": connector,
+            "trading_mode": mode,
+        }
+        check = self._venue_credential_restrictions
+        if check is None:
+            outcome = VenueCredentialRestrictions(
+                status="not_read", reason_code="venue_credential_check_not_composed"
+            )
+        else:
+            try:
+                outcome = await check(connector, mode, credential)
+            except VenueCredentialRestrictionsError as error:
+                reason_code = _closed_reason(error.reason_code)
+                log.warning(
+                    "venue_credential_restrictions_refused",
+                    reason_code=reason_code,
+                    final=error.violation,
+                    **context,
+                )
+                if error.violation:
+                    raise EngineLifecycleCredentialRejected(reason_code) from None
+                raise EngineLifecycleCredentialUnavailable(reason_code) from None
+            except Exception as error:
+                # A defect in the check is not a verdict on the credential: the start
+                # stays blocked and is retried. Only the type is logged, since the
+                # message of an arbitrary error may carry what it was handed.
+                log.error(
+                    "venue_credential_check_failed",
+                    error_type=type(error).__name__,
+                    **context,
+                )
+                raise EngineLifecycleCredentialUnavailable(
+                    "venue_credential_check_failed"
+                ) from None
+        status = getattr(outcome, "status", None)
+        if status not in {"verified", "not_read", "not_applicable"}:
+            # A check that answers outside its own contract is a defect in the
+            # check, as when it raises, not a verdict on the credential.
+            log.error("venue_credential_restrictions_status_invalid", **context)
+            raise EngineLifecycleCredentialUnavailable(
+                "venue_credential_restrictions_status_invalid"
+            )
+        reason_code = _closed_reason(getattr(outcome, "reason_code", None))
+        if mode == "live" and status == "not_read":
+            log.warning(
+                "venue_credential_restrictions_refused",
+                reason_code=reason_code,
+                final=True,
+                **context,
+            )
+            raise EngineLifecycleCredentialRejected(reason_code)
+        log.info(f"venue_credential_restrictions_{status}", reason_code=reason_code, **context)
+
+    async def _read_before_supervised_restart(
+        self,
+        *,
+        delivery_id: str,
+        verified: Any,
+        authority: EngineLifecycleAuthority,
+        runtime_spec: dict[str, Any],
+        credential: dict[str, Any],
+        artifact_activation_id: str,
+        artifact_policy_id: str | None,
+        restart_count: int,
+    ) -> int:
+        """Read the credential again before a crashed engine is restarted.
+
+        The engine is already stopped. A refusal the reading settles quarantines the
+        instance, as a final terminal event does. A reading that could not be taken
+        is retried with the attempts and back-off of a command delivery, refreshing
+        the lease each time, and quarantines the instance once they are spent. It
+        does not spend the engine restart budget, which counts engine failures, and
+        it never escapes as an error, which would stop the runner's supervision of
+        every instance.
+        """
+
+        policy = self._config.credential_read_policy
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                await self._require_venue_credential_restrictions(
+                    authority, runtime_spec, credential
+                )
+                return restart_count
+            except EngineLifecycleRefused as refusal:
+                await self._quarantine(
+                    delivery_id=delivery_id,
+                    verified=verified,
+                    reason_code=refusal.reason_code,
+                    artifact_activation_id=artifact_activation_id,
+                    artifact_policy_id=artifact_policy_id,
+                )
+            except EngineLifecycleBlocked as unavailable:
+                code = getattr(getattr(unavailable, "code", None), "value", "unavailable")
+                if attempt >= policy.max_deliver:
+                    await self._quarantine(
+                        delivery_id=delivery_id,
+                        verified=verified,
+                        reason_code=f"venue_credential_unavailable:{code}",
+                        artifact_activation_id=artifact_activation_id,
+                        artifact_policy_id=artifact_policy_id,
+                    )
+                delay = policy.backoff_for(attempt)
+                log.warning(
+                    "engine_restart_credential_reading_retry_scheduled",
+                    deployment_instance_id=str(authority.deployment_instance_id),
+                    generation=authority.generation,
+                    reason_code=code,
+                    attempt=attempt,
+                    max_attempts=policy.max_deliver,
+                    retry_in_seconds=delay,
+                )
+                # Renewed before the wait, and for the wait as well as the reading
+                # after it, so the lease never lapses while the restart is pending. A
+                # newer command replacing this one raises RunnerStateSupersededError,
+                # which ends the supervision in supervise_once.
+                await self._store.record_in_progress_lease(
+                    delivery_id=delivery_id,
+                    verified=verified,
+                    lease_until_ns=self._lease_deadline_ns(extra_secs=delay),
+                )
+                await self._sleep(delay)
+
+    def retire_signed_stop(self, instance_id: str) -> None:
+        """Require any earlier signed stop to finish before another action takes over.
+
+        A host can still be preparing stop recovery when it reports no node.
+        A refusal must also wait for a reap returned after the last timeout.
+        """
+        pending = self._signed_stops.get(instance_id)
+        if pending is None:
+            return
+        task = pending[2]
+        if not task.done():
+            raise EngineStopIncomplete("stop_timeout")
+        if not task.cancelled() and task.exception() is None:
+            boundary = task.result()
+            if not boundary.reaped:
+                reap = boundary.reap
+                if (
+                    not asyncio.isfuture(reap)
+                    or not reap.done()
+                    or reap.cancelled()
+                    or reap.exception() is not None
+                ):
+                    raise EngineStopIncomplete("node_still_reaping")
+        del self._signed_stops[instance_id]
+
+    async def _capture_signed_stop(self, instance_id: str, verified) -> EngineStopBoundary:
+        boundary = await self._stop_at_boundary(instance_id, verified)
+        if boundary.reap is not None and not asyncio.isfuture(boundary.reap):
+            # The engine contract allows any awaitable. A late result must be
+            # observable both by a retry and by the exhaustion path.
+            boundary = replace(boundary, reap=asyncio.ensure_future(boundary.reap))
+        return boundary
+
+    async def _signed_stop_boundary(self, instance_id: str, verified) -> EngineStopBoundary:
+        identity = (verified.command.generation, verified.command_fingerprint)
+        pending = self._signed_stops.get(instance_id)
+        if pending is None or pending[:2] != identity:
+            self.retire_signed_stop(instance_id)
+            task = asyncio.create_task(self._capture_signed_stop(instance_id, verified))
+            # A cancelled delivery can be the last waiter in this process.
+            # Observe errors even then. A retry still receives the original result.
+            task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+            self._signed_stops[instance_id] = (*identity, task)
+        else:
+            task = pending[2]
+        done, _ = await asyncio.wait({task}, timeout=self._config.refusal_stop_timeout_secs)
+        if not done:
+            raise EngineStopIncomplete("stop_timeout")
+        del self._signed_stops[instance_id]
+        return task.result()
+
+    async def _bounded_stop_boundary(self, instance_id: str, verified=None) -> EngineStopBoundary:
+        """Bound the caller's wait, keeping the host's single-flight stop intact.
+
+        A timeout gives us no boundary to commit. An actual boundary with a
+        pending reap must still reach the signed stop's durable recovery path.
+        """
+        try:
+            if verified is not None and callable(
+                getattr(self._engine, "stop_at_signed_boundary", None)
+            ):
+                return await self._signed_stop_boundary(instance_id, verified)
+            return await asyncio.wait_for(
+                self._stop_at_boundary(instance_id, verified),
+                timeout=self._config.refusal_stop_timeout_secs,
+            )
+        except TimeoutError as error:
+            raise EngineStopIncomplete("stop_timeout") from error
+
+    async def _stop_within_bound(self, instance_id: str) -> None:
+        """Stop the instance's node for a command, or raise EngineStopIncomplete.
+
+        A plain stop waits for a node that outlives its cancellation without bound,
+        and a command waiting on it holds the runner's one unacknowledged control
+        message. This stop runs the same shutdown policy, but a node left to the
+        engine's background reap, or a stop still running at the bound, is a stop
+        that did not finish: the command is retried, and the next attempt joins the
+        engine's stop that is still going on.
+        """
+
+        boundary = await self._bounded_stop_boundary(instance_id)
+        if not boundary.reaped:
+            raise EngineStopIncomplete("node_still_reaping")
+
+    async def _stop_start_leftover(self, authority: EngineLifecycleAuthority) -> None:
+        """Stop what a failed start may have left running, within the same bound."""
+
+        try:
+            await self._stop_within_bound(str(authority.deployment_instance_id))
+        except EngineStopIncomplete as error:
+            raise EngineStopIncomplete(error.reason_code, cleanup=True) from error
+        except Exception as error:  # noqa: BLE001 - failure of this instance's cleanup only
+            # A host failure cannot confirm a stop. Keep the supervised restart
+            # on the same instance-local path as a timeout, without host text.
+            raise EngineStopIncomplete("cleanup_stop_failed", cleanup=True) from error
+
+    def stopped_earlier_generation_for(self, verified: Any) -> bool:
+        """Whether an apply of this very command stopped the instance's earlier
+        generation in this process.
+
+        Once it has, any node of the instance is the replacement's, whatever the
+        engine can say about its generation.
+        """
+
+        return self._replaced_earlier.get(str(verified.command.deployment_instance_id)) == (
+            verified.command.generation,
+            verified.command_fingerprint,
+        )
+
+    async def stop_replaced_generation(self, verified: Any) -> bool:
+        """Stop the instance's node before a refusal that says it is stopped is signed.
+
+        The engine runs the shutdown policy of the generation that is running, as a
+        plain stop does. Unlike a plain stop this does not wait for a node that
+        outlives its cancellation to be reaped: it returns False, a stop that has
+        not finished, and the engine reaps the node in the background. The stop
+        signs and records nothing itself. It is bounded by
+        ``refusal_stop_timeout_secs`` and raises TimeoutError past it; an engine
+        stop is single-flight per instance, so the next attempt joins a stop that
+        is still running.
+        """
+
+        instance_id = str(verified.command.deployment_instance_id)
+        log.warning(
+            "engine_replaced_generation_stopped_for_refusal",
+            deployment_instance_id=instance_id,
+            refused_generation=verified.command.generation,
+        )
+        boundary = await asyncio.wait_for(
+            self._stop_at_boundary(instance_id),
+            timeout=self._config.refusal_stop_timeout_secs,
+        )
+        return boundary.reaped
+
     @staticmethod
     def _matches_ready_applied(state: EngineLifecycleDurableState, verified: Any) -> bool:
         return (
@@ -798,8 +1326,10 @@ class EngineLifecycleSupervisor:
                 "engine terminal event differs from signed command authority"
             )
 
-    def _lease_deadline_ns(self) -> int:
-        seconds = self._config.readiness_timeout_secs + self._config.restart_backoff_max_secs
+    def _lease_deadline_ns(self, extra_secs: float = 0.0) -> int:
+        seconds = (
+            self._config.readiness_timeout_secs + self._config.restart_backoff_max_secs + extra_secs
+        )
         return self._clock_ns() + max(1, int(seconds * 1_000_000_000))
 
     def _backoff(self, restart_count: int) -> float:
@@ -810,8 +1340,15 @@ class EngineLifecycleSupervisor:
 __all__ = [
     "EngineLifecycleBlocked",
     "EngineLifecycleConfig",
+    "EngineLifecycleCredentialRejected",
+    "EngineLifecycleCredentialUnavailable",
     "EngineLifecycleDurableState",
     "EngineLifecycleError",
     "EngineLifecycleQuarantined",
+    "EngineLifecycleRefused",
     "EngineLifecycleSupervisor",
+    "EngineStopIncomplete",
+    "VenueCredentialRestrictions",
+    "VenueCredentialRestrictionsCheck",
+    "VenueCredentialRestrictionsError",
 ]

@@ -61,6 +61,8 @@ from custos.core.platform_process_identity import (
     PLATFORM_HISTORY_MARKER,
     PLATFORM_HISTORY_TABLES,
     PLATFORM_STATE_TABLES,
+    REFUSAL_PENDING_STOP_TABLE,
+    RUNNER_STATE_EXTENSION_DDL,
     PlatformFenceError,
     PlatformProcessBinding,
     PlatformProcessContext,
@@ -3851,6 +3853,8 @@ class RunnerFactOutbox:
                 is None
             ):
                 install_platform_history(connection)
+            for ddl in RUNNER_STATE_EXTENSION_DDL.values():
+                connection.execute(ddl)
             if not tables_before:
                 connection.execute(
                     "INSERT INTO runner_store_identity VALUES(1,?,1,0)", (str(uuid4()),)
@@ -3895,7 +3899,9 @@ class RunnerFactOutbox:
             ).items()
         ):
             raise PlatformFenceError("platform_storage_schema_differs")
-        for table, ddl in (OPENING_EXTENSION_DDL | PLATFORM_HISTORY_DDL).items():
+        for table, ddl in (
+            OPENING_EXTENSION_DDL | PLATFORM_HISTORY_DDL | RUNNER_STATE_EXTENSION_DDL
+        ).items():
             if table in omitted_opening_tables:
                 continue
             (schema,) = connection.execute(
@@ -5603,6 +5609,10 @@ class DurableDesiredCommandIdentity:
 @dataclass(frozen=True, slots=True)
 class EngineLifecycleDurableState:
     desired_status: str
+    # The generation of the instance's applied row, whichever command it belongs
+    # to: lower than the command's own generation while a replacement is pending.
+    # The fingerprint, handle, observed status and restart count below belong to
+    # the command only when that row is its own.
     applied_generation: int | None
     applied_command_fingerprint: str | None
     engine_handle: str | None
@@ -5625,6 +5635,43 @@ class PendingStopReap:
     delivery_id: str
     verified: VerifiedRunnerCommand
     stop_requested_at: datetime
+
+
+_INVALID_PENDING_TEXT = object()
+
+
+def _pending_stop_text(data: bytes) -> object:
+    """Keep a malformed TEXT field local to its row during the startup scan."""
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return _INVALID_PENDING_TEXT
+
+
+@dataclass(frozen=True, slots=True)
+class UnreadableRefusalPendingStop:
+    """Startup may hold this instance down, never act on its damaged record."""
+
+    deployment_instance_id: UUID
+
+
+@dataclass(frozen=True, slots=True)
+class RefusalPendingStop:
+    """A refusal signed as stopped that waits for its instance's node to stop.
+
+    ``stage`` says what the last attempt could not do: stop the node, or sign the
+    refusal once the node had stopped. ``attempts`` counts the attempts so far and
+    sets the back-off of the next one.
+    """
+
+    delivery_id: str
+    verified: VerifiedRunnerCommand
+    outcome: Literal["retry_exhausted", "conflict"]
+    reason_code: str
+    stage: Literal["stop", "sign"]
+    running_generation: int | None
+    running_command_fingerprint: str | None
+    attempts: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -5749,6 +5796,9 @@ class RunnerStateStore:
         connection = self._outbox._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
+            # An unreadable refusal must stop intake before it changes desired
+            # generation or classifies a redelivery as a signable stale command.
+            self._pending_stop_on(connection, command.deployment_instance_id)
             row = connection.execute(
                 "SELECT * FROM desired_deployments WHERE deployment_instance_id = ?",
                 (str(command.deployment_instance_id),),
@@ -6538,6 +6588,14 @@ class RunnerStateStore:
         outcome: Literal["conflict", "stale", "retry_exhausted"],
         reason_code: str,
     ) -> DurableCommandOutcome:
+        """Commit and sign a command that will not be applied.
+
+        The fact says the instance is stopped; a conflict or an exhausted command
+        also quarantines the desired and applied rows. The command runtime commits
+        those two only once the engine reports no node of the instance. A stale
+        command is older than the desired one and concerns a generation already
+        replaced; intake commits it without touching the engine.
+        """
         result = await self.commit_verified_command_outcome_and_enqueue_fact(
             delivery_id=delivery_id,
             verified=verified,
@@ -6629,6 +6687,9 @@ class RunnerStateStore:
                     "engine recovery requires durable desired and applied state"
                 )
             self._require_desired_authority(desired, command)
+            _require_not_superseded(
+                desired, verified, "engine recovery belongs to a superseded command"
+            )
             if (
                 desired["desired_status"] != "applied"
                 or int(applied["generation"]) != command.generation
@@ -6918,6 +6979,10 @@ class RunnerStateStore:
                     "verified outcome requires a durable desired command"
                 )
             self._require_desired_authority(desired, command)
+            if outcome in {"applied", "retry_exhausted"}:
+                _require_not_superseded(
+                    desired, verified, "verified outcome belongs to a superseded command"
+                )
             if outcome in {"applied", "retry_exhausted"} and (
                 int(desired["generation"]) != command.generation
                 or desired["command_fingerprint"] != verified.command_fingerprint
@@ -7025,6 +7090,19 @@ class RunnerStateStore:
                     (reason, time.time_ns(), str(command.deployment_instance_id)),
                 )
             batch_facts: tuple[Mapping[str, Any], ...] = (lifecycle_fact,)
+            # The outcome a pending refusal waited for is the outcome committed here.
+            connection.execute(
+                f"""
+                DELETE FROM {REFUSAL_PENDING_STOP_TABLE}
+                WHERE deployment_instance_id = ? AND generation = ?
+                  AND command_fingerprint = ?
+                """,
+                (
+                    str(command.deployment_instance_id),
+                    command.generation,
+                    verified.command_fingerprint,
+                ),
+            )
             if stop_terminal is not None:
                 self._enqueue_owed_month_close(connection, authority)
                 terminal = self._stop_terminal_fact(connection, verified, authority, stop_terminal)
@@ -7515,7 +7593,10 @@ class RunnerStateStore:
             restart_count = max(restart_count, int(lease["restart_count"]))
         return EngineLifecycleDurableState(
             desired_status=str(desired["desired_status"]),
-            applied_generation=int(applied["generation"]) if applied_matches else None,
+            # The instance's applied generation whichever command applied it, so a
+            # replacement can see the earlier generation it has to stop. The fields
+            # below describe that row only when it is this command's.
+            applied_generation=int(applied["generation"]) if applied is not None else None,
             applied_command_fingerprint=(
                 str(applied["command_fingerprint"]) if applied_matches else None
             ),
@@ -7585,6 +7666,9 @@ class RunnerStateStore:
                     "engine restart requires a durable desired command"
                 )
             self._require_desired_authority(desired, command)
+            _require_not_superseded(
+                desired, verified, "engine restart belongs to a superseded command"
+            )
             if desired["command_fingerprint"] != verified.command_fingerprint:
                 raise RunnerStateDurabilityError(
                     "engine restart differs from the durable command fingerprint"
@@ -10169,6 +10253,342 @@ class RunnerStateStore:
             verification_receipt=receipt,
         )
 
+    async def record_refusal_pending_stop(
+        self,
+        *,
+        delivery_id: str,
+        verified: VerifiedRunnerCommand,
+        outcome: Literal["retry_exhausted", "conflict"],
+        reason_code: str,
+        stage: Literal["stop", "sign"],
+        attempts: int,
+        running_generation: int | None = None,
+        running_command_fingerprint: str | None = None,
+    ) -> None:
+        """Keep a refusal that cannot be signed yet, one per instance.
+
+        A second record for the same instance replaces the first. The command's
+        signed material is kept with it, so that a conflict, whose bytes are not
+        the desired command's, can still be signed after a restart.
+        """
+
+        await asyncio.to_thread(
+            self._record_refusal_pending_stop,
+            delivery_id,
+            verified,
+            outcome,
+            reason_code,
+            stage,
+            attempts,
+            running_generation,
+            running_command_fingerprint,
+        )
+
+    def _record_refusal_pending_stop(
+        self,
+        delivery_id: str,
+        verified: VerifiedRunnerCommand,
+        outcome: str,
+        reason_code: str,
+        stage: str,
+        attempts: int,
+        running_generation: int | None,
+        running_command_fingerprint: str | None,
+    ) -> None:
+        if outcome not in {"retry_exhausted", "conflict"}:
+            raise RunnerStateDurabilityError("pending refusal outcome is invalid")
+        if stage not in {"stop", "sign"}:
+            raise RunnerStateDurabilityError("pending refusal stage is invalid")
+        if type(attempts) is not int or attempts < 1:
+            raise RunnerStateDurabilityError("pending refusal attempts must be positive")
+        command = verified.command
+        material = self._validated_command_material(
+            command,
+            verified.command_fingerprint,
+            verified.verification_receipt,
+        )
+        now = time.time_ns()
+        with self._outbox._connect() as connection:
+            connection.execute(
+                f"""
+                INSERT INTO {REFUSAL_PENDING_STOP_TABLE} (
+                    deployment_instance_id, generation, command_fingerprint, delivery_id,
+                    outcome, reason_code, stage, running_generation,
+                    running_command_fingerprint, exact_subject, verification_receipt,
+                    canonical_command, exact_event_bytes, attempts, recorded_at_ns,
+                    updated_at_ns
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(deployment_instance_id) DO UPDATE SET
+                    generation = excluded.generation,
+                    command_fingerprint = excluded.command_fingerprint,
+                    delivery_id = excluded.delivery_id,
+                    outcome = excluded.outcome,
+                    reason_code = excluded.reason_code,
+                    stage = excluded.stage,
+                    running_generation = excluded.running_generation,
+                    running_command_fingerprint = excluded.running_command_fingerprint,
+                    exact_subject = excluded.exact_subject,
+                    verification_receipt = excluded.verification_receipt,
+                    canonical_command = excluded.canonical_command,
+                    exact_event_bytes = excluded.exact_event_bytes,
+                    attempts = excluded.attempts,
+                    updated_at_ns = excluded.updated_at_ns
+                """,
+                (
+                    str(command.deployment_instance_id),
+                    command.generation,
+                    verified.command_fingerprint,
+                    _non_empty(delivery_id, "delivery_id"),
+                    outcome,
+                    _non_empty(reason_code, "reason_code"),
+                    stage,
+                    running_generation,
+                    running_command_fingerprint,
+                    command.verified_subject,
+                    material["verification_receipt"],
+                    material["canonical_command"],
+                    command.exact_signed_event_bytes,
+                    attempts,
+                    now,
+                    now,
+                ),
+            )
+
+    async def load_refusal_pending_stop(
+        self, deployment_instance_id: UUID
+    ) -> RefusalPendingStop | None:
+        return await asyncio.to_thread(self._load_refusal_pending_stop, deployment_instance_id)
+
+    def _load_refusal_pending_stop(self, deployment_instance_id: UUID) -> RefusalPendingStop | None:
+        with self._outbox._connect() as connection:
+            return self._pending_stop_on(connection, deployment_instance_id)
+
+    def _pending_stop_on(
+        self, connection: sqlite3.Connection, deployment_instance_id: UUID
+    ) -> RefusalPendingStop | None:
+        instance_id = _uuid(deployment_instance_id, "deployment_instance_id")
+        row = connection.execute(
+            f"SELECT * FROM {REFUSAL_PENDING_STOP_TABLE} WHERE deployment_instance_id = ?",
+            (instance_id,),
+        ).fetchone()
+        return None if row is None else self._decode_refusal_pending_stop(row)
+
+    async def list_refusal_pending_stops(
+        self,
+    ) -> tuple[RefusalPendingStop | UnreadableRefusalPendingStop, ...]:
+        return await asyncio.to_thread(self._list_refusal_pending_stops)
+
+    def _list_refusal_pending_stops(
+        self,
+    ) -> tuple[RefusalPendingStop | UnreadableRefusalPendingStop, ...]:
+        with self._outbox._connect() as connection:
+            # This connection belongs only to this scan. Leave SQL failures fatal.
+            connection.text_factory = _pending_stop_text
+            rows = connection.execute(
+                f"SELECT * FROM {REFUSAL_PENDING_STOP_TABLE} "
+                "ORDER BY recorded_at_ns, deployment_instance_id"
+            ).fetchall()
+        pending: list[RefusalPendingStop | UnreadableRefusalPendingStop] = []
+        for row in rows:
+            try:
+                pending.append(self._decode_refusal_pending_stop(row))
+            except RunnerStateDurabilityError:
+                pending.append(self._unreadable_refusal_pending_stop(row))
+        return tuple(pending)
+
+    def _unreadable_refusal_pending_stop(self, row: sqlite3.Row) -> UnreadableRefusalPendingStop:
+        """Corroborate the row key before excluding a single instance from recovery.
+
+        These identities can only prevent recovery. They never reconstruct a command,
+        permit a signature or authorize removal of the row. A disagreement or the
+        loss of both copies still stops startup before any pending outcome is settled.
+        """
+
+        instance = row["deployment_instance_id"]
+        try:
+            parsed = UUID(str(instance))
+        except ValueError as error:
+            raise RunnerStateDurabilityError("pending refusal instance is invalid") from error
+        if not parsed.int or str(parsed) != instance:
+            raise RunnerStateDurabilityError("pending refusal instance is invalid")
+        expected = {
+            "deployment_instance_id": instance,
+            "tenant_id": self._tenant_id,
+            "runner_id": str(self._runner_id),
+        }
+        found = False
+        for field in ("canonical_command", "exact_event_bytes"):
+            try:
+                document = json.loads(row[field])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(document, dict):
+                continue
+            if field == "exact_event_bytes":
+                if (
+                    document.get("aggregate_id", instance) != instance
+                    or document.get("tenant_id", self._tenant_id) != self._tenant_id
+                ):
+                    raise RunnerStateDurabilityError("pending refusal event ownership differs")
+                document = document.get("payload")
+            if not isinstance(document, dict):
+                continue
+            if any(key in document and document[key] != value for key, value in expected.items()):
+                raise RunnerStateDurabilityError("pending refusal ownership differs")
+            if expected.keys() <= document.keys():
+                found = True
+        if not found:
+            raise RunnerStateDurabilityError("pending refusal ownership is unknown")
+        return UnreadableRefusalPendingStop(parsed)
+
+    async def delete_refusal_pending_stop(self, verified: VerifiedRunnerCommand) -> bool:
+        """Drop the instance's pending refusal if it is this command's; True if it was."""
+
+        return await asyncio.to_thread(self._delete_refusal_pending_stop, verified)
+
+    def _delete_refusal_pending_stop(self, verified: VerifiedRunnerCommand) -> bool:
+        with self._outbox._connect() as connection:
+            cursor = connection.execute(
+                f"""
+                DELETE FROM {REFUSAL_PENDING_STOP_TABLE}
+                WHERE deployment_instance_id = ? AND generation = ?
+                  AND command_fingerprint = ?
+                """,
+                (
+                    str(verified.command.deployment_instance_id),
+                    verified.command.generation,
+                    verified.command_fingerprint,
+                ),
+            )
+        return cursor.rowcount == 1
+
+    def _decode_refusal_pending_stop(self, row: sqlite3.Row) -> RefusalPendingStop:
+        from custos.contracts.crucible_runner_command import CrucibleRunnerDeploymentCommandV1
+
+        if any(value is _INVALID_PENDING_TEXT for value in row):
+            raise RunnerStateDurabilityError("pending refusal contains unreadable text")
+        for field in ("delivery_id", "reason_code"):
+            if not isinstance(row[field], str) or not row[field].strip():
+                raise RunnerStateDurabilityError("pending refusal metadata is corrupt")
+        if row["outcome"] not in {"retry_exhausted", "conflict"} or row["stage"] not in {
+            "stop",
+            "sign",
+        }:
+            raise RunnerStateDurabilityError("pending refusal disposition is corrupt")
+        try:
+            receipt = CommandVerificationReceipt(**json.loads(row["verification_receipt"]))
+            command = CrucibleRunnerDeploymentCommandV1.model_validate_json(
+                row["canonical_command"]
+            )
+        except (TypeError, ValueError, json.JSONDecodeError) as error:
+            raise RunnerStateDurabilityError("pending refusal command is corrupt") from error
+        exact_event_bytes = row["exact_event_bytes"]
+        if not isinstance(exact_event_bytes, bytes):
+            raise RunnerStateDurabilityError("pending refusal event is corrupt")
+        for field in ("generation", "running_generation", "attempts"):
+            value = row[field]
+            if field == "running_generation" and value is None:
+                continue
+            if type(value) is not int or value < 1:
+                raise RunnerStateDurabilityError("pending refusal counter is corrupt")
+        if (
+            command.tenant_id != self._tenant_id
+            or command.runner_id != self._runner_id
+            or str(command.deployment_instance_id) != row["deployment_instance_id"]
+            or command.generation != row["generation"]
+            or receipt.command_fingerprint != row["command_fingerprint"]
+            or receipt.exact_subject != row["exact_subject"]
+            or receipt.verified_event_bytes_sha256 != _sha256_hex(exact_event_bytes)
+        ):
+            raise RunnerStateDurabilityError("pending refusal verification bindings differ")
+        object.__setattr__(command, "_exact_signed_event_bytes", exact_event_bytes)
+        object.__setattr__(command, "_verified_subject", row["exact_subject"])
+        object.__setattr__(command, "_command_fingerprint", receipt.command_fingerprint)
+        return RefusalPendingStop(
+            delivery_id=row["delivery_id"],
+            verified=VerifiedRunnerCommand(
+                command=command,
+                command_fingerprint=receipt.command_fingerprint,
+                verification_receipt=receipt,
+            ),
+            outcome=row["outcome"],
+            reason_code=row["reason_code"],
+            stage=row["stage"],
+            running_generation=row["running_generation"],
+            running_command_fingerprint=row["running_command_fingerprint"],
+            attempts=row["attempts"],
+        )
+
+    async def check_terminal_outcome_committable(
+        self,
+        *,
+        verified: VerifiedRunnerCommand,
+        outcome: Literal["retry_exhausted", "conflict"],
+        reject_if_applied: bool = True,
+    ) -> None:
+        """Raise what committing this refusal would raise on the desired command, now.
+
+        Read-only. A refusal is signed only after the instance's node is stopped,
+        and the stop cannot be undone: one the store would then refuse to commit
+        (a command never recorded, one a later command replaced) must not stop it.
+        """
+
+        await asyncio.to_thread(
+            self._check_terminal_outcome_committable, verified, outcome, reject_if_applied
+        )
+
+    def _check_terminal_outcome_committable(
+        self,
+        verified: VerifiedRunnerCommand,
+        outcome: str,
+        reject_if_applied: bool,
+    ) -> None:
+        command = verified.command
+        with self._outbox._connect() as connection:
+            desired = connection.execute(
+                "SELECT * FROM desired_deployments WHERE deployment_instance_id = ?",
+                (str(command.deployment_instance_id),),
+            ).fetchone()
+            applied = None
+            if reject_if_applied and outcome == "retry_exhausted":
+                applied = connection.execute(
+                    """
+                    SELECT 1 FROM command_outcomes
+                    WHERE deployment_instance_id = ? AND generation = ?
+                      AND command_fingerprint = ? AND outcome = 'applied'
+                    LIMIT 1
+                    """,
+                    (
+                        str(command.deployment_instance_id),
+                        command.generation,
+                        verified.command_fingerprint,
+                    ),
+                ).fetchone()
+        if desired is None:
+            raise RunnerStateDurabilityError("verified outcome requires a durable desired command")
+        self._require_desired_authority(desired, command)
+        if outcome == "conflict":
+            if (
+                int(desired["generation"]) != command.generation
+                or desired["command_fingerprint"] == verified.command_fingerprint
+            ):
+                raise RunnerStateDurabilityError("conflict outcome lacks a durable conflict")
+            return
+        _require_not_superseded(
+            desired, verified, "verified outcome belongs to a superseded command"
+        )
+        if (
+            int(desired["generation"]) != command.generation
+            or desired["command_fingerprint"] != verified.command_fingerprint
+        ):
+            raise RunnerStateDurabilityError(
+                "verified outcome differs from the current desired command"
+            )
+        if applied is not None:
+            raise RunnerStateDurabilityError(
+                "retry-exhausted outcome cannot overwrite an already applied command"
+            )
+
     def platform_process_snapshot(
         self, authority: EngineLifecycleAuthority
     ) -> PlatformProcessSnapshot:
@@ -10812,6 +11232,24 @@ class RunnerStateStore:
             raise RunnerStateAuthorityError(
                 "deployment instance desired state belongs to a different authority"
             )
+
+
+def _require_not_superseded(
+    desired: sqlite3.Row, verified: VerifiedRunnerCommand, message: str
+) -> None:
+    """Raise RunnerStateSupersededError when a later command replaced this one.
+
+    Later means a higher generation, or the same generation with other bytes; a
+    desired command older than this one is a different failure and is left to the
+    caller.
+    """
+
+    generation = int(desired["generation"])
+    if generation > verified.command.generation or (
+        generation == verified.command.generation
+        and desired["command_fingerprint"] != verified.command_fingerprint
+    ):
+        raise RunnerStateSupersededError(message)
 
 
 def command_lifecycle_event_id(

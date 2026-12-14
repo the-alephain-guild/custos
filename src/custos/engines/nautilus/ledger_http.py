@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import importlib.metadata
 import json
@@ -14,6 +15,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
+
+from custos.core.venue_proxy import VenueProxy
 
 
 class VenueLedgerError(RuntimeError):
@@ -78,6 +81,59 @@ USER_AGENT = _user_agent()
 class NoVenueRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         raise VenueLedgerError("venue ledger redirects are forbidden")
+
+
+class ForcedVenueProxy(urllib.request.BaseHandler):
+    """Send every request through the operator's venue proxy, without exception.
+
+    urllib's own ProxyHandler consults ``NO_PROXY`` and would send a read direct
+    while the engine's clients keep using the proxy, so one key would be seen
+    from two egress addresses. This handler sets the proxy on each request
+    itself, after urllib has fixed the venue's Host header; an empty
+    ProxyHandler next to it keeps the process environment out.
+    """
+
+    # Request preprocessors run in handler order; the HTTP handlers (500) set the
+    # Host header from the venue's address first.
+    handler_order = 900
+
+    def __init__(self, proxy: VenueProxy) -> None:
+        parts = urllib.parse.urlsplit(proxy.url)
+        host = parts.hostname or ""
+        port = parts.port or 80
+        self.proxy = proxy
+        self._hostport = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+        self._authorization: str | None = None
+        if parts.username is not None:
+            user = urllib.parse.unquote(parts.username)
+            password = urllib.parse.unquote(parts.password or "")
+            token = base64.b64encode(f"{user}:{password}".encode()).decode("ascii")
+            self._authorization = f"Basic {token}"
+
+    def http_request(self, request: urllib.request.Request) -> urllib.request.Request:
+        if not request.has_header("Host"):
+            request.add_unredirected_header("Host", request.host)
+        if self._authorization is not None:
+            # For an https target urllib moves this header onto the CONNECT request.
+            request.add_unredirected_header("Proxy-authorization", self._authorization)
+        request.set_proxy(self._hostport, "http")
+        return request
+
+    https_request = http_request
+
+
+def venue_opener(proxy: VenueProxy | None) -> urllib.request.OpenerDirector:
+    """A read-only venue opener: the operator's proxy or a direct connection.
+
+    Never the process environment's proxies, and never a redirect.
+    """
+    handlers: list[urllib.request.BaseHandler] = [
+        urllib.request.ProxyHandler({}),
+        NoVenueRedirect(),
+    ]
+    if proxy is not None:
+        handlers.append(ForcedVenueProxy(proxy))
+    return urllib.request.build_opener(*handlers)
 
 
 class ReadOnlyVenueHttp:

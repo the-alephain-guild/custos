@@ -78,6 +78,186 @@ sequences.
 
 ### Changed
 
+- **A live Binance USDT-perpetual start is admitted on Binance's own reading of
+  the key, not only on the scope the operator declared.** The runner reads
+  `GET /sapi/v1/account/apiRestrictions` from the live host, signed with the
+  key, when a command starts an engine on `binance_perpetual` in live mode,
+  before a new generation stops the one it replaces, before an engine lost with
+  the previous process is started again, and before an engine that crashed is
+  restarted. A command redelivered to an engine already running reads nothing,
+  and retries within one start do not read again. The judgement is closed:
+  reading and futures trading are the only permissions that may be on, the IP
+  restriction must be on, every other known field must be present and off, and a
+  field the runner does not know passes only when it is plainly `false`.
+  - A refused key is final: an enabled permission, `-2014` or `-2015`, or
+    `-1022` (a secret that does not match the key). The command is refused at
+    once with the reason code `venue_credential_rejected:<code>`, and a crashed
+    engine is quarantined instead of restarted.
+  - A reading that could not be taken is retried: `-1021`, 429, 418, another
+    HTTP error, a transport failure, no answer within 30 seconds, an answer with
+    none of the known fields, or a check that answers outside its contract. The
+    command is retried as any unavailable dependency is. A crashed engine retries
+    the reading with the same five attempts, 10, 30, 60 and 120 seconds apart,
+    without spending its engine restart budget, and is quarantined after the
+    last. Its lease is renewed for each wait before the wait. A newer command
+    recorded at any point of a crash restart ends that supervision quietly
+    instead of stopping the runner: the store reports every write of the restart
+    that finds a newer desired command as superseded.
+  - A replacement generation refused for good stops the generation it was to
+    replace before the refusal is signed, whatever refused it: a key violation
+    on the same key or on a new one, a live start with no reading, readings that
+    failed on every delivery, or any other refusal before or inside the
+    lifecycle that left the earlier engine running.
+  - Every refusal the runner signs as `stopped` for a command it did not apply
+    waits for the engine first: a refused or exhausted command whatever
+    lifecycle state it asked for (a stop, pause or archive whose deliveries ran
+    out included), a command that conflicts with the one received for its
+    generation, a command whose deliveries ran out at intake after an earlier
+    delivery had recorded it, and a command refused by startup recovery. The
+    instance's supervision ends, any node of the instance is stopped, and the
+    refusal is signed only once the engine reports no node of the instance (an
+    engine that does not report its node: once its stop returned). A refusal the
+    store could not commit stops nothing and its delivery is retried; that
+    includes a command whose deliveries ran out before it was ever recorded. A
+    refusal of an older generation than the desired one (`stale`) concerns a
+    generation already replaced and stops nothing. The engine lifecycle's own
+    quarantine (a start whose restart budget ran out, a crash with a final
+    reason) also signs `stopped` without this step. It follows a stop that
+    returned, or a start that never deployed; before it signs, an engine that
+    reports its node is asked, and a quarantine that finds the instance still
+    holding the node signs nothing and is retried (`engine_stop_incomplete`,
+    reason `node_still_held`).
+  - The stop before such a refusal is bounded (180 seconds) and keeps the
+    delivery alive while it runs; a node left
+    to a background reap counts as a stop that failed. A stop that fails is not
+    signed over and never ends the runner. Before the fifth delivery the stop is
+    tried again with the next one (error event
+    `replaced_generation_stop_failed`). From the fifth, the delivery is
+    acknowledged and nothing is signed: the refusal is kept in the runner state
+    (`runner_refusal_pending_stop`) and a background task keeps stopping the
+    node, five minutes apart (from ten seconds for a refusal by startup
+    recovery, which has no delivery), each failure logged as the error event
+    `replaced_generation_stop_stuck`, and signs the refusal once no node runs.
+    Redelivering it instead would hold every later command for the runner behind
+    it. A newer command for the instance takes over and the kept refusal is left
+    unsigned (`refusal_pending_stop_handed_over`), once that command can stand in
+    for it: one that is the desired command, or a refusal the store would commit;
+    a command that never became desired leaves the kept refusal in place. A
+    restart ends the node. Before intake the runner tries to sign a kept
+    conflict. If signing fails, the instance stays down and one background
+    task retries using the stored command and delivery identity. Redelivery
+    keeps that task or restores it before acknowledging. A failed acknowledgement
+    after a durable write also leaves the background task in place.
+    Any other kept refusal is cleared
+    (`refusal_pending_stop_cleared_on_restart`), and its command is recovered
+    again. A refusal whose node stopped but which cannot be signed for the
+    instance yet is kept the same way and signed by the background task, instead
+    of being acknowledged silently.
+  - While a failure that may still pass is retried, the earlier generation keeps
+    running and is supervised, but a crash of it is not restarted, because the
+    supervision then reads the new command. A conflict is the exception: the
+    desired command is still the running one, so its supervision restarts a
+    crash, and also a node that ends after a stop that timed out; the next
+    attempt stops it again before anything is signed. The window lasts five deliveries,
+    with 220 seconds of back-off between them in all; each delivery's own
+    processing comes on top (a reading takes up to 30 seconds), so 220 seconds is
+    not a wall-clock bound. A command kept for a capability that does not bind
+    it yet waits for a restart instead; while a node of its instance runs this is
+    logged as the error event `runner_command_deferred_while_node_runs`.
+  - A runner state directory written before this release is upgraded in place on
+    first start: the new table is created and the store keeps its identity. A
+    directory this release has written is refused by an earlier release
+    (`platform_storage_schema_differs`). To go back, first make sure the table
+    `runner_refusal_pending_stop` is empty: start this release once more, which
+    signs a kept conflict and clears every other kept refusal before it takes
+    any command, and resolve any conflict it reports as
+    `refusal_pending_conflict_unsigned_after_restart`. With the runner stopped
+    and `SELECT count(*) FROM runner_refusal_pending_stop` returning 0 in the
+    database named by `--runner-fact-outbox`, run
+    `DROP TABLE runner_refusal_pending_stop`; the table's triggers go with it.
+    Dropping a kept conflict instead would let the earlier release start the
+    generation the conflict was refusing.
+  - The engine reports which generation holds its node on every path once the
+    deployment's authority is recorded, the platform process lease included, so
+    a failed replacement never puts the
+    earlier generation's supervision on the newer generation's node. The command
+    runtime also remembers which replacement stopped the earlier generation, and
+    does not put that generation's supervision back once it has, whatever the
+    engine can say: a node left by the failed replacement runs unsupervised and
+    is reported as the error event `replacement_node_unsupervised`.
+  - A pause, an archive and the stop of the generation a replacement replaces are
+    bounded like the stop before a refusal (180 seconds, no wait for a node left
+    to a background reap). So are the stops that clean up a start that failed,
+    was refused or was cancelled, and they now stop by instance whether or not
+    the deploy returned a handle: a host that still holds a node refuses the
+    next deploy without one. A stop that does not finish is logged as the error
+    event `engine_stop_incomplete` (instance, generation, command kind `stop`, `pause`,
+    `archive`, `replacement` or `start_cleanup`, reason `node_still_reaping`,
+    `stop_timeout`, `cleanup_stop_failed` or `node_still_held`, delivery count, or the recovery attempt
+    for a startup recovery) and the command is retried. A start whose cleanup
+    does not finish records no restart, deploys nothing again and quarantines
+    nothing; from the fifth delivery the command is kept and stopped in the
+    background, so it no longer holds the runner's control channel, and its
+    refusal is signed only once the node is gone. A crash restart whose cleanup
+    does not finish ends the supervision with the error event
+    `engine_supervision_ended_with_node_running`. A host exception during start
+    cleanup now follows this same path. The node may still be running without
+    supervision. The 180-second timeout applies separately to each bounded
+    stop, and one delivery can require several stops.
+  - A signed stop now bounds each wait for the host's stop result to 180 seconds
+    by default. On timeout it reports `stop_timeout` and retries without
+    committing an applied stop or a terminal valuation. A retry in that process
+    joins the same signed Nautilus stop or consumes the result that arrived
+    between deliveries. A different command cannot reuse the result. A refusal
+    waits for the stop and any late reap even if the node is not visible yet.
+    If the host instead reports a pending
+    reap, the runner records it and acknowledges delivery without waiting for
+    that reap. A stopped refusal after exhaustion is not a terminal valuation.
+    Plain stops that stay unbounded: the stop after a ready engine was found
+    missing on a redelivery or a startup recovery (after a restart there is no
+    node; on a redelivery the node may still be there, which is left for
+    later), and the stop after a terminal event (the node has ended).
+  - At startup a damaged pending refusal now keeps its own instance down
+    when a stored command copy corroborates the instance, tenant and runner.
+    The runner reports `refusal_pending_stop_unreadable` and preserves the
+    record. Missing or conflicting ownership evidence or an unreadable table
+    still stops startup.
+  - Still open after the first live run: the ready-lost stop on a redelivery
+    may wait for a reap. At
+    shutdown, a background stop in progress can put a supervision back after
+    the supervisions were cancelled (after); a supervision is put back on a node
+    that is already being stopped (after); a commit that finds the outcome
+    already recorded returns before it removes the kept refusal, with no path
+    found to reach it (after).
+  - Binance spot is not judged yet, so a live spot start is refused with
+    `venue_credential_rejected:binance_spot_key_restrictions_unjudged`. OKX and
+    SoDEX keep the declared scope alone. A runner composed without the reading
+    refuses every live start.
+  - The declared `trade_no_withdraw` scope is still required as a second check.
+    Testnet has no such endpoint, so a testnet start is logged as not read and
+    keeps only the declared scope. Only HMAC keys are read; the field names
+    follow Binance's published documentation and are still to be confirmed
+    against a real key.
+- **Every connection to a venue leaves from the same address.** The independent
+  Binance ledger and the permission reading now go through
+  `CUSTOS_VENUE_PROXY_URL` whatever `NO_PROXY` says, and urllib's own handling
+  of `NO_PROXY` no longer sends them direct.
+  - **Breaking:** an `https://` venue proxy is refused at startup, in every
+    mode, because urllib sends its tunnel request to the proxy in plaintext.
+    Name an `http://` proxy instead.
+  - **Breaking:** a runner that may start live refuses to start while
+    `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` or `NO_PROXY` is set, in any letter
+    case, since the engine's clients may follow them while the runner's own
+    reads do not. On such a runner the control plane and strategy artifact
+    downloads can only be reached directly: a host that needs a proxy to reach
+    the control plane cannot run live. OKX and SoDEX, which do not route through
+    the venue proxy, cannot use any proxy there at all.
+- **A replacement generation stops the one it replaces.** The runner state store
+  reported no applied generation for a command whose own generation had not been
+  applied yet, so a new generation never stopped the running one: its deploy was
+  refused as already deployed until the replacement was quarantined, with the
+  earlier engine still running. The store now reports the instance's applied
+  generation whichever command it belongs to.
 - The parity matrix names ARX, not an internal service, as the owner of a fact
   after ingest.
 - **A release image carries the authorized toolkit release candidate, not a

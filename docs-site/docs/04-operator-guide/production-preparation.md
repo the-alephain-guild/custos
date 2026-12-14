@@ -9,6 +9,8 @@ Live execution uses ARX signed deployment. Offline inputs cannot authorize it. C
 
 Use a Linux host with a supported `amd64` or `arm64` runtime image. Record the Ubuntu version, architecture, operator and recovery access. Synchronize the clock, allow the required exchange and TLS control-plane endpoints, and provision persistent storage for the encrypted vault, outbox and execution state. Keep trust material read-only and verify that the container user can read its own protected files.
 
+A live runner reaches the control plane and downloads strategy artifacts only directly, and refuses to start while `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` or `NO_PROXY` is set. Give the host direct egress to the control plane; if Binance must be reached through a proxy, name it in `CUSTOS_VENUE_PROXY_URL` and put that proxy's egress address in the API key's IP allow-list. See [venue proxy](/reference/configuration#venue-proxy).
+
 Install the exact image selected for acceptance and verify its release signature. Enroll the runner and provision exchange keys locally. Confirm withdrawal is disabled at the exchange. Validate testnet deployment, fills, cancellation, reconnect, restart recovery and account reconciliation before requesting live approval.
 
 ## Runtime identity

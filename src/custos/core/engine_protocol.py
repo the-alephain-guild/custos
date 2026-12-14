@@ -533,11 +533,12 @@ class ExecutionEngineProtocol(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class EngineNodeHolder:
-    """The deployment instance that holds an engine's only node, and whether it
-    is already being stopped."""
+    """The deployment instance that holds an engine's only node, whether it is
+    already being stopped, and the generation it runs when the engine knows it."""
 
     deployment_instance_id: str
     releasing: bool
+    generation: int | None = None
 
 
 @runtime_checkable

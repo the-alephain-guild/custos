@@ -148,15 +148,20 @@ async def test_an_unsignable_rejection_is_acknowledged_instead_of_redelivered() 
                 "capability has no unique deployment_lifecycle binding for DeploymentInstance"
             )
 
-    result = await _subject(
+    subject = _subject(
         events,
         resolver=_Resolver(StrategyReleaseResolutionRejected("conflict")),
         durability=UnsignableDurability(events),
-    ).process(delivery)
+    )
+    result = await subject.process(delivery)
 
-    assert result.status is RunnerCommandRuntimeStatus.DEFERRED_AWAITING_BINDING
+    # Kept and signed later by a background task, never silently dropped: a
+    # redelivery could not sign it before a restart either, and would hold every
+    # later command behind it.
+    assert result.status is RunnerCommandRuntimeStatus.DEFERRED_AWAITING_REFUSAL_STOP
     assert delivery.events == ["ack"]
-    assert events == ["commit_attempted"]
+    assert events == ["stop_before_refusal", "commit_attempted", "pending:sign"]
+    await subject.close_pending_stops()
 
 
 def test_verified_fixture_addresses_the_instance_these_tests_name() -> None:
@@ -424,18 +429,22 @@ async def test_an_unsignable_refusal_keeps_the_command_recorded(tmp_path) -> Non
     events: list[str] = []
     delivery = _Delivery()
 
-    result = await _subject(
+    subject = _subject(
         events,
         durability=store,
         intake=_Intake(verified=verified),
         capacity=_Capacity(_holder(OTHER_INSTANCE)),
-    ).process(delivery)
+    )
+    result = await subject.process(delivery)
 
-    assert result.status is RunnerCommandRuntimeStatus.DEFERRED_AWAITING_BINDING
+    assert result.status is RunnerCommandRuntimeStatus.DEFERRED_AWAITING_REFUSAL_STOP
     assert delivery.events == ["ack"]
     state = await store.load_engine_lifecycle_state(verified)
     assert state.desired_status == "recorded"
     assert _command_outcome_count(database) == 0
+    pending = await store.load_refusal_pending_stop(verified.command.deployment_instance_id)
+    assert pending is not None and pending.stage == "sign"
+    await subject.close_pending_stops()
 
 
 class _SandboxEngine:
@@ -762,6 +771,9 @@ async def test_two_running_instances_recover_in_turn_and_the_recorded_one_is_ref
     status = {INSTANCE: "recorded", OTHER_INSTANCE: "applied"}
 
     class StateStore:
+        async def list_refusal_pending_stops(self):
+            return ()
+
         async def list_recoverable_desired_command_identities(self):
             # The store lists the recorded instance first.
             return tuple(
@@ -1181,6 +1193,9 @@ async def test_only_a_papertrade_stop_takes_a_slot_in_the_one_node_recovery_chai
     status = {INSTANCE: "recorded", OTHER_INSTANCE: "applied"}
 
     class StateStore:
+        async def list_refusal_pending_stops(self):
+            return ()
+
         async def list_recoverable_desired_command_identities(self):
             return tuple(
                 SimpleNamespace(

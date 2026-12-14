@@ -34,6 +34,57 @@ Start with the selected lane, source/image revision, CLI arguments and local JSO
 
 Check signature/key id, subject identity, exact digest, generation, artifact binding, capability and credential scope. Invalid input is terminal; recoverable local dependency failures are retried. Correct the canonical desired state in ARX rather than injecting unsigned input into the signed subscription.
 
+## Live API-key permission check (Binance USDT perpetual)
+
+Before a live Binance USDT-perpetual engine starts, before a new generation replaces the one running, and before a crashed engine restarts, the runner asks Binance which permissions its key carries. The runtime log event `binance_key_restrictions_refused` names the reason; the local refusal reason is `venue_credential_rejected:<reason>`.
+
+| Reason | Meaning | Action |
+|---|---|---|
+| `binance_key_rejected` | Binance answered `-2014` or `-2015`: the key is malformed or unknown, lacks the permission, or the request came from an address outside the key's IP allow-list | Check the key at Binance and the address the runner reaches it from (below) |
+| `binance_signature_rejected` | `-1022`: the secret does not match the key | Seal the key and its secret again |
+| `binance_key_withdrawals_enabled` and the other `binance_key_*_enabled` | A permission other than reading and futures trading is on | Turn it off at Binance |
+| `binance_key_ip_unrestricted`, `binance_key_futures_disabled`, `binance_key_reading_disabled` | A required setting is off | Turn on the IP allow-list, futures trading or reading |
+| `binance_key_field_missing`, `binance_key_field_invalid`, `binance_key_unknown_field` | The answer does not match what the runner judges | Keep the key out of live and report the runtime log |
+| `binance_rate_limited`, `binance_ip_banned`, `binance_clock_skew`, `binance_unreachable`, `binance_http_error`, `binance_read_deadline_exceeded`, `binance_response_unreadable`, `binance_response_unrecognised` | The reading could not be taken | Retried: five attempts, 10, 30, 60 and 120 seconds apart. Check the route, the host clock and the request weight |
+
+A refusal for good is final: the command is refused, a crashed engine is quarantined instead of restarted, and a replacement stops the generation it was to replace before the refusal is signed, with the same key or a new one.
+
+Every refusal that reports the instance as stopped is signed only once the engine reports that no node of the instance runs: a refused replacement, a stop, pause or archive whose deliveries ran out, a command that conflicts with the one already received for its generation, and a command refused when the runner starts again. If the stop before it fails, nothing is signed:
+
+- Until the fifth delivery the stop is tried again with the next delivery, and the runtime log reports `replaced_generation_stop_failed`. The running generation goes back under supervision. For a refused replacement, stop, pause or archive that supervision does not restart a crash, because it already reads the newer command: a crash in this window leaves the node down. A conflicting command is the exception: the instance's command is still the running one, so its supervision restarts a crash, and also restarts a node that ends late after a stop that timed out; the next attempt stops it again before anything is signed.
+- From the fifth delivery the command is acknowledged and kept, and the runner keeps trying to stop the node in the background, every five minutes, each failure reported as `replaced_generation_stop_stuck`. A newer command for the instance takes over from the kept refusal. On restart the runner tries to sign any kept conflict before recovering instances. If it reports `refusal_pending_conflict_unsigned_after_restart`, that instance stays down. The runner retries in the background without waiting for another delivery. Check for `refusal_pending_stop_settled` or a handover to a newer command. An acknowledgement alone does not confirm that the refusal was signed.
+
+If startup reports `refusal_pending_stop_unreadable`, the runner has kept a damaged refusal. When it can identify the instance, it skips that instance and continues recovering the others. A new delivery for the affected instance is retried while the record is unreadable. A retry on a control stream that allows one outstanding delivery may delay other commands on that stream. If ownership is unclear or the table cannot be read, startup stops. Keep the state directory intact and obtain a recovery assessment before restarting or rolling back. Do not delete the row.
+
+A pause, archive, replacement or failed start can leave a node to be reaped in the background (`node_still_reaping`) or exceed a stop timeout (`stop_timeout`). A different host exception during start cleanup produces `cleanup_stop_failed`. During command processing the runner reports `engine_stop_incomplete` and retries, keeping the command as described above if necessary from the fifth delivery. If the instance still holds a node before quarantine, the runner reports `node_still_held` and signs no stopped outcome. During a crash restart, incomplete cleanup or a node still held before quarantine ends supervision of that instance with `engine_supervision_ended_with_node_running`. The node may still be running.
+
+#### When a stop is stuck
+
+You see `replaced_generation_stop_stuck`, `engine_stop_incomplete`, `engine_supervision_ended_with_node_running`, `nt_stop_reap_timeout` or `node_still_reaping` for an instance. Its node may still be trading.
+
+1. At the venue, cancel the instance's open orders and handle its positions by hand.
+2. Send the **stop** command for the instance. If the host has handed the node to a background reap, the runner records that handoff before acknowledging the command. It signs the result only once the node is gone. If the host has not returned a stop result within the wait limit, the runner records `engine_stop_incomplete` with command kind `stop` and reason `stop_timeout`. In the same process a retry of the exact signed command waits for the original Nautilus stop or takes its late result. If retries run out, a refusal waits for any stop and reap still in progress. The timeout alone proves neither a stop nor a terminal valuation. Do not send an archive or a new generation to clear the wait. If the original stop remains stuck, proceed to step 3.
+3. If the node does not end, restart the runner on its host: the node ends with the process.
+
+The default 180-second timeout applies to each bounded stop. A single delivery may stop an earlier generation and then clean up several failed starts. On the fifth delivery the runner may also try to stop the node before recording a refusal. Other commands for the runner can wait while these operations run.
+
+For example, if the first four deliveries each time out once and the fifth times out twice, the six timeouts and the default retry delays (10, 30, 60 and 120 seconds) add up to 1,300 seconds, about 22 minutes. This example excludes other processing and additional attempts. There is no delivery deadline at 22 minutes. Once a refusal is pending in the background, the runner waits five minutes between attempts and releases the instance lock during the wait.
+
+For `node_still_held`, check the instance and generation. The log can say `replacement` even on a first start. The runner found a node still held by this instance and did not sign a stopped outcome.
+
+`runner_command_deferred_while_node_runs` means a command for an instance whose node is running waits for a runner capability that binds it. Until the runner restarts with that capability, the running node keeps running and a crash of it is not restarted.
+
+`replacement_node_unsupervised` means a replacement started its node after the earlier generation was stopped, then failed, and the node could not be stopped: it runs with nobody supervising it. The next retry of the same command stops it first; handle it as a stuck stop above only when that fails too.
+
+### When the egress address drifts
+
+`-2015` also covers a request from an address the key's IP allow-list does not name, so a change of the host's egress address, or of the venue proxy's, refuses the next start or restart for good. Positions held at the time follow the deployment's shutdown policy when an engine is stopped, and stay open at the venue when it was not running. To recover:
+
+1. Find the address the runner reaches Binance from: the venue proxy's egress if `CUSTOS_VENUE_PROXY_URL` is set, otherwise the host's.
+2. Check positions and open orders at Binance and handle them by hand if no engine is managing them.
+3. Correct the allow-list or the route, so that they name the same address again.
+4. Issue a new signed command from ARX; a refused or quarantined generation does not start again on its own.
+
 ## Vault check
 
 ```bash

@@ -90,11 +90,14 @@ class CommandIntakeStatus(StrEnum):
     PREPARED_FOR_APPLY = "prepared_for_apply"
     IDEMPOTENT_PENDING = "idempotent_pending"
     IDEMPOTENT_TERMINAL_REPLAY = "idempotent_terminal_replay"
-    TERMINAL_CONFLICT = "terminal_conflict"
     TERMINAL_STALE = "terminal_stale"
-    TERMINAL_RETRY_EXHAUSTED = "terminal_retry_exhausted"
     TERMINAL_UNTRUSTED_REJECTION = "terminal_untrusted_rejection"
     RETRY_SCHEDULED = "retry_scheduled"
+    # A refusal that says the instance is stopped (a conflict, or a command whose
+    # deliveries ran out at intake). Intake cannot see the engine, so it hands the
+    # refusal on unsigned, with the delivery untouched: the command runtime signs
+    # it once no node of the instance runs.
+    PENDING_STOPPED_OUTCOME = "pending_stopped_outcome"
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,6 +186,8 @@ class CommandIntakeResult:
     disposition: InboundCommandDisposition
     verified: VerifiedRunnerCommand | None = None
     reason_code: str | None = None
+    # The outcome to sign, for PENDING_STOPPED_OUTCOME only.
+    pending_outcome: CommandTerminalOutcome | None = None
 
 
 class CommandVerificationError(ValueError):
@@ -486,24 +491,23 @@ class CommandIntakeCoordinator:
                 verified=verified,
             )
 
-        terminal = {
-            CommandIdentityDecision.CONFLICT: (
-                CommandTerminalOutcome.CONFLICT,
-                CommandIntakeStatus.TERMINAL_CONFLICT,
-                "same_generation_different_exact_bytes",
-            ),
-            CommandIdentityDecision.STALE: (
-                CommandTerminalOutcome.STALE,
-                CommandIntakeStatus.TERMINAL_STALE,
-                "older_generation",
-            ),
-        }[record.decision]
+        if record.decision is CommandIdentityDecision.CONFLICT:
+            return CommandIntakeResult(
+                status=CommandIntakeStatus.PENDING_STOPPED_OUTCOME,
+                disposition=InboundCommandDisposition.NONE,
+                verified=verified,
+                reason_code="same_generation_different_exact_bytes",
+                pending_outcome=CommandTerminalOutcome.CONFLICT,
+            )
+        # An older generation than the desired one. Its stopped outcome is about a
+        # generation already replaced; only a redelivered acknowledged command
+        # could still be running, and JetStream does not redeliver those.
         return await self._commit_verified_terminal(
             delivery,
             verified=verified,
-            outcome=terminal[0],
-            status=terminal[1],
-            reason_code=terminal[2],
+            outcome=CommandTerminalOutcome.STALE,
+            status=CommandIntakeStatus.TERMINAL_STALE,
+            reason_code="older_generation",
         )
 
     async def handle_transient_failure(
@@ -513,16 +517,16 @@ class CommandIntakeCoordinator:
         verified: VerifiedRunnerCommand,
         reason_code: str,
     ) -> CommandIntakeResult:
-        """NAK with backoff, or TERM only after a durable exhausted outcome."""
+        """NAK with backoff; once the deliveries run out, hand the refusal on unsigned."""
 
         if delivery.delivered_count < self.policy.max_deliver:
             return await self._nak(delivery, reason_code=reason_code, verified=verified)
-        return await self._commit_verified_terminal(
-            delivery,
+        return CommandIntakeResult(
+            status=CommandIntakeStatus.PENDING_STOPPED_OUTCOME,
+            disposition=InboundCommandDisposition.NONE,
             verified=verified,
-            outcome=CommandTerminalOutcome.RETRY_EXHAUSTED,
-            status=CommandIntakeStatus.TERMINAL_RETRY_EXHAUSTED,
             reason_code=reason_code,
+            pending_outcome=CommandTerminalOutcome.RETRY_EXHAUSTED,
         )
 
     async def run_with_in_progress(

@@ -55,7 +55,11 @@ from custos.contracts.crucible_runner_safety_policy import (
     CrucibleRunnerSafetyPolicyAuthenticator,
 )
 from custos.core.credential_resolver import VaultRunnerCredentialResolverV1
-from custos.core.engine_lifecycle import EngineLifecycleConfig, EngineLifecycleSupervisor
+from custos.core.engine_lifecycle import (
+    EngineLifecycleConfig,
+    EngineLifecycleSupervisor,
+    VenueCredentialRestrictionsCheck,
+)
 from custos.core.engine_protocol import (
     EngineDependencyUnavailable,
     EngineLifecycleAuthority,
@@ -106,6 +110,7 @@ from custos.core.runner_fact import (
     RunnerRuntimeEnvironmentMetricsV1,
     RunnerStateStore,
     TerminalValuationSettings,
+    UnreadableRefusalPendingStop,
     runner_command_binding_gap,
     runner_instance_binding_gap,
 )
@@ -123,7 +128,12 @@ from custos.core.runner_safety_policy import (
 from custos.core.runner_safety_policy_authority import RunnerSafetyPolicyAuthorityClient
 from custos.core.runner_toml import RunnerToml
 from custos.core.runtime_identity import observe_runtime_identity, require_declared_runtime
-from custos.core.venue_proxy import VenueProxyError, venue_proxy_from_environment
+from custos.core.venue_proxy import (
+    VenueProxy,
+    VenueProxyError,
+    require_no_process_proxy,
+    venue_proxy_from_environment,
+)
 from custos.engines.nautilus.runtime_loader import NautilusRuntimeEntryPointLoaderV1
 
 log = logging.getLogger("custos")
@@ -135,6 +145,8 @@ log = logging.getLogger("custos")
 _slog = get_logger("custos.supervision")
 
 _AVAILABLE_ENGINES = {"nautilus", "sandbox-sim"}
+# The default of ``_build_host``'s venue proxy: read CUSTOS_VENUE_PROXY_URL there.
+_PROXY_FROM_ENVIRONMENT: Final = object()
 
 
 class RunnerExecutionHost(ExecutionEngineProtocol, RunnerFactHost, Protocol):
@@ -391,12 +403,14 @@ def _build_host(
     state_store: RunnerStateStore | None = None,
     ledger_credential_resolver=None,
     papertrade_stop_credential_resolver=None,
+    venue_proxy: VenueProxy | None | object = _PROXY_FROM_ENVIRONMENT,
 ) -> RunnerExecutionHost:
     """Pick the execution engine host from the clean-break ``--engine`` enum.
 
     ``nautilus`` selects the real ``NtTradingNodeHost`` and ``sandbox-sim``
     selects the deterministic sandbox-only simulator. Execution admission rejects
-    testnet and live before the simulator can deploy.
+    testnet and live before the simulator can deploy. The daemon passes the venue
+    proxy it read once; without one the host reads ``CUSTOS_VENUE_PROXY_URL`` itself.
     """
     engine = getattr(args, "engine", "nautilus")
     if engine not in _AVAILABLE_ENGINES:
@@ -413,10 +427,13 @@ def _build_host(
     if engine == "nautilus":
         from custos.engines.nautilus.host import NtTradingNodeHost
 
-        try:
-            venue_proxy = venue_proxy_from_environment(os.environ)
-        except VenueProxyError as error:
-            raise SystemExit(str(error)) from None
+        if venue_proxy is _PROXY_FROM_ENVIRONMENT:
+            try:
+                venue_proxy = venue_proxy_from_environment(os.environ)
+            except VenueProxyError as error:
+                raise SystemExit(str(error)) from None
+        if venue_proxy is not None and not isinstance(venue_proxy, VenueProxy):
+            raise TypeError("the venue proxy must be a VenueProxy or None")
         if venue_proxy is not None:
             _slog.info("runner_venue_proxy_configured", proxy=venue_proxy.redacted)
         return NtTradingNodeHost(
@@ -465,15 +482,217 @@ def _engine_node_capacity(engine: str, host: object) -> EngineNodeCapacity | Non
     return host
 
 
+def _daemon_venue_proxy(
+    environ: Mapping[str, str], *, engine: str, live_enabled: bool
+) -> VenueProxy | None:
+    """Read the venue proxy once, for the engine host and the credential reading alike.
+
+    A runner that may start live refuses process-wide proxy variables: the
+    engine's clients could follow them while the runner's own reads follow only
+    the venue proxy, and a key's IP restriction would then be checked from one
+    address and used from another.
+    """
+
+    if engine != "nautilus":
+        return None
+    try:
+        proxy = venue_proxy_from_environment(environ)
+        if live_enabled:
+            require_no_process_proxy(environ)
+    except VenueProxyError as error:
+        raise SystemExit(str(error)) from None
+    return proxy
+
+
+def _venue_credential_restrictions(
+    engine: str, venue_proxy: VenueProxy | None
+) -> VenueCredentialRestrictionsCheck | None:
+    """The venue's own reading of a real-venue credential, asked before an engine starts.
+
+    Only the nautilus engine reaches a real venue; without a check the lifecycle
+    refuses every live start. The reading goes through the same operator proxy as
+    the engine's own clients, because a key's IP restriction names the address the
+    venue sees.
+    """
+
+    if engine != "nautilus":
+        return None
+    from custos.engines.nautilus.binance_key_restrictions import (
+        binance_credential_restrictions_check,
+    )
+
+    return binance_credential_restrictions_check(proxy=venue_proxy)
+
+
+def _build_engine_lifecycle(
+    *,
+    engine: str,
+    host: object,
+    state_store: object,
+    live_enabled: bool,
+    venue_proxy: VenueProxy | None,
+) -> EngineLifecycleSupervisor:
+    return EngineLifecycleSupervisor(
+        engine=host,
+        state_store=state_store,
+        artifact_capability=ArtifactRuntimeCapabilityV1.production_ready(),
+        config=EngineLifecycleConfig(live_execution_enabled=live_enabled),
+        venue_credential_restrictions=_venue_credential_restrictions(engine, venue_proxy),
+    )
+
+
+def _compose_host_and_lifecycle(
+    args: argparse.Namespace,
+    *,
+    environ: Mapping[str, str],
+    runtime_admission: object | None,
+    state_store: object,
+    **host_options: Any,
+) -> tuple[RunnerExecutionHost, EngineLifecycleSupervisor]:
+    """Build the engine host and its lifecycle around the one venue proxy read here.
+
+    Live is enabled exactly when a runtime admission was loaded. The proxy is read
+    once and handed to both the host's clients and the credential reading, so the
+    venue sees the key from the address its IP restriction names; a runner that may
+    start live first refuses process-wide proxy variables.
+    """
+
+    engine = getattr(args, "engine", "nautilus")
+    live_enabled = runtime_admission is not None
+    venue_proxy = _daemon_venue_proxy(environ, engine=engine, live_enabled=live_enabled)
+    host = _build_host(args, state_store=state_store, venue_proxy=venue_proxy, **host_options)
+    lifecycle = _build_engine_lifecycle(
+        engine=engine,
+        host=host,
+        state_store=state_store,
+        live_enabled=live_enabled,
+        venue_proxy=venue_proxy,
+    )
+    return host, lifecycle
+
+
+async def _settle_refusal_pending_stops(state_store, command_runtime) -> dict[str, str]:
+    """Settle the refusals the last process kept while their node could not be stopped.
+
+    That node ended with its process, so nothing of the instance runs now. A kept
+    conflict is signed here, before anything is recovered: its instance's desired
+    command is still the earlier one, which recovery would otherwise start again
+    under a fact that says it is stopped. Signing it quarantines the instance, so
+    recovery passes it over. A conflict that cannot be signed stays kept and its
+    instance stays out of recovery while the runtime retries it. Any other kept
+    refusal is cleared: its command is the desired one and recovery takes it again.
+    """
+
+    held: dict[str, str] = {}
+    for pending in await state_store.list_refusal_pending_stops():
+        if isinstance(pending, UnreadableRefusalPendingStop):
+            instance = str(pending.deployment_instance_id)
+            held[instance] = "refusal_pending_stop_unreadable"
+            _slog.error("refusal_pending_stop_unreadable", deployment_instance_id=instance)
+            continue
+        command = pending.verified.command
+        fields = {
+            "deployment_instance_id": str(command.deployment_instance_id),
+            "generation": command.generation,
+            "command_fingerprint": pending.verified.command_fingerprint,
+            "outcome": pending.outcome,
+            "reason_code": pending.reason_code,
+            "stage": pending.stage,
+            "attempts": pending.attempts,
+        }
+        if pending.outcome == "conflict":
+            try:
+                await state_store.commit_verified_terminal_outcome(
+                    delivery_id=pending.delivery_id,
+                    verified=pending.verified,
+                    outcome="conflict",
+                    reason_code=pending.reason_code,
+                )
+            except Exception as error:  # noqa: BLE001 - the instance is kept down instead
+                _slog.error(
+                    "refusal_pending_conflict_unsigned_after_restart",
+                    **fields,
+                    error_type=type(error).__name__,
+                )
+                held[str(command.deployment_instance_id)] = "refusal_pending_conflict_unsigned"
+                command_runtime.resume_pending_conflict(pending)
+                continue
+            _slog.warning("refusal_pending_conflict_signed_after_restart", **fields)
+            continue
+        await state_store.delete_refusal_pending_stop(pending.verified)
+        _slog.error("refusal_pending_stop_cleared_on_restart", **fields)
+    return held
+
+
+async def _start_command_intake(
+    *,
+    state_store,
+    command_runtime,
+    capability,
+    control_consumer,
+    clients,
+    enabled_modes,
+    stop: asyncio.Event,
+) -> list[asyncio.Task]:
+    """Settle the kept refusals, then take commands, then schedule recoveries.
+
+    The refusals are settled first: a command taken before then could find a record
+    the last process left, and acknowledge a redelivery that no background stop is
+    left to sign, or take an instance over whose conflict is still unsigned.
+    Returns the control consumers' tasks.
+    """
+
+    held = await _settle_refusal_pending_stops(state_store, command_runtime)
+    subscriptions = {mode: await clients[mode].subscribe_control() for mode in enabled_modes}
+    tasks = [
+        asyncio.create_task(
+            control_consumer.run(client=clients[mode], subscription=subscription, stop=stop),
+            name=f"crucible-runner-control-{mode}",
+        )
+        for mode, subscription in subscriptions.items()
+    ]
+    try:
+        await _recover_durable_commands(
+            state_store=state_store,
+            command_runtime=command_runtime,
+            capability=capability,
+            held=held,
+        )
+    except BaseException:
+        # The caller never receives these tasks, so it could not cancel them: a
+        # consumer must not go on taking commands while the runner shuts down.
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    return tasks
+
+
 async def _recover_durable_commands(
     *,
     state_store,
     command_runtime,
     capability,
+    held: Mapping[str, str] | None = None,
 ) -> None:
+    """Schedule the recovery of every recoverable desired command.
+
+    ``held`` names each instance left down because a pending refusal was
+    unreadable or a conflict could not be signed after the restart.
+    """
+
     identities = await state_store.list_recoverable_desired_command_identities()
     recoverable: list[tuple[int, VerifiedRunnerCommand]] = []
     for identity in identities:
+        if held and str(identity.deployment_instance_id) in held:
+            _slog.error(
+                "durable_command_recovery_skipped",
+                deployment_instance_id=str(identity.deployment_instance_id),
+                generation=identity.generation,
+                lifecycle_state=identity.lifecycle_state,
+                reason=held[str(identity.deployment_instance_id)],
+            )
+            continue
         # The same criterion a fresh command meets before anything is activated:
         # a command acknowledged while unbound waits here for a capability that
         # binds it, and is applied or refused, and reported, once it does. That
@@ -885,6 +1104,10 @@ async def _shutdown_in_order(
     close_recoveries = getattr(command_runtime, "close_recoveries", None)
     if callable(close_recoveries):
         await close_recoveries()
+    # So is a background stop of a kept refusal; the next startup settles its record.
+    close_pending_stops = getattr(command_runtime, "close_pending_stops", None)
+    if callable(close_pending_stops):
+        await close_pending_stops()
     try:
         close_host = getattr(host, "close", None)
         if callable(close_host):
@@ -1346,13 +1569,15 @@ async def run_daemon(args: argparse.Namespace) -> int:
                         platform_registry, state_store
                     )
             ledger_credential_resolver = VaultRunnerCredentialResolverV1(_build_vault(args))
-            host = _build_host(
+            host, lifecycle = _compose_host_and_lifecycle(
                 args,
+                environ=os.environ,
+                runtime_admission=runtime_admission,
+                state_store=state_store,
                 native_runtime_artifact_identity=native_runtime_artifact_identity,
                 fact_emitter=fact_emitter,
                 capability_receipt=capability,
                 platform_process_fence=platform_process_fence,
-                state_store=state_store,
                 ledger_credential_resolver=ledger_credential_resolver,
                 papertrade_stop_credential_resolver=ledger_credential_resolver,
                 runner_safety_boundary_factory=_build_runner_safety_boundary_factory(
@@ -1360,13 +1585,6 @@ async def run_daemon(args: argparse.Namespace) -> int:
                     safety_policy_resolver=safety_policy_resolver,
                     boundaries=runner_safety_boundaries,
                 ),
-            )
-            artifact_capability = ArtifactRuntimeCapabilityV1.production_ready()
-            lifecycle = EngineLifecycleSupervisor(
-                engine=host,
-                state_store=state_store,
-                artifact_capability=artifact_capability,
-                config=EngineLifecycleConfig(live_execution_enabled=runtime_admission is not None),
             )
             # A stop whose node was still being reaped when the last process ended
             # is settled before any command is taken: that node ended with its process.
@@ -1468,24 +1686,16 @@ async def run_daemon(args: argparse.Namespace) -> int:
                     safety_policy_resolver=safety_policy_resolver,
                 ),
             )
-            subscriptions = {
-                mode: await clients[mode].subscribe_control() for mode in args.enabled_modes
-            }
-            for mode, subscription in subscriptions.items():
-                tasks.append(
-                    asyncio.create_task(
-                        control_consumer.run(
-                            client=clients[mode],
-                            subscription=subscription,
-                            stop=stop,
-                        ),
-                        name=f"crucible-runner-control-{mode}",
-                    )
+            tasks.extend(
+                await _start_command_intake(
+                    state_store=state_store,
+                    command_runtime=command_runtime,
+                    capability=capability,
+                    control_consumer=control_consumer,
+                    clients=clients,
+                    enabled_modes=args.enabled_modes,
+                    stop=stop,
                 )
-            await _recover_durable_commands(
-                state_store=state_store,
-                command_runtime=command_runtime,
-                capability=capability,
             )
             source_options = getattr(args, "source_runner_options", None)
             if source_options is not None:

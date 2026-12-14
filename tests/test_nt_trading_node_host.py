@@ -1154,7 +1154,9 @@ async def test_the_node_holder_is_named_and_marked_releasing_while_it_stops(monk
     assert host.node_holder() is None
     holder = _deployment_instance_id("holder")
     await host.deploy(_spec("holder"), _credential(), _Artifact())
-    assert host.node_holder() == EngineNodeHolder(deployment_instance_id=holder, releasing=False)
+    assert host.node_holder() == EngineNodeHolder(
+        deployment_instance_id=holder, releasing=False, generation=1
+    )
 
     shutdown_entered = asyncio.Event()
     shutdown_may_finish = asyncio.Event()
@@ -1169,10 +1171,35 @@ async def test_the_node_holder_is_named_and_marked_releasing_while_it_stops(monk
     stopping = asyncio.create_task(host.stop(holder))
     await asyncio.wait_for(shutdown_entered.wait(), timeout=1)
 
-    assert host.node_holder() == EngineNodeHolder(deployment_instance_id=holder, releasing=True)
+    assert host.node_holder() == EngineNodeHolder(
+        deployment_instance_id=holder, releasing=True, generation=1
+    )
     shutdown_may_finish.set()
     await asyncio.wait_for(stopping, timeout=5)
     assert host.node_holder() is None
+
+
+@pytest.mark.asyncio
+async def test_the_node_holder_carries_its_generation_while_a_platform_lease_is_held(
+    monkeypatch,
+) -> None:
+    """With a platform process fence every deployment holds a lease until its node is
+    released, and the holder is reported from that lease: it names the generation too."""
+    from custos.core.engine_protocol import EngineNodeHolder
+
+    monkeypatch.setattr(nautilus_host, "LiveNode", FakeLiveNodeType)
+    host = NtTradingNodeHost()
+    holder = _deployment_instance_id("leased")
+    await host.deploy(_spec("leased"), _credential(), _Artifact())
+    # What a fenced deployment claims; the lease object itself is not read here.
+    host._platform_process_leases[holder] = object()
+    try:
+        assert host.node_holder() == EngineNodeHolder(
+            deployment_instance_id=holder, releasing=False, generation=1
+        )
+    finally:
+        host._platform_process_leases.pop(holder)
+        await host.stop(holder)
 
 
 @pytest.mark.asyncio
@@ -1728,7 +1755,7 @@ async def test_a_node_awaiting_its_reap_holds_the_runner_as_releasing(monkeypatc
 
     assert boundary.reaped is False
     assert host.node_holder() == EngineNodeHolder(
-        deployment_instance_id=deployment_instance_id, releasing=True
+        deployment_instance_id=deployment_instance_id, releasing=True, generation=1
     )
 
     node.released.set()

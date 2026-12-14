@@ -804,6 +804,141 @@ async def test_a_failed_persist_is_retried_without_stopping_again(tmp_path: Path
     assert _outcomes(database, 2) == [("applied", "applied")]
 
 
+@pytest.mark.parametrize(
+    "finish_first, pending_reap", [(False, False), (True, False), (True, True)]
+)
+@pytest.mark.asyncio
+async def test_signed_stop_deadline_does_not_cancel_the_host_or_fabricate_a_terminal(
+    tmp_path: Path, finish_first: bool, pending_reap: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from custos.core.engine_lifecycle import EngineStopIncomplete
+
+    database, _, store, _, stop, _ = await _running_then_stop(tmp_path)
+    result = asyncio.get_running_loop().create_future()
+    finished = asyncio.Event()
+
+    class Host(_BoundaryEngine):
+        async def stop_at_boundary(self, deployment_instance_id):
+            raise AssertionError("a signed stop must use the verified command")
+
+        async def stop_at_signed_boundary(self, verified):
+            assert verified is stop
+            self.boundary_calls += 1
+            if self.boundary_calls > 1:
+                raise AssertionError("the host already ran this signed stop")
+            boundary = await asyncio.shield(result)
+            finished.set()
+            return boundary
+
+    engine = Host([])
+    supervisor = EngineLifecycleSupervisor(
+        engine=engine,
+        state_store=store,
+        artifact_capability=ArtifactRuntimeCapabilityV1.production_ready(),
+        config=EngineLifecycleConfig(refusal_stop_timeout_secs=0.05),
+    )
+    with pytest.raises(EngineStopIncomplete) as failure:
+        await asyncio.wait_for(
+            supervisor.apply_non_running(delivery_id="first", verified=stop), timeout=1
+        )
+    assert failure.value.reason_code == "stop_timeout"
+    assert not result.done()
+    assert not (await store.load_engine_lifecycle_state(stop)).stop_reap_pending
+    assert _outcomes(database, 2) == []
+    assert not any(
+        fact["kind"] == TERMINAL_VALUATION_KIND
+        for batch in _batches(database)
+        for fact in batch["facts"]
+    )
+
+    reap = asyncio.get_running_loop().create_future()
+    boundary = (
+        _boundary(
+            stopped_gracefully=False,
+            reaped=False,
+            stop_effective_at=None,
+            valuation=None,
+            reap=reap,
+        )
+        if pending_reap
+        else _boundary()
+    )
+    if finish_first:
+        result.set_result(boundary)
+        await asyncio.wait_for(finished.wait(), 1)
+        assert _outcomes(database, 2) == []
+        await supervisor.apply_non_running(delivery_id="retry", verified=stop)
+    else:
+        retry_waiting = asyncio.Event()
+        original = supervisor._signed_stop_boundary
+
+        async def join_existing(instance_id, verified):
+            assert not result.done()
+            retry_waiting.set()
+            return await original(instance_id, verified)
+
+        monkeypatch.setattr(supervisor, "_signed_stop_boundary", join_existing)
+        retry = asyncio.create_task(
+            supervisor.apply_non_running(delivery_id="retry", verified=stop)
+        )
+        await asyncio.wait_for(retry_waiting.wait(), 1)
+        result.set_result(boundary)
+        await retry
+    if pending_reap:
+        assert (await store.load_engine_lifecycle_state(stop)).stop_reap_pending
+        assert _outcomes(database, 2) == []
+        reap.set_result(STOP_REQUESTED + timedelta(seconds=41))
+        await asyncio.wait_for(supervisor.reaps_settled(), 1)
+    assert engine.boundary_calls == 1
+    assert _outcomes(database, 2) == [("applied", "applied")]
+    if pending_reap:
+        assert _terminal(database)["reason_code"] == "stop_timeout"
+    else:
+        assert _terminal(database)["outcome"] == "confirmed"
+
+
+@pytest.mark.asyncio
+async def test_a_newer_stop_neither_steals_nor_runs_ahead_of_a_late_boundary(tmp_path: Path):
+    from custos.core.engine_lifecycle import EngineStopIncomplete
+
+    database, _, store, _, first, _ = await _running_then_stop(tmp_path)
+    next_stop = _command(3, "stopped")
+    release = asyncio.Event()
+    finished = asyncio.Event()
+    calls = []
+
+    class Host(_BoundaryEngine):
+        async def stop_at_signed_boundary(self, verified):
+            calls.append(verified.command.generation)
+            if verified is first:
+                await release.wait()
+                finished.set()
+                return _boundary()
+            assert verified is next_stop
+            return _boundary(valuation=None, valuation_failure="valuation_unavailable")
+
+    supervisor = EngineLifecycleSupervisor(
+        engine=Host([]),
+        state_store=store,
+        artifact_capability=ArtifactRuntimeCapabilityV1.production_ready(),
+        config=EngineLifecycleConfig(refusal_stop_timeout_secs=0.05),
+    )
+    with pytest.raises(EngineStopIncomplete):
+        await supervisor.apply_non_running(delivery_id="first", verified=first)
+    await _prepare_stop(store, next_stop, delivery_id="new")
+    with pytest.raises(EngineStopIncomplete):
+        await supervisor.apply_non_running(delivery_id="new", verified=next_stop)
+    assert calls == [2]
+    release.set()
+    await asyncio.wait_for(finished.wait(), 1)
+    await supervisor.apply_non_running(delivery_id="new-retry", verified=next_stop)
+    assert calls == [2, 3]
+    assert _outcomes(database, 2) == []
+    assert _outcomes(database, 3) == [("applied", "applied")]
+    assert _terminal(database)["outcome"] == "valuation_unconfirmed"
+    assert _terminal(database)["reason_code"] == "valuation_unavailable"
+
+
 @pytest.mark.asyncio
 async def test_a_confirmed_stop_through_the_supervisor(tmp_path: Path) -> None:
     database, _, store, _, stop, _ = await _running_then_stop(tmp_path)

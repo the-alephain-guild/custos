@@ -925,18 +925,30 @@ class NtTradingNodeHost:
         """
         if self._papertrade_opening is not None:
             instance, _ = self._papertrade_opening
-            return EngineNodeHolder(deployment_instance_id=instance, releasing=False)
+            return EngineNodeHolder(
+                deployment_instance_id=instance,
+                releasing=False,
+                generation=self._deployed_generation(instance),
+            )
         for instance in self._platform_process_leases:
             return EngineNodeHolder(
-                deployment_instance_id=instance, releasing=instance in self._stopping
+                deployment_instance_id=instance,
+                releasing=instance in self._stopping,
+                generation=self._deployed_generation(instance),
             )
         for instance, runtime in self._active_nodes.items():
             if not runtime.task.done():
                 return EngineNodeHolder(
                     deployment_instance_id=instance,
                     releasing=instance in self._stopping,
+                    generation=self._deployed_generation(instance),
                 )
         return None
+
+    def _deployed_generation(self, instance: str) -> int | None:
+        """The generation deployed for the instance, None until its authority is known."""
+        authority = self._lifecycle_authorities.get(instance)
+        return authority.generation if authority is not None else None
 
     def external_signal_runtime_scope(
         self, deployment_instance_id: str

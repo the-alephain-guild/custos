@@ -333,3 +333,49 @@ async def test_legacy_runner_recovers_its_signed_desired_without_an_opening_capa
         if lease is not None:
             lease.close()
         registry.close()
+
+
+@pytest.mark.parametrize(
+    "older_tables",
+    [
+        (),
+        (PAPERTRADE_NATIVE_SEND_TABLE,),
+        (PAPERTRADE_NATIVE_SEND_TABLE, PAPERTRADE_OPENING_DISPATCH_TABLE),
+    ],
+)
+def test_a_store_from_before_the_refusal_pending_stop_upgrades_and_starts(tmp_path, older_tables):
+    from custos.core.platform_process_identity import REFUSAL_PENDING_STOP_TABLE
+
+    database = tmp_path / "runner.sqlite3"
+    _runner_fact_store(database)
+    original = RunnerFactOutbox(database)
+    snapshot = original.platform_storage_snapshot()
+    with original._connect() as connection:
+        # Dropping a table drops its mutation triggers with it: what remains is the
+        # shape a runner wrote before the table existed.
+        connection.execute(f"DROP TABLE {REFUSAL_PENDING_STOP_TABLE}")
+        for table in older_tables:
+            connection.execute(f"DROP TRIGGER {OPENING_EXTENSION_MARKERS[table]}")
+            connection.execute(f"DROP TABLE {table}")
+
+    _, store = _runner_fact_store(database)
+
+    reopened = RunnerFactOutbox(database)
+    assert reopened.platform_storage_snapshot() == snapshot
+    with reopened._connect() as connection:
+        assert (
+            connection.execute(f"SELECT count(*) FROM {REFUSAL_PENDING_STOP_TABLE}").fetchone()[0]
+            == 0
+        )
+        triggers = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name=?",
+                (REFUSAL_PENDING_STOP_TABLE,),
+            )
+        }
+    assert triggers == {
+        f"platform_mutation_{REFUSAL_PENDING_STOP_TABLE}_{operation}"
+        for operation in ("insert", "update", "delete")
+    }
+    assert store is not None

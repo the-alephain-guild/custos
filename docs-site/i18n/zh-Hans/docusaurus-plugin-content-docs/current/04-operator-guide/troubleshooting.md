@@ -34,6 +34,57 @@ sidebar_position: 6
 
 检查签名/key id、subject 身份、精确摘要、generation、产物绑定、能力和凭据范围。无效输入终止处理，可恢复的本地依赖失败会重试。应在 ARX 修正目标状态，不向签名订阅注入未签名输入。
 
+## live API key 权限检查（Binance USDT 永续）
+
+live 的 Binance USDT 永续引擎在三个时点之前，runner 会向 Binance 读取这把 key 开了哪些权限：首次启动、新一代替换正在运行的一代、崩溃后重启。拒绝原因见运行日志事件 `binance_key_restrictions_refused`，本地拒绝原因码为 `venue_credential_rejected:<原因>`。
+
+| 原因 | 含义 | 处理 |
+|---|---|---|
+| `binance_key_rejected` | Binance 返回 `-2014` 或 `-2015`：key 格式错误或不存在、缺少权限，或请求来自 key 的 IP 白名单之外的地址 | 在 Binance 核对 key，并核对 runner 访问 Binance 的出口地址（见下文） |
+| `binance_signature_rejected` | `-1022`：secret 与 key 不匹配 | 重新封装 key 与 secret |
+| `binance_key_withdrawals_enabled` 及其他 `binance_key_*_enabled` | 开启了读取与合约交易以外的权限 | 在 Binance 关闭该权限 |
+| `binance_key_ip_unrestricted`、`binance_key_futures_disabled`、`binance_key_reading_disabled` | 必须开启的设置没有开 | 开启 IP 白名单、合约交易或读取 |
+| `binance_key_field_missing`、`binance_key_field_invalid`、`binance_key_unknown_field` | 返回内容与 runner 的判定不符 | 不要用这把 key 跑 live，并上报运行日志 |
+| `binance_rate_limited`、`binance_ip_banned`、`binance_clock_skew`、`binance_unreachable`、`binance_http_error`、`binance_read_deadline_exceeded`、`binance_response_unreadable`、`binance_response_unrecognised` | 读数没能取得 | 会重试：共五次，间隔 10、30、60、120 秒。请检查网络路径、主机时钟与请求权重 |
+
+确认拒绝是终局：这条指令被拒绝；崩溃的引擎被隔离而不再重启；替换无论用的是同一把 key 还是新 key，在签出拒绝之前都会先停掉它要替换的那一代。
+
+凡是报告实例「已停止」的拒绝，都要等引擎确认该实例没有节点在运行之后才签出，包括：被拒的替换；投递次数用尽的停止、暂停或归档指令；与同一代次已收到的指令内容不一致的指令；runner 重启时被拒的指令。如果签出之前的停机失败，就什么都不签：
+
+- 第五次投递之前，停机随下一次投递再试，运行日志报 `replaced_generation_stop_failed`。正在运行的那一代会重新纳入监督。对被拒的替换、停止、暂停、归档，这段监督不会重启崩溃的引擎，因为它读到的已是更新的指令：这段时间里引擎崩溃，节点就停在那里。内容不一致的指令是例外：实例的指令仍是正在运行的那条，所以这段监督会重启崩溃的引擎，停机超时后晚一步结束的节点也会被它重新拉起；下一次尝试会在签出任何事实之前再停一次。
+- 从第五次投递起，这条指令被确认并保留下来，runner 在后台每五分钟再试一次停机，每次失败报 `replaced_generation_stop_stuck`。该实例更新的指令会接手这条保留的拒绝。重启时，runner 会在恢复实例之前尝试签发保留的冲突结果。出现 `refusal_pending_conflict_unsigned_after_restart` 时，该实例暂不恢复，后台会继续重试，无须等待再次投递。请核对 `refusal_pending_stop_settled` 或更新指令的接手记录。仅凭收件确认无法判断拒绝结果是否已签发。
+
+启动时若出现 `refusal_pending_stop_unreadable`，说明保留的拒绝记录无法读取。能核实归属时，runner 跳过该实例，继续恢复其他实例。受影响实例的新投递在记录不可读时会重试。如果控制通道只允许一条未确认消息，该重试可能延迟同一通道的其他指令。无法核实归属或整张表不可读时，启动会停止。请保留状态目录，先核实恢复方案，再重启或回退。不要删除记录。
+
+暂停、归档、换代时停旧一代或清理失败的启动时，节点交给后台回收会报告 `node_still_reaping`，单次停机超时会报告 `stop_timeout`。启动清理时宿主抛出其他异常会报告 `cleanup_stop_failed`。指令处理期间，runner 会记录 `engine_stop_incomplete` 并重试，必要时从第五次投递起按上文方式保留。隔离前仍有节点时会报告 `node_still_held`，不签发已停止的结果。崩溃重启时若清理未完成或隔离前仍持有节点，runner 会记录 `engine_supervision_ended_with_node_running`，结束该实例的监督。节点可能仍在运行。
+
+#### 停机卡住时
+
+某个实例出现 `replaced_generation_stop_stuck`、`engine_stop_incomplete`、`engine_supervision_ended_with_node_running`、`nt_stop_reap_timeout` 或 `node_still_reaping`，说明它的节点可能还在交易。
+
+1. 到交易所撤掉该实例的挂单，人工处理持仓。
+2. 给该实例发**停止**指令。宿主若已把节点交给后台回收，runner 会先持久记录交接，再确认收件，等节点结束后才签发结果。若宿主在等待时限内没有返回停机结果，runner 会报告 `engine_stop_incomplete`，指令种类为 `stop`，原因为 `stop_timeout`。同一进程重试相同的签名指令时，继续等待原来的 Nautilus 停机任务，或取得它在两次投递之间返回的结果。重试耗尽后，只要停机或后台回收还在进行，就不能签发已停止的拒绝结果。超时本身不能证明节点已经停止，也不能证明取得了终止估值。不要靠归档或发送新代次解除等待。原停机仍卡住时，继续做第 3 步。
+3. 节点仍不结束，就在主机上重启 runner：节点随进程结束。
+
+每次有超时限制的停机默认等待 180 秒。同一次投递可能先停旧一代，再为多次启动失败分别清理节点。第五次投递还可能在记录拒绝前再尝试一次停机。发给这台 runner 的其他指令在此期间可能需要等待。
+
+例如，前四次投递各超时一次，第五次超时两次。六次停机超时，加上默认的 10 秒、30 秒、60 秒和 120 秒重试间隔，合计 1,300 秒，约 22 分钟。这个例子没有计算其他处理时间和额外尝试，实际等待可能更久。拒绝记录转入后台后，每次重试前默认等待五分钟，等待期间会释放实例锁。
+
+看到 `node_still_held` 时，请核对实例和代次。即使首次启动，日志也可能显示 `replacement`。此时该实例仍持有节点，runner 没有签发已停止的结果。
+
+`runner_command_deferred_while_node_runs` 表示：某个实例的节点正在运行，而发给它的指令在等待能绑定它的 runner 能力。在 runner 带着该能力重启之前，正在运行的节点继续运行，崩溃了也不会被重启。
+
+`replacement_node_unsupervised` 表示：替换在停掉被替换的那一代之后启动了自己的节点，随后失败，而这个节点没能停掉，它正在无人监督地运行。同一指令的下一次重试会先停它；重试也停不掉时，才按上面「停机卡住时」处理。
+
+### 出口地址漂移时
+
+`-2015` 也包括「请求来自 key 的 IP 白名单之外的地址」，所以主机出口地址或交易所代理的出口地址一旦变化，下一次启动或重启就会被终局拒绝。此时已有的持仓：若引擎被停止，按部署的停止策略处理；若引擎本就没在运行，持仓会留在交易所。恢复步骤：
+
+1. 确认 runner 访问 Binance 的出口地址：设置了 `CUSTOS_VENUE_PROXY_URL` 时是交易所代理的出口，否则是主机的出口。
+2. 在 Binance 核对持仓与挂单；若没有引擎在管理，请人工处理。
+3. 修正 IP 白名单或网络路径，使两者重新指向同一个地址。
+4. 在 ARX 发出新的签名指令；被拒绝或被隔离的那一代不会自行重新启动。
+
 ## 金库检查
 
 ```bash
