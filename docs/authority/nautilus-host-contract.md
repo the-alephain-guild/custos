@@ -42,7 +42,10 @@ that strategy object to the node; it never imports strategy code itself.
 
 ## Fail-closed gates
 
-Before engine start, `EngineLifecycleSupervisor` requires:
+Before engine start the runner requires all of the following. Gates 1-8 are
+checked once the artifact is activated, by `EngineLifecycleSupervisor` and the host.
+Gate 9 is judged earlier, by the command runtime before the artifact is activated,
+and again by the host as defence in depth:
 
 1. artifact runtime capability is READY;
 2. signed command mode equals the local execution view;
@@ -57,6 +60,35 @@ Before engine start, `EngineLifecycleSupervisor` requires:
    quarantined at once under `strategy_trading_scope_mismatch`,
    `strategy_trading_scope_undeclared` or `signed_strategy_config_overrides_trading`
    without spending the restart budget.
+9. on live, the strategy was built against the toolkit and engine this runner
+   image runs. The toolkit and engine the release records (for a release, the
+   BOM's toolkit manifest digest, adapter wheel digest and engine version; for a
+   sandbox development snapshot, the exact pins in its wheel metadata) are judged
+   against the image's toolkit identity file, read as a stable regular file and
+   cross-checked with the installed toolkit versions, and the installed engine
+   version. `RunnerCommandRuntimeCoordinator._resolve_activate_apply` judges it
+   after `prepare` has verified the release material and before `activate`
+   imports and constructs the strategy, so a refused strategy runs none of its
+   code. Anything but a match is a terminal refusal through
+   `EngineLifecycleSupervisor.refuse_before_activation`: the instance is
+   quarantined at once under `runtime_toolkit_differs_from_build`,
+   `runtime_engine_differs_from_build`, `runtime_toolkit_source_build` or
+   `build_toolkit_unreadable` without spending the restart budget, and a
+   recovered instance refused here, before its readiness probe, keeps the
+   restart count it had. `NtTradingNodeHost._judge_toolkit` applies the same
+   `judge` to the activated artifact before a node is built and refuses the same
+   mismatch with the same reason, for any deployment that reaches the host
+   another way. Testnet and sandbox are not refused: the host writes a local
+   `runtime_toolkit_differs` warning and signs one `custos.runtime` runtime log
+   per deployment, asked again on the next valuation until it commits and once
+   more when the node stops; if it is still unsigned when the node is released,
+   a local ERROR `runtime_toolkit_differs_unsigned_at_stop` records its summary
+   and attempt before it is dropped (a process that ends without a stop can
+   still lose it). A signing still in flight when the node stops can complete
+   after that ERROR, so the ERROR alone does not prove the log was lost.
+   `SandboxSimulationHost` loads no strategy code and does not judge.
+   `arx-runner toolkit-identity check` applies the same judgement to release
+   material before a live runner upgrade.
 
 The default live enable gate is false. It becomes true only in the composition
 root that consumes the final exact-image receipt; it is not a compatibility or
