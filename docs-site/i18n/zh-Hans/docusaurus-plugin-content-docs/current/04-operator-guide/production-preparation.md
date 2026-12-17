@@ -9,7 +9,7 @@ live 使用 ARX 签名部署，离线输入不能授权实盘。每个交易所�
 
 使用支持 `amd64` 或 `arm64` 运行镜像的 Linux 主机，记录 Ubuntu 版本、架构、运维责任人和恢复访问方式。同步系统时间，配置交易所及 TLS 控制面所需的网络访问，为加密金库、事实发件箱和执行状态提供持久存储。信任材料以只读方式挂载，并核实容器用户对受保护文件的访问权限。
 
-live runner 访问控制面、下载策略制品都只能直连；只要设置了 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 或 `NO_PROXY`，就拒绝启动。请为主机提供到控制面的直连出口；若 Binance 必须经代理访问，请在 `CUSTOS_VENUE_PROXY_URL` 中指定该代理，并把代理的出口地址填进 API key 的 IP 白名单。见[交易所代理](/reference/configuration#venue-proxy)。
+live runner 访问控制面、下载策略产物都只能直连；只要设置了 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 或 `NO_PROXY`，就拒绝启动。请为主机提供到控制面的直连出口；若 Binance 必须经代理访问，请在 `CUSTOS_VENUE_PROXY_URL` 中指定该代理，并把代理的出口地址填进 API key 的 IP 白名单。见[交易所代理](/reference/configuration#venue-proxy)。
 
 安装本次验收选定的精确镜像并验证发布签名。完成 runner 注册，在本地配置交易所密钥，核实交易所侧已禁用提现。先验证测试网部署、成交、撤单、重连、进程重启和账户核对，再申请实盘批准。
 
