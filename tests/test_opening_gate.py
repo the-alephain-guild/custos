@@ -532,8 +532,8 @@ async def test_host_installs_a_persisted_gate_before_add_strategy_and_run(runtim
     from custos.engines.nautilus import host as host_module
     from tests.engines.nautilus.test_runner_safety_execution_boundary import _GatedStrategy, _order
     from tests.fixtures.fake_live_node import FakeBuilder, FakeLiveNode, FakeLiveNodeType
+    from tests.fixtures.toolkit_identity import release_artifact, running
     from tests.test_nt_trading_node_host import (
-        _Artifact,
         _credential,
         _FactCapabilityReceipt,
         _StrategyDouble,
@@ -575,9 +575,13 @@ async def test_host_installs_a_persisted_gate_before_add_strategy_and_run(runtim
         runner_safety_boundary_factory=_build_runner_safety_boundary_factory(
             state_store=runtime.store, safety_policy_resolver=_Resolver()
         ),
+        # The image runs the toolkit the release was built against, so the
+        # toolkit judge (plan 19) signs no runtime log and the one pending fact
+        # below is the opening gate's own.
+        runtime_toolkit_identity=running(),
     )
     strategy = Strategy(runtime.spec)
-    await host.deploy(runtime.spec, _credential(), _Artifact(strategy=strategy))
+    await host.deploy(runtime.spec, _credential(), release_artifact(lambda built=strategy: built))
     try:
         await asyncio.sleep(0)
         assert stages == ["add", "run"]

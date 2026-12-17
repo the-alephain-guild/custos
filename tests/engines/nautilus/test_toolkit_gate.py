@@ -12,6 +12,8 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 import structlog
@@ -31,8 +33,6 @@ from tests.fixtures.toolkit_identity import (  # noqa: E402
 )
 from tests.test_nt_trading_node_host import (  # noqa: E402
     _fact_spec,
-    _FactCapabilityReceipt,
-    _FactEmitterStub,
     _StrategyDouble,
 )
 
@@ -83,15 +83,37 @@ async def _valuation(host: NtTradingNodeHost, instance: str) -> None:
         pass
 
 
-def _host(logs: _RuntimeLogs | None = None, **runtime: object) -> NtTradingNodeHost:
-    host = NtTradingNodeHost(
-        tenant_id="tenant-a",
-        runner_fact_emitter=_FactEmitterStub(),
-        capability_receipt=_FactCapabilityReceipt(),
-        runtime_toolkit_identity=running(**runtime),
+def _hold_signed_view(host: NtTradingNodeHost, spec: dict) -> None:
+    """The signed fact context a signed deploy would hold for this instance.
+
+    A signed host deploys only behind a durable platform opening gate for the
+    command's own authority, which these tests have no reason to fabricate. As the
+    unpriced dust tests do, the host here is unsigned and holds the one thing the
+    toolkit log reads: the instance's fact context, with its stream and instance.
+    """
+
+    instance = spec["deployment_instance_id"]
+    authority = SimpleNamespace(
+        stream_key=f"tenant-a:{spec['trading_mode']}:{instance}",
+        deployment_instance_id=UUID(instance),
     )
+    host._runner_fact_contexts[instance] = (  # noqa: SLF001
+        SimpleNamespace(authority=authority),
+        None,
+    )
+
+
+def _host(logs: object | None = None, **runtime: object) -> NtTradingNodeHost:
+    host = NtTradingNodeHost(runtime_toolkit_identity=running(**runtime))
     if logs is not None:
         host._runtime_logs = logs  # noqa: SLF001
+        deploy = host.deploy
+
+        async def deploy_with_signed_view(spec: dict, credential: dict, artifact: object):
+            _hold_signed_view(host, spec)
+            return await deploy(spec, credential, artifact)
+
+        host.deploy = deploy_with_signed_view  # type: ignore[method-assign]
     return host
 
 

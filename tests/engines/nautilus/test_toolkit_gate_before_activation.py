@@ -147,6 +147,18 @@ class _Durability:
     async def commit_verified_terminal_outcome(self, **kwargs):
         return SimpleNamespace(committed=True)
 
+    async def check_terminal_outcome_committable(self, **kwargs):
+        return None
+
+    async def load_refusal_pending_stop(self, deployment_instance_id):
+        return None
+
+    async def record_refusal_pending_stop(self, **kwargs):
+        return None
+
+    async def delete_refusal_pending_stop(self, verified):
+        return False
+
 
 class _Resolver:
     def __init__(self, bom: dict) -> None:
