@@ -32,6 +32,23 @@ entry-point group 为 `alephain.strategy_runtime.v1`。适配器接收验证后�
 
 runner 通过认证后的发布解析接口取得完整 release BOM，验证所有成员和独立证据，将下载内容隔离，原子激活不可变目录，完成验证后再导入。产物元数据不能选择自己的信任根。详见[签名验证](/toolkit/artifact-signing)与[物化](/toolkit/artifact-materialization)。
 
+## runner 镜像里的工具包与引擎 {#toolkit-and-engine-in-the-runner-image}
+
+策略不自带工具包。它运行在 runner 镜像里安装的工具包与引擎上，所以策略代码用什么执行，由镜像决定。
+
+官方发布镜像只安装已授权的工具包版本。构建镜像时，已安装工具包的身份从其字节算出，写入 `/usr/local/share/custos/toolkit-identity.json`。运行时，runner 只把它当作普通文件读取，并与已安装的包版本交叉核对；文件缺失、读不出或与已装版本矛盾，都按身份不明的工具包处理。从源码构建的镜像没有这个文件。
+
+每个策略发布物都记录了构建时使用的工具包与引擎版本。激活策略之前，runner 把这份记录与镜像比对：
+
+| 模式 | 工具包或引擎不同，或无法确认 |
+|---|---|
+| Live | 拒绝这次部署，策略代码不会被导入，也不会被构造 |
+| Testnet 与 sandbox | 照常部署；runner 写一条本地告警，并为每次部署签一条运行日志（runner 重启后的恢复部署也算一次），组件为 `custos.runtime`，消息为 `runtime_toolkit_differs` |
+
+runner 会持续尝试签这条日志，直到记录下来；部署停止时若仍未签上，会改为留下一条本地错误；下「已丢失」的结论之前，先看[排障](/operator-guide/troubleshooting)。告警来自 Nautilus 宿主。`sandbox-sim` 引擎不加载策略代码，所以既不检查也不告警。sandbox 使用的开发快照，按其 wheel 元数据里对工具包与引擎的精确版本约束比对。
+
+升级 runner 镜像或其引擎之前，要先用新镜像的工具包与引擎重新发布每个 live 策略，否则升级后会被拒绝。先后顺序与升级前检查见[升级路径](/release-governance/upgrade-paths#live-runner-upgrades)。
+
 ## 开发检查
 
 `make toolkit-typecheck` 检查 base 和 Nautilus 包。修改策略集成时运行相关契约测试，并使用匹配版本的工具包。

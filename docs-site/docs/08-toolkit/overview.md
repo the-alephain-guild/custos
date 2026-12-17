@@ -32,6 +32,23 @@ Effective configuration is parsed with finite `Decimal` numbers, duplicate keys 
 
 The runner resolves the complete release BOM through the authenticated release resolver. It verifies all members and detached evidence, quarantines downloads, activates an immutable root and imports only after verification. Artifact metadata cannot choose its own trust root. See [signing](/toolkit/artifact-signing) and [materialization](/toolkit/artifact-materialization).
 
+## Toolkit and engine in the runner image
+
+A strategy does not bring its own toolkit. It runs on the toolkit and engine installed in the runner image, so the image decides what a strategy's code is executed with.
+
+An official release image installs only an authorized toolkit version. While the image is built, the identity of the installed toolkit is computed from its bytes and written to `/usr/local/share/custos/toolkit-identity.json`. At runtime the runner reads that file only as a regular file and cross-checks it against the installed package versions; a missing, unreadable or contradicted file counts as an unidentified toolkit. An image built from source has no such file.
+
+Every strategy release records the toolkit and the engine version it was built against. Before a strategy is activated, the runner compares that record with the image:
+
+| Mode | Toolkit or engine differs, or cannot be established |
+|---|---|
+| Live | The deployment is refused before any strategy code is imported or constructed |
+| Testnet and sandbox | The deployment proceeds; the runner writes a local warning and signs one runtime log, component `custos.runtime`, message `runtime_toolkit_differs`, for each deployment, including the recovery deployment after a runner restart |
+
+The runner keeps asking to sign that log until it is recorded; if it is still unsigned when the deployment stops, a local error records it instead; see [troubleshooting](/operator-guide/troubleshooting) before concluding that it was lost. The warning comes from the Nautilus host. The `sandbox-sim` engine loads no strategy code, so it neither checks nor warns. A development snapshot used in sandbox is compared through the exact toolkit and engine pins in its wheel metadata.
+
+Before upgrading the runner image or its engine, republish every live strategy against the new image's toolkit and engine, or it will be refused after the upgrade. [Upgrade paths](/release-governance/upgrade-paths#live-runner-upgrades) gives the order and the pre-upgrade check.
+
 ## Development checks
 
 `make toolkit-typecheck` checks the base and Nautilus packages. Run the relevant contract tests when changing strategy integration, and use matching toolkit package versions.
