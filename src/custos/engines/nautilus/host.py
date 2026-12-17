@@ -26,7 +26,7 @@ from hashlib import sha256
 from inspect import isawaitable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from custos.core.engine_protocol import (
     ActivatedEngineArtifactV1,
@@ -82,6 +82,13 @@ from custos.core.runner_fact_producer import (
     strategy_signal_metadata,
 )
 from custos.core.runtime_log_fact import RunnerRuntimeLogEmitter, RuntimeLogRedactor
+from custos.core.toolkit_identity import (
+    RuntimeToolkitIdentity,
+    ToolkitConsistency,
+    build_identity_of,
+    judge,
+    observe_runtime_toolkit_identity,
+)
 from custos.core.venue_proxy import VenueProxy
 from custos.engines.nautilus.cancel_discipline import CancelDiscipline, PartitionGate
 from custos.engines.nautilus.native_opening_inventory import (
@@ -660,6 +667,9 @@ class NtTradingNodeHost:
         state_store: RunnerStateStore | None = None,
         ledger_credential_resolver: LedgerCredentialResolver | None = None,
         papertrade_stop_credential_resolver: RunnerCredentialResolverV1 | None = None,
+        runtime_toolkit_identity: Callable[
+            [], RuntimeToolkitIdentity
+        ] = observe_runtime_toolkit_identity,
     ) -> None:
         # deployment_instance_id -> its running node and the state captured with it.
         # Never holds credentials.
@@ -728,6 +738,10 @@ class NtTradingNodeHost:
         # confirmation has to finish well inside one and never outlive it.
         self._containment_confirm_secs = 5.0
         self._containment_retry_secs = 2.0
+        # The most a stop waits for the toolkit log it signs once more. The outbox
+        # write is local and takes milliseconds; a stuck store must not hold back
+        # the cancels, the flatten and the node stop that come after it.
+        self._stop_sign_timeout_secs = 2.0
         # One bit per instance: has containment ever been confirmed on this node.
         # It is what separates "we closed it and it stayed closed" from "we have
         # never seen anything here", which look identical in the cache. Cleared
@@ -747,6 +761,9 @@ class NtTradingNodeHost:
         # what a stop leaves behind, asked for once the node is gone.
         self._dust_at_stop: dict[str, list[dict[str, str | None]] | None] = {}
         self._runtime_logs: RunnerRuntimeLogPort | None = None
+        # deployment_instance_id -> the toolkit difference of its current deployment
+        # and that deployment's attempt id, until its runtime log is signed.
+        self._unsigned_toolkit_differences: dict[str, tuple[ToolkitConsistency, str]] = {}
         self._tenant_id = tenant_id
         self._runner_id = runner_id
         self._runner_fact_emitter = runner_fact_emitter
@@ -756,6 +773,7 @@ class NtTradingNodeHost:
         self._source_inbox_path = Path(source_inbox_path) if source_inbox_path is not None else None
         self._source_order_inbox: object | None = None
         self._source_lineage_faults: set[str] = set()
+        self._runtime_toolkit_identity = runtime_toolkit_identity
         # Receivers of every order and position event, given the instance they
         # belong to. Installed after the safety and fact sinks, and never a source
         # of anything this host decides.
@@ -1211,6 +1229,81 @@ class NtTradingNodeHost:
                 f"or run another runner process before deploying {deployment_instance_id!r}",
             )
 
+    def _judge_toolkit(
+        self, artifact: ActivatedEngineArtifactV1, identity: _DeploymentIdentity
+    ) -> ToolkitConsistency:
+        """Compare the toolkit and engine the strategy was built against with this image's.
+
+        On live the command runtime has already refused a mismatch before activating
+        the artifact, which is the refusal that keeps strategy code from running.
+        This second judgement, the same ``judge`` on the same identities, is the
+        last check before a node is built, for any deployment that reaches the host
+        another way; it refuses the same mismatch with the same reason, finally and
+        without a restart. Testnet and sandbox deploy and warn here.
+        """
+        toolkit = judge(build_identity_of(artifact), self._runtime_toolkit_identity())
+        if toolkit.consistent:
+            return toolkit
+        summary = toolkit.summary()
+        if identity.trading_mode == "live":
+            reason = toolkit.refusal_reason() or "runtime_toolkit_differs_from_build"
+            raise EngineDeploymentRefused(
+                reason,
+                "live runs a strategy only on the toolkit and engine it was built against; "
+                f"build toolkit {summary['build_toolkit_manifest'] or summary['build_toolkit_version']}"
+                f" engine {summary['build_engine_version']}, runtime toolkit "
+                f"{summary['runtime_candidate_version']} engine {summary['runtime_engine_version']}"
+                f" ({toolkit.state.value}); republish the strategy for this runner image",
+            )
+        _log.warning(
+            "runtime_toolkit_differs",
+            deployment_instance_id=identity.instance_id,
+            trading_mode=identity.trading_mode,
+            **summary,
+        )
+        return toolkit
+
+    async def _sign_toolkit_difference(self, deployment_instance_id: str) -> None:
+        """Sign the one runtime log of this deployment that says the toolkit differs.
+
+        Each deploy records the difference with a deployment attempt drawn for that
+        deploy, and the log is signed until it commits: a failure keeps it pending
+        and the next valuation asks again. The correlation id is derived from the
+        stream and the attempt, and the event id from the correlation id and the
+        content, so a retry of the same deployment is the same event and the outbox
+        keeps one; a recovery deploy after a runner restart draws a new attempt and
+        is a second log rather than a replay of the first.
+        """
+        pending = self._unsigned_toolkit_differences.get(deployment_instance_id)
+        logs = self._runtime_log()
+        context = self._runner_fact_contexts.get(deployment_instance_id)
+        if pending is None or logs is None or context is None:
+            return
+        toolkit, attempt = pending
+        authority = context[0].authority
+        try:
+            await logs.emit(
+                authority,
+                level="WARN",
+                component="custos.runtime",
+                message="runtime_toolkit_differs",
+                structured_fields=toolkit.summary(),
+                correlation_id=runner_fact_event_id(
+                    authority.stream_key, "runtime_toolkit_differs", attempt
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 - asked again on the next valuation
+            _log.error(
+                "runtime_toolkit_differs_fact_failed",
+                deployment_instance_id=deployment_instance_id,
+                error_type=type(exc).__name__,
+            )
+            return
+        # Only this deployment's log: while the outbox was being written, the
+        # instance may have been stopped and deployed again with a log of its own.
+        if self._unsigned_toolkit_differences.get(deployment_instance_id) is pending:
+            self._unsigned_toolkit_differences.pop(deployment_instance_id, None)
+
     async def deploy(
         self,
         spec: dict,
@@ -1554,6 +1647,9 @@ class NtTradingNodeHost:
         # and before anything of the contender is built. Running more than one
         # deployment per runner needs a thread or a process per node.
         self._require_the_only_node(deployment_instance_id)
+        # Judged before the host builds anything; on live the command runtime refused
+        # the same mismatch before the artifact was activated.
+        toolkit = self._judge_toolkit(artifact, identity)
         create_strategy = getattr(artifact, "create_strategy", None)
         strategy = create_strategy() if callable(create_strategy) else artifact.strategy
 
@@ -1728,6 +1824,9 @@ class NtTradingNodeHost:
         # no positions, and the startup guards read equity immediately.
         self._settlement_currencies[deployment_instance_id] = identity.settlement_currency
         self._shutdown_policies[deployment_instance_id] = shutdown_policy
+        if not toolkit.consistent:
+            self._unsigned_toolkit_differences[deployment_instance_id] = (toolkit, uuid4().hex)
+            await self._sign_toolkit_difference(deployment_instance_id)
 
         _log.info(
             "nt_deploy_started",
@@ -2393,6 +2492,9 @@ class NtTradingNodeHost:
             )
 
         task = runtime.task
+        # A toolkit difference still unsigned is signed once more now, while the
+        # node and its fact context still exist; the node's end drops the context.
+        await self._sign_toolkit_difference_within_stop(deployment_instance_id)
         self._dust_at_stop.pop(deployment_instance_id, None)
         policy = self._shutdown_policies.get(
             deployment_instance_id,
@@ -2498,6 +2600,7 @@ class NtTradingNodeHost:
             self._dust_at_stop[deployment_instance_id] = self._position_dust_rows(
                 deployment_instance_id, runtime
             )
+        await self._settle_toolkit_difference_at_stop(deployment_instance_id)
         self._release_stopped_node(deployment_instance_id, runtime)
         return EngineStopBoundary(
             stop_requested_at=requested_at,
@@ -2522,6 +2625,7 @@ class NtTradingNodeHost:
         except (asyncio.CancelledError, Exception):  # noqa: BLE001 — reaping the run task
             pass
         if runtime.task.done():
+            await self._settle_toolkit_difference_at_stop(deployment_instance_id)
             self._release_stopped_node(deployment_instance_id, runtime)
 
     def _value_stop_boundary(
@@ -2578,11 +2682,50 @@ class NtTradingNodeHost:
                 if not runtime.task.done():
                     raise
             reaped_at = datetime.now(UTC)
+            await self._settle_toolkit_difference_at_stop(deployment_instance_id)
             self._release_stopped_node(deployment_instance_id, runtime)
             _log.info("nt_stop_reaped", deployment_instance_id=deployment_instance_id)
             return reaped_at
         finally:
             self._pending_reaps.pop(deployment_instance_id, None)
+
+    async def _sign_toolkit_difference_within_stop(self, deployment_instance_id: str) -> None:
+        """Sign once more, but give up after ``_stop_sign_timeout_secs``.
+
+        Giving up is a failed attempt: the log stays pending, and the check before
+        the node is released records it as lost. The stop goes on either way.
+        """
+        try:
+            await asyncio.wait_for(
+                self._sign_toolkit_difference(deployment_instance_id),
+                timeout=self._stop_sign_timeout_secs,
+            )
+        except TimeoutError:
+            _log.error(
+                "runtime_toolkit_differs_fact_failed",
+                deployment_instance_id=deployment_instance_id,
+                error_type="TimeoutError",
+            )
+
+    async def _settle_toolkit_difference_at_stop(self, deployment_instance_id: str) -> None:
+        """Before the node is released, sign what is still pending or say it is lost.
+
+        The stop has already asked once, before the node was stopped. Releasing the
+        node forgets what is pending for it, so if it is still unsigned here (that
+        attempt failed, or the context ended with the node) a local ERROR records
+        what the log would have said and under which attempt: the loss is not silent.
+        """
+        await self._sign_toolkit_difference_within_stop(deployment_instance_id)
+        pending = self._unsigned_toolkit_differences.get(deployment_instance_id)
+        if pending is None:
+            return
+        toolkit, attempt = pending
+        _log.error(
+            "runtime_toolkit_differs_unsigned_at_stop",
+            deployment_instance_id=deployment_instance_id,
+            attempt=attempt,
+            **toolkit.summary(),
+        )
 
     def _release_stopped_node(self, deployment_instance_id: str, runtime: _NodeRuntime) -> None:
         # Only once the run has ended: run_async holds the node until then, and
@@ -2599,6 +2742,7 @@ class NtTradingNodeHost:
         self._runner_safety_boundaries.pop(deployment_instance_id, None)
         self._cancel_disciplines.pop(deployment_instance_id, None)
         self._signed_unpriced_dust.pop(deployment_instance_id, None)
+        self._unsigned_toolkit_differences.pop(deployment_instance_id, None)
         self._event_forwarding_failures.pop(deployment_instance_id, None)
         if self._active_nodes.get(deployment_instance_id) is runtime:
             self._active_nodes.pop(deployment_instance_id, None)
@@ -3380,6 +3524,8 @@ class NtTradingNodeHost:
     async def runner_fact_risk_snapshot(
         self, deployment_instance_id: str, currency: str
     ) -> tuple[Decimal, list[dict]]:
+        # A toolkit difference whose log failed to sign at deploy is asked again here.
+        await self._sign_toolkit_difference(deployment_instance_id)
         context = self._runner_fact_contexts.get(deployment_instance_id)
         runtime = self._active_nodes.get(deployment_instance_id)
         if runtime is None or context is None:

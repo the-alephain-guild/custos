@@ -280,6 +280,36 @@ sequences.
   signature of the workflow that published the candidate. Local targets
   `docker-build-release-local` and `test-docker-release` build and check such an
   image without publishing it.
+- **Live runs a strategy only on the toolkit and engine it was built against.**
+  Before a strategy artifact is activated, so before any of its code is imported
+  or constructed, the runner compares what the strategy release records (the
+  toolkit manifest digest, the adapter wheel digest and the engine version) with
+  what the runner image runs (its toolkit identity file, read only if it is a
+  regular file and checked against the installed toolkit versions, and the
+  installed engine). On live anything but a match refuses the deployment with
+  `runtime_toolkit_differs_from_build`, `runtime_engine_differs_from_build`,
+  `runtime_toolkit_source_build` or `build_toolkit_unreadable`; the refusal is
+  final, spends no restart, and is reported with that reason even when the
+  strategy could not have been imported on this image. The engine host makes the
+  same comparison again before it builds a node. On testnet and sandbox the
+  deployment proceeds, with a local warning and one signed runtime log
+  (component `custos.runtime`, message `runtime_toolkit_differs`) per
+  deployment; a log that fails to sign is signed again at the next valuation and
+  once more when the node stops, as the same event; one still unsigned when the
+  node is released is recorded in a local ERROR
+  `runtime_toolkit_differs_unsigned_at_stop` and dropped. A sandbox development
+  snapshot is compared by the toolkit and engine versions its wheel pins in the
+  running environment; pins that name no single version are unreadable. Because
+  the engine is compared too, a runner image with a new engine needs every live
+  strategy republished with that engine first.
+- **`arx-runner toolkit-identity check`** runs in a target runner image before a
+  live upgrade. Given each live instance's release BOM and its digest, it
+  applies the same comparison and prints one JSON line per instance and an
+  overall result, with diagnostics on standard error; it also requires a runtime
+  promotion receipt for the target image digest. It reads only the files it is
+  given and exits non-zero when any instance would be refused or the image is
+  not admitted. Passing it means the toolkit and engine check passes, not that
+  every other start condition does.
 
 ### Fixed
 

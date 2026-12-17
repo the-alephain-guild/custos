@@ -236,6 +236,11 @@ def test_official_image_contains_vault_toolchain(binary: str) -> None:
 # Unset, the toolkit identity tests skip rather than guess.
 EXPECT_TOOLKIT_IDENTITY = os.environ.get("CUSTOS_EXPECT_TOOLKIT_IDENTITY")
 TOOLKIT_IDENTITY = "/usr/local/share/custos/toolkit-identity.json"
+# What the runner itself concludes from the identity file and the installed toolkit.
+_OBSERVE = (
+    "from custos.core.toolkit_identity import observe_runtime_toolkit_identity as observe; "
+    "r = observe(); print(r.trusted, r.candidate_version, r.manifest_digest)"
+)
 
 
 def _authorized_rc() -> dict[str, object]:
@@ -287,6 +292,11 @@ def test_a_release_image_carries_the_authorized_rc_and_its_identity() -> None:
     )
     assert versions.stdout.split() == [rc["candidate_version"], rc["candidate_version"]]
 
+    observed = _run_image("-c", _OBSERVE, entrypoint="python")
+    assert observed.stdout.split() == ["True", rc["candidate_version"], rc["manifest_digest"]], (
+        observed.stderr
+    )
+
 
 @pytest.mark.docker
 def test_a_source_built_image_has_no_toolkit_identity() -> None:
@@ -297,3 +307,5 @@ def test_a_source_built_image_has_no_toolkit_identity() -> None:
     probe = _run_image("-e", TOOLKIT_IDENTITY, entrypoint="test")
 
     assert probe.returncode != 0, "a source-built image must not claim a toolkit identity"
+    observed = _run_image("-c", _OBSERVE, entrypoint="python")
+    assert observed.stdout.split() == ["False", "None", "None"], observed.stderr

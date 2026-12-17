@@ -24,6 +24,7 @@ from custos.core.runner_command_runtime import (
     RunnerCommandRuntimeStatus,
 )
 from custos.core.runtime_authority import RuntimeStopEvidencePending
+from tests.fixtures.toolkit_identity import release_bom, running
 
 
 class _RuntimeSpec:
@@ -163,10 +164,13 @@ class _Resolver:
 
 class _ArtifactRuntime:
     async def prepare(self, **kwargs):
+        # A release built against the toolkit the image runs, so the live
+        # toolkit gate admits it and these tests reach what they test.
         return SimpleNamespace(
             receipt=SimpleNamespace(
                 runner_local_policy_decision=SimpleNamespace(policy_id="policy-1")
-            )
+            ),
+            release_authority=SimpleNamespace(release_bom=release_bom()),
         )
 
     async def activate(self, prepared, *, loader):
@@ -694,6 +698,7 @@ def _live_coordinator(events: list[str], lifecycle) -> RunnerCommandRuntimeCoord
         engine_lifecycle=lifecycle,
         delivery_policy=CommandDeliveryPolicy(in_progress_interval_seconds=0.01),
         capability_binding=lambda verified: None,
+        runtime_toolkit_identity=running(),
     )
 
 
