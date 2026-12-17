@@ -313,6 +313,11 @@ sequences.
 
 ### Fixed
 
+- **Shutdown checks both publication queues.** A strategy signal left without
+  a broker acknowledgement now gets the same bounded retry rounds as a runner
+  fact batch. If either queue still has work, the warning reports both counts.
+  Unacknowledged rows stay on disk for the next start.
+
 - **A fill that crosses a cancel is still signed.** The runner let go of an order
   the moment the venue reported it canceled or expired, so a fill that arrived
   after that report was dropped without a trace, together with its execution and

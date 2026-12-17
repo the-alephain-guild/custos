@@ -1087,7 +1087,7 @@ async def _shutdown_in_order(
     stop: asyncio.Event,
     tasks: list[asyncio.Task],
     host: object | None,
-    fact_outbox: object,
+    fact_outbox: RunnerFactOutbox,
     fact_publisher: object,
     clients: Mapping[str, object],
     command_runtime: object | None = None,
@@ -1113,14 +1113,19 @@ async def _shutdown_in_order(
         if callable(close_host):
             await close_host()
         try:
-            await fact_publisher.drain_once()  # type: ignore[attr-defined]
-            for _ in range(7):
-                if not await fact_outbox.pending():  # type: ignore[attr-defined]
+            # Both queues share the publisher. Give a stalled first pass one
+            # retry, then require progress within the existing eight rounds.
+            for attempt in range(8):
+                delivered = await fact_publisher.drain_once()  # type: ignore[attr-defined]
+                batches, signals = await fact_outbox.pending_counts()
+                if not (batches or signals) or (attempt > 0 and delivered == 0):
                     break
-                if await fact_publisher.drain_once() == 0:  # type: ignore[attr-defined]
-                    break
-            if await fact_outbox.pending():  # type: ignore[attr-defined]
-                log.warning("runner_fact_shutdown_flush_incomplete")
+            if batches or signals:
+                _slog.warning(
+                    "runner_fact_shutdown_flush_incomplete",
+                    pending_batches=batches,
+                    pending_signals=signals,
+                )
         except Exception as exc:  # noqa: BLE001 - durable rows remain for restart
             log.warning(
                 "runner_fact_shutdown_flush_failed",
