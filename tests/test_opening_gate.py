@@ -576,7 +576,7 @@ async def test_host_installs_a_persisted_gate_before_add_strategy_and_run(runtim
             state_store=runtime.store, safety_policy_resolver=_Resolver()
         ),
         # The image runs the toolkit the release was built against, so the
-        # toolkit judge (plan 19) signs no runtime log and the one pending fact
+        # toolkit judge signs no runtime log and the one pending fact
         # below is the opening gate's own.
         runtime_toolkit_identity=running(),
     )

@@ -165,7 +165,7 @@ class _Resolver:
 class _ArtifactRuntime:
     async def prepare(self, **kwargs):
         # A release built against the toolkit the image runs, so the live
-        # toolkit gate (plan 19) admits it and these tests reach what they test.
+        # toolkit gate admits it and these tests reach what they test.
         return SimpleNamespace(
             receipt=SimpleNamespace(
                 runner_local_policy_decision=SimpleNamespace(policy_id="policy-1")
