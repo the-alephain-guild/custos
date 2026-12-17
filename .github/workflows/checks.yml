@@ -25,8 +25,15 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
+      # Full history and tags: some tests read release tags or `git archive`
+      # an older commit.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@v3
+      # The distribution tests also check the base wheel on Python 3.11.
+      - name: Install Python 3.11 and 3.12
+        run: uv python install 3.11 3.12
       # The nautilus extra pulls the guild's pinned NautilusTrader wheel
       # (Python 3.12, manylinux_2_39); without it ~45 test modules fail to import.
       - name: Install locked dependencies (dev + nautilus)
