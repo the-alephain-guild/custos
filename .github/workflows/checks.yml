@@ -36,9 +36,16 @@ jobs:
         run: uv python install 3.11 3.12
       # The nautilus extra pulls the guild's pinned NautilusTrader wheel
       # (Python 3.12, manylinux_2_39); without it ~45 test modules fail to import.
+      # The candidate-build tests run `uv build --offline` with a cleaned
+      # environment, so they only see uv's default cache. Keep the whole job on
+      # that cache so the build backend is already there.
       - name: Install locked dependencies (dev + nautilus)
+        env:
+          UV_CACHE_DIR: /home/runner/.cache/uv
         run: uv sync --frozen --python 3.12 --package custos-runner --extra dev --extra nautilus
       - name: pytest
+        env:
+          UV_CACHE_DIR: /home/runner/.cache/uv
         run: >-
           uv run --frozen --python 3.12 --package custos-runner --extra dev --extra nautilus
           pytest tests/ -q -m "not integration and not docker and not ci_only and not slow"
