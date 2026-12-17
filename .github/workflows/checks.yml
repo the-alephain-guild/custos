@@ -1,0 +1,37 @@
+name: Checks
+
+# Lint and unit tests on every pull request and on main.
+# Tests that need external infrastructure (integration, docker, ci_only)
+# or are slow are left out; they keep their own opt-in make targets.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v3
+      - name: Install locked dependencies
+        run: uv sync --frozen --package custos-runner --extra dev
+      - name: ruff format --check and ruff check
+        run: make check
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v3
+      # The nautilus extra pulls the guild's pinned NautilusTrader wheel
+      # (Python 3.12, manylinux_2_39); without it ~45 test modules fail to import.
+      - name: Install locked dependencies (dev + nautilus)
+        run: uv sync --frozen --python 3.12 --package custos-runner --extra dev --extra nautilus
+      - name: pytest
+        run: >-
+          uv run --frozen --python 3.12 --package custos-runner --extra dev --extra nautilus
+          pytest tests/ -q -m "not integration and not docker and not ci_only and not slow"
