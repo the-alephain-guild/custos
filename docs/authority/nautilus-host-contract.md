@@ -152,6 +152,16 @@ watchdog remain engine-neutral modules. They consume `ExecutionEngineProtocol`
 Tier-2 methods and must be composed around the new command runtime coordinator;
 they never restore the removed DeploymentReconciler path.
 
+## 成交归属与独立场所账本（K-09）
+
+签名通道分别记录实例的执行事实和账户的场所证据。二者可能包含不同的成交。
+
+- `src/custos/core/runner_fact_producer.py:449–456,791–805` 对携带非空客户端订单号且不属于当前追踪集合的 `OrderFilled` 记录 `runner_fact_fill_for_unowned_order_dropped`，随后返回。这次回调不会写入该实例的 `execution_fill`、`fill` 或 `fee`。此处没有发出停机命令。不能由这条本地警告推断整台执行节点的状态，也不能认定订单来自人工操作。进程离线时可能没有收到回调。已释放订单的归属保留期结束后，迟到成交也可能产生相同警告。此结论仅限上述非空订单号分支。
+- 独立账本按配置的品种和时间窗口采集账户历史。Binance 永续在 `src/custos/engines/nautilus/binance_ledger.py:235–244,343–395,580–628` 处理成交与手续费。SoDEX 现货在 `sodex_ledger.py:247–282` 处理对应记录。两处都保留场所成交号与订单号，均不要求先命中实例的订单集合。成交行本身没有标识下单人。
+- 同一生产循环在 `runner_fact_producer.py:1470–1505,1628–1646` 将独立账本分块与周期关闭事实交给签名队列。清单的 `source` 为 `venue_api`，它说明采集来源。签名证明节点提交了这份快照，不能据此补记一笔策略成交。成交历史完整也不意味着资金流水完整。
+
+本机复验见 `tests/test_unowned_venue_fill_reconciliation.py`。两种合成场所响应均包含订单 8001、成交 9001。实例回调只留下警告。采集后从临时 SQLite 读回并逐批验签，清单、分块、估值检查点与周期关闭使用同一快照编号。分块保留成交及手续费，`cash_flows_complete` 仍为 false。未连接场所，未证明真实账户历史完整、消息送达或停机成功。停机时的终止估值另按下一节核实。
+
 ## Stop boundary
 
 A signed stop runs the shutdown policy, asks the node to stop and waits for its
