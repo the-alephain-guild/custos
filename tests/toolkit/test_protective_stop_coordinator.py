@@ -11,86 +11,19 @@ from decimal import Decimal
 from types import SimpleNamespace as NS
 
 import pytest
-from custos_toolkit.signals.types import Signal, SignalDirection
 from custos_toolkit_nautilus.adapter.config.risk import (
     BreakEvenConfig,
     StopLossConfig,
     StopLossTrailingConfig,
     TradeRiskConfig,
 )
-from custos_toolkit_nautilus.adapter.coordinators import (
-    OrderReconciler,
-    ProtectiveStopCoordinator,
-)
-from custos_toolkit_nautilus.adapter.coordinators.protective_stops import SLOT_METADATA_KEY
-from custos_toolkit_nautilus.adapter.protective_slots import (
-    POSITION_SLOT,
-    ProtectiveSlots,
-    StopAction,
-)
+from custos_toolkit_nautilus.adapter.coordinators import OrderReconciler
+from custos_toolkit_nautilus.adapter.protective_slots import POSITION_SLOT, StopAction
 from custos_toolkit_nautilus.adapter.sltp_mode import SLTPMode
-from nautilus_trader.model import OrderType
 
-from tests.toolkit._strategy_harness import Harness
-
-
-class _Clock:
-    """A clock whose alerts fire when the test says so."""
-
-    def __init__(self, harness: Harness) -> None:
-        self._harness = harness
-        self.alerts: dict[str, object] = {}
-
-    def timestamp_ns(self) -> int:
-        return self._harness.now_ns
-
-    def timer_names(self) -> list[str]:
-        return list(self.alerts)
-
-    def set_time_alert_ns(self, name: str, _alert_time_ns: int, callback) -> None:
-        self.alerts[name] = callback
-
-    def fire(self) -> None:
-        alerts, self.alerts = self.alerts, {}
-        for callback in alerts.values():
-            callback(None)
-
-
-def _harness(prices: dict[str, Decimal] | None = None) -> Harness:
-    h = Harness(mode=SLTPMode.STRATEGY)
-    h.clock = _Clock(h)
-    h.ctx.protective_slots = ProtectiveSlots()
-    h.ctx.bar_type = "fixture"
-    h.config.risk.trade.max_loss_pct = 0.2
-    table = {POSITION_SLOT: Decimal("90"), **(prices or {})}
-    h.protective_stop_price = lambda _ctx, slot, _avg: table.get(slot)
-    h._protective_stops = ProtectiveStopCoordinator(h)
-    original_order = h.order
-
-    def order_with_leaves(kind, **kw):
-        order = original_order(kind, **kw)
-        order.leaves_qty = order.quantity
-        return order
-
-    h.order = order_with_leaves  # type: ignore[method-assign]
-    h.order_factory.market = lambda **kw: h.order(OrderType.MARKET, **kw)
-    h.order_factory.stop_market = lambda **kw: h.order(OrderType.STOP_MARKET, **kw)
-    return h
-
-
-def _entry(slot: str | None = None) -> Signal:
-    metadata = {SLOT_METADATA_KEY: slot} if slot else {}
-    return Signal(direction=SignalDirection.ENTER_LONG, price=Decimal("100"), metadata=metadata)
-
-
-def _fill(h: Harness, quantity: str, *, slot: str | None = None, price: str = "100") -> None:
-    h._protective_stops.on_entry_filled(
-        h.ctx, _entry(slot), h.position, Decimal(price), Decimal(quantity)
-    )
-
-
-def _stops(h: Harness) -> list[NS]:
-    return [o for o in h.sent if o.order_type is OrderType.STOP_MARKET]
+from tests.toolkit._protective_harness import fill_entry as _fill
+from tests.toolkit._protective_harness import slot_harness as _harness
+from tests.toolkit._protective_harness import stops as _stops
 
 
 def test_an_add_the_venue_did_not_resize_for_gets_a_delta_stop_once_settled() -> None:

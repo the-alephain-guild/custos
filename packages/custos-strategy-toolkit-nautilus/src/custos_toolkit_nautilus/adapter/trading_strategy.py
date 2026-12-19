@@ -43,6 +43,7 @@ from nautilus_trader.model import (
     Bar,
     BarType,
     InstrumentId,
+    OrderAccepted,
     OrderCanceled,
     OrderCancelRejected,
     OrderDenied,
@@ -80,6 +81,7 @@ from custos_toolkit_nautilus.adapter.coordinators import (
 from custos_toolkit_nautilus.adapter.filter_manager import FilterManager
 from custos_toolkit_nautilus.adapter.orders import OrderTracker
 from custos_toolkit_nautilus.adapter.pair_context import PairContext
+from custos_toolkit_nautilus.adapter.protective_replacement import RunDeclaration
 from custos_toolkit_nautilus.adapter.protective_slots import POSITION_SLOT, StopDecision
 from custos_toolkit_nautilus.adapter.signal_correlation import (
     generate_signal_id,
@@ -247,6 +249,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         self._signal_execution_coordinator = SignalExecutionCoordinator(self)
         self._risk_control_coordinator = RiskControlCoordinator(self)
         self._protective_stops = ProtectiveStopCoordinator(self)
+        self._run_declaration: RunDeclaration | None = None
 
         # The framework's on_load stashes the decoded snapshot here (on_load runs before
         # on_start, when contexts is still empty); once contexts are built,
@@ -330,6 +333,31 @@ class NautilusTradingStrategy(NautilusStrategyCore):
     def calculate_position_size(self, ctx: PairContext, signal: Signal) -> Decimal:
         """Hook: Calculate position size for a signal within a pair's context."""
         return self._sizing_coordinator.default_position_size(ctx, signal)
+
+    def declare_run_environment(
+        self, environment: str, *, use_reduce_only: bool | None = None
+    ) -> None:
+        """Say where this strategy's orders go: ``backtest``, ``sandbox``, ``testnet``
+        or ``live``. A backtest also says whether its simulated venue enforces
+        reduce-only orders (its ``use_reduce_only`` setting).
+
+        Whoever runs the strategy calls this, once, before it trades. How a venue
+        handles a replaced protective stop is registered per run environment, and a
+        strategy cannot see which one it is in, so without a declaration a resting
+        ``sl_tp_mode: strategy`` stop is never replaced.
+        """
+        declaration = RunDeclaration.of(environment, use_reduce_only=use_reduce_only)
+        if self._run_declaration is not None and self._run_declaration != declaration:
+            raise RuntimeError(
+                f"run environment already declared as {self._run_declaration}; "
+                f"refusing {declaration}"
+            )
+        self._run_declaration = declaration
+
+    @property
+    def run_declaration(self) -> RunDeclaration | None:
+        """What the runner declared with ``declare_run_environment``, if anything."""
+        return self._run_declaration
 
     def protective_stop_price(
         self, ctx: PairContext, slot: str, average_entry: Decimal
@@ -816,6 +844,19 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         except Exception as exc:  # noqa: BLE001 — engine doesn't guard callbacks; log and continue
             self.log.error(
                 f"Exception in on_order_filled: {type(exc).__name__}: {exc}",
+                color=LogColor.RED,
+            )
+
+    def on_order_accepted(self, event: OrderAccepted) -> None:
+        """Handle an order the venue accepted, with top-level exception protection."""
+        try:
+            if self._mode.uses_strategy_stops:
+                ctx = self._get_context_from_instrument(event.instrument_id)
+                if ctx is not None:
+                    self._protective_stops.on_accepted(ctx, event.client_order_id)
+        except Exception as exc:  # noqa: BLE001 — engine doesn't guard callbacks; log and continue
+            self.log.error(
+                f"Exception in on_order_accepted: {type(exc).__name__}: {exc}",
                 color=LogColor.RED,
             )
 

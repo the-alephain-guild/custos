@@ -214,7 +214,14 @@ def _market_data(strategy: _Scripted, ohlc: list[tuple[str, str, str, str]]) -> 
 
 
 def _run(
-    tmp_path, script: Script, prices, ohlc, *, max_loss_pct: str = "0.2", direction: str = "long"
+    tmp_path,
+    script: Script,
+    prices,
+    ohlc,
+    *,
+    max_loss_pct: str = "0.2",
+    direction: str = "long",
+    declared: bool = False,
 ):
     engine = BacktestEngine(
         BacktestEngineConfig(logging=LoggerConfig(bypass_logging=True), run_analysis=False)
@@ -230,6 +237,8 @@ def _run(
     strategy = _Scripted(
         _config(tmp_path, max_loss_pct=max_loss_pct, direction=direction), script, prices
     )
+    if declared:
+        strategy.declare_run_environment("backtest", use_reduce_only=True)
     owned: dict[str, set] = {}
     engine.add_strategy(strategy)
     engine.add_data(_market_data(strategy, ohlc))
@@ -509,5 +518,80 @@ def test_an_opposite_entry_does_not_reverse_the_position_in_one_order(tmp_path) 
         markets = [o for o in engine.cache.orders() if o.order_type is OrderType.MARKET]
         assert len(markets) == 1, "only the long entry went out"
         assert len(strategy.resting) == 1, "the long's stop is still resting"
+    finally:
+        engine.dispose()
+
+
+# ---- replacement where the run is declared ---------------------------------------
+
+
+def test_on_a_declared_backtest_a_tighter_stop_replaces_the_old_one(tmp_path) -> None:
+    engine, strategy, owned = _run(
+        tmp_path,
+        {0: _enter("600"), 1: _protect("95")},
+        _PRICES,
+        [("100", "100", "100", "100")] + [("100", "101", "99", "100")] * 3,
+        declared=True,
+    )
+    try:
+        (decision,) = strategy.decisions
+        assert decision.action is StopAction.REPLACE
+        old, new = sorted(_orders(engine, owned[POSITION_SLOT]), key=lambda o: o.ts_init)
+        assert old.trigger_price.as_decimal() == Decimal("90")
+        assert old.is_closed and old.filled_qty.as_decimal() == 0
+        assert new.trigger_price.as_decimal() == Decimal("95")
+        assert strategy.resting == {new.client_order_id: Decimal("6")}
+        slots = strategy._contexts[_INSTRUMENT.id].protective_slots
+        assert slots.position.stop_price == Decimal("95")
+        assert slots.replacement(POSITION_SLOT) is None
+    finally:
+        engine.dispose()
+
+
+def test_on_a_declared_backtest_the_replaced_stop_is_the_one_that_closes(tmp_path) -> None:
+    engine, _strategy, owned = _run(
+        tmp_path,
+        {0: _enter("600"), 1: _protect("95")},
+        _PRICES,
+        [("100", "100", "100", "100")]
+        + [("100", "101", "99", "100")] * 2
+        + [("100", "100", "94", "95"), ("95", "96", "94", "95")],
+        declared=True,
+    )
+    try:
+        old, new = sorted(_orders(engine, owned[POSITION_SLOT]), key=lambda o: o.ts_init)
+        assert old.filled_qty.as_decimal() == 0
+        assert new.filled_qty.as_decimal() == Decimal("6")
+        assert _net(engine) == 0
+        assert not engine.cache.orders_open()
+    finally:
+        engine.dispose()
+
+
+def test_on_a_declared_backtest_a_part_is_replaced_for_its_own_quantity(tmp_path) -> None:
+    engine, strategy, owned = _run(
+        tmp_path,
+        {**_OPEN_AND_ADD, 3: _protect("106", slot="addon")},
+        _PRICES,
+        [
+            ("100", "100", "100", "100"),
+            ("100", "106", "99", "105"),
+            ("110", "110", "110", "110"),
+            ("110", "111", "109", "110"),
+            ("110", "110", "105.5", "107"),  # through the replaced part stop at 106 only
+            ("107", "108", "106.5", "107"),
+        ],
+        declared=True,
+    )
+    try:
+        old, new = sorted(_orders(engine, owned["addon"]), key=lambda o: o.ts_init)
+        assert old.trigger_price.as_decimal() == Decimal("104")
+        assert old.filled_qty.as_decimal() == 0
+        assert new.trigger_price.as_decimal() == Decimal("106")
+        assert new.filled_qty.as_decimal() == Decimal("2")
+        assert _net(engine) == Decimal("6")
+        slots = strategy._contexts[_INSTRUMENT.id].protective_slots
+        assert slots.parts == {}
+        assert slots.over_reductions == 0
     finally:
         engine.dispose()

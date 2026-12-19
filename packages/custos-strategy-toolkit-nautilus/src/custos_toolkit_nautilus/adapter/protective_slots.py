@@ -42,10 +42,16 @@ class SlotKind(Enum):
 
 
 class StopAction(Enum):
-    """What a stop request comes to."""
+    """What a stop request comes to.
+
+    ``REPLACE`` means the new stop has been placed; the slot carries its price once
+    the venue has accepted it. ``QUEUED`` means a replacement is already on its way
+    for the slot; the latest queued request runs once it is done.
+    """
 
     PLACE = "place"
     REPLACE = "replace"
+    QUEUED = "queued"
     UNCHANGED = "unchanged"
     REFUSED = "refused"
 
@@ -141,6 +147,21 @@ def decide_stop(
 
 
 @dataclass
+class Replacement:
+    """A slot's stop on its way to a new price: the new order first, then the old
+    orders cancelled once the venue has accepted the new one."""
+
+    incoming: ClientOrderId
+    price: Decimal
+    retiring: tuple[ClientOrderId, ...]
+    accepted: bool = False
+    cancels_sent: int = 0
+    next_cancel_ns: int = 0
+    # The latest request made while this one was on its way: price and loosen reason.
+    queued: tuple[Decimal, str | None] | None = None
+
+
+@dataclass
 class ProtectiveSlot:
     """One slot: the quantity it covers, the price it is protected at, its orders."""
 
@@ -173,7 +194,13 @@ class ProtectiveSlots:
         # placed with. A venue may later change an order's quantity; this is what the
         # slot asked for.
         self._orders: dict[ClientOrderId, tuple[str, Decimal]] = {}
+        self._replacements: dict[str, Replacement] = {}
+        # Orders a cancel has been sent for and not answered yet.
+        self.cancelling: set[ClientOrderId] = set()
         self.venue_enlargements = 0
+        # Fills of a part's stops beyond what the part held: two stops of the part
+        # both filled while it was being replaced, and the excess came out of the rest.
+        self.over_reductions = 0
         self.unreclaimed = False
         self.repair_deadline_ns = 0
 
@@ -253,6 +280,21 @@ class ProtectiveSlots:
 
     def detach_order(self, order_id: ClientOrderId) -> None:
         self._orders.pop(order_id, None)
+        self.cancelling.discard(order_id)
+
+    def replacement(self, name: str) -> Replacement | None:
+        return self._replacements.get(name)
+
+    def replacements(self) -> dict[str, Replacement]:
+        return dict(self._replacements)
+
+    def begin_replacement(self, name: str, replacement: Replacement) -> None:
+        if name in self._replacements:
+            raise RuntimeError(f"slot {name} is already being replaced")
+        self._replacements[name] = replacement
+
+    def end_replacement(self, name: str) -> Replacement | None:
+        return self._replacements.pop(name, None)
 
     def owner_of(self, order_id: ClientOrderId) -> str | None:
         entry = self._orders.get(order_id)
@@ -271,5 +313,7 @@ class ProtectiveSlots:
         self._position = ProtectiveSlot(POSITION_SLOT, SlotKind.POSITION)
         self._parts.clear()
         self._orders.clear()
+        self._replacements.clear()
+        self.cancelling.clear()
         self.unreclaimed = False
         self.repair_deadline_ns = 0

@@ -749,6 +749,10 @@ class OrderReconciler:
         ctx = s._get_context_from_instrument(event.instrument_id)
         if ctx is None:
             return
+        if s._mode.uses_strategy_stops and s._protective_stops.on_cancel_refused(
+            ctx, event.client_order_id, str(event.reason)
+        ):
+            return
 
         # A refused cancel is not evidence that the order is gone. It commonly means
         # exactly the opposite -- the venue would not cancel it because it is filling.

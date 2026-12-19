@@ -259,9 +259,11 @@ def test_position_close_keeps_new_protection_during_nonterminal_reversal_fill():
     assert ctx.sl_tp_submitted_for_reversal is False
 
 
-# accepted/opened had no body once the retired event lane went: their whole job was
-# publishing. Asserted here so a reader does not take their absence for an oversight.
-_CALLBACKS_WITHOUT_A_BODY = ["on_order_accepted", "on_position_opened"]
+# opened had no body once the retired event lane went: its whole job was publishing.
+# Asserted here so a reader does not take its absence for an oversight. (accepted has a
+# body again: an accepted replacing slot stop takes over its slot, which the
+# strategy-priced stop tests on the engine show.)
+_CALLBACKS_WITHOUT_A_BODY = ["on_position_opened"]
 
 
 @requires_nautilus
