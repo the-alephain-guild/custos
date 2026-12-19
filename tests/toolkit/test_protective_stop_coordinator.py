@@ -78,7 +78,7 @@ def test_a_refused_slot_stop_takes_nothing_else_down_and_is_restored_after_a_coo
         NS(
             instrument_id=h.instrument.id,
             client_order_id=part_stop.client_order_id,
-            reason="-2021 order would immediately trigger",
+            reason="-1111 precision is over the maximum defined for this asset",
         )
     )
     assert h.cancelled == []
@@ -88,10 +88,15 @@ def test_a_refused_slot_stop_takes_nothing_else_down_and_is_restored_after_a_coo
     assert slots.order_ids(POSITION_SLOT) == [position_stop.client_order_id]
 
     h._protective_stops.maintain(h.ctx)
-    assert len(_stops(h)) == 2, "inside the cooldown nothing is placed again"
+    assert slots.order_ids("addon") == [], "inside its cooldown the part gets nothing"
+    delta = _stops(h)[-1]
+    assert slots.owner_of(delta.client_order_id) == POSITION_SLOT, (
+        "the cooldown is the part's own: the position-wide slot's missing 0.5 is covered"
+    )
     h.now_ns += 31_000_000_000
     h._protective_stops.maintain(h.ctx)
     restored = _stops(h)[-1]
+    assert slots.owner_of(restored.client_order_id) == "addon"
     assert restored.quantity.as_decimal() == Decimal("0.500")
     assert restored.trigger_price.as_decimal() == Decimal("104.00")
 

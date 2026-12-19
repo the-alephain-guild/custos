@@ -60,14 +60,18 @@ Script = dict[int, Callable[["_Scripted", object, Bar], Signal | None]]
 
 
 def _config(
-    directory, *, max_loss_pct: str = "0.2", direction: str = "long"
+    directory,
+    *,
+    max_loss_pct: str = "0.2",
+    direction: str = "long",
+    connector: str = "binance_perpetual",
 ) -> NautilusTradingStrategyConfig:
     (directory / "config.yaml").write_text(
         "strategy:\n"
         "  name: slots\n"
         "trading:\n"
         "  connector:\n"
-        "    value: binance_perpetual\n"
+        f"    value: {connector}\n"
         "  pairs:\n"
         "    value: [BTC-USDT]\n"
         "  direction:\n"
@@ -388,7 +392,8 @@ def test_a_strategy_exit_cancels_every_slot_stop(tmp_path) -> None:
     )
     try:
         assert _net(engine) == 0
-        assert not engine.cache.orders_open()
+        # Read on the last bar, before stopping the engine cancels whatever is left.
+        assert strategy.resting == {}, "the exit itself took every slot stop down"
         for ids in owned.values():
             assert all(o.filled_qty.as_decimal() == 0 for o in _orders(engine, ids))
     finally:
@@ -595,3 +600,8 @@ def test_on_a_declared_backtest_a_part_is_replaced_for_its_own_quantity(tmp_path
         assert slots.over_reductions == 0
     finally:
         engine.dispose()
+
+
+def test_strategy_priced_stops_are_refused_on_a_spot_connector(tmp_path) -> None:
+    with pytest.raises(ValueError, match="needs a margin account"):
+        _config(tmp_path, connector="binance")

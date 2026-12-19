@@ -142,12 +142,40 @@ def test_a_part_exit_shrinks_the_slot_and_retires_it_at_zero() -> None:
     assert slots.slot("addon") is None
 
 
-def test_the_position_slot_follows_the_position() -> None:
+def test_the_position_slot_covers_the_position_but_is_bounded_by_its_own_entries() -> None:
     slots = ProtectiveSlots()
-    slots.record_position(Decimal("0.8"), Decimal("105"))
+    slots.record_position_fill(Decimal("1"), Decimal("100"))
+    slots.record_part_fill("addon", Decimal("1"), Decimal("120"))
+    slots.fit_to_position(Decimal("2"), Decimal("110"))
     assert slots.position.name == POSITION_SLOT
-    assert slots.position.quantity == Decimal("0.8")
-    assert slots.position.average_entry == Decimal("105")
+    assert slots.position.quantity == Decimal("2"), "its stops cover the whole position"
+    assert slots.position.average_entry == Decimal("100"), "the part's add does not move it"
+
+
+def test_the_position_slot_averages_its_own_adds() -> None:
+    slots = ProtectiveSlots()
+    slots.record_position_fill(Decimal("1"), Decimal("100"))
+    slots.record_position_fill(Decimal("1"), Decimal("200"))
+    slots.fit_to_position(Decimal("2"), Decimal("150"))
+    assert slots.position.average_entry == Decimal("150")
+
+
+def test_a_position_slot_without_entries_of_its_own_is_bounded_by_the_position() -> None:
+    slots = ProtectiveSlots()
+    slots.record_part_fill("addon", Decimal("1"), Decimal("120"))
+    slots.fit_to_position(Decimal("1"), Decimal("120"))
+    assert slots.position.entry_quantity == 0
+    assert slots.position.average_entry == Decimal("120")
+
+
+def test_the_position_slot_gives_up_entries_the_position_no_longer_holds() -> None:
+    slots = ProtectiveSlots()
+    slots.record_position_fill(Decimal("1"), Decimal("100"))
+    slots.record_part_fill("addon", Decimal("0.5"), Decimal("120"))
+    slots.fit_to_position(Decimal("1.5"), Decimal("106.67"))
+    slots.fit_to_position(Decimal("1.1"), Decimal("106.67"))
+    assert slots.position.entry_quantity == Decimal("0.6")
+    assert slots.position.average_entry == Decimal("100"), "an exit leaves the average"
 
 
 def test_parts_that_claim_more_than_the_position_give_up_the_latest_first() -> None:
@@ -163,8 +191,9 @@ def test_parts_that_claim_more_than_the_position_give_up_the_latest_first() -> N
 
 def test_clearing_retires_every_slot() -> None:
     slots = ProtectiveSlots()
-    slots.record_position(Decimal("1"), Decimal("100"))
+    slots.record_position_fill(Decimal("1"), Decimal("100"))
     slots.record_part_fill("addon", Decimal("0.2"), Decimal("115"))
+    slots.fit_to_position(Decimal("1.2"), Decimal("102.5"))
     slots.clear()
     assert slots.position.quantity == 0
     assert slots.parts == {}

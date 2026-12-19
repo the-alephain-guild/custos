@@ -32,7 +32,7 @@ class Clock:
 
     def __init__(self, harness: Harness) -> None:
         self._harness = harness
-        self.alerts: dict[str, object] = {}
+        self.alerts: dict[str, tuple[int, object]] = {}
 
     def timestamp_ns(self) -> int:
         return self._harness.now_ns
@@ -40,12 +40,24 @@ class Clock:
     def timer_names(self) -> list[str]:
         return list(self.alerts)
 
-    def set_time_alert_ns(self, name: str, _alert_time_ns: int, callback) -> None:
-        self.alerts[name] = callback
+    def set_time_alert_ns(self, name: str, alert_time_ns: int, callback) -> None:
+        self.alerts[name] = (alert_time_ns, callback)
 
-    def fire(self) -> None:
-        alerts, self.alerts = self.alerts, {}
-        for callback in alerts.values():
+    def fire(self, prefix: str = "protective-cover-") -> None:
+        """Fire the alerts whose name starts with ``prefix``, whenever they are due."""
+        due = {n: a for n, a in self.alerts.items() if n.startswith(prefix)}
+        for name in due:
+            del self.alerts[name]
+        for _at, callback in due.values():
+            callback(None)
+
+    def advance(self, ns: int) -> None:
+        """Move time on by ``ns`` and fire every alert that came due."""
+        self._harness.now_ns += ns
+        due = {n: a for n, a in self.alerts.items() if a[0] <= self._harness.now_ns}
+        for name in due:
+            del self.alerts[name]
+        for _at, callback in due.values():
             callback(None)
 
 
@@ -72,13 +84,31 @@ def slot_harness(
     original_order = h.order
 
     def order_with_leaves(kind, **kw):
+        # As the engine has it once submitted: neither open nor closed until the venue
+        # answers.
         order = original_order(kind, **kw)
         order.leaves_qty = order.quantity
+        order.filled_qty = h.instrument.make_qty(Decimal("0"))
+        order.is_open = False
+        order.is_pending_cancel = False
         return order
 
     h.order = order_with_leaves  # type: ignore[method-assign]
     h.order_factory.market = lambda **kw: h.order(OrderType.MARKET, **kw)
     h.order_factory.stop_market = lambda **kw: h.order(OrderType.STOP_MARKET, **kw)
+    h.bars = [NS(close=Decimal("105"), ts_event=0)]
+    h.queried: list[str] = []
+    h.query_order = lambda order: h.queried.append(order.client_order_id)
+    recorded_cancel = h.cancel_order
+
+    def cancel_order(order) -> None:
+        # The engine ignores a cancel of an order whose cancel is still unanswered.
+        if order.is_pending_cancel or order.is_closed:
+            return
+        order.is_pending_cancel = True
+        recorded_cancel(order)
+
+    h.cancel_order = cancel_order  # type: ignore[method-assign]
     return h
 
 
@@ -100,3 +130,58 @@ def stops(h: Harness) -> list[NS]:
 def close(order: NS) -> None:
     order.is_open = False
     order.is_closed = True
+    order.is_pending_cancel = False
+
+
+def accept(h: Harness, order: NS) -> None:
+    """The venue accepted ``order``."""
+    order.is_open = True
+    h._protective_stops.on_accepted(h.ctx, order.client_order_id)
+
+
+def cancel_confirmed(h: Harness, order: NS) -> None:
+    close(order)
+    h._protective_stops.on_canceled(h.ctx, order.client_order_id)
+
+
+def cancel_refused(h: Harness, order: NS, reason: str = "busy") -> None:
+    """The venue refused to cancel ``order``; it is back to what it was."""
+    from custos_toolkit_nautilus.adapter.coordinators import OrderReconciler
+
+    order.is_pending_cancel = False
+    OrderReconciler(h).handle_order_cancel_rejected(
+        NS(instrument_id=h.instrument.id, client_order_id=order.client_order_id, reason=reason)
+    )
+
+
+def reject(h: Harness, order: NS, reason: str = "refused") -> None:
+    """The venue rejected ``order``."""
+    from custos_toolkit_nautilus.adapter.coordinators import OrderReconciler
+
+    close(order)
+    OrderReconciler(h).handle_order_rejected(
+        NS(instrument_id=h.instrument.id, client_order_id=order.client_order_id, reason=reason)
+    )
+
+
+def fill(h: Harness, order: NS, quantity: str, *, position_left: str, price: str = "90") -> None:
+    """``order`` fills ``quantity``; the venue then reports ``position_left``."""
+    q = Decimal(quantity)
+    order.leaves_qty = h.instrument.make_qty(order.leaves_qty.as_decimal() - q)
+    order.filled_qty = h.instrument.make_qty(order.filled_qty.as_decimal() + q)
+    if order.leaves_qty.as_decimal() <= 0:
+        close(order)
+    else:
+        order.is_open = True
+    h.position.quantity = Decimal(position_left)
+    if h.position.quantity <= 0:
+        h.positions = []
+    h._protective_stops.on_fill(
+        h.ctx,
+        NS(
+            client_order_id=order.client_order_id,
+            last_qty=q,
+            last_px=Decimal(price),
+            ts_event=h.now_ns,
+        ),
+    )

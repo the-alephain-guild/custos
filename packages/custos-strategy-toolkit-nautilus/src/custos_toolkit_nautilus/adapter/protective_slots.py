@@ -22,6 +22,7 @@ Price rules for one request:
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from decimal import ROUND_DOWN, ROUND_UP, Decimal
 from enum import Enum
@@ -32,6 +33,9 @@ from custos_toolkit_nautilus.adapter.orders import align_stop_price_to_tick
 
 POSITION_SLOT = "position"
 _MAX_SLOT_NAME_LENGTH = 8
+# How many finished orders are remembered, so a repeated final report about one is
+# still known as a slot order's.
+_REMEMBERED_DONE = 256
 
 
 class SlotKind(Enum):
@@ -154,6 +158,7 @@ class Replacement:
     incoming: ClientOrderId
     price: Decimal
     retiring: tuple[ClientOrderId, ...]
+    started_ns: int = 0
     accepted: bool = False
     cancels_sent: int = 0
     next_cancel_ns: int = 0
@@ -163,20 +168,36 @@ class Replacement:
 
 @dataclass
 class ProtectiveSlot:
-    """One slot: the quantity it covers, the price it is protected at, its orders."""
+    """One slot: the quantity its stops cover, what its own entries cost, its price.
+
+    ``quantity`` is what the slot's stops cover: the whole position for the
+    position-wide slot, the part's own fills for a part. ``entry_quantity`` and
+    ``entry_average`` are what the slot's own entries filled and still hold; the
+    outer bound is measured from that average, so an add made for a part does not
+    move the position-wide slot's bound.
+    """
 
     name: str
     kind: SlotKind
     quantity: Decimal = Decimal("0")
-    entry_cost: Decimal = Decimal("0")
+    entry_quantity: Decimal = Decimal("0")
+    entry_average: Decimal = Decimal("0")
     stop_price: Decimal | None = None
+    # Used while the slot has no entries of its own (the position-wide slot of a
+    # position opened by part entries only): the position's average.
+    fallback_average: Decimal = Decimal("0")
 
     @property
     def average_entry(self) -> Decimal:
         """Volume-weighted entry price of what this slot's own entries filled."""
-        if self.quantity <= 0:
-            return Decimal("0")
-        return self.entry_cost / self.quantity
+        if self.entry_quantity > 0:
+            return self.entry_average
+        return self.fallback_average
+
+    def add_entry(self, quantity: Decimal, price: Decimal) -> None:
+        total = self.entry_quantity + quantity
+        self.entry_average = (self.entry_average * self.entry_quantity + price * quantity) / total
+        self.entry_quantity = total
 
 
 class ProtectiveSlots:
@@ -185,6 +206,14 @@ class ProtectiveSlots:
     The position-wide slot's quantity is the position's; a part slot's quantity only
     grows with fills of entries made for it and only shrinks with its own exits, so a
     request can never enlarge what a stop covers.
+
+    An order that no slot owns any more but that may still be live -- a stop of a part
+    that is gone, or anything left when the position went flat -- is held as retired
+    until the venue says it is done, so a late answer about it is still recognised as
+    a slot order. An old stop a replacement has taken over from stays its slot's
+    (its fills are the slot's) but is superseded: being cancelled, it covers nothing.
+    A finished order is remembered for a while, so a repeated final report about it
+    is not mistaken for some other order's.
     """
 
     def __init__(self) -> None:
@@ -194,15 +223,25 @@ class ProtectiveSlots:
         # placed with. A venue may later change an order's quantity; this is what the
         # slot asked for.
         self._orders: dict[ClientOrderId, tuple[str, Decimal]] = {}
+        # Orders no slot owns any more, by the slot that last owned them.
+        self._retired: dict[ClientOrderId, str] = {}
         self._replacements: dict[str, Replacement] = {}
-        # Orders a cancel has been sent for and not answered yet.
-        self.cancelling: set[ClientOrderId] = set()
+        # Old stops a replacement took over from: still the slot's, being cancelled.
+        self.superseded: set[ClientOrderId] = set()
+        self._done: deque[ClientOrderId] = deque(maxlen=_REMEMBERED_DONE)
+        # The newest price seen and when: a fill or a bar, whichever came last.
+        self.last_price: Decimal | None = None
+        self.last_price_ns = 0
+        # Per slot: when coverage may next be placed again after a refusal, and how
+        # many of its stops in a row the venue refused.
+        self.repair_deadlines: dict[str, int] = {}
+        self.refusals: dict[str, int] = {}
         self.venue_enlargements = 0
-        # Fills of a part's stops beyond what the part held: two stops of the part
-        # both filled while it was being replaced, and the excess came out of the rest.
+        # Fills of slot stops beyond what any slot held: both stops of a part filled
+        # while it was being replaced, or a retired stop filled; the excess came out
+        # of the rest of the position.
         self.over_reductions = 0
         self.unreclaimed = False
-        self.repair_deadline_ns = 0
 
     @property
     def position(self) -> ProtectiveSlot:
@@ -220,10 +259,27 @@ class ProtectiveSlots:
     def all_slots(self) -> list[ProtectiveSlot]:
         return [self._position, *self._parts.values()]
 
-    def record_position(self, quantity: Decimal, average_entry: Decimal) -> None:
-        """The position now holds ``quantity`` at ``average_entry``."""
+    def fit_to_position(self, quantity: Decimal, average: Decimal) -> list[str]:
+        """The position now holds ``quantity`` at ``average``.
+
+        The position-wide slot covers it all. Parts that together claim more give up
+        the difference, latest first (returned by name); the position-wide slot's own
+        entries are what remains beside the parts.
+        """
         self._position.quantity = quantity
-        self._position.entry_cost = quantity * average_entry
+        self._position.fallback_average = average
+        shrunk = self.cap_parts_to(quantity)
+        parts = sum((p.quantity for p in self._parts.values()), Decimal("0"))
+        own = max(quantity - parts, Decimal("0"))
+        if self._position.entry_quantity > own:
+            self._position.entry_quantity = own
+        return shrunk
+
+    def record_position_fill(self, quantity: Decimal, price: Decimal) -> None:
+        """An entry made for the position-wide slot filled ``quantity`` at ``price``."""
+        if quantity <= 0:
+            raise ValueError(f"fill quantity must be positive, got {quantity}")
+        self._position.add_entry(quantity, price)
 
     def record_part_fill(self, name: str, quantity: Decimal, price: Decimal) -> ProtectiveSlot:
         """An entry made for part slot ``name`` filled ``quantity`` at ``price``."""
@@ -234,7 +290,7 @@ class ProtectiveSlots:
             slot = ProtectiveSlot(name, SlotKind.PART)
             self._parts[name] = slot
         slot.quantity += quantity
-        slot.entry_cost += quantity * price
+        slot.add_entry(quantity, price)
         return slot
 
     def record_part_exit(self, name: str, quantity: Decimal) -> ProtectiveSlot | None:
@@ -250,9 +306,8 @@ class ProtectiveSlots:
         if remaining <= 0:
             del self._parts[name]
             return None
-        average = slot.average_entry
         slot.quantity = remaining
-        slot.entry_cost = remaining * average
+        slot.entry_quantity = remaining
         return slot
 
     def cap_parts_to(self, position_quantity: Decimal) -> list[str]:
@@ -279,8 +334,35 @@ class ProtectiveSlots:
         self._orders[order_id] = (name, quantity)
 
     def detach_order(self, order_id: ClientOrderId) -> None:
-        self._orders.pop(order_id, None)
-        self.cancelling.discard(order_id)
+        """Forget an order the venue is done with."""
+        known = self._orders.pop(order_id, None) is not None
+        known = self._retired.pop(order_id, None) is not None or known
+        self.superseded.discard(order_id)
+        if known and order_id not in self._done:
+            self._done.append(order_id)
+
+    def is_done(self, order_id: ClientOrderId) -> bool:
+        """Whether ``order_id`` was a slot order the venue has finished with."""
+        return order_id in self._done
+
+    def see_price(self, price: Decimal, ts_ns: int) -> None:
+        if ts_ns >= self.last_price_ns:
+            self.last_price = price
+            self.last_price_ns = ts_ns
+
+    def retire_order(self, order_id: ClientOrderId) -> None:
+        """No slot owns ``order_id`` any more, but the venue may not be done with it."""
+        entry = self._orders.pop(order_id, None)
+        if entry is not None:
+            self._retired[order_id] = entry[0]
+        self.superseded.discard(order_id)
+
+    def retired_from(self, order_id: ClientOrderId) -> str | None:
+        """The slot a retired order last belonged to; None if it is not retired."""
+        return self._retired.get(order_id)
+
+    def retired_ids(self) -> list[ClientOrderId]:
+        return list(self._retired)
 
     def replacement(self, name: str) -> Replacement | None:
         return self._replacements.get(name)
@@ -308,12 +390,24 @@ class ProtectiveSlots:
         """Orders owned by slot ``name``, or by any slot when ``name`` is None."""
         return [oid for oid, (owner, _) in self._orders.items() if name is None or owner == name]
 
+    def tracked_order_ids(self) -> list[ClientOrderId]:
+        """Every order this bookkeeping answers for: owned and retired."""
+        return [*self._orders, *self._retired]
+
+    def repair_deadline(self, name: str) -> int:
+        return self.repair_deadlines.get(name, 0)
+
     def clear(self) -> None:
-        """The position is flat: every slot retires and forgets its orders."""
+        """The position is flat: every slot retires.
+
+        Owned orders are forgotten; retire the ones still live first. Retired orders
+        stay until the venue is done with them.
+        """
         self._position = ProtectiveSlot(POSITION_SLOT, SlotKind.POSITION)
         self._parts.clear()
         self._orders.clear()
         self._replacements.clear()
-        self.cancelling.clear()
+        self.superseded.clear()
+        self.repair_deadlines.clear()
+        self.refusals.clear()
         self.unreclaimed = False
-        self.repair_deadline_ns = 0

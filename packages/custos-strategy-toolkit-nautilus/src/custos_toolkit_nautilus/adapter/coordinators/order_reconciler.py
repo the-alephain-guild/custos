@@ -32,12 +32,12 @@ from nautilus_trader.model import (
     OrderType,
 )
 
+from custos_toolkit_nautilus.adapter.coordinators.entry_reservation import (
+    release_unfilled_entry,
+)
 from custos_toolkit_nautilus.adapter.coordinators.rejection_triage import (
     RejectedOrderKind,
     classify_rejected_order,
-)
-from custos_toolkit_nautilus.adapter.coordinators.entry_reservation import (
-    release_unfilled_entry,
 )
 from custos_toolkit_nautilus.adapter.orders import STALE_SWEEP_RETRY_COOLDOWN_NS, is_stale_order
 from custos_toolkit_nautilus.adapter.runtime_types import Indicator, Order, Position
@@ -470,7 +470,7 @@ class OrderReconciler:
                 *tracker.exchange_sl_order_ids,
                 tracker.entry_order_id,
                 *tracker.tp_order_ids,
-                *ctx.protective_slots.order_ids(),
+                *ctx.protective_slots.tracked_order_ids(),
             )
             if oid is not None
         }
@@ -596,7 +596,12 @@ class OrderReconciler:
                 # Logical reject (-2022 etc.): clear venue orphans (leftover SL/TP that
                 # reconciliation missed and the cache can't see fill the reduce capacity,
                 # or on a cash account hold the base the close sells) + short backoff.
-                s.cancel_all_orders(ctx.instrument_id)
+                # Strategy-priced slot stops are this position's protection, not orphans:
+                # they stay while the close is retried.
+                if s._mode.uses_strategy_stops:
+                    self._cancel_all_but_slot_stops(ctx)
+                else:
+                    s.cancel_all_orders(ctx.instrument_id)
                 ctx.order_tracker.clear()
                 ctx.order_tracker.set_close_cooldown(now_ns, _CLOSE_REJECT_COOLDOWN_NS)
                 s.log.warning(
@@ -638,6 +643,14 @@ class OrderReconciler:
                 f"[{ctx.pair}] Entry order rejected: {event.client_order_id} ({reason})",
                 color=LogColor.RED,
             )
+
+    def _cancel_all_but_slot_stops(self, ctx: PairContext) -> None:
+        """Cancel this strategy's open orders on the pair, except its slot stops."""
+        s = self._strategy
+        keep = set(ctx.protective_slots.order_ids())
+        for order in s.cache.orders_open(instrument_id=ctx.instrument_id):
+            if order.strategy_id == s.strategy_id and order.client_order_id not in keep:
+                s.cancel_order(order)
 
     def handle_order_denied(self, event: OrderDenied) -> None:
         """Settle an order that was refused before it ever left the process.
