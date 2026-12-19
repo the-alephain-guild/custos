@@ -213,3 +213,18 @@ def test_strategy_mode_is_a_valid_mode() -> None:
     assert not SLTPMode.STRATEGY.uses_tick_monitor
     assert not SLTPMode.STRATEGY.subscribes_tick_stream
     assert not SLTPMode.STRATEGY.allows_break_even
+
+
+def test_a_stop_refused_locally_before_dispatch_is_not_counted_as_coverage() -> None:
+    h = _harness()
+    refused: list[NS] = []
+
+    def refuse(order: NS) -> bool:
+        refused.append(order)
+        return False
+
+    h.submit_order = refuse  # type: ignore[method-assign]
+    _fill(h, "1")
+    assert len(refused) == 1
+    assert h.ctx.protective_slots.order_ids() == [], "a stop that never left covers nothing"
+    assert h.ctx.protective_slots.position.stop_price == Decimal("90.00")
