@@ -299,7 +299,7 @@ def test_partial_entry_fills_keep_correlation_and_protect_each_exposure_lot():
     cache = MagicMock()
     cache.order.side_effect = [partial_order, filled_order]
     cache.positions_open.return_value = [MagicMock(is_long=True)]
-    mode = SimpleNamespace(on_entry_filled=MagicMock())
+    mode = SimpleNamespace(on_entry_filled=MagicMock(), uses_strategy_stops=False)
     stub = SimpleNamespace(
         _get_context_from_instrument=lambda _iid: ctx,
         log=MagicMock(),
@@ -639,6 +639,7 @@ def test_rejected_partial_fill_stop_preserves_entry_and_other_protection():
     cache.order.return_value = rejected_order
     strategy = SimpleNamespace(
         _get_context_from_instrument=lambda _iid: ctx,
+        _mode=SLTPMode.NATIVE_TRAILING,
         cache=cache,
         clock=MagicMock(timestamp_ns=MagicMock(return_value=1_000_000_000_000)),
         log=MagicMock(),

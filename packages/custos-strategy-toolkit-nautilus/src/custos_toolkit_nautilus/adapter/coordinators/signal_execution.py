@@ -196,6 +196,15 @@ class SignalExecutionCoordinator:
         final_size = sizing.size
         is_reversal = sizing.is_reversal
         reversal_close_quantity = sizing.close_quantity
+        if is_reversal and s._mode.uses_strategy_stops:
+            # One order that closes the old side and opens the new one would leave the
+            # old position's slot stops to be sorted out mid-fill; exit first instead.
+            s.log.warning(
+                f"[{ctx.pair}] sl_tp_mode=strategy does not reverse in one order; "
+                "exit the open position before entering the other side",
+                color=LogColor.YELLOW,
+            )
+            return None
 
         # A computed size <= 0 (e.g. fixed_risk with no valid stop-loss, or check_limits
         # below min_order_size) must not become an exchange-rejected make_qty(0) — skip this

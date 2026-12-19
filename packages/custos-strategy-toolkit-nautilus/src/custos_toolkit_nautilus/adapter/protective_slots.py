@@ -22,11 +22,11 @@ Price rules for one request:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from decimal import ROUND_DOWN, ROUND_UP, Decimal
 from enum import Enum
 
-from nautilus_trader.model import OrderSide
+from nautilus_trader.model import ClientOrderId, OrderSide
 
 from custos_toolkit_nautilus.adapter.orders import align_stop_price_to_tick
 
@@ -149,7 +149,6 @@ class ProtectiveSlot:
     quantity: Decimal = Decimal("0")
     entry_cost: Decimal = Decimal("0")
     stop_price: Decimal | None = None
-    order_ids: list[object] = field(default_factory=list)
 
     @property
     def average_entry(self) -> Decimal:
@@ -170,6 +169,13 @@ class ProtectiveSlots:
     def __init__(self) -> None:
         self._position = ProtectiveSlot(POSITION_SLOT, SlotKind.POSITION)
         self._parts: dict[str, ProtectiveSlot] = {}
+        # Every order placed for a slot: which slot owns it and the quantity it was
+        # placed with. A venue may later change an order's quantity; this is what the
+        # slot asked for.
+        self._orders: dict[ClientOrderId, tuple[str, Decimal]] = {}
+        self.venue_enlargements = 0
+        self.unreclaimed = False
+        self.repair_deadline_ns = 0
 
     @property
     def position(self) -> ProtectiveSlot:
@@ -241,7 +247,29 @@ class ProtectiveSlots:
             shrunk.append(name)
         return shrunk
 
+    def attach_order(self, name: str, order_id: ClientOrderId, quantity: Decimal) -> None:
+        """Record that ``order_id`` was placed for slot ``name`` with ``quantity``."""
+        self._orders[order_id] = (name, quantity)
+
+    def detach_order(self, order_id: ClientOrderId) -> None:
+        self._orders.pop(order_id, None)
+
+    def owner_of(self, order_id: ClientOrderId) -> str | None:
+        entry = self._orders.get(order_id)
+        return entry[0] if entry is not None else None
+
+    def placed_quantity(self, order_id: ClientOrderId) -> Decimal | None:
+        entry = self._orders.get(order_id)
+        return entry[1] if entry is not None else None
+
+    def order_ids(self, name: str | None = None) -> list[ClientOrderId]:
+        """Orders owned by slot ``name``, or by any slot when ``name`` is None."""
+        return [oid for oid, (owner, _) in self._orders.items() if name is None or owner == name]
+
     def clear(self) -> None:
-        """The position is flat: every slot retires."""
+        """The position is flat: every slot retires and forgets its orders."""
         self._position = ProtectiveSlot(POSITION_SLOT, SlotKind.POSITION)
         self._parts.clear()
+        self._orders.clear()
+        self.unreclaimed = False
+        self.repair_deadline_ns = 0

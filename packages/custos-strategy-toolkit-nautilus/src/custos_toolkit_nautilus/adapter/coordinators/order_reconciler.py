@@ -135,6 +135,10 @@ class OrderReconciler:
             if s._mode.uses_native_trailing:
                 self.ensure_native_trailing_exists(ctx, position)
 
+            # 5. Strategy-priced stops cannot be told apart after a restart yet
+            if s._mode.uses_strategy_stops:
+                s._protective_stops.mark_unreclaimed(ctx)
+
     def _holds_dust(self, ctx: PairContext, position: Position) -> bool:
         """Whether the position is dust, said when it is.
 
@@ -466,6 +470,7 @@ class OrderReconciler:
                 *tracker.exchange_sl_order_ids,
                 tracker.entry_order_id,
                 *tracker.tp_order_ids,
+                *ctx.protective_slots.order_ids(),
             )
             if oid is not None
         }
@@ -528,6 +533,13 @@ class OrderReconciler:
 
         order = s.cache.order(event.client_order_id)
         reason = str(event.reason) or "unknown"
+        # A slot stop is reduce-only, so the classifier below would read it as a failed
+        # close and cancel everything; it is settled on its own terms first.
+        if s._mode.uses_strategy_stops and s._protective_stops.on_refused(
+            ctx, event.client_order_id, reason
+        ):
+            s._order_signal_map.pop(str(event.client_order_id), None)
+            return
         kind = classify_rejected_order(event.client_order_id, order, ctx.order_tracker)
 
         # A rejected order will never fill, so its signal link goes.
@@ -647,6 +659,13 @@ class OrderReconciler:
 
         order = s.cache.order(event.client_order_id)
         reason = str(event.reason) or "unknown"
+        # A slot stop is reduce-only, so the classifier below would read it as a failed
+        # close and cancel everything; it is settled on its own terms first.
+        if s._mode.uses_strategy_stops and s._protective_stops.on_refused(
+            ctx, event.client_order_id, reason
+        ):
+            s._order_signal_map.pop(str(event.client_order_id), None)
+            return
         kind = classify_rejected_order(event.client_order_id, order, ctx.order_tracker)
 
         # A denied order will never fill, so its signal link goes.

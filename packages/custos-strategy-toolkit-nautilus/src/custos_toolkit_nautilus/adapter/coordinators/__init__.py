@@ -12,6 +12,7 @@ from custos_toolkit_nautilus.adapter.coordinators.execution import ExecutionCoor
 from custos_toolkit_nautilus.adapter.coordinators.filter import FilterCoordinator
 from custos_toolkit_nautilus.adapter.coordinators.order_reconciler import OrderReconciler
 from custos_toolkit_nautilus.adapter.coordinators.pair_context import PairContextCoordinator
+from custos_toolkit_nautilus.adapter.coordinators.protective_stops import ProtectiveStopCoordinator
 from custos_toolkit_nautilus.adapter.coordinators.risk_control import RiskControlCoordinator
 from custos_toolkit_nautilus.adapter.coordinators.signal_execution import SignalExecutionCoordinator
 from custos_toolkit_nautilus.adapter.coordinators.sizing import SizingCoordinator
@@ -28,6 +29,7 @@ __all__ = [
     "FilterCoordinator",
     "OrderReconciler",
     "PairContextCoordinator",
+    "ProtectiveStopCoordinator",
     "RiskControlCoordinator",
     "SignalExecutionCoordinator",
     "SizingCoordinator",

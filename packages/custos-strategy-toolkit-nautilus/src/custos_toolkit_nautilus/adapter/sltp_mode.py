@@ -36,12 +36,16 @@ class SLTPMode(str, Enum):  # noqa: UP042 - preserve pre-T4b str(Enum) runtime s
     - ``HYBRID``: safety SL on the exchange, TP / trailing via tick monitoring.
     - ``NATIVE_TRAILING``: a single exchange-managed trailing stop is the
       protective order; no independent tick SL, take-profit, or break-even.
+    - ``STRATEGY``: the strategy prices its own exchange stops, one covering the
+      whole position and optional ones for parts of it; no take-profit, trailing,
+      break-even or tick exits.
     """
 
     EXCHANGE = "exchange"
     TICK = "tick"
     HYBRID = "hybrid"
     NATIVE_TRAILING = "native_trailing"
+    STRATEGY = "strategy"
 
     @property
     def uses_native_trailing(self) -> bool:
@@ -60,16 +64,22 @@ class SLTPMode(str, Enum):  # noqa: UP042 - preserve pre-T4b str(Enum) runtime s
         native_trailing exits are venue-managed (tick handlers early-return), so
         subscribing the tick stream would only waste bandwidth.
         """
-        return self is not SLTPMode.NATIVE_TRAILING
+        return self not in (SLTPMode.NATIVE_TRAILING, SLTPMode.STRATEGY)
 
     @property
     def allows_break_even(self) -> bool:
         """Whether break-even stop adjustment applies.
 
         native_trailing's trailing stop is itself a dynamic stop; a separate
-        break-even stop_market would be untracked and conflict with it.
+        break-even stop_market would be untracked and conflict with it. In strategy
+        mode the strategy alone moves its stops.
         """
-        return self is not SLTPMode.NATIVE_TRAILING
+        return self not in (SLTPMode.NATIVE_TRAILING, SLTPMode.STRATEGY)
+
+    @property
+    def uses_strategy_stops(self) -> bool:
+        """Whether the strategy prices its own protective stops through slots."""
+        return self is SLTPMode.STRATEGY
 
     @property
     def uses_exchange_sl(self) -> bool:
@@ -116,6 +126,10 @@ class SLTPMode(str, Enum):  # noqa: UP042 - preserve pre-T4b str(Enum) runtime s
         elif self is SLTPMode.NATIVE_TRAILING:
             strategy._sltp_coordinator.submit_native_trailing(
                 ctx, signal, quantity=protection_quantity
+            )
+        elif self is SLTPMode.STRATEGY:
+            strategy._protective_stops.on_entry_filled(
+                ctx, signal, position, entry_px, protection_quantity
             )
 
 

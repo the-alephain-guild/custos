@@ -24,6 +24,7 @@ from custos_toolkit_nautilus.adapter.orders import (
     StopLossSubmitter,
     TakeProfitSubmitter,
 )
+from custos_toolkit_nautilus.adapter.protective_slots import ProtectiveSlots
 from custos_toolkit_nautilus.adapter.sltp_mode import SLTPMode
 from custos_toolkit_nautilus.adapter.tick_monitor import TickMonitorManager
 from nautilus_trader.model import (
@@ -132,6 +133,7 @@ class Harness:
             instrument_id=self.instrument.id,
             bar_type="fixture",
             order_tracker=OrderTracker(),
+            protective_slots=ProtectiveSlots(),
             position_tracker=tracker,
             tick_monitor=monitor,
             indicators={"atr": NS(initialized=True, value=Decimal("2"))},

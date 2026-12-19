@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from custos_toolkit_nautilus.adapter.sltp_mode import SLTPMode
 
 requires_nautilus = pytest.mark.skipif(
     __import__("importlib").util.find_spec("nautilus_trader") is None,
@@ -117,6 +118,7 @@ def test_handle_position_closed_resets_close_reject_count():
         tick_monitor=None,
     )
     strategy = SimpleNamespace(
+        _mode=SLTPMode.EXCHANGE,
         _get_context_from_instrument=lambda _iid: ctx,
         log=MagicMock(),
         cache=SimpleNamespace(positions_open=lambda **_kw: [], order=lambda _oid: None),
@@ -175,6 +177,7 @@ def test_position_close_preserves_partial_reversal_entry_before_new_exposure():
         return 1
 
     strategy = SimpleNamespace(
+        _mode=SLTPMode.EXCHANGE,
         _get_context_from_instrument=lambda _iid: ctx,
         log=MagicMock(),
         cache=SimpleNamespace(positions_open=lambda **_kw: [], order=lambda _oid: None),

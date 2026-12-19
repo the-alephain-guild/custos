@@ -47,6 +47,7 @@ from nautilus_trader.model import (
     OrderCancelRejected,
     OrderDenied,
     OrderFilled,
+    OrderUpdated,
     OrderRejected,
     PositionClosed,
     QuoteTick,
@@ -66,6 +67,7 @@ from custos_toolkit_nautilus.adapter.coordinators import (
     FilterCoordinator,
     OrderReconciler,
     PairContextCoordinator,
+    ProtectiveStopCoordinator,
     RiskControlCoordinator,
     SignalExecutionCoordinator,
     SizingCoordinator,
@@ -78,6 +80,7 @@ from custos_toolkit_nautilus.adapter.coordinators import (
 from custos_toolkit_nautilus.adapter.filter_manager import FilterManager
 from custos_toolkit_nautilus.adapter.orders import OrderTracker
 from custos_toolkit_nautilus.adapter.pair_context import PairContext
+from custos_toolkit_nautilus.adapter.protective_slots import POSITION_SLOT, StopDecision
 from custos_toolkit_nautilus.adapter.signal_correlation import (
     generate_signal_id,
 )
@@ -243,6 +246,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         self._snapshot_coordinator = SnapshotCoordinator(self)
         self._signal_execution_coordinator = SignalExecutionCoordinator(self)
         self._risk_control_coordinator = RiskControlCoordinator(self)
+        self._protective_stops = ProtectiveStopCoordinator(self)
 
         # The framework's on_load stashes the decoded snapshot here (on_load runs before
         # on_start, when contexts is still empty); once contexts are built,
@@ -326,6 +330,40 @@ class NautilusTradingStrategy(NautilusStrategyCore):
     def calculate_position_size(self, ctx: PairContext, signal: Signal) -> Decimal:
         """Hook: Calculate position size for a signal within a pair's context."""
         return self._sizing_coordinator.default_position_size(ctx, signal)
+
+    def protective_stop_price(
+        self, ctx: PairContext, slot: str, average_entry: Decimal
+    ) -> Decimal | None:
+        """Hook (``sl_tp_mode: strategy``): the first stop price of a slot.
+
+        Called when a slot's first entry fills. ``slot`` is ``"position"`` for the
+        stop covering the whole position, else the part slot named by the entry
+        signal's ``protective_slot`` metadata. ``average_entry`` is what the slot's own
+        entries cost. Returning None protects the slot at the ``max_loss_pct`` bound,
+        which also caps any price returned here.
+        """
+        return None
+
+    def protect(
+        self,
+        ctx: PairContext,
+        stop_price: Decimal,
+        *,
+        slot: str = POSITION_SLOT,
+        loosen_reason: str | None = None,
+    ) -> StopDecision:
+        """Move a slot's exchange stop to ``stop_price`` (``sl_tp_mode: strategy``).
+
+        A stop may be tightened; loosening it needs ``loosen_reason``. No price may be
+        looser than ``average entry x (1 - max_loss_pct)`` for a long (``1 +`` for a
+        short); a looser one is held to that bound. The returned decision says what
+        was done and why.
+        """
+        if not self._mode.uses_strategy_stops:
+            raise RuntimeError("protect() needs sl_tp_mode: strategy")
+        return self._protective_stops.protect(
+            ctx, stop_price, slot=slot, loosen_reason=loosen_reason
+        )
 
     def get_snapshot_indicators(self) -> dict[str, object]:
         """
@@ -576,6 +614,8 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         self._reconciler.sweep_stale_orders_for_pair(ctx)
         self._reconciler.ensure_exchange_sl_protection(ctx)
         self._reconciler.ensure_native_trailing_protection(ctx)
+        if self._mode.uses_strategy_stops:
+            self._protective_stops.maintain(ctx)
 
     def _sample_drawdown_baseline(self) -> None:
         """Raise the high-water mark to what the account is worth on this bar.
@@ -776,6 +816,19 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         except Exception as exc:  # noqa: BLE001 — engine doesn't guard callbacks; log and continue
             self.log.error(
                 f"Exception in on_order_filled: {type(exc).__name__}: {exc}",
+                color=LogColor.RED,
+            )
+
+    def on_order_updated(self, event: OrderUpdated) -> None:
+        """Handle an order the venue modified, with top-level exception protection."""
+        try:
+            if self._mode.uses_strategy_stops:
+                ctx = self._get_context_from_instrument(event.instrument_id)
+                if ctx is not None:
+                    self._protective_stops.on_updated(ctx, event)
+        except Exception as exc:  # noqa: BLE001 — engine doesn't guard callbacks; log and continue
+            self.log.error(
+                f"Exception in on_order_updated: {type(exc).__name__}: {exc}",
                 color=LogColor.RED,
             )
 

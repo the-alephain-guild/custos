@@ -47,6 +47,11 @@ class TradeEventHandler:
         if ctx is None:
             return
 
+        # Slot stops are accounted before the entry-ownership gate below: their fills
+        # are not entries, and the position-wide slot follows every fill.
+        if s._mode.uses_strategy_stops:
+            s._protective_stops.on_fill(ctx, event)
+
         # A scaled take-profit level is spent by its fill, not by the price that
         # triggered it. This is settled before the entry-ownership gate below, which
         # returns early for any fill that is not the tracked entry.
@@ -218,6 +223,8 @@ class TradeEventHandler:
             # target-direction exposure. Cancel the old position's protection, but
             # preserve the source entry correlation and pending signal for those lots.
             cancelled = s._sltp_coordinator.cancel_sl_tp_orders(ctx, preserve_entry=True)
+            if s._mode.uses_strategy_stops:
+                cancelled += s._protective_stops.on_position_closed(ctx)
             ctx.pending_entry_is_reversal = False
             if cancelled > 0:
                 s.log.info(
@@ -228,6 +235,8 @@ class TradeEventHandler:
         else:
             ctx.pending_entry_is_reversal = False
             cancelled = s._sltp_coordinator.cancel_sl_tp_orders(ctx)
+            if s._mode.uses_strategy_stops:
+                cancelled += s._protective_stops.on_position_closed(ctx)
             if cancelled > 0:
                 s.log.info(
                     f"[{ctx.pair}] Cancelled {cancelled} SL/TP orders on position close",
@@ -277,6 +286,8 @@ class TradeEventHandler:
 
         # A canceled order will never fill, so its signal link goes here.
         s._order_signal_map.pop(str(event.client_order_id), None)
+        if s._mode.uses_strategy_stops:
+            s._protective_stops.on_canceled(ctx, event.client_order_id)
 
         # Likewise it took no quantity, so any scaled level it carried is still owed.
         if ctx.tick_monitor is not None:
