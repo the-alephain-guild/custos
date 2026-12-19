@@ -168,6 +168,7 @@ def _run(
     stops: list[StopSpec],
     *,
     partial_exit: str | None = None,
+    use_reduce_only: bool = True,
 ) -> Outcome:
     engine = BacktestEngine(config=BacktestEngineConfig(logging=LoggerConfig(bypass_logging=True)))
     engine.add_venue(
@@ -176,6 +177,7 @@ def _run(
         account_type=AccountType.MARGIN,
         base_currency=USDT,
         starting_balances=[Money(1_000_000, USDT)],
+        use_reduce_only=use_reduce_only,
     )
     engine.add_instrument(_INSTRUMENT)
     data = []
@@ -290,3 +292,19 @@ def test_a_sell_stop_already_above_the_market_fills_at_once() -> None:
     assert outcome.accepted == {"through"}
     assert outcome.filled == {"through": "1.000"}
     assert outcome.net_position == 0
+
+
+def test_without_reduce_only_support_the_venue_refuses_every_reduce_only_order() -> None:
+    """Turning the setting off is no escape from the resizing: protective stops and
+    the partial exit are all refused and the position is left unprotected."""
+    outcome = _run(
+        [100, 100, 100, 100],
+        "1.000",
+        [StopSpec("core", "0.800", "85.0"), StopSpec("addon", "0.200", "90.0")],
+        partial_exit="0.400",
+        use_reduce_only=False,
+    )
+
+    assert outcome.rejected == {"core", "addon", "partial_exit"}
+    assert outcome.filled == {}
+    assert outcome.net_position == 1
