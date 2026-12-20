@@ -1,0 +1,650 @@
+"""Keeps the durable checkpoint of the strategy's slot stops in step with them.
+
+The checkpoint (``adapter.protective_checkpoint``) is committed once per engine event,
+at its outermost boundary: every order and position event, every bar's hygiene and
+decision, every slot-stop timer, a strategy's ``protect()`` and the start-up recovery
+enter a boundary, and only leaving the outermost one writes. Events delivered while
+another is being handled (a refusal sent back from inside ``submit_order``, a request
+queued behind a replacement) are committed with it.
+
+Within an event, what goes to the venue is written first. Before a slot order is sent
+the file is rewritten as last committed plus every order this event decided to send
+so far (``intents``) and every cancel it asked for, with the numbering advanced; before
+a cancel of a slot order is sent the same is done with the order marked as having a
+cancel requested (and a timed-out replacement marked abandoned). So a restart after a
+crash at any point knows every order that may be on the venue.
+
+A write that fails pauses new risk for the whole strategy until a later commit writes
+the whole state; meanwhile each order is judged on its own. A replacing stop is not
+sent (the slot's resting stops still protect it); every other stop and exit is sent,
+since without it quantity would rest unprotected. No cancel of a slot order is sent:
+those orders only reduce, and they stay until a write succeeds.
+
+An event that fails with an exception after changing an instrument's slot state
+quarantines that instrument: its section is written as it was last on disk, with the
+numbering advanced, marked quarantined; memory changed half way is not written. The
+section stays as written from then on (only its numbering and cancel marks move), and
+new risk is paused for it. An instrument the event did not change is committed as
+usual.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from nautilus_trader.common import LogColor
+from nautilus_trader.model import ClientOrderId, OrderType
+
+from custos_toolkit_nautilus.adapter.protective_checkpoint import (
+    Checkpoint,
+    OrderState,
+    CheckpointDirectoryError,
+    CheckpointLock,
+    CheckpointUnreadable,
+    OrderRecord,
+    PositionRecord,
+    ReplacementRecord,
+    SectionRecord,
+    SlotRecord,
+    Writer,
+    decode_checkpoint,
+    encode_checkpoint,
+    read_checkpoint_file,
+    write_checkpoint_file,
+)
+from custos_toolkit_nautilus.adapter.protective_order_ids import owner_token, parse_slot_order_id
+from custos_toolkit_nautilus.adapter.protective_slots import ProtectiveSlot, Replacement
+from custos_toolkit_nautilus.adapter.strategy_core import BlockReason
+
+if TYPE_CHECKING:
+    from custos_toolkit_nautilus.adapter.pair_context import PairContext
+    from custos_toolkit_nautilus.adapter.trading_strategy import NautilusTradingStrategy
+
+
+@dataclass
+class _Pending:
+    """What one instrument's event wrote ahead so far."""
+
+    intents: list[OrderRecord] = field(default_factory=list)
+    replacements: list[ReplacementRecord] = field(default_factory=list)
+    cancels: set[str] = field(default_factory=set)
+    abandoned: set[str] = field(default_factory=set)
+    cycle: int | None = None
+    next_sequence: int = 0
+    last_cycle: int = -1
+
+
+def _iso(ns: int) -> str:
+    seconds, rest = divmod(ns, 1_000_000_000)
+    moment = datetime.fromtimestamp(seconds, tz=UTC) + timedelta(microseconds=rest // 1_000)
+    return moment.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _decimal(value: object) -> Decimal:
+    return Decimal(str(value))
+
+
+class CheckpointKeeper:
+    """The strategy's checkpoint writer. Inactive (every check passes, nothing is
+    written) until ``open`` has taken the directory's lock."""
+
+    def __init__(self, strategy: NautilusTradingStrategy) -> None:
+        self._strategy = strategy
+        self._directory: Path | None = None
+        self._lock: CheckpointLock | None = None
+        # False while the file found at start could not be read: nothing is written
+        # this run, and the file stays as it was found.
+        self._writable = False
+        self._loaded: Checkpoint | None = None
+        self._baseline: Checkpoint | None = None
+        self._on_disk: Checkpoint | None = None
+        self._frozen: dict[str, SectionRecord] = {}
+        self._facts: dict[str, OrderRecord] = {}
+        self._cancelled: set[str] = set()
+        self._pending: dict[str, _Pending] = {}
+        self._depth = 0
+        self._failed = False
+        self._write_failed = False
+        self._force_commit = False
+        self._write_sequence = 0
+        self.writer: Writer = write_checkpoint_file
+
+    # ---- lifecycle ------------------------------------------------------------------
+
+    @property
+    def active(self) -> bool:
+        return self._lock is not None
+
+    @property
+    def loaded(self) -> Checkpoint | None:
+        """The checkpoint read at start, if there was a readable one."""
+        return self._loaded
+
+    def open(self, directory: Path) -> None:
+        """Take the directory's lock and read what it holds. Raises if the lock is held
+        elsewhere or the directory fails its checks; a file that cannot be read pauses
+        new risk, is left as found, and nothing is written this run."""
+        self._lock = CheckpointLock.acquire(directory)
+        self._directory = directory
+        try:
+            self._read(directory)
+        except BaseException:
+            self.close()
+            raise
+
+    def _read(self, directory: Path) -> None:
+        s = self._strategy
+        strategy_id = str(s.strategy_id)
+        try:
+            data = read_checkpoint_file(directory)
+            loaded = (
+                None
+                if data is None
+                else decode_checkpoint(
+                    data, strategy_id=strategy_id, owner=owner_token(strategy_id)
+                )
+            )
+        except (CheckpointUnreadable, CheckpointDirectoryError) as exc:
+            self._writable = False
+            s.pause(BlockReason.PERSISTENCE_UNAVAILABLE, None, str(exc))
+            s.log.error(
+                f"The slot checkpoint in {directory} cannot be used ({exc}); it is left as "
+                "it is, nothing is written this run and new risk is paused. Move the file "
+                "away and restart to start again from the venue's state",
+                color=LogColor.RED,
+            )
+            return
+        self._writable = True
+        self._loaded = loaded
+        self._baseline = loaded
+        self._on_disk = loaded
+        if loaded is not None:
+            self._write_sequence = loaded.write_sequence
+
+    def close(self) -> None:
+        """Release the directory's lock."""
+        if self._lock is not None:
+            self._lock.release()
+            self._lock = None
+
+    # ---- the start ------------------------------------------------------------------
+
+    def restore_numbering(self) -> None:
+        """Number every slot order above what the checkpoint read at start has seen,
+        so an id used before the restart, open or finished, never comes back."""
+        loaded = self._loaded
+        if loaded is None:
+            return
+        coordinator = self._strategy._protective_stops
+        floor = loaded.cycle_floor
+        for section in loaded.sections:
+            floor = max(floor, section.last_cycle, section.cycle or -1)
+            for record in (*section.orders, *section.intents, *section.guards):
+                parsed = parse_slot_order_id(record.order_id)
+                if parsed is not None:
+                    floor = max(floor, parsed.cycle)
+        coordinator.raise_cycle_floor(floor)
+        for ctx in self._strategy._contexts.values():
+            found = loaded.section(str(ctx.instrument_id))
+            if found is None:
+                continue
+            sequence = found.next_sequence
+            for record in (*found.orders, *found.intents, *found.guards):
+                parsed = parse_slot_order_id(record.order_id)
+                if parsed is not None and parsed.cycle == found.cycle:
+                    sequence = max(sequence, parsed.sequence + 1)
+            ctx.protective_slots.raise_numbering(
+                last_cycle=max(found.last_cycle, found.cycle or -1),
+                cycle=found.cycle,
+                next_sequence=sequence,
+            )
+
+    def after_recovery(self) -> None:
+        """Hold what the checkpoint read at start had quarantined, quarantine every
+        instrument the start could not take back, and write the start's checkpoint
+        when this boundary closes."""
+        if not self.active:
+            return
+        s = self._strategy
+        for ctx in s._contexts.values():
+            key = str(ctx.instrument_id)
+            if not self._writable:
+                if self._holds_anything(ctx):
+                    s.pause(
+                        BlockReason.QUARANTINED,
+                        ctx.instrument_id,
+                        "the slot checkpoint found at start cannot be used",
+                    )
+                continue
+            found = self._loaded.section(key) if self._loaded is not None else None
+            if found is not None and found.state == "quarantined":
+                self._frozen[key] = found
+                s.pause(BlockReason.QUARANTINED, ctx.instrument_id, found.quarantine_reason or "")
+                s.log.error(
+                    f"[{ctx.pair}] Its slot stops were quarantined before the restart "
+                    f"({found.quarantine_reason}); new risk stays paused until the "
+                    "position is handled by hand",
+                    color=LogColor.RED,
+                )
+            elif ctx.protective_slots.unreclaimed:
+                self.quarantine(ctx, "the slot stops found at start could not be taken back")
+        self._force_commit = True
+
+    def _holds_anything(self, ctx: PairContext) -> bool:
+        s = self._strategy
+        if s.cache.positions_open(instrument_id=ctx.instrument_id):
+            return True
+        owner = owner_token(str(s.strategy_id))
+        for order in s.cache.orders_open(instrument_id=ctx.instrument_id):
+            parsed = parse_slot_order_id(str(order.client_order_id))
+            if order.is_reduce_only or (parsed is not None and parsed.owner == owner):
+                return True
+        return False
+
+    # ---- event boundaries -----------------------------------------------------------
+
+    @contextmanager
+    def event(self) -> Iterator[None]:
+        """One event's boundary; the outermost one commits. An exception passing
+        through any of them marks the event as failed half way."""
+        self._depth += 1
+        try:
+            yield
+        except BaseException:
+            self._failed = True
+            raise
+        finally:
+            self._depth -= 1
+            if self._depth == 0:
+                failed, self._failed = self._failed, False
+                try:
+                    self._close_event(failed)
+                except Exception as exc:  # noqa: BLE001 — a commit must never stop the engine
+                    self._note_write_failure(f"{type(exc).__name__}: {exc}")
+                finally:
+                    self._pending.clear()
+
+    def _close_event(self, failed: bool) -> None:
+        if not self.active or not self._writable:
+            return
+        s = self._strategy
+        if failed:
+            for ctx in s._contexts.values():
+                key = str(ctx.instrument_id)
+                if key in self._frozen:
+                    continue
+                base = self._baseline.section(key) if self._baseline is not None else None
+                built = self._build(ctx)
+                if base is None or built.without_snapshots() != base.without_snapshots():
+                    self.quarantine(ctx, "an event failed after changing its slot state")
+        self._commit()
+
+    # ---- writing ahead --------------------------------------------------------------
+
+    def note_send(
+        self,
+        ctx: PairContext,
+        order_id: ClientOrderId,
+        *,
+        slot: str,
+        side: str,
+        order_type: str,
+        trigger_price: Decimal | None,
+        quantity: Decimal,
+        replacement: Replacement | None,
+    ) -> bool:
+        """Write ahead an order about to be sent. Returns whether it was written (always
+        True without a checkpoint)."""
+        if not self.active:
+            return True
+        record = OrderRecord(
+            order_id=str(order_id),
+            slot=slot,
+            side=side,
+            order_type=order_type,
+            trigger_price=trigger_price,
+            quantity=quantity,
+            leaves=quantity,
+        )
+        self._facts[record.order_id] = record
+        pending = self._pending_for(ctx)
+        pending.intents.append(record)
+        if replacement is not None:
+            pending.replacements.append(self._replacement_record(slot, replacement))
+        self._advance(ctx, pending)
+        return self._write_ahead()
+
+    def note_cancel(
+        self,
+        ctx: PairContext,
+        order_ids: Iterable[ClientOrderId],
+        *,
+        abandoning: ClientOrderId | None = None,
+    ) -> bool:
+        """Write ahead cancels about to be sent (and, for a timed-out replacement, that
+        it is abandoned). Returns whether they may be sent."""
+        if not self.active:
+            return True
+        ids = {str(order_id) for order_id in order_ids} - self._cancelled
+        if not ids and abandoning is None:
+            return True
+        pending = self._pending_for(ctx)
+        pending.cancels |= ids
+        if abandoning is not None:
+            pending.abandoned.add(str(abandoning))
+        self._advance(ctx, pending)
+        if not self._write_ahead():
+            pending.cancels -= ids
+            if abandoning is not None:
+                pending.abandoned.discard(str(abandoning))
+            return False
+        self._cancelled |= ids
+        key = str(ctx.instrument_id)
+        if key in self._frozen:
+            self._frozen[key] = self._apply(self._frozen[key], pending, frozen=True)
+        return True
+
+    def is_slot_order(self, ctx: PairContext, order_id: ClientOrderId) -> bool:
+        """Whether a cancel of ``order_id`` must be written ahead."""
+        if ctx.protective_slots.owner_of(order_id) is not None:
+            return True
+        if ctx.protective_slots.retired_from(order_id) is not None:
+            return True
+        parsed = parse_slot_order_id(str(order_id))
+        return parsed is not None and parsed.owner == owner_token(str(self._strategy.strategy_id))
+
+    def _pending_for(self, ctx: PairContext) -> _Pending:
+        return self._pending.setdefault(str(ctx.instrument_id), _Pending())
+
+    @staticmethod
+    def _advance(ctx: PairContext, pending: _Pending) -> None:
+        slots = ctx.protective_slots
+        pending.cycle = slots.cycle
+        pending.next_sequence = slots.next_sequence
+        pending.last_cycle = slots.last_cycle
+
+    def _write_ahead(self) -> bool:
+        base = self._baseline or self._empty()
+        sections = {section.instrument_id: section for section in base.sections}
+        for key, frozen in self._frozen.items():
+            sections[key] = frozen
+        for key, pending in self._pending.items():
+            section = sections.get(key) or SectionRecord(instrument_id=key, state="flat")
+            sections[key] = self._apply(section, pending, frozen=key in self._frozen)
+        document = replace(
+            base,
+            cycle_floor=max(base.cycle_floor, self._strategy._protective_stops.cycle_floor),
+            sections=tuple(sections[key] for key in sorted(sections)),
+        )
+        return self._write(document)
+
+    @staticmethod
+    def _apply(section: SectionRecord, pending: _Pending, *, frozen: bool) -> SectionRecord:
+        def marked(records: Iterable[OrderRecord]) -> tuple[OrderRecord, ...]:
+            return tuple(
+                replace(r, cancel_requested=True) if r.order_id in pending.cancels else r
+                for r in records
+            )
+
+        def abandoned(records: Iterable[ReplacementRecord]) -> tuple[ReplacementRecord, ...]:
+            return tuple(
+                replace(r, abandoned=True) if r.incoming in pending.abandoned else r
+                for r in records
+            )
+
+        moved = pending.cycle if pending.cycle is not None and not frozen else section.cycle
+        numbered = replace(
+            section,
+            cycle=moved,
+            next_sequence=max(section.next_sequence, pending.next_sequence),
+            last_cycle=max(section.last_cycle, pending.last_cycle),
+            orders=marked(section.orders),
+            guards=marked(section.guards),
+            intents=marked(section.intents),
+            replacements=abandoned(section.replacements),
+        )
+        if frozen:
+            return numbered
+        return replace(
+            numbered,
+            intents=(*numbered.intents, *marked(pending.intents)),
+            replacements=(*numbered.replacements, *abandoned(pending.replacements)),
+        )
+
+    # ---- quarantine -----------------------------------------------------------------
+
+    def quarantine(self, ctx: PairContext, reason: str) -> None:
+        """Fail ``ctx``'s instrument closed in the checkpoint: its section as last on
+        disk, numbering advanced, quarantined; new risk paused for it."""
+        s = self._strategy
+        key = str(ctx.instrument_id)
+        source = self._on_disk if self._on_disk is not None else self._baseline
+        section = source.section(key) if source is not None else None
+        if section is None:
+            section = SectionRecord(instrument_id=key, state="flat")
+        slots = ctx.protective_slots
+        self._frozen[key] = replace(
+            section,
+            state="quarantined",
+            quarantine_reason=reason,
+            quarantined_at=_iso(s.clock.timestamp_ns()),
+            next_sequence=max(section.next_sequence, slots.next_sequence),
+            last_cycle=max(section.last_cycle, slots.last_cycle),
+        )
+        s.pause(BlockReason.QUARANTINED, ctx.instrument_id, reason)
+        s.log.error(
+            f"[{ctx.pair}] Slot stops quarantined: {reason}. The checkpoint keeps what was "
+            "last written for it; new risk is paused until the position is handled by hand",
+            color=LogColor.RED,
+        )
+
+    def is_quarantined(self, ctx: PairContext) -> bool:
+        return str(ctx.instrument_id) in self._frozen
+
+    # ---- the commit -----------------------------------------------------------------
+
+    def _commit(self) -> None:
+        document = self._compose()
+        if not self._force_commit and document.same_content(self._on_disk):
+            if self._write_failed:
+                self._lift_write_failure()
+            return
+        if self._write(document):
+            self._force_commit = False
+            self._baseline = self._on_disk
+            if self._write_failed:
+                self._lift_write_failure()
+
+    def _compose(self) -> Checkpoint:
+        s = self._strategy
+        configured: set[str] = set()
+        sections: list[SectionRecord] = []
+        tracked: set[str] = set()
+        for ctx in s._contexts.values():
+            tracked.update(str(order_id) for order_id in ctx.protective_slots.tracked_order_ids())
+        # What is remembered about orders goes with the orders.
+        self._cancelled &= tracked
+        self._facts = {key: fact for key, fact in self._facts.items() if key in tracked}
+        for ctx in s._contexts.values():
+            key = str(ctx.instrument_id)
+            configured.add(key)
+            frozen = self._frozen.get(key)
+            if frozen is not None:
+                slots = ctx.protective_slots
+                frozen = replace(
+                    frozen,
+                    next_sequence=max(frozen.next_sequence, slots.next_sequence),
+                    last_cycle=max(frozen.last_cycle, slots.last_cycle),
+                )
+                self._frozen[key] = frozen
+                sections.append(frozen)
+            else:
+                sections.append(self._build(ctx))
+        if self._loaded is not None:
+            # An instrument the checkpoint knows and the configuration does not is kept
+            # as it was found.
+            sections.extend(
+                section
+                for section in self._loaded.sections
+                if section.instrument_id not in configured
+            )
+        base = self._empty()
+        return replace(
+            base,
+            cycle_floor=s._protective_stops.cycle_floor,
+            sections=tuple(sorted(sections, key=lambda section: section.instrument_id)),
+        )
+
+    def _empty(self) -> Checkpoint:
+        strategy_id = str(self._strategy.strategy_id)
+        return Checkpoint(strategy_id=strategy_id, owner=owner_token(strategy_id))
+
+    def _write(self, document: Checkpoint) -> bool:
+        s = self._strategy
+        directory = self._directory
+        if directory is None or not self._writable:
+            return False
+        stamped = replace(
+            document,
+            write_sequence=self._write_sequence + 1,
+            written_at=_iso(s.clock.timestamp_ns()),
+        )
+        try:
+            self.writer(directory, encode_checkpoint(stamped))
+        except OSError as exc:
+            self._note_write_failure(f"{type(exc).__name__}: {exc}")
+            return False
+        self._write_sequence += 1
+        self._on_disk = stamped
+        return True
+
+    def _note_write_failure(self, why: str) -> None:
+        s = self._strategy
+        if not self._write_failed:
+            s.log.error(
+                f"The slot checkpoint could not be written ({why}); new risk is paused "
+                "until it can be, replacing stops and cancels of slot orders are held back",
+                color=LogColor.RED,
+            )
+        self._write_failed = True
+        s.pause(BlockReason.PERSISTENCE_UNAVAILABLE, None, why)
+
+    def _lift_write_failure(self) -> None:
+        self._write_failed = False
+        self._strategy.lift_block(BlockReason.PERSISTENCE_UNAVAILABLE)
+        self._strategy.log.warning(
+            "The slot checkpoint is written again; the pause for it is lifted",
+            color=LogColor.YELLOW,
+        )
+
+    # ---- the section from memory ----------------------------------------------------
+
+    def _build(self, ctx: PairContext) -> SectionRecord:
+        s = self._strategy
+        slots = ctx.protective_slots
+        key = str(ctx.instrument_id)
+        instrument = s.cache.instrument(ctx.instrument_id)
+        tick = _decimal(instrument.price_increment) if instrument is not None else None
+        position: PositionRecord | None = None
+        if slots.held_quantity > 0 and slots.held_long is not None:
+            position = PositionRecord(
+                side="LONG" if slots.held_long else "SHORT",
+                quantity=slots.held_quantity,
+                average=slots.held_average,
+                tick=tick,
+            )
+        orders: list[OrderRecord] = []
+        for order_id in slots.order_ids():
+            name = slots.owner_of(order_id) or ""
+            state: OrderState = "superseded" if order_id in slots.superseded else "live"
+            orders.append(self._order_record(order_id, name, state))
+        for order_id in slots.retired_ids():
+            orders.append(self._order_record(order_id, slots.retired_from(order_id) or "", "retired"))
+        return SectionRecord(
+            instrument_id=key,
+            state="open" if position is not None else "flat",
+            position=position,
+            cycle=slots.cycle,
+            next_sequence=slots.next_sequence,
+            last_cycle=slots.last_cycle,
+            slots=tuple(self._slot_record(slot) for slot in slots.all_slots()),
+            orders=tuple(sorted(orders, key=lambda record: record.order_id)),
+            replacements=tuple(
+                self._replacement_record(name, replacement)
+                for name, replacement in sorted(slots.replacements().items())
+            ),
+        )
+
+    def _order_record(
+        self, order_id: ClientOrderId, slot: str, state: OrderState
+    ) -> OrderRecord:
+        key = str(order_id)
+        known = self._facts.get(key)
+        order = self._strategy.cache.order(order_id)
+        if order is not None:
+            order_type = order.order_type.name
+            trigger = (
+                _decimal(order.trigger_price)
+                if order.order_type == OrderType.STOP_MARKET and order.trigger_price is not None
+                else None
+            )
+            record = OrderRecord(
+                order_id=key,
+                slot=slot,
+                side=order.side.name,
+                order_type=order_type,
+                trigger_price=trigger,
+                quantity=_decimal(order.quantity),
+                leaves=_decimal(order.leaves_qty),
+            )
+        elif known is not None:
+            record = known
+        else:
+            record = OrderRecord(
+                order_id=key,
+                slot=slot,
+                side="SELL",
+                order_type="STOP_MARKET",
+                trigger_price=None,
+                quantity=Decimal("0"),
+                leaves=Decimal("0"),
+            )
+        return replace(record, slot=slot, state=state, cancel_requested=key in self._cancelled)
+
+    @staticmethod
+    def _slot_record(slot: ProtectiveSlot) -> SlotRecord:
+        return SlotRecord(
+            name=slot.name,
+            kind=slot.kind.value,
+            quantity=slot.quantity,
+            entry_quantity=slot.entry_quantity,
+            entry_average=slot.entry_average,
+            fallback_average=slot.fallback_average,
+            carried_bound=slot.carried_bound,
+            carried_quantity=slot.carried_quantity,
+            stop_price=slot.stop_price,
+            cost_source="carried" if slot.carried_bound is not None else "fills",
+        )
+
+    @staticmethod
+    def _replacement_record(slot: str, replacement: Replacement) -> ReplacementRecord:
+        queued_price, queued_reason = (
+            replacement.queued if replacement.queued is not None else (None, None)
+        )
+        return ReplacementRecord(
+            slot=slot,
+            incoming=str(replacement.incoming),
+            price=replacement.price,
+            retiring=tuple(str(order_id) for order_id in replacement.retiring),
+            accepted=replacement.accepted,
+            started_ns=replacement.started_ns,
+            queued_price=queued_price,
+            queued_loosen_reason=queued_reason,
+        )
+

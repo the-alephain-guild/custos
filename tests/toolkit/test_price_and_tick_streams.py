@@ -39,6 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _strategy_harness import Harness  # noqa: E402
 from custos_toolkit_nautilus.adapter.config import TickMonitoringConfig  # noqa: E402
 from custos_toolkit_nautilus.adapter.coordinators import (  # noqa: E402
+    CheckpointKeeper,  # noqa: E402
     ExecutionCoordinator,
     PairContextCoordinator,
 )
@@ -90,6 +91,7 @@ def _strategy(
         cancel_all_orders=MagicMock(),
         on_strategy_stop=MagicMock(),
     )
+    strat._checkpoint = CheckpointKeeper(strat)
     for action in (
         "subscribe_trades",
         "subscribe_quotes",

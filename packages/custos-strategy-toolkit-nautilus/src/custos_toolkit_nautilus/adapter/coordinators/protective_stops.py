@@ -49,9 +49,11 @@ than their slot held.
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable
 from decimal import Decimal
-from typing import TYPE_CHECKING, cast
+from enum import Enum
+from typing import TYPE_CHECKING, Concatenate, ParamSpec, TypeVar, cast
 
 from nautilus_trader.common import LogColor
 from nautilus_trader.model import ClientOrderId, OmsType, OrderType, Quantity
@@ -116,6 +118,29 @@ _REFUSALS_BEFORE_PAUSE = 3
 _IMMEDIATE_TRIGGER_MARKERS = ("-2021", "immediately trigger")
 
 
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+class _Held(Enum):
+    """A replacing stop not sent because it could not be written ahead."""
+
+    BACK = "held back"
+
+
+def _in_event(
+    method: Callable[Concatenate[ProtectiveStopCoordinator, _P], _R],
+) -> Callable[Concatenate[ProtectiveStopCoordinator, _P], _R]:
+    """Run ``method`` inside a checkpoint event; the outermost one commits."""
+
+    @functools.wraps(method)
+    def wrapper(self: ProtectiveStopCoordinator, /, *args: _P.args, **kwargs: _P.kwargs) -> _R:
+        with self._strategy._checkpoint.event():
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
 def slot_name_of(signal: Signal) -> str:
     """The slot an entry signal is made for; the position-wide slot when unnamed."""
     raw = signal.metadata.get(SLOT_METADATA_KEY) if signal.metadata else None
@@ -145,8 +170,18 @@ class ProtectiveStopCoordinator:
         # instrument, so no two instruments may share a cycle.
         self._cycle_floor = -1
 
+    @property
+    def cycle_floor(self) -> int:
+        """The highest cycle any instrument of this strategy has used or found."""
+        return self._cycle_floor
+
+    def raise_cycle_floor(self, floor: int) -> None:
+        """No new cycle of any instrument at or below ``floor``."""
+        self._cycle_floor = max(self._cycle_floor, floor)
+
     # ---- entry side -------------------------------------------------------------
 
+    @_in_event
     def on_entry_filled(
         self,
         ctx: PairContext,
@@ -192,6 +227,7 @@ class ProtectiveStopCoordinator:
 
     # ---- the strategy's request -------------------------------------------------
 
+    @_in_event
     def protect(
         self,
         ctx: PairContext,
@@ -229,6 +265,7 @@ class ProtectiveStopCoordinator:
 
     # ---- venue events -----------------------------------------------------------
 
+    @_in_event
     def on_accepted(self, ctx: PairContext, client_order_id: ClientOrderId) -> None:
         """The venue accepted an order: a replacing stop now takes over its slot."""
         slots = ctx.protective_slots
@@ -246,6 +283,7 @@ class ProtectiveStopCoordinator:
         if replacement is not None and replacement.incoming == client_order_id:
             self._take_over(ctx, name, replacement)
 
+    @_in_event
     def on_fill(self, ctx: PairContext, event: OrderFilled) -> None:
         """Account any fill: a part stop's fill shrinks its part, every fill moves the
         position-wide slot to the position the venue now reports."""
@@ -285,6 +323,7 @@ class ProtectiveStopCoordinator:
         else:
             self._settle_replacement(ctx, owner)
 
+    @_in_event
     def on_updated(self, ctx: PairContext, event: OrderUpdated) -> None:
         """Count a part stop the venue made larger than its part."""
         slots = ctx.protective_slots
@@ -303,6 +342,7 @@ class ProtectiveStopCoordinator:
                 color=LogColor.YELLOW,
             )
 
+    @_in_event
     def on_canceled(self, ctx: PairContext, client_order_id: ClientOrderId) -> None:
         slots = ctx.protective_slots
         owner = slots.owner_of(client_order_id)
@@ -324,6 +364,7 @@ class ProtectiveStopCoordinator:
             return
         self._settle_replacement(ctx, owner)
 
+    @_in_event
     def on_refused(self, ctx: PairContext, client_order_id: ClientOrderId, reason: str) -> bool:
         """Settle a rejected or denied slot order. Returns whether it was one.
 
@@ -383,6 +424,7 @@ class ProtectiveStopCoordinator:
             )
         return True
 
+    @_in_event
     def on_cancel_refused(
         self, ctx: PairContext, client_order_id: ClientOrderId, reason: str
     ) -> bool:
@@ -402,6 +444,7 @@ class ProtectiveStopCoordinator:
         )
         return True
 
+    @_in_event
     def on_position_closed(self, ctx: PairContext) -> int:
         """The position is flat: cancel every slot order not yet done and retire the slots."""
         slots = ctx.protective_slots
@@ -416,6 +459,7 @@ class ProtectiveStopCoordinator:
 
     # ---- per bar ------------------------------------------------------------------
 
+    @_in_event
     def maintain(self, ctx: PairContext) -> None:
         """Forget orders that are done, push replacements and retired orders along, and
         restore any coverage that went missing."""
@@ -453,6 +497,7 @@ class ProtectiveStopCoordinator:
             )
             self._cover(ctx, slot.name)
 
+    @_in_event
     def reclaim(self, ctx: PairContext, position: Position) -> None:
         """A position survived a restart: take its slot stops back from their ids.
 
@@ -638,7 +683,12 @@ class ProtectiveStopCoordinator:
                 decision,
                 f"replacing a resting stop is not available on this venue ({venue})",
             )
-        if self._start_replacement(ctx, target, decision.price, retiring) is None:
+        started = self._start_replacement(ctx, target, decision.price, retiring)
+        if started is _Held.BACK:
+            return self._held(
+                target, decision, "the replacing stop could not be written to the checkpoint"
+            )
+        if started is None:
             return self._held(target, decision, "the replacing stop could not be placed")
         return decision
 
@@ -648,7 +698,7 @@ class ProtectiveStopCoordinator:
         target: ProtectiveSlot,
         price: Decimal,
         retiring: tuple[ClientOrderId, ...],
-    ) -> ClientOrderId | None:
+    ) -> ClientOrderId | _Held | None:
         return self._send(ctx, target.name, target.quantity, price, replacing=retiring)
 
     def _queue(
@@ -699,6 +749,7 @@ class ProtectiveStopCoordinator:
         s = self._strategy
         sent = False
         still_live = False
+        to_cancel: list[Order] = []
         for order_id in replacement.retiring:
             order = s.cache.order(order_id)
             if order is None or order.is_closed:
@@ -708,7 +759,12 @@ class ProtectiveStopCoordinator:
                 if replacement.cancels_sent > 0:
                     s.query_order(order)
                 continue
-            s.cancel_order(order)
+            to_cancel.append(order)
+        if to_cancel and s._checkpoint.note_cancel(
+            ctx, [order.client_order_id for order in to_cancel]
+        ):
+            for order in to_cancel:
+                s.cancel_order(order)
             sent = True
         if sent:
             replacement.cancels_sent += 1
@@ -768,7 +824,7 @@ class ProtectiveStopCoordinator:
         if replacement is None or replacement.incoming != incoming or replacement.accepted:
             return
         slots.retire_order(incoming)
-        self._cancel(ctx, incoming)
+        self._cancel(ctx, incoming, abandoning=True)
         self._abandon_replacement(
             ctx,
             name,
@@ -824,11 +880,19 @@ class ProtectiveStopCoordinator:
             if oid not in slots.superseded and self._is_live(oid)
         )
 
-    def _cancel(self, ctx: PairContext, order_id: ClientOrderId) -> None:
-        """Cancel ``order_id`` unless it is done or a cancel for it is still unanswered."""
+    def _cancel(self, ctx: PairContext, order_id: ClientOrderId, *, abandoning: bool = False) -> None:
+        """Cancel ``order_id`` unless it is done or a cancel for it is still unanswered.
+
+        The cancel is written to the checkpoint first (with the replacement it ends,
+        when ``abandoning``); if that cannot be written, it is not sent.
+        """
         s = self._strategy
         order = s.cache.order(order_id)
         if order is None or order.is_closed or order.is_pending_cancel:
+            return
+        if not s._checkpoint.note_cancel(
+            ctx, [order_id], abandoning=order_id if abandoning else None
+        ):
             return
         s.cancel_order(order)
 
@@ -842,6 +906,8 @@ class ProtectiveStopCoordinator:
         if order.is_pending_cancel:
             s.query_order(order)
             return
+        if not s._checkpoint.note_cancel(ctx, [order_id]):
+            return
         s.cancel_order(order)
 
     def _arm(self, ctx: PairContext, name: str, at_ns: int, action: Callable[[], None]) -> None:
@@ -852,7 +918,9 @@ class ProtectiveStopCoordinator:
 
         def fire(_event: object) -> None:
             try:
-                action()
+                # A failure passes through the event, which judges what it left.
+                with s._checkpoint.event():
+                    action()
             except Exception as exc:  # noqa: BLE001 — a timer callback must not stop the engine; the per-bar check retries
                 s.log.error(
                     f"[{ctx.pair}] Slot stop timer {name} failed: {type(exc).__name__}: {exc}",
@@ -1082,8 +1150,13 @@ class ProtectiveStopCoordinator:
                     "after an add; replacing it at the bound",
                     color=LogColor.YELLOW,
                 )
-                self._start_replacement(ctx, slot, bound, resting)
-                return
+                if self._start_replacement(ctx, slot, bound, resting) is not _Held.BACK:
+                    return
+                s.log.warning(
+                    f"[{ctx.pair}] Slot {name}'s replacement could not be written to the "
+                    "checkpoint; the added quantity is covered at the bound instead",
+                    color=LogColor.YELLOW,
+                )
             else:
                 s.log.warning(
                     f"[{ctx.pair}] Slot {name}'s resting stops at {price} are looser than its "
@@ -1105,7 +1178,7 @@ class ProtectiveStopCoordinator:
         *,
         at_market: bool = False,
         replacing: tuple[ClientOrderId, ...] | None = None,
-    ) -> ClientOrderId | None:
+    ) -> ClientOrderId | _Held | None:
         """Place one stop for ``quantity`` of slot ``name`` at ``price``.
 
         A stop already through the market cannot rest; the slot's quantity leaves at
@@ -1113,6 +1186,11 @@ class ProtectiveStopCoordinator:
         names the old stops this one replaces; the replacement is on record before the
         order goes out, so an answer that arrives at once already finds it. Returns
         the order sent, or None when nothing went out.
+
+        The order is written to the checkpoint before it is sent. If that cannot be
+        written, a replacing stop is held back (``_Held.BACK``): the slot's resting
+        stops still protect it. Any other stop or exit is sent all the same, since
+        without it quantity would rest unprotected.
         """
         s = self._strategy
         slots = ctx.protective_slots
@@ -1154,13 +1232,37 @@ class ProtectiveStopCoordinator:
             if order is None:
                 return None
         order_id = cast(ClientOrderId, order.client_order_id)
-        slots.attach_order(name, order_id, order_quantity.as_decimal())
         now_ns = s.clock.timestamp_ns()
-        if replacing is not None:
-            slots.begin_replacement(
-                name,
-                Replacement(incoming=order_id, price=price, retiring=replacing, started_ns=now_ns),
+        replacement = (
+            Replacement(incoming=order_id, price=price, retiring=replacing, started_ns=now_ns)
+            if replacing is not None
+            else None
+        )
+        if not s._checkpoint.note_send(
+            ctx,
+            order_id,
+            slot=name,
+            side=side.name,
+            order_type="MARKET" if through else "STOP_MARKET",
+            trigger_price=None if through else price,
+            quantity=order_quantity.as_decimal(),
+            replacement=replacement,
+        ):
+            if replacement is not None:
+                s.log.error(
+                    f"[{ctx.pair}] Slot {name}'s replacing stop at {price} could not be "
+                    "written to the checkpoint; it is not sent and the resting stops stay",
+                    color=LogColor.RED,
+                )
+                return _Held.BACK
+            s.log.error(
+                f"[{ctx.pair}] Slot {name} order {order_id} could not be written to the "
+                "checkpoint; it is sent all the same, since nothing else covers it",
+                color=LogColor.RED,
             )
+        slots.attach_order(name, order_id, order_quantity.as_decimal())
+        if replacement is not None:
+            slots.begin_replacement(name, replacement)
         if cast(bool | None, s.submit_order(order)) is False:
             slots.detach_order(order_id)
             if replacing is not None:

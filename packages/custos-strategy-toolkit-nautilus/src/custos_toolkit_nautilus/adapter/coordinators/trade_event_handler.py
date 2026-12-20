@@ -273,9 +273,16 @@ class TradeEventHandler:
 
         # Business hook: trade-result feedback (realized PnL) for martingale / adaptive
         # strategies to retune, without overriding the heavy on_position_closed callback.
-        # Run after close cleanup -- if the hook raises, the on_position_closed top-level
-        # guard catches it, never disturbing SL/TP cancellation or tracker reset.
-        s.on_trade_closed(ctx, realized_pnl)
+        # Run after close cleanup, and a failure of it is the strategy's own: it is
+        # logged here, so the close the cleanup settled is not taken for an event that
+        # failed half way.
+        try:
+            s.on_trade_closed(ctx, realized_pnl)
+        except Exception as exc:  # noqa: BLE001 — the hook is strategy code; the close is settled
+            s.log.error(
+                f"[{ctx.pair}] on_trade_closed failed: {type(exc).__name__}: {exc}",
+                color=LogColor.RED,
+            )
 
     def handle_order_canceled(self, event: OrderCanceled) -> None:
         """Handle order canceled event - clean up entry order tracker."""

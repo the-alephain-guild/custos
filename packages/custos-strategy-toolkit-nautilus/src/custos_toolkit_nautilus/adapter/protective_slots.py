@@ -297,6 +297,8 @@ class ProtectiveSlots:
         self.cycle: int | None = None
         self.next_sequence = 0
         self._last_cycle = -1
+        # Per cycle, the lowest sequence it may continue with after a restart.
+        self._sequence_floors: dict[int, int] = {}
         # The position as the toolkit counts it from its fills: side, quantity, and
         # what it cost, weighted at each fill's exact price. None for a cost that is
         # not known (a position found after a restart without a record of it).
@@ -512,8 +514,16 @@ class ProtectiveSlots:
     def adopt_cycle(self, cycle: int, next_sequence: int) -> None:
         """Continue the cycle found on the venue after a restart."""
         self.cycle = cycle
-        self.next_sequence = next_sequence
+        self.next_sequence = max(next_sequence, self._sequence_floors.get(cycle, 0))
         self._last_cycle = max(self._last_cycle, cycle)
+
+    def raise_numbering(self, *, last_cycle: int, cycle: int | None, next_sequence: int) -> None:
+        """Number above what a record kept elsewhere had seen: no new cycle at or below
+        ``last_cycle``, and should ``cycle`` be continued, no sequence below
+        ``next_sequence``."""
+        self._last_cycle = max(self._last_cycle, last_cycle)
+        if cycle is not None:
+            self._sequence_floors[cycle] = max(self._sequence_floors.get(cycle, 0), next_sequence)
 
     def restore_part(self, name: str, quantity: Decimal, stop_price: Decimal) -> ProtectiveSlot:
         """A part found on the venue after a restart: its quantity and price are its

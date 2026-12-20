@@ -9,7 +9,10 @@ import pytest
 
 pytest.importorskip("nautilus_trader")
 
-from custos_toolkit_nautilus.adapter.coordinators import PairContextCoordinator  # noqa: E402
+from custos_toolkit_nautilus.adapter.coordinators import (  # noqa: E402
+    CheckpointKeeper,
+    PairContextCoordinator,
+)
 from custos_toolkit_nautilus.adapter.strategy_core import (  # noqa: E402
     BlockReason,
     BlockReasons,
@@ -59,6 +62,7 @@ def _stop_stub(tmp_path, position_policy: str):
         log=SimpleNamespace(info=MagicMock(), warning=MagicMock()),
     )
     strategy._pair_context_coordinator = PairContextCoordinator(strategy)
+    strategy._checkpoint = CheckpointKeeper(strategy)
     return strategy, entry, protection
 
 

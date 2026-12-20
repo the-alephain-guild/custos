@@ -27,10 +27,12 @@ rule 5, may only carry the pair string).
 """
 
 import inspect
+import os
 from abc import abstractmethod
 from collections.abc import Sequence
 from decimal import Decimal
 from pathlib import Path as _Path
+from typing import Any
 
 import msgspec
 from custos_toolkit.position import PositionSizer
@@ -42,6 +44,7 @@ from nautilus_trader.common import LogColor
 from nautilus_trader.model import (
     Bar,
     BarType,
+    ClientId,
     InstrumentId,
     OrderAccepted,
     OrderCanceled,
@@ -50,6 +53,7 @@ from nautilus_trader.model import (
     OrderFilled,
     OrderUpdated,
     OrderRejected,
+    OrderSide,
     PositionClosed,
     QuoteTick,
     TradeTick,
@@ -62,6 +66,7 @@ from custos_toolkit_nautilus.adapter.cancel_audit import (
 from custos_toolkit_nautilus.adapter.capital_allocator import CapitalAllocator
 from custos_toolkit_nautilus.adapter.config import TickMonitoringConfig
 from custos_toolkit_nautilus.adapter.coordinators import (
+    CheckpointKeeper,
     ConfigSummaryLogger,
     EquityProvider,
     ExecutionCoordinator,
@@ -81,7 +86,11 @@ from custos_toolkit_nautilus.adapter.coordinators import (
 from custos_toolkit_nautilus.adapter.filter_manager import FilterManager
 from custos_toolkit_nautilus.adapter.orders import OrderTracker
 from custos_toolkit_nautilus.adapter.pair_context import PairContext
-from custos_toolkit_nautilus.adapter.protective_replacement import RunDeclaration
+from custos_toolkit_nautilus.adapter.protective_checkpoint import (
+    RECONCILIATION_CONFIRMING_VENUES,
+    check_directory,
+)
+from custos_toolkit_nautilus.adapter.protective_replacement import RunDeclaration, RunEnvironment
 from custos_toolkit_nautilus.adapter.protective_slots import POSITION_SLOT, StopDecision
 from custos_toolkit_nautilus.adapter.signal_correlation import (
     generate_signal_id,
@@ -249,7 +258,12 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         self._signal_execution_coordinator = SignalExecutionCoordinator(self)
         self._risk_control_coordinator = RiskControlCoordinator(self)
         self._protective_stops = ProtectiveStopCoordinator(self)
+        self._checkpoint = CheckpointKeeper(self)
         self._run_declaration: RunDeclaration | None = None
+        self._checkpoint_directory: _Path | None = None
+        self._reconciliation_confirmed: str | None = None
+        # Set when on_start begins: what the runner declares must be known before.
+        self._started = False
 
         # The framework's on_load stashes the decoded snapshot here (on_load runs before
         # on_start, when contexts is still empty); once contexts are built,
@@ -346,6 +360,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         strategy cannot see which one it is in, so without a declaration a resting
         ``sl_tp_mode: strategy`` stop is never replaced.
         """
+        self._refuse_after_start("declare_run_environment")
         declaration = RunDeclaration.of(environment, use_reduce_only=use_reduce_only)
         if self._run_declaration is not None and self._run_declaration != declaration:
             raise RuntimeError(
@@ -358,6 +373,135 @@ class NautilusTradingStrategy(NautilusStrategyCore):
     def run_declaration(self) -> RunDeclaration | None:
         """What the runner declared with ``declare_run_environment``, if anything."""
         return self._run_declaration
+
+    def declare_checkpoint_directory(self, path: str | os.PathLike[str]) -> None:
+        """Say where this strategy keeps the durable checkpoint of its slot stops.
+
+        Whoever runs the strategy calls this, once, before it starts, and only for a
+        run declared ``testnet`` or ``live``: a backtest or sandbox keeps no position
+        across a restart, and the checkpoint would only ever disagree with it. The
+        directory must already exist, be a real directory owned by this user (or
+        root) and writable by nobody else, under parents that are the same (a
+        root-owned sticky parent excepted). The same directory may be declared again;
+        another one is refused.
+        """
+        self._refuse_after_start("declare_checkpoint_directory")
+        declaration = self._run_declaration
+        if declaration is None or declaration.environment not in (
+            RunEnvironment.TESTNET,
+            RunEnvironment.LIVE,
+        ):
+            raise ValueError(
+                "a checkpoint directory is only declared for a run declared testnet or live"
+            )
+        directory = check_directory(path)
+        if self._checkpoint_directory is not None and self._checkpoint_directory != directory:
+            raise RuntimeError(
+                f"checkpoint directory already declared as {self._checkpoint_directory}; "
+                f"refusing {directory}"
+            )
+        self._checkpoint_directory = directory
+
+    @property
+    def checkpoint_directory(self) -> _Path | None:
+        """What the runner declared with ``declare_checkpoint_directory``, if anything."""
+        return self._checkpoint_directory
+
+    def declare_reconciliation_confirmed(self, venue: str) -> None:
+        """Say that the node started with reconciliation on and saw ``venue``'s state.
+
+        Only venues whose adapter fails the node's start when the start-up
+        reconciliation query fails may be declared (``RECONCILIATION_CONFIRMING_VENUES``):
+        for others a started node does not show that the query succeeded. Called
+        before the strategy starts; the same venue may be declared again.
+        """
+        self._refuse_after_start("declare_reconciliation_confirmed")
+        if venue not in RECONCILIATION_CONFIRMING_VENUES:
+            known = ", ".join(sorted(RECONCILIATION_CONFIRMING_VENUES))
+            raise ValueError(
+                f"{venue!r} does not fail a node's start on a failed reconciliation; "
+                f"only {known} can be declared"
+            )
+        if self._reconciliation_confirmed not in (None, venue):
+            raise RuntimeError(
+                f"reconciliation already confirmed for {self._reconciliation_confirmed}; "
+                f"refusing {venue}"
+            )
+        self._reconciliation_confirmed = venue
+
+    @property
+    def reconciliation_confirmed(self) -> str | None:
+        """The venue declared with ``declare_reconciliation_confirmed``, if any."""
+        return self._reconciliation_confirmed
+
+    def cancel_order(self, order: Any, client_id: Any = None, params: Any = None) -> None:
+        """Cancel one order. A cancel of a slot order is written to the checkpoint
+        first, and not sent if that cannot be written: slot orders only reduce, and
+        one left resting is safer than one the checkpoint does not know is going."""
+        if not self._cancel_allowed(getattr(order, "client_order_id", order)):
+            return
+        super().cancel_order(order, client_id, params)
+
+    def cancel_all_orders(
+        self,
+        instrument_id: InstrumentId,
+        order_side: OrderSide | None = None,
+        client_id: ClientId | None = None,
+        strategy_only: bool = True,
+        params: dict[Any, Any] | None = None,
+    ) -> None:
+        """Cancel this instrument's open orders, slot orders written ahead first.
+
+        If the slot orders' cancels cannot be written, they stay and every other
+        order of this strategy on the instrument is cancelled one by one.
+        """
+        ctx = self._contexts.get(instrument_id)
+        if ctx is not None and self._checkpoint.active:
+            side = OrderSide.NO_ORDER_SIDE if order_side is None else order_side
+            chosen = [
+                order
+                for order in self.cache.orders_open(instrument_id=instrument_id)
+                if side == OrderSide.NO_ORDER_SIDE or order.side == side
+            ]
+            slot_ids = {
+                order.client_order_id
+                for order in chosen
+                if self._checkpoint.is_slot_order(ctx, order.client_order_id)
+            }
+            if slot_ids and not self._checkpoint.note_cancel(ctx, slot_ids):
+                self.log.warning(
+                    f"[{ctx.pair}] Cancels of {len(slot_ids)} slot orders could not be "
+                    "written to the checkpoint; they stay, the other orders are cancelled",
+                    color=LogColor.YELLOW,
+                )
+                for order in chosen:
+                    mine = not strategy_only or order.strategy_id == self.strategy_id
+                    if order.client_order_id not in slot_ids and mine:
+                        super().cancel_order(order, client_id, params)
+                return
+        super().cancel_all_orders(instrument_id, order_side, client_id, strategy_only, params)
+
+    def _cancel_allowed(self, order_id: Any) -> bool:
+        """Whether a cancel of ``order_id`` may go out: anything but a slot order whose
+        cancel could not be written to the checkpoint."""
+        if not self._checkpoint.active:
+            return True
+        order = self.cache.order(order_id)
+        ctx = self._contexts.get(order.instrument_id) if order is not None else None
+        if ctx is None or not self._checkpoint.is_slot_order(ctx, order_id):
+            return True
+        if self._checkpoint.note_cancel(ctx, [order_id]):
+            return True
+        self.log.warning(
+            f"[{ctx.pair}] The cancel of slot order {order_id} could not be written to the "
+            "checkpoint; it is not sent and the order stays",
+            color=LogColor.YELLOW,
+        )
+        return False
+
+    def _refuse_after_start(self, what: str) -> None:
+        if self._started:
+            raise RuntimeError(f"{what} must be called before the strategy starts")
 
     def protective_stop_price(
         self, ctx: PairContext, slot: str, average_entry: Decimal
@@ -389,9 +533,10 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         """
         if not self._mode.uses_strategy_stops:
             raise RuntimeError("protect() needs sl_tp_mode: strategy")
-        return self._protective_stops.protect(
-            ctx, stop_price, slot=slot, loosen_reason=loosen_reason
-        )
+        with self._checkpoint.event():
+            return self._protective_stops.protect(
+                ctx, stop_price, slot=slot, loosen_reason=loosen_reason
+            )
 
     def get_snapshot_indicators(self) -> dict[str, object]:
         """
@@ -510,67 +655,88 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         written by on_warmup_complete() once warmup finishes, not at the end of on_start.
         Snapshot state persistence is driven by the framework's Actor.on_save/on_load
         (SnapshotManager/SnapshotHelper have been removed).
+
+        A declared checkpoint directory is locked before anything else: a second
+        writer refuses to start. Should the start fail after that, the lock is let go,
+        so a later start can take it.
         """
-        # Step 1: log expected configuration before initialization
-        self._log_config_summary()
-
-        # 1. Initialize global components
-        self._filter_coordinator.init_global()
-        self._risk_control_coordinator.init_risk_controls()
-
-        # 2. Create context and initialize execution components for each pair
-        self._pair_context_coordinator.setup_pairs()
-
-        # 2b. Before anything trades: the base a cash account already holds below one
-        # step is not this run's to sell.
-        self._pair_context_coordinator.record_spot_reserves()
-
-        # 3. Initialize capital allocator
-        self._init_capital_allocator()
-
-        # 4. Initialize warmup manager (bar buffering + checkpoint validation)
-        self._warmup_coordinator.init_manager()
-
-        # 5. Call strategy hook
-        self.on_strategy_start()
-
-        # 6. Request historical data (warmup)
-        self._warmup_coordinator.request_historical_data()
-
-        # 7. Subscribe to tick data (if enabled)
-        self._pair_context_coordinator.subscribe_ticks()
-
-        # 7b. Subscribe the prices the guards value positions at. Not optional and not
-        # tied to the tick config above: the snapshot the notional cap, the snapshot
-        # publisher and the fallback breaker all read is unreliable without it whenever a
-        # position is open. A stream step 7 already took is not subscribed again.
-        self._pair_context_coordinator.subscribe_mark_prices()
-
-        # 8. Recover from existing positions
-        self._reconciler.recover_from_existing_positions()
-
-        self.log.info(
-            f"Strategy started: {len(self._contexts)} pairs, sl_tp_mode={self._mode.value}",
-            color=LogColor.GREEN,
-        )
-
-        # Warn if tick mode has no stop loss protection
-        if self._mode is SLTPMode.TICK:
-            has_sl = self.config.risk.trade.stop_loss.method != "none"
-            if has_sl:
-                self.log.warning(
-                    "sl_tp_mode='tick': Stop loss is configured but NOT submitted to exchange. "
-                    "Tick monitoring only handles take profit. Positions have NO stop loss "
-                    "protection until trailing stop activates. Consider 'hybrid' mode for "
-                    "exchange-level safety SL.",
-                    color=LogColor.RED,
+        self._started = True
+        if self._checkpoint_directory is not None:
+            if self._mode.uses_strategy_stops:
+                self._checkpoint.open(self._checkpoint_directory)
+            else:
+                self.log.info(
+                    f"Checkpoint directory {self._checkpoint_directory} is not used: "
+                    f"sl_tp_mode is {self._mode.value}, not strategy"
                 )
+        try:
+            # Step 1: log expected configuration before initialization
+            self._log_config_summary()
 
-        # 9. Validate startup configuration
-        self._validate_startup_config()
+            # 1. Initialize global components
+            self._filter_coordinator.init_global()
+            self._risk_control_coordinator.init_risk_controls()
 
-        # Step 2: log the actually-active configuration after initialization
-        self._log_active_config()
+            # 2. Create context and initialize execution components for each pair
+            self._pair_context_coordinator.setup_pairs()
+
+            # 2b. Before anything trades: the base a cash account already holds below one
+            # step is not this run's to sell.
+            self._pair_context_coordinator.record_spot_reserves()
+
+            # 3. Initialize capital allocator
+            self._init_capital_allocator()
+
+            # 4. Initialize warmup manager (bar buffering + checkpoint validation)
+            self._warmup_coordinator.init_manager()
+
+            # 5. Call strategy hook
+            self.on_strategy_start()
+
+            # 6. Request historical data (warmup)
+            self._warmup_coordinator.request_historical_data()
+
+            # 7. Subscribe to tick data (if enabled)
+            self._pair_context_coordinator.subscribe_ticks()
+
+            # 7b. Subscribe the prices the guards value positions at. Not optional and not
+            # tied to the tick config above: the snapshot the notional cap, the snapshot
+            # publisher and the fallback breaker all read is unreliable without it whenever a
+            # position is open. A stream step 7 already took is not subscribed again.
+            self._pair_context_coordinator.subscribe_mark_prices()
+
+            # 8. Recover from existing positions. Slot numbering continues above what the
+            # checkpoint saw, and the start's checkpoint is written once recovery is done.
+            with self._checkpoint.event():
+                self._checkpoint.restore_numbering()
+                self._reconciler.recover_from_existing_positions()
+                self._checkpoint.after_recovery()
+
+            self.log.info(
+                f"Strategy started: {len(self._contexts)} pairs, sl_tp_mode={self._mode.value}",
+                color=LogColor.GREEN,
+            )
+
+            # Warn if tick mode has no stop loss protection
+            if self._mode is SLTPMode.TICK:
+                has_sl = self.config.risk.trade.stop_loss.method != "none"
+                if has_sl:
+                    self.log.warning(
+                        "sl_tp_mode='tick': Stop loss is configured but NOT submitted to exchange. "
+                        "Tick monitoring only handles take profit. Positions have NO stop loss "
+                        "protection until trailing stop activates. Consider 'hybrid' mode for "
+                        "exchange-level safety SL.",
+                        color=LogColor.RED,
+                    )
+
+            # 9. Validate startup configuration
+            self._validate_startup_config()
+
+            # Step 2: log the actually-active configuration after initialization
+            self._log_active_config()
+        except BaseException:
+            self._checkpoint.close()
+            raise
 
     def on_stop(self) -> None:
         """Clean up all pair contexts.
@@ -578,48 +744,56 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         This method deliberately does not call ``super().on_stop()`` (consistent with
         ``on_start``, it owns its full cleanup flow). The ready file is removed explicitly
         at the end of the method so the sidecar ``/health`` no longer reports
-        ``ready=True`` after the strategy stops.
+        ``ready=True`` after the strategy stops. What the cleanup does to slot orders is
+        one checkpoint event.
         """
-        # snapshot-on-stop has been removed -- state is persisted by the framework via
-        # on_save at trader.save() (stop/dispose) time (when save_state is enabled).
+        with self._checkpoint.event():
+            # snapshot-on-stop has been removed -- state is persisted by the framework via
+            # on_save at trader.save() (stop/dispose) time (when save_state is enabled).
 
-        # Clean up each pair
-        for _, ctx in self._contexts.items():
-            if self._shutdown_position_policy == "preserve":
-                # A stopped live process must not leave future entry intent resting,
-                # but canceling protection would turn a deliberately preserved position
-                # into an unprotected one. Protection is told apart by what the venue
-                # records, because this also runs after a restart, when the tracker
-                # holds nothing: reduce-only, or on a cash account this strategy's sell.
-                cash_account = read_cash_account(self.cache, ctx.instrument_id, self.log.warning)
-                strategy_id = self.strategy_id if cash_account else None
-                for order in self.cache.orders_open(instrument_id=ctx.instrument_id):
-                    if not order_only_reduces(
-                        order, cash_account=cash_account, strategy_id=strategy_id
-                    ):
-                        self.cancel_order(order)
-            else:
-                self.cancel_all_orders(ctx.instrument_id)
+            # Clean up each pair
+            for _, ctx in self._contexts.items():
+                if self._shutdown_position_policy == "preserve":
+                    # A stopped live process must not leave future entry intent resting,
+                    # but canceling protection would turn a deliberately preserved position
+                    # into an unprotected one. Protection is told apart by what the venue
+                    # records, because this also runs after a restart, when the tracker
+                    # holds nothing: reduce-only, or on a cash account this strategy's sell.
+                    cash_account = read_cash_account(
+                        self.cache, ctx.instrument_id, self.log.warning
+                    )
+                    strategy_id = self.strategy_id if cash_account else None
+                    for order in self.cache.orders_open(instrument_id=ctx.instrument_id):
+                        if not order_only_reduces(
+                            order, cash_account=cash_account, strategy_id=strategy_id
+                        ):
+                            self.cancel_order(order)
+                else:
+                    self.cancel_all_orders(ctx.instrument_id)
 
-            # Unsubscribe from bar data
-            self.unsubscribe_bars(ctx.bar_type)
+                # Unsubscribe from bar data
+                self.unsubscribe_bars(ctx.bar_type)
 
-        # Release the pricing and tick-monitoring streams the start subscribed
-        self._pair_context_coordinator.unsubscribe_streams()
+            # Release the pricing and tick-monitoring streams the start subscribed
+            self._pair_context_coordinator.unsubscribe_streams()
 
-        # Call strategy hook
-        self.on_strategy_stop()
+            # Call strategy hook
+            self.on_strategy_stop()
 
-        # Ensure the ready file is removed so the sidecar /health stops reporting
-        # ready=True after shutdown. Kept local because we deliberately skip
-        # super().on_stop() (see the method docstring).
-        try:
-            _Path(self._ready_file).unlink(missing_ok=True)
-            self._ready = False
-        except OSError as exc:
-            self.log.warning(f"[READY] Failed to remove ready file on stop: {exc}")
+            # Ensure the ready file is removed so the sidecar /health stops reporting
+            # ready=True after shutdown. Kept local because we deliberately skip
+            # super().on_stop() (see the method docstring).
+            try:
+                _Path(self._ready_file).unlink(missing_ok=True)
+                self._ready = False
+            except OSError as exc:
+                self.log.warning(f"[READY] Failed to remove ready file on stop: {exc}")
 
-        self.log.info(f"Strategy stopped: {len(self._contexts)} pairs", color=LogColor.YELLOW)
+            self.log.info(f"Strategy stopped: {len(self._contexts)} pairs", color=LogColor.YELLOW)
+
+    def on_dispose(self) -> None:
+        """The strategy is done with: let go of the checkpoint directory's lock."""
+        self._checkpoint.close()
 
     def _on_bar_risk_hygiene(self, bar: Bar) -> None:
         """Risk hygiene that runs even during soft pause and before warmup.
@@ -639,11 +813,14 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         ctx = self._get_context_from_instrument(bar.bar_type.instrument_id)
         if ctx is None:
             return
-        self._reconciler.sweep_stale_orders_for_pair(ctx)
-        self._reconciler.ensure_exchange_sl_protection(ctx)
-        self._reconciler.ensure_native_trailing_protection(ctx)
-        if self._mode.uses_strategy_stops:
-            self._protective_stops.maintain(ctx)
+        # One checkpoint event, apart from the bar's decisions: an indicator that
+        # fails afterwards does not undo what the hygiene settled.
+        with self._checkpoint.event():
+            self._reconciler.sweep_stale_orders_for_pair(ctx)
+            self._reconciler.ensure_exchange_sl_protection(ctx)
+            self._reconciler.ensure_native_trailing_protection(ctx)
+            if self._mode.uses_strategy_stops:
+                self._protective_stops.maintain(ctx)
 
     def _sample_drawdown_baseline(self) -> None:
         """Raise the high-water mark to what the account is worth on this bar.
@@ -662,8 +839,9 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         controller.update_peak_equity(self._get_risk_equity())
 
     def on_core_bar(self, bar: Bar) -> None:
-        """Route bar to corresponding pair context."""
-        self._process_bar(bar)
+        """Route bar to corresponding pair context, as one checkpoint event."""
+        with self._checkpoint.event():
+            self._process_bar(bar)
 
     def _process_bar(self, bar: Bar) -> None:
         """Core bar processing logic.
@@ -840,7 +1018,8 @@ class NautilusTradingStrategy(NautilusStrategyCore):
     def on_order_filled(self, event: OrderFilled) -> None:
         """Handle order filled with top-level exception protection."""
         try:
-            self._trade_event_handler.handle_order_filled(event)
+            with self._checkpoint.event():
+                self._trade_event_handler.handle_order_filled(event)
         except Exception as exc:  # noqa: BLE001 — engine doesn't guard callbacks; log and continue
             self.log.error(
                 f"Exception in on_order_filled: {type(exc).__name__}: {exc}",
@@ -850,10 +1029,11 @@ class NautilusTradingStrategy(NautilusStrategyCore):
     def on_order_accepted(self, event: OrderAccepted) -> None:
         """Handle an order the venue accepted, with top-level exception protection."""
         try:
-            if self._mode.uses_strategy_stops:
-                ctx = self._get_context_from_instrument(event.instrument_id)
-                if ctx is not None:
-                    self._protective_stops.on_accepted(ctx, event.client_order_id)
+            with self._checkpoint.event():
+                if self._mode.uses_strategy_stops:
+                    ctx = self._get_context_from_instrument(event.instrument_id)
+                    if ctx is not None:
+                        self._protective_stops.on_accepted(ctx, event.client_order_id)
         except Exception as exc:  # noqa: BLE001 — engine doesn't guard callbacks; log and continue
             self.log.error(
                 f"Exception in on_order_accepted: {type(exc).__name__}: {exc}",
@@ -863,10 +1043,11 @@ class NautilusTradingStrategy(NautilusStrategyCore):
     def on_order_updated(self, event: OrderUpdated) -> None:
         """Handle an order the venue modified, with top-level exception protection."""
         try:
-            if self._mode.uses_strategy_stops:
-                ctx = self._get_context_from_instrument(event.instrument_id)
-                if ctx is not None:
-                    self._protective_stops.on_updated(ctx, event)
+            with self._checkpoint.event():
+                if self._mode.uses_strategy_stops:
+                    ctx = self._get_context_from_instrument(event.instrument_id)
+                    if ctx is not None:
+                        self._protective_stops.on_updated(ctx, event)
         except Exception as exc:  # noqa: BLE001 — engine doesn't guard callbacks; log and continue
             self.log.error(
                 f"Exception in on_order_updated: {type(exc).__name__}: {exc}",
@@ -876,7 +1057,8 @@ class NautilusTradingStrategy(NautilusStrategyCore):
     def on_position_closed(self, event: PositionClosed) -> None:
         """Handle position closed with top-level exception protection."""
         try:
-            self._trade_event_handler.handle_position_closed(event)
+            with self._checkpoint.event():
+                self._trade_event_handler.handle_position_closed(event)
         except Exception as exc:  # noqa: BLE001 — engine doesn't guard callbacks; log and continue
             self.log.error(
                 f"Exception in on_position_closed: {type(exc).__name__}: {exc}",
@@ -893,12 +1075,13 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         the try is one the strategy process can die on.
         """
         try:
-            record_cancel_confirmed(
-                self.log,
-                order_id=event.client_order_id,
-                instrument_id=event.instrument_id,
-            )
-            self._trade_event_handler.handle_order_canceled(event)
+            with self._checkpoint.event():
+                record_cancel_confirmed(
+                    self.log,
+                    order_id=event.client_order_id,
+                    instrument_id=event.instrument_id,
+                )
+                self._trade_event_handler.handle_order_canceled(event)
         except Exception as exc:  # noqa: BLE001 — engine doesn't guard callbacks; log and continue
             self.log.error(
                 f"Exception in on_order_canceled: {type(exc).__name__}: {exc}",
@@ -914,7 +1097,8 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         the component.
         """
         try:
-            self._reconciler.handle_order_rejected(event)
+            with self._checkpoint.event():
+                self._reconciler.handle_order_rejected(event)
         except Exception as exc:  # noqa: BLE001 — engine doesn't guard callbacks; log and continue
             self.log.error(f"on_order_rejected handler failed: {exc}")
 
@@ -926,7 +1110,8 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         keep the engine running.
         """
         try:
-            self._reconciler.handle_order_denied(event)
+            with self._checkpoint.event():
+                self._reconciler.handle_order_denied(event)
         except Exception as exc:  # noqa: BLE001 — engine doesn't guard callbacks; log and continue
             self.log.error(f"on_order_denied handler failed: {exc}")
 
@@ -942,13 +1127,14 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         whatsoever. It sits inside the guard for the same reason too.
         """
         try:
-            record_cancel_refused(
-                self.log,
-                order_id=event.client_order_id,
-                instrument_id=event.instrument_id,
-                reason=event.reason,
-            )
-            self._reconciler.handle_order_cancel_rejected(event)
+            with self._checkpoint.event():
+                record_cancel_refused(
+                    self.log,
+                    order_id=event.client_order_id,
+                    instrument_id=event.instrument_id,
+                    reason=event.reason,
+                )
+                self._reconciler.handle_order_cancel_rejected(event)
         except Exception as exc:  # noqa: BLE001 — engine doesn't guard callbacks; log and continue
             self.log.error(
                 f"Exception in on_order_cancel_rejected: {type(exc).__name__}: {exc}",

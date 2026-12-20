@@ -16,6 +16,7 @@ from custos_toolkit.position.tracker import PositionTracker
 from custos_toolkit.risk.orders import OrderPriceCalculator
 from custos_toolkit_nautilus.adapter.config import TickMonitoringConfig
 from custos_toolkit_nautilus.adapter.coordinators import (
+    CheckpointKeeper,
     ExecutionCoordinator,
     PairContextCoordinator,
 )
@@ -163,7 +164,10 @@ class Harness:
 
         self._sltp_coordinator = SLTPCoordinator(self)
         self._pair_context_coordinator = PairContextCoordinator(self)
+        # Inactive until a test opens it on a directory: nothing is written.
+        self._checkpoint = CheckpointKeeper(self)
         self.pause = MagicMock()
+        self.lift_block = MagicMock()
         self.on_trade_closed = MagicMock()
 
     def order(self, kind, **kw) -> NS:

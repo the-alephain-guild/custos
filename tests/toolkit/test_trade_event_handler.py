@@ -31,6 +31,7 @@ _DELEGATIONS = [
 @requires_nautilus
 @pytest.mark.parametrize("callback,handler_method", _DELEGATIONS)
 def test_callback_delegates_to_component(callback, handler_method):
+    from custos_toolkit_nautilus.adapter.coordinators import CheckpointKeeper
     from custos_toolkit_nautilus.adapter.trading_strategy import NautilusTradingStrategy
 
     delegate = MagicMock()
@@ -38,6 +39,7 @@ def test_callback_delegates_to_component(callback, handler_method):
         _trade_event_handler=SimpleNamespace(**{handler_method: delegate}),
         log=MagicMock(),
     )
+    stub._checkpoint = CheckpointKeeper(stub)
     event = MagicMock()
 
     getattr(NautilusTradingStrategy, callback)(stub, event)

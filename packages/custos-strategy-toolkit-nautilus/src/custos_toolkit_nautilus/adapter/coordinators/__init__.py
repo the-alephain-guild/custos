@@ -6,6 +6,7 @@ holds a back-reference to the strategy; they are wired together in
 thin orchestrator and the individual slices are easy to locate.
 """
 
+from custos_toolkit_nautilus.adapter.coordinators.checkpoint_keeper import CheckpointKeeper
 from custos_toolkit_nautilus.adapter.coordinators.config_summary_logger import ConfigSummaryLogger
 from custos_toolkit_nautilus.adapter.coordinators.equity_provider import EquityProvider
 from custos_toolkit_nautilus.adapter.coordinators.execution import ExecutionCoordinator
@@ -23,6 +24,7 @@ from custos_toolkit_nautilus.adapter.coordinators.trade_event_handler import Tra
 from custos_toolkit_nautilus.adapter.coordinators.warmup import WarmupCoordinator
 
 __all__ = [
+    "CheckpointKeeper",
     "ConfigSummaryLogger",
     "EquityProvider",
     "ExecutionCoordinator",

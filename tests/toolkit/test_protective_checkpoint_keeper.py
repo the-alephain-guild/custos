@@ -1,0 +1,931 @@
+"""The slot checkpoint kept in step with the slots: when it is written, what is written
+ahead of an order or a cancel, what a failed write lets through, and what an event
+that fails half way leaves on disk.
+
+The harness is the in-memory strategy of the other slot tests, with the checkpoint
+opened on a private directory. "A crash at a point" is read as what the file holds at
+that point: nothing after it is written.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Callable
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+import pytest
+from custos_toolkit.signals.types import Signal, SignalDirection
+from custos_toolkit_nautilus.adapter.coordinators import TradeEventHandler
+from custos_toolkit_nautilus.adapter.pair_context import PairContext
+from custos_toolkit_nautilus.adapter.protective_checkpoint import (
+    CHECKPOINT_NAME,
+    Checkpoint,
+    SectionRecord,
+    decode_checkpoint,
+    encode_checkpoint,
+)
+from custos_toolkit_nautilus.adapter.protective_order_ids import owner_token
+from custos_toolkit_nautilus.adapter.protective_slots import POSITION_SLOT, ProtectiveSlots
+from custos_toolkit_nautilus.adapter.strategy_core import BlockReason, BlockReasons
+from custos_toolkit_nautilus.adapter.trading_strategy import NautilusTradingStrategy
+from nautilus_trader.model import ClientOrderId, InstrumentId, OrderSide, OrderType, Price
+
+from tests.toolkit._protective_harness import (
+    REGISTERED_RUN,
+    accept,
+    cancel_confirmed,
+    fill_entry,
+    reject,
+    slot_harness,
+    stops,
+)
+from tests.toolkit._strategy_harness import Harness
+
+_SECOND = 1_000_000_000
+_KEY = "BTC-USDT.OKX"
+
+
+def _directory(tmp_path: Path) -> Path:
+    directory = tmp_path.resolve() / "checkpoint"
+    directory.mkdir(mode=0o700)
+    directory.chmod(0o700)
+    return directory
+
+
+def _with_reasons(h: Harness) -> BlockReasons:
+    """Give the harness the strategy's real pause bookkeeping."""
+    reasons = BlockReasons()
+    h.pause = reasons.add  # type: ignore[method-assign]
+    h.lift_block = reasons.discard  # type: ignore[method-assign]
+    return reasons
+
+
+def _opened(
+    tmp_path: Path, *, run=None, prices: dict[str, Decimal] | None = None
+) -> tuple[Harness, Path, BlockReasons]:
+    """A flat start with the checkpoint open; the start's checkpoint is written."""
+    h = slot_harness(prices, run=run)
+    reasons = _with_reasons(h)
+    h.positions = []
+    h.position.quantity = Decimal("0")
+    directory = _directory(tmp_path)
+    h._checkpoint.open(directory)
+    with h._checkpoint.event():
+        h._checkpoint.after_recovery()
+    return h, directory, reasons
+
+
+def _disk(directory: Path, strategy_id: str = "Harness-000") -> Checkpoint:
+    data = (directory / CHECKPOINT_NAME).read_bytes()
+    return decode_checkpoint(data, strategy_id=strategy_id, owner=owner_token(strategy_id))
+
+
+def _section(directory: Path, key: str = _KEY) -> SectionRecord:
+    section = _disk(directory).section(key)
+    assert section is not None
+    return section
+
+
+def _enter(
+    h: Harness, quantity: str, *, price: str = "100", slot: str | None = None, held: str
+) -> None:
+    """An entry fill as the engine reports it: the fill, then the entry it was for."""
+    with h._checkpoint.event():
+        h.position.quantity = Decimal(held)
+        h.positions = [h.position]
+        h._protective_stops.on_fill(
+            h.ctx,
+            NS(
+                client_order_id=ClientOrderId(f"E-{len(h.sent)}-{held}"),
+                last_qty=Decimal(quantity),
+                last_px=Price.from_str(price),
+                ts_event=h.now_ns,
+            ),
+        )
+        fill_entry(h, quantity, slot=slot, price=price)
+
+
+def _failing_writes(h: Harness) -> list[bytes]:
+    """Every write from now on fails; returns what was attempted."""
+    attempted: list[bytes] = []
+
+    def full(_directory: Path, data: bytes) -> None:
+        attempted.append(data)
+        raise OSError(28, "No space left on device")
+
+    h._checkpoint.writer = full
+    return attempted
+
+
+def _working_writes(h: Harness) -> None:
+    from custos_toolkit_nautilus.adapter.protective_checkpoint import write_checkpoint_file
+
+    h._checkpoint.writer = write_checkpoint_file
+
+
+def _on_send(h: Harness, action: Callable[[NS], None]) -> None:
+    """Run ``action`` with each order the moment it is submitted."""
+    original = h.submit_order
+
+    def submit(order: NS) -> None:
+        action(order)
+        original(order)
+
+    h.submit_order = submit  # type: ignore[method-assign]
+
+
+# ---- the start ----------------------------------------------------------------------
+
+
+def test_the_start_writes_a_checkpoint_for_every_configured_instrument(tmp_path) -> None:
+    _h, directory, reasons = _opened(tmp_path)
+    disk = _disk(directory)
+    assert [s.instrument_id for s in disk.sections] == [_KEY]
+    assert disk.sections[0].state == "flat"
+    assert disk.write_sequence == 1
+    assert not reasons
+
+
+def test_without_a_directory_nothing_is_written_and_every_order_goes_out(tmp_path) -> None:
+    h = slot_harness()
+    assert not h._checkpoint.active
+    fill_entry(h, "1")
+    assert len(stops(h)) == 1
+    assert list(tmp_path.iterdir()) == []
+
+
+# ---- the position's cost through the checkpoint --------------------------------------
+
+
+def test_the_cost_written_is_the_toolkits_own_and_carries_on_exactly(tmp_path) -> None:
+    h, directory, _ = _opened(tmp_path)
+    h.position.avg_px_open = 555.5  # the engine's float is never what is written
+    _enter(h, "1", price="100.10", held="1")
+    _enter(h, "2", price="100.20", held="3")
+    first = (Decimal("100.10") + Decimal("100.20") * 2) / 3
+    position = _section(directory).position
+    assert position is not None and position.average == first and position.quantity == 3
+    # What a restart does with it: the cost read back is weighted on.
+    slots = ProtectiveSlots()
+    slots.restore_held(is_long=True, quantity=position.quantity, average=position.average)
+    slots.track_fill(is_long=True, quantity_after=Decimal("4"), price=Decimal("100.30"))
+    assert slots.held_average == (first * 3 + Decimal("100.30")) / 4
+
+
+# ---- commits at the outermost boundary ----------------------------------------------
+
+
+def test_nothing_is_committed_until_the_outermost_event_ends(tmp_path) -> None:
+    h, directory, _ = _opened(tmp_path)
+    with h._checkpoint.event():
+        _enter(h, "1", held="1")
+        inside = _section(directory)
+        assert inside.position is None, "an inner event does not commit"
+        assert [i.order_id for i in inside.intents] == [str(stops(h)[0].client_order_id)]
+    after = _section(directory)
+    assert after.position is not None and after.intents == ()
+    assert [o.order_id for o in after.orders] == [str(stops(h)[0].client_order_id)]
+
+
+def test_an_event_that_changes_nothing_writes_nothing(tmp_path) -> None:
+    h, directory, _ = _opened(tmp_path)
+    before = (directory / CHECKPOINT_NAME).read_bytes()
+    with h._checkpoint.event():
+        pass
+    assert (directory / CHECKPOINT_NAME).read_bytes() == before
+
+
+def test_the_settling_timer_commits_the_stop_it_places(tmp_path) -> None:
+    h, directory, _ = _opened(tmp_path)
+    _enter(h, "1", held="1")
+    accept(h, stops(h)[0])
+    _enter(h, "1", held="2")
+    assert len(stops(h)) == 1, "the add is covered once the fill has settled"
+    h.clock.fire("protective-cover-")
+    (_, delta) = stops(h)
+    assert str(delta.client_order_id) in {o.order_id for o in _section(directory).orders}
+
+
+def test_the_replacement_timeout_commits_the_abandoned_stop(tmp_path) -> None:
+    h, directory, _ = _opened(tmp_path, run=REGISTERED_RUN)
+    _enter(h, "1", held="1")
+    (old,) = stops(h)
+    accept(h, old)
+    with h._checkpoint.event():
+        h._protective_stops.protect(h.ctx, Decimal("95"))
+    new = stops(h)[-1]
+    assert _section(directory).replacements[0].incoming == str(new.client_order_id)
+    h.clock.advance(31 * _SECOND)
+    section = _section(directory)
+    assert section.replacements == ()
+    (record,) = [o for o in section.orders if o.order_id == str(new.client_order_id)]
+    assert record.state == "retired" and record.cancel_requested
+
+
+def test_the_cancel_retry_timer_commits_the_cancel_it_sends_again(tmp_path) -> None:
+    h, directory, _ = _opened(tmp_path, run=REGISTERED_RUN)
+    _enter(h, "1", held="1")
+    (old,) = stops(h)
+    accept(h, old)
+    with h._checkpoint.event():
+        h._protective_stops.protect(h.ctx, Decimal("95"))
+    new = stops(h)[-1]
+    accept(h, new)
+    # The venue lost the cancel: the order rests again, not pending a cancel.
+    old.is_pending_cancel = False
+    old.leaves_qty = h.instrument.make_qty(Decimal("0.4"))
+    h.clock.advance(6 * _SECOND)
+    assert h.cancelled.count(old.client_order_id) == 2
+    (record,) = [o for o in _section(directory).orders if o.order_id == str(old.client_order_id)]
+    assert record.cancel_requested and record.state == "superseded"
+    assert record.leaves == Decimal("0.400"), "the timer's event is committed"
+
+
+def test_a_venue_resizing_a_stop_is_committed(tmp_path) -> None:
+    h, directory, _ = _opened(tmp_path)
+    _enter(h, "1", held="1")
+    (stop,) = stops(h)
+    accept(h, stop)
+    stop.quantity = h.instrument.make_qty(Decimal("0.5"))
+    stop.leaves_qty = stop.quantity
+    h._protective_stops.on_updated(
+        h.ctx, NS(client_order_id=stop.client_order_id, quantity=stop.quantity)
+    )
+    (record,) = _section(directory).orders
+    assert record.quantity == Decimal("0.500") and record.leaves == Decimal("0.500")
+
+
+# ---- writing ahead ------------------------------------------------------------------
+
+
+def test_an_order_is_on_disk_before_it_is_sent(tmp_path) -> None:
+    h, directory, _ = _opened(tmp_path)
+    seen: list[SectionRecord] = []
+    _on_send(h, lambda _order: seen.append(_section(directory)))
+    _enter(h, "1", held="1")
+    (stop,) = stops(h)
+    (at_send,) = seen
+    (intent,) = at_send.intents
+    assert intent.order_id == str(stop.client_order_id)
+    assert (intent.side, intent.order_type, intent.trigger_price) == (
+        "SELL",
+        "STOP_MARKET",
+        Decimal("90.00"),
+    )
+    assert intent.quantity == Decimal("1.000") and intent.leaves == Decimal("1.000")
+    assert at_send.cycle == h.ctx.protective_slots.cycle
+    assert at_send.next_sequence == h.ctx.protective_slots.next_sequence
+    assert at_send.position is None, "the rest of the event is not written ahead"
+
+
+def test_a_second_order_of_one_event_is_written_with_the_first(tmp_path) -> None:
+    h, directory, _ = _opened(tmp_path, prices={"addon": Decimal("104")})
+    seen: list[SectionRecord] = []
+    _on_send(h, lambda _order: seen.append(_section(directory)))
+    with h._checkpoint.event():
+        _enter(h, "1", held="1")
+        _enter(h, "0.5", slot="addon", price="110", held="1.5")
+    first, second = seen
+    assert len(first.intents) == 1
+    assert [i.slot for i in second.intents] == [POSITION_SLOT, "addon"]
+
+
+def test_a_stop_refused_inside_submit_is_still_on_disk_until_the_commit(tmp_path) -> None:
+    h, directory, _ = _opened(tmp_path)
+    h.submit_order = lambda _order: False  # type: ignore[method-assign]
+    with h._checkpoint.event():
+        _enter(h, "1", held="1")
+        assert len(_section(directory).intents) == 1
+    assert _section(directory).intents == ()
+    assert _section(directory).orders == ()
+
+
+def test_a_replacing_stop_is_written_with_its_replacement(tmp_path) -> None:
+    h, directory, _ = _opened(tmp_path, run=REGISTERED_RUN)
+    _enter(h, "1", held="1")
+    (old,) = stops(h)
+    accept(h, old)
+    seen: list[SectionRecord] = []
+    _on_send(h, lambda _order: seen.append(_section(directory)))
+    with h._checkpoint.event():
+        h._protective_stops.protect(h.ctx, Decimal("95"))
+    new = stops(h)[-1]
+    (at_send,) = seen
+    (replacement,) = at_send.replacements
+    assert replacement.incoming == str(new.client_order_id)
+    assert replacement.retiring == (str(old.client_order_id),)
+    assert not replacement.accepted and not replacement.abandoned
+    assert [i.order_id for i in at_send.intents] == [str(new.client_order_id)]
+    # Once the event is committed and before the venue answers, it is an order.
+    after = _section(directory)
+    assert after.intents == () and not after.replacements[0].accepted
+    assert str(new.client_order_id) in {o.order_id for o in after.orders}
+
+
+def test_a_cancel_is_on_disk_before_it_is_sent(tmp_path) -> None:
+    h, directory, _ = _opened(tmp_path, run=REGISTERED_RUN)
+    _enter(h, "1", held="1")
+    (old,) = stops(h)
+    accept(h, old)
+    with h._checkpoint.event():
+        h._protective_stops.protect(h.ctx, Decimal("95"))
+    new = stops(h)[-1]
+    seen: list[SectionRecord] = []
+    original = h.cancel_order
+
+    def cancel(order: NS) -> None:
+        seen.append(_section(directory))
+        original(order)
+
+    h.cancel_order = cancel  # type: ignore[method-assign]
+    accept(h, new)
+    (at_cancel,) = seen
+    (record,) = [o for o in at_cancel.orders if o.order_id == str(old.client_order_id)]
+    assert record.cancel_requested
+    # The acceptance itself is not written ahead: the replacement still reads as not
+    # accepted, and the new stop is an order of the slot.
+    assert not at_cancel.replacements[0].accepted
+    cancel_confirmed(h, old)
+    assert _section(directory).replacements == ()
+
+
+def test_a_timed_out_replacement_is_on_disk_as_abandoned_before_its_cancel(tmp_path) -> None:
+    h, directory, _ = _opened(tmp_path, run=REGISTERED_RUN)
+    _enter(h, "1", held="1")
+    (old,) = stops(h)
+    accept(h, old)
+    with h._checkpoint.event():
+        h._protective_stops.protect(h.ctx, Decimal("95"))
+    new = stops(h)[-1]
+    seen: list[SectionRecord] = []
+    original = h.cancel_order
+
+    def cancel(order: NS) -> None:
+        seen.append(_section(directory))
+        original(order)
+
+    h.cancel_order = cancel  # type: ignore[method-assign]
+    h.clock.advance(31 * _SECOND)
+    (at_cancel,) = seen
+    (replacement,) = at_cancel.replacements
+    assert replacement.abandoned
+    (record,) = [o for o in at_cancel.orders if o.order_id == str(new.client_order_id)]
+    assert record.cancel_requested
+    assert h.cancelled == [new.client_order_id], "the old stop is not cancelled"
+
+
+def test_closing_the_position_writes_each_cancel_ahead(tmp_path) -> None:
+    h, directory, _ = _opened(tmp_path, prices={"addon": Decimal("104")})
+    _enter(h, "1", held="1")
+    _enter(h, "0.5", slot="addon", price="110", held="1.5")
+    for order in stops(h):
+        accept(h, order)
+    seen: list[set[str]] = []
+    original = h.cancel_order
+
+    def cancel(order: NS) -> None:
+        marked = {o.order_id for o in _section(directory).orders if o.cancel_requested}
+        seen.append(marked)
+        assert str(order.client_order_id) in marked
+        original(order)
+
+    h.cancel_order = cancel  # type: ignore[method-assign]
+    with h._checkpoint.event():
+        h.positions = []
+        h._protective_stops.on_position_closed(h.ctx)
+    assert len(seen) == 2
+
+
+def test_a_slot_order_cancelled_from_outside_the_slots_is_written_ahead_too(tmp_path) -> None:
+    """The stale sweep, a shutdown that keeps protection, the runner by id: every cancel
+    the strategy sends goes through one gate."""
+    h, directory, _ = _opened(tmp_path)
+    _enter(h, "1", held="1")
+    (stop,) = stops(h)
+    accept(h, stop)
+    entry = h.order(
+        OrderType.LIMIT,
+        client_order_id=ClientOrderId("ENTRY-9"),
+        quantity=h.instrument.make_qty(Decimal("1")),
+        order_side=OrderSide.BUY,
+    )
+    entry.instrument_id = h.instrument.id
+    stop.instrument_id = h.instrument.id
+    with h._checkpoint.event():
+        assert NautilusTradingStrategy._cancel_allowed(h, entry.client_order_id)
+        _failing_writes(h)
+        assert not NautilusTradingStrategy._cancel_allowed(h, stop.client_order_id)
+        _working_writes(h)
+        assert NautilusTradingStrategy._cancel_allowed(h, stop.client_order_id)
+        marked = {o.order_id for o in _section(directory).orders if o.cancel_requested}
+        assert marked == {str(stop.client_order_id)}
+
+
+def test_a_write_that_fails_several_times_leaves_the_last_good_file(tmp_path) -> None:
+    h, directory, _ = _opened(tmp_path)
+    _enter(h, "1", held="1")
+    good = (directory / CHECKPOINT_NAME).read_bytes()
+    _failing_writes(h)
+    _enter(h, "1", held="2")
+    h.clock.fire("protective-cover-")
+    h.now_ns += 40 * _SECOND
+    with h._checkpoint.event():
+        h._protective_stops.maintain(h.ctx)
+    assert (directory / CHECKPOINT_NAME).read_bytes() == good
+
+
+# ---- a write that fails --------------------------------------------------------------
+
+
+def test_with_writes_failing_the_first_stop_still_goes_out(tmp_path) -> None:
+    h, _directory_, reasons = _opened(tmp_path)
+    _failing_writes(h)
+    _enter(h, "1", held="1")
+    assert len(stops(h)) == 1
+    assert (BlockReason.PERSISTENCE_UNAVAILABLE, None) in reasons.active()
+
+
+def test_with_writes_failing_a_replacing_stop_is_held_back(tmp_path) -> None:
+    h, _directory_, _ = _opened(tmp_path, run=REGISTERED_RUN)
+    _enter(h, "1", held="1")
+    accept(h, stops(h)[0])
+    _failing_writes(h)
+    with h._checkpoint.event():
+        decision = h._protective_stops.protect(h.ctx, Decimal("95"))
+    assert len(stops(h)) == 1
+    assert decision.price == Decimal("90.00")
+    assert h.ctx.protective_slots.replacement(POSITION_SLOT) is None
+
+
+def test_with_writes_failing_an_add_past_the_stop_is_covered_at_the_bound(tmp_path) -> None:
+    h, _directory_, _ = _opened(tmp_path, run=REGISTERED_RUN)
+    _enter(h, "1", held="1")
+    (first,) = stops(h)
+    accept(h, first)
+    _failing_writes(h)
+    h.position.avg_px_open = Decimal("125")
+    _enter(h, "1", price="150", held="2")
+    h.clock.fire("protective-cover-")
+    _, delta = stops(h)
+    assert (delta.quantity.as_decimal(), delta.trigger_price.as_decimal()) == (
+        Decimal("1.000"),
+        Decimal("100.00"),
+    ), "the missing quantity at the bound, not a replacement of the whole slot"
+    assert h.ctx.protective_slots.replacement(POSITION_SLOT) is None
+
+
+def test_with_writes_failing_a_short_slot_is_repaired(tmp_path) -> None:
+    h, _directory_, _ = _opened(tmp_path)
+    _enter(h, "1", held="1")
+    (stop,) = stops(h)
+    accept(h, stop)
+    _failing_writes(h)
+    reject(h, stop)
+    h.now_ns += 31 * _SECOND
+    with h._checkpoint.event():
+        h._protective_stops.maintain(h.ctx)
+    assert len(stops(h)) == 2, "the refused stop is placed again"
+
+
+def test_with_writes_failing_no_slot_order_is_cancelled(tmp_path) -> None:
+    h, directory, _ = _opened(tmp_path)
+    _enter(h, "1", held="1")
+    (stop,) = stops(h)
+    accept(h, stop)
+    _failing_writes(h)
+    with h._checkpoint.event():
+        h.positions = []
+        h._protective_stops.on_position_closed(h.ctx)
+    assert h.cancelled == []
+    _working_writes(h)
+    with h._checkpoint.event():
+        h._protective_stops.maintain(h.ctx)
+    assert h.cancelled == [stop.client_order_id], "chased once a write succeeds"
+    assert {o.order_id: o.cancel_requested for o in _section(directory).orders} == {
+        str(stop.client_order_id): True
+    }
+
+
+def test_a_commit_that_succeeds_again_lifts_only_its_own_pause(tmp_path) -> None:
+    h, _directory_, reasons = _opened(tmp_path)
+    reasons.add(BlockReason.QUARANTINED, "ETH-USDT.OKX")
+    _failing_writes(h)
+    _enter(h, "1", held="1")
+    assert (BlockReason.PERSISTENCE_UNAVAILABLE, None) in reasons.active()
+    _working_writes(h)
+    with h._checkpoint.event():
+        h._protective_stops.maintain(h.ctx)
+    assert reasons.active() == frozenset({(BlockReason.QUARANTINED, "ETH-USDT.OKX")})
+
+
+def test_a_write_ahead_that_succeeds_does_not_lift_the_pause(tmp_path) -> None:
+    from custos_toolkit_nautilus.adapter.protective_checkpoint import write_checkpoint_file
+
+    h, _directory_, reasons = _opened(tmp_path)
+    _enter(h, "1", held="1")
+    accept(h, stops(h)[0])
+    _failing_writes(h)
+    _enter(h, "1", held="2")
+    lifted: list[object] = []
+    h.lift_block = lambda *args: lifted.append(args)  # type: ignore[method-assign]
+    written: list[bytes] = []
+
+    def only_ahead(directory: Path, data: bytes) -> None:
+        # Writes ahead of an order succeed; the commit after it fails.
+        if b'"intents": []' in data:
+            raise OSError(28, "No space left on device")
+        written.append(data)
+        write_checkpoint_file(directory, data)
+
+    h._checkpoint.writer = only_ahead
+    h.clock.fire("protective-cover-")
+    assert written, "the cover was written ahead"
+    assert lifted == []
+    assert (BlockReason.PERSISTENCE_UNAVAILABLE, None) in reasons.active()
+
+
+# ---- an event that fails half way ---------------------------------------------------
+
+
+def _strategy_dispatch(h: Harness) -> None:
+    """The strategy's own event handlers, run on the harness."""
+    h._trade_event_handler = TradeEventHandler(h)
+
+
+def _entry_event(h: Harness, quantity: str, price: str, held: str) -> NS:
+    entry_id = ClientOrderId(f"ENTRY-{held}")
+    order = h.order(
+        OrderType.MARKET,
+        client_order_id=entry_id,
+        quantity=h.instrument.make_qty(Decimal(quantity)),
+        order_side=OrderSide.BUY,
+    )
+    order.is_open = False
+    order.is_closed = True
+    h.ctx.order_tracker.set_entry_order(entry_id, side=1)
+    h.ctx.position_tracker.set_pending_signal(
+        Signal(direction=SignalDirection.ENTER_LONG, price=Decimal(price), metadata={}), None
+    )
+    h.position.quantity = Decimal(held)
+    h.positions = [h.position]
+    return NS(
+        instrument_id=h.instrument.id,
+        client_order_id=entry_id,
+        last_qty=Decimal(quantity),
+        last_px=Price.from_str(price),
+        order_side=OrderSide.BUY,
+        ts_event=h.now_ns,
+    )
+
+
+def test_a_crash_between_the_fill_and_its_entry_leaves_the_last_commit(tmp_path) -> None:
+    h, directory, _ = _opened(tmp_path)
+    _strategy_dispatch(h)
+    NautilusTradingStrategy.on_order_filled(h, _entry_event(h, "1", "100", held="1"))
+    committed = _section(directory)
+    seen: list[SectionRecord] = []
+    original = h._protective_stops.on_entry_filled
+
+    def entry_filled(*args, **kwargs) -> None:
+        seen.append(_section(directory))
+        original(*args, **kwargs)
+
+    h._protective_stops.on_entry_filled = entry_filled  # type: ignore[method-assign]
+    NautilusTradingStrategy.on_order_filled(h, _entry_event(h, "1", "120", held="2"))
+    (at_crash,) = seen
+    assert at_crash == committed, "no new position with the old cost"
+
+
+def test_an_exception_between_the_fill_and_its_entry_quarantines_as_last_committed(
+    tmp_path,
+) -> None:
+    h, directory, reasons = _opened(tmp_path)
+    _strategy_dispatch(h)
+    NautilusTradingStrategy.on_order_filled(h, _entry_event(h, "1", "100", held="1"))
+    committed = _section(directory)
+
+    def broken(*_args, **_kwargs) -> None:
+        raise RuntimeError("broken half way")
+
+    h._protective_stops.on_entry_filled = broken  # type: ignore[method-assign]
+    NautilusTradingStrategy.on_order_filled(h, _entry_event(h, "1", "120", held="2"))
+    section = _section(directory)
+    assert section.state == "quarantined"
+    assert section.position == committed.position
+    assert section.orders == committed.orders
+    assert (BlockReason.QUARANTINED, _KEY) in reasons.active()
+
+
+def test_an_exception_after_an_order_was_written_ahead_keeps_it(tmp_path) -> None:
+    h, directory, _ = _opened(tmp_path)
+    _strategy_dispatch(h)
+
+    def broken(_order: NS) -> None:
+        raise RuntimeError("the venue client failed")
+
+    h.submit_order = broken  # type: ignore[method-assign]
+    NautilusTradingStrategy.on_order_filled(h, _entry_event(h, "1", "100", held="1"))
+    section = _section(directory)
+    assert section.state == "quarantined"
+    assert [i.trigger_price for i in section.intents] == [Decimal("90.00")]
+    assert section.next_sequence == h.ctx.protective_slots.next_sequence
+
+
+def test_a_strategys_own_failure_that_changed_no_slot_is_no_quarantine(tmp_path) -> None:
+    h, directory, reasons = _opened(tmp_path)
+
+    def calculate(_bar: object) -> None:
+        raise ZeroDivisionError("an indicator divided by zero")
+
+    h._process_bar = calculate  # type: ignore[method-assign]
+    with pytest.raises(ZeroDivisionError):
+        NautilusTradingStrategy.on_core_bar(h, NS(bar_type=NS(instrument_id=h.instrument.id)))
+    assert _section(directory).state == "flat"
+    assert not reasons
+
+
+def test_a_bar_whose_decision_moved_a_stop_and_then_failed_quarantines(tmp_path) -> None:
+    h, directory, reasons = _opened(tmp_path, run=REGISTERED_RUN)
+    _enter(h, "1", held="1")
+    accept(h, stops(h)[0])
+
+    def decide(_bar: object) -> None:
+        h._protective_stops.protect(h.ctx, Decimal("95"))
+        raise ZeroDivisionError("an indicator divided by zero after the request")
+
+    h._process_bar = decide  # type: ignore[method-assign]
+    with pytest.raises(ZeroDivisionError):
+        NautilusTradingStrategy.on_core_bar(h, NS(bar_type=NS(instrument_id=h.instrument.id)))
+    section = _section(directory)
+    assert section.state == "quarantined"
+    assert [i.trigger_price for i in section.intents] == [Decimal("95.00")]
+    assert (BlockReason.QUARANTINED, _KEY) in reasons.active()
+
+
+def test_the_bar_hygiene_commits_once_what_it_settled(tmp_path) -> None:
+    from custos_toolkit_nautilus.adapter.coordinators import OrderReconciler
+    from custos_toolkit_nautilus.adapter.protective_checkpoint import write_checkpoint_file
+
+    h, directory, _ = _opened(tmp_path)
+    _enter(h, "1", held="1")
+    (stop,) = stops(h)
+    accept(h, stop)
+    stop.is_open = False
+    stop.is_closed = True  # finished at the venue with no word about it
+    h._reconciler = OrderReconciler(h)
+    h._sample_drawdown_baseline = lambda: None
+    writes: list[bytes] = []
+
+    def counting(path: Path, data: bytes) -> None:
+        writes.append(data)
+        write_checkpoint_file(path, data)
+
+    h._checkpoint.writer = counting
+    NautilusTradingStrategy._on_bar_risk_hygiene(h, NS(bar_type=NS(instrument_id=h.instrument.id)))
+    assert str(stop.client_order_id) not in {o.order_id for o in _section(directory).orders}
+    assert len([w for w in writes if b'"intents": []' in w]) == 1
+
+
+def test_a_failing_timer_after_changing_a_slot_quarantines(tmp_path) -> None:
+    h, directory, reasons = _opened(tmp_path)
+    _enter(h, "1", held="1")
+    accept(h, stops(h)[0])
+    _enter(h, "1", held="2")
+    original = h._protective_stops._cover
+
+    def broken(ctx: PairContext, name: str) -> None:
+        raise RuntimeError("broken in the timer")
+
+    h._protective_stops._cover = broken  # type: ignore[method-assign]
+    h.position.quantity = Decimal("3")
+    h.clock.fire("protective-cover-")
+    h._protective_stops._cover = original  # type: ignore[method-assign]
+    section = _section(directory)
+    assert section.state == "quarantined"
+    assert section.position is not None and section.position.quantity == Decimal("2")
+    assert (BlockReason.QUARANTINED, _KEY) in reasons.active()
+
+
+def test_a_quarantined_section_stays_as_written(tmp_path) -> None:
+    h, directory, _ = _opened(tmp_path)
+    _strategy_dispatch(h)
+    NautilusTradingStrategy.on_order_filled(h, _entry_event(h, "1", "100", held="1"))
+
+    def broken(*_args, **_kwargs) -> None:
+        raise RuntimeError("broken half way")
+
+    original = h._protective_stops.on_entry_filled
+    h._protective_stops.on_entry_filled = broken  # type: ignore[method-assign]
+    NautilusTradingStrategy.on_order_filled(h, _entry_event(h, "1", "120", held="2"))
+    frozen = _section(directory)
+    h._protective_stops.on_entry_filled = original  # type: ignore[method-assign]
+    _enter(h, "1", held="3", price="130")
+    h.clock.fire("protective-cover-")
+    later = _section(directory)
+    assert later.state == "quarantined"
+    assert (later.position, later.slots, later.orders) == (
+        frozen.position,
+        frozen.slots,
+        frozen.orders,
+    )
+    assert later.next_sequence >= frozen.next_sequence
+
+
+def test_a_trade_result_hook_that_fails_does_not_quarantine(tmp_path) -> None:
+    h, directory, reasons = _opened(tmp_path)
+    _strategy_dispatch(h)
+    NautilusTradingStrategy.on_order_filled(h, _entry_event(h, "1", "100", held="1"))
+
+    def hook(_ctx: object, _pnl: object) -> None:
+        raise RuntimeError("the strategy's hook failed")
+
+    h.on_trade_closed = hook  # type: ignore[method-assign]
+    h._sltp_coordinator.cancel_sl_tp_orders = lambda *_a, **_k: 0
+    h.positions = []
+    NautilusTradingStrategy.on_position_closed(
+        h, NS(instrument_id=h.instrument.id, realized_pnl=None, ts_event=h.now_ns)
+    )
+    assert _section(directory).state == "flat"
+    assert not reasons
+
+
+# ---- two instruments in one file ------------------------------------------------------
+
+
+def _second_instrument(h: Harness) -> NS:
+    other = NS(**vars(h.ctx))
+    other.instrument_id = InstrumentId.from_str("ETH-USDT.OKX")
+    other.pair = "ETH-USDT"
+    other.protective_slots = ProtectiveSlots()
+    h._contexts[other.instrument_id] = other
+    return other
+
+
+def test_one_instrument_quarantined_leaves_the_other_committing(tmp_path) -> None:
+    h = slot_harness()
+    reasons = _with_reasons(h)
+    other = _second_instrument(h)
+    h.positions = []
+    directory = _directory(tmp_path)
+    h._checkpoint.open(directory)
+    with h._checkpoint.event():
+        h._checkpoint.after_recovery()
+    _enter(h, "1", held="1")
+    with pytest.raises(RuntimeError), h._checkpoint.event():
+        h.ctx.protective_slots.position.stop_price = Decimal("1")
+        raise RuntimeError("half way")
+    assert _section(directory).state == "quarantined"
+    with h._checkpoint.event():
+        other.protective_slots.take_sequence(h.now_ns // 1_000_000)
+    eth = _section(directory, "ETH-USDT.OKX")
+    assert eth.state == "flat" and eth.cycle == other.protective_slots.cycle
+    assert reasons.active() == frozenset({(BlockReason.QUARANTINED, _KEY)})
+
+
+def test_an_instrument_no_longer_configured_is_kept_as_found(tmp_path) -> None:
+    directory = _directory(tmp_path)
+    kept = SectionRecord(
+        instrument_id="SOL-USDT.OKX",
+        state="quarantined",
+        quarantine_reason="found so",
+        quarantined_at="2026-12-20T00:00:00.000000Z",
+    )
+    found = Checkpoint(
+        strategy_id="Harness-000",
+        owner=owner_token("Harness-000"),
+        sections=(kept,),
+        write_sequence=4,
+    )
+    (directory / CHECKPOINT_NAME).write_bytes(encode_checkpoint(found))
+    (directory / CHECKPOINT_NAME).chmod(0o600)
+    h = slot_harness()
+    _with_reasons(h)
+    h.positions = []
+    h._checkpoint.open(directory)
+    with h._checkpoint.event():
+        h._checkpoint.after_recovery()
+    _enter(h, "1", held="1")
+    disk = _disk(directory)
+    assert disk.section("SOL-USDT.OKX") == kept
+    assert disk.write_sequence > 4
+
+
+# ---- across a restart ----------------------------------------------------------------
+
+
+def _restart(h: Harness, directory: Path) -> tuple[Harness, BlockReasons]:
+    h._checkpoint.close()
+    again = slot_harness()
+    reasons = _with_reasons(again)
+    again.positions = []
+    again._checkpoint.open(directory)
+    again._checkpoint.restore_numbering()
+    with again._checkpoint.event():
+        again._checkpoint.after_recovery()
+    return again, reasons
+
+
+def test_a_quarantine_survives_a_restart_and_a_refusal_pause_does_not(tmp_path) -> None:
+    h, directory, reasons = _opened(tmp_path)
+    reasons.add(BlockReason.REJECTIONS, _KEY)
+    with pytest.raises(RuntimeError), h._checkpoint.event():
+        h.ctx.protective_slots.take_sequence(h.now_ns // 1_000_000)
+        raise RuntimeError("half way")
+    _h, after = _restart(h, directory)
+    assert after.active() == frozenset({(BlockReason.QUARANTINED, _KEY)})
+    assert _section(directory).state == "quarantined"
+
+
+def test_a_restart_writes_its_checkpoint_even_when_nothing_changed(tmp_path) -> None:
+    h, directory, _ = _opened(tmp_path)
+    before = _disk(directory).write_sequence
+    _restart(h, directory)
+    assert _disk(directory).write_sequence == before + 1
+
+
+def test_a_position_whose_stops_are_not_taken_back_is_quarantined_on_disk(tmp_path) -> None:
+    """Until the checkpoint is what a restart is judged by, a start that cannot take an
+    open position's slot stops back records that it failed closed."""
+    h = slot_harness(run=REGISTERED_RUN)
+    reasons = _with_reasons(h)
+    directory = _directory(tmp_path)
+    h._checkpoint.open(directory)
+    with h._checkpoint.event():
+        h._protective_stops.reclaim(h.ctx, h.position)
+        h._checkpoint.after_recovery()
+    section = _section(directory)
+    assert section.state == "quarantined"
+    assert (BlockReason.QUARANTINED, _KEY) in reasons.active()
+
+
+def test_numbering_after_a_restart_is_above_everything_the_checkpoint_saw(tmp_path) -> None:
+    h, directory, _ = _opened(tmp_path)
+    _enter(h, "1", held="1")
+    cycle = h.ctx.protective_slots.cycle
+    assert cycle is not None
+    again, _ = _restart(h, directory)
+    again.now_ns = 0  # a clock behind the old cycle
+    taken, _ = again.ctx.protective_slots.take_sequence(
+        0, floor=again._protective_stops.cycle_floor
+    )
+    assert taken > cycle
+
+
+def test_an_instrument_new_to_the_checkpoint_numbers_above_every_cycle_it_saw(
+    tmp_path,
+) -> None:
+    directory = _directory(tmp_path)
+    seen = 1_900_000_000_000
+    found = Checkpoint(
+        strategy_id="Harness-000",
+        owner=owner_token("Harness-000"),
+        cycle_floor=seen,
+        sections=(SectionRecord(instrument_id="SOL-USDT.OKX", state="flat", last_cycle=seen),),
+    )
+    (directory / CHECKPOINT_NAME).write_bytes(encode_checkpoint(found))
+    (directory / CHECKPOINT_NAME).chmod(0o600)
+    h = slot_harness()
+    _with_reasons(h)
+    h.positions = []
+    h._checkpoint.open(directory)
+    h._checkpoint.restore_numbering()
+    cycle, _ = h.ctx.protective_slots.take_sequence(
+        h.now_ns // 1_000_000, floor=h._protective_stops.cycle_floor
+    )
+    assert cycle > seen
+
+
+def test_a_file_of_an_unknown_version_is_left_alone_and_pauses(tmp_path) -> None:
+    directory = _directory(tmp_path)
+    path = directory / CHECKPOINT_NAME
+    path.write_bytes(b'{"format": 99}')
+    path.chmod(0o600)
+    h = slot_harness()
+    reasons = _with_reasons(h)
+    h._checkpoint.open(directory)
+    with h._checkpoint.event():
+        h._checkpoint.after_recovery()
+    fill_entry(h, "1")
+    assert path.read_bytes() == b'{"format": 99}'
+    assert reasons.active() == frozenset(
+        {(BlockReason.PERSISTENCE_UNAVAILABLE, None), (BlockReason.QUARANTINED, _KEY)}
+    )
+    assert sorted(p.name for p in directory.iterdir()) == [CHECKPOINT_NAME, "protective-slots.lock"]
+
+
+def test_with_the_bad_file_moved_away_a_restart_writes_afresh(tmp_path) -> None:
+    directory = _directory(tmp_path)
+    path = directory / CHECKPOINT_NAME
+    path.write_bytes(b'{"format": 99}')
+    path.chmod(0o600)
+    h = slot_harness()
+    _with_reasons(h)
+    h.positions = []
+    h._checkpoint.open(directory)
+    h._checkpoint.close()
+    os.rename(path, tmp_path / "evidence.json")
+    _again, reasons = _restart(h, directory)
+    assert _section(directory).state == "flat"
+    assert not reasons
