@@ -20,7 +20,10 @@ import pytest
 pytest.importorskip("nautilus_trader")
 
 from custos_toolkit.risk.controller import RiskController  # noqa: E402
-from custos_toolkit_nautilus.adapter.strategy_core import NautilusStrategyCore  # noqa: E402
+from custos_toolkit_nautilus.adapter.strategy_core import (  # noqa: E402
+    BlockReasons,
+    NautilusStrategyCore,
+)
 
 
 def _ns(day: int, hour: int, minute: int) -> int:
@@ -34,7 +37,7 @@ class TestASoftPauseKeepsProtectiveExits:
     def _core():
         """The core is abstract, so the callbacks are exercised unbound."""
         return NS(
-            _paused=False,
+            _block_reasons=BlockReasons(),
             _shutdown_position_policy=None,
             _log_error=MagicMock(),
             on_core_trade_tick=MagicMock(),
@@ -43,7 +46,7 @@ class TestASoftPauseKeepsProtectiveExits:
 
     def test_a_paused_strategy_still_routes_trade_ticks(self):
         core = self._core()
-        core._paused = True
+        NautilusStrategyCore.pause(core)
 
         NautilusStrategyCore.on_trade(core, NS(instrument_id="X"))
 
@@ -53,7 +56,7 @@ class TestASoftPauseKeepsProtectiveExits:
 
     def test_a_paused_strategy_still_routes_quote_ticks(self):
         core = self._core()
-        core._paused = True
+        NautilusStrategyCore.pause(core)
 
         NautilusStrategyCore.on_quote(core, NS(instrument_id="X"))
 
@@ -100,11 +103,13 @@ class TestTheDrawdownBaselineTracksTheMarket:
             _last_risk_reason="",
             _reconciler=MagicMock(),
             _equity_provider=NS(is_risk_equity_reliable=lambda: reliable),
-            _paused=paused,
+            _block_reasons=BlockReasons(),
             _shutdown_position_policy=None,
             _log_error=MagicMock(),
             on_core_bar=MagicMock(),
         )
+        if paused:
+            NautilusStrategyCore.pause(strategy)
         strategy._get_risk_equity = lambda: strategy.equity
         strategy._get_context_from_instrument = lambda _instrument_id: NS(pair="BTC-USDT")
         strategy._risk_control_coordinator = RiskControlCoordinator(strategy)

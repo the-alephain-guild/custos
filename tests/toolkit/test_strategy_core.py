@@ -108,7 +108,7 @@ def test_retained_contract():
     )
 
     init_src = inspect.getsource(NautilusStrategyCore.__init__)
-    assert "self._paused" in init_src, "__init__ should still set up the soft-pause flag"
+    assert "self._block_reasons" in init_src, "__init__ should still set up the soft pause"
 
 
 def test_ready_file_orphan_constant_removed():

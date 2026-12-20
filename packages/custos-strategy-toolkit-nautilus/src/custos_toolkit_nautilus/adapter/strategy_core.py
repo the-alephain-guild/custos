@@ -246,6 +246,59 @@ def order_only_reduces(
     )
 
 
+class BlockReason(Enum):
+    """Why new risk is paused.
+
+    ``MANUAL`` is an operator's ``pause()`` or a prepared shutdown. ``REJECTIONS`` is
+    an instrument whose protective or closing orders the venue kept refusing.
+    ``UNRECLAIMED`` is an instrument whose slot stops could not be taken back after a
+    restart. ``QUARANTINED`` is an instrument whose slot state failed closed in the
+    checkpoint; it is the one reason kept across a restart. ``PERSISTENCE_UNAVAILABLE``
+    is a checkpoint that could not be written.
+    """
+
+    MANUAL = "manual"
+    REJECTIONS = "rejections"
+    UNRECLAIMED = "unreclaimed"
+    QUARANTINED = "quarantined"
+    PERSISTENCE_UNAVAILABLE = "persistence_unavailable"
+
+
+# What ``resume()`` lifts: what lifted a pause before reasons were kept apart.
+_RESUMABLE = frozenset({BlockReason.MANUAL, BlockReason.REJECTIONS, BlockReason.UNRECLAIMED})
+
+
+class BlockReasons:
+    """The reasons new risk is paused, each for an instrument or for the whole strategy.
+
+    The strategy is paused while any reason is active. Lifting a reason lifts it only
+    for the instrument it names, so one instrument's recovery does not lift another's.
+    """
+
+    def __init__(self) -> None:
+        self._active: dict[tuple[BlockReason, str | None], str] = {}
+
+    def add(
+        self, reason: BlockReason, instrument_id: object | None = None, detail: str = ""
+    ) -> None:
+        key = (reason, None if instrument_id is None else str(instrument_id))
+        self._active.setdefault(key, detail)
+
+    def discard(self, reason: BlockReason, instrument_id: object | None = None) -> None:
+        self._active.pop((reason, None if instrument_id is None else str(instrument_id)), None)
+
+    def clear_resumable(self) -> None:
+        """Lift what ``resume()`` lifts; a quarantine and an unwritable checkpoint stay."""
+        for key in [k for k in self._active if k[0] in _RESUMABLE]:
+            del self._active[key]
+
+    def active(self) -> frozenset[tuple[BlockReason, str | None]]:
+        return frozenset(self._active)
+
+    def __bool__(self) -> bool:
+        return bool(self._active)
+
+
 def _instrument_for_record(cache: Any, order: Any, order_id: Any) -> Any:
     """The instrument a cancel record names, or None. Never raises: see cancel_audit."""
     instrument_id = getattr(order, "instrument_id", None)
@@ -426,7 +479,7 @@ class NautilusStrategyCore(Strategy, ABC):
 
     def __init__(self, config: StrategyConfig) -> None:
         super().__init__(config)
-        self._paused: bool = False
+        self._block_reasons = BlockReasons()
         self._shutdown_position_policy: str | None = None
         self._ready: bool = False
         self._ready_file: str = os.environ.get("STRATEGY_READY_FILE", "/tmp/strategy_ready")
@@ -435,14 +488,35 @@ class NautilusStrategyCore(Strategy, ABC):
 
     @property
     def is_paused(self) -> bool:
-        return self._paused
+        """Whether new risk is paused, for any reason."""
+        return bool(self._block_reasons)
 
-    def pause(self) -> None:
-        self._paused = True
+    @property
+    def block_reasons(self) -> frozenset[tuple[BlockReason, str | None]]:
+        """Why new risk is paused: each reason with its instrument, or None for all."""
+        return self._block_reasons.active()
+
+    def pause(
+        self,
+        reason: BlockReason = BlockReason.MANUAL,
+        instrument_id: InstrumentId | None = None,
+        detail: str = "",
+    ) -> None:
+        """Pause new risk. Without arguments this is an operator's pause."""
+        self._block_reasons.add(reason, instrument_id, detail)
+
+    def lift_block(self, reason: BlockReason, instrument_id: InstrumentId | None = None) -> None:
+        """Lift one reason, for the instrument it was given for."""
+        self._block_reasons.discard(reason, instrument_id)
 
     def resume(self) -> None:
+        """Lift an operator's pause and the pauses after refused orders. A quarantined
+        instrument and a checkpoint that cannot be written stay paused."""
         super().resume()
-        self._paused = False
+        self._lift_on_resume()
+
+    def _lift_on_resume(self) -> None:
+        self._block_reasons.clear_resumable()
 
     def prepare_shutdown(self, position_policy: str) -> None:
         """Freeze strategy decisions under the owner-declared shutdown policy."""
@@ -450,7 +524,7 @@ class NautilusStrategyCore(Strategy, ABC):
         if position_policy not in {"preserve", "flatten"}:
             raise ValueError("shutdown position policy must be preserve or flatten")
         self._shutdown_position_policy = position_policy
-        self._paused = True
+        self._block_reasons.add(BlockReason.MANUAL)
 
     def is_ready(self) -> bool:
         return self._ready
@@ -483,7 +557,7 @@ class NautilusStrategyCore(Strategy, ABC):
             if self._shutdown_position_policy is not None:
                 return
             self._on_bar_risk_hygiene(bar)
-            if self._paused:
+            if self._block_reasons:
                 return
             self.on_core_bar(bar)
         except Exception as exc:

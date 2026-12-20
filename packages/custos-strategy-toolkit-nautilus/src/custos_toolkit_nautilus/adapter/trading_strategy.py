@@ -279,8 +279,8 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         # filled (the venue's fill event carries none), so the link lives here too.
         self._order_signal_map: dict[str, str] = {}
 
-        # Note: the _paused flag has been pushed down to NautilusStrategyCore.__init__ and
-        # is inherited automatically via super().__init__(config); no longer redefined here.
+        # Note: the reasons new risk is paused for live in NautilusStrategyCore.__init__
+        # and are inherited through super().__init__(config); not redefined here.
 
     # ---- Abstract methods (subclasses must implement) ----
 

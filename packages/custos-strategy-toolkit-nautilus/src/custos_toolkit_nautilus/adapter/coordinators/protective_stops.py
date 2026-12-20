@@ -83,6 +83,7 @@ from custos_toolkit_nautilus.adapter.protective_slots import (
 )
 from custos_toolkit_nautilus.adapter.signal_correlation import make_signal_tag
 from custos_toolkit_nautilus.adapter.strategy_core import (
+    BlockReason,
     order_only_reduces,
     read_cash_account,
     read_order_form,
@@ -366,7 +367,7 @@ class ProtectiveStopCoordinator:
             color=LogColor.RED,
         )
         if refusals >= _REFUSALS_BEFORE_PAUSE:
-            s.pause()
+            s.pause(BlockReason.REJECTIONS, ctx.instrument_id)
             s.log.error(
                 f"[{ctx.pair}] Slot {owner}'s stops were refused {refusals} times in a row; "
                 "new risk is paused until the position is looked at",
@@ -577,7 +578,7 @@ class ProtectiveStopCoordinator:
         or moved, and new risk is paused until the position is handled by hand.
         """
         ctx.protective_slots.unreclaimed = True
-        self._strategy.pause()
+        self._strategy.pause(BlockReason.UNRECLAIMED, ctx.instrument_id, reason)
         self._strategy.log.error(
             f"[{ctx.pair}] An open position was found at start and its slot stops cannot "
             f"be reclaimed ({reason}); its resting stops are left as they are and new "

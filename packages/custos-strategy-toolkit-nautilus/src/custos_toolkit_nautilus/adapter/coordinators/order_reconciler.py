@@ -43,7 +43,11 @@ from custos_toolkit_nautilus.adapter.orders import STALE_SWEEP_RETRY_COOLDOWN_NS
 from custos_toolkit_nautilus.adapter.runtime_types import Indicator, Order, Position
 from custos_toolkit_nautilus.adapter.sltp_mode import SLTPMode
 from custos_toolkit_nautilus.adapter.spot_inventory import read_dust
-from custos_toolkit_nautilus.adapter.strategy_core import order_only_reduces, read_cash_account
+from custos_toolkit_nautilus.adapter.strategy_core import (
+    BlockReason,
+    order_only_reduces,
+    read_cash_account,
+)
 
 if TYPE_CHECKING:
     from custos_toolkit_nautilus.adapter.pair_context import PairContext
@@ -553,7 +557,7 @@ class OrderReconciler:
             ctx.order_tracker.remove_order(event.client_order_id)
             ctx.native_trailing_rebuild_deadline_ns = 0
             ctx.exchange_sl_rebuild_deadline_ns = 0
-            s.pause()
+            s.pause(BlockReason.REJECTIONS, ctx.instrument_id)
             s.log.error(
                 f"[{ctx.pair}] Protective stop rejected ({reason}); preserving other "
                 "protection and pending entry, pausing new risk until coverage is repaired",
@@ -624,7 +628,7 @@ class OrderReconciler:
                 if is_reduce_only_refusal(reason):
                     ctx.order_tracker.record_reduce_only_refusal()
                 if ctx.order_tracker.close_reject_count >= _CLOSE_REJECT_HALT_THRESHOLD:
-                    s.pause()
+                    s.pause(BlockReason.REJECTIONS, ctx.instrument_id)
                     s.log.error(
                         f"[{ctx.pair}] Close order rejected "
                         f"{ctx.order_tracker.close_reject_count} consecutive times "
@@ -688,7 +692,7 @@ class OrderReconciler:
             ctx.order_tracker.remove_order(event.client_order_id)
             ctx.native_trailing_rebuild_deadline_ns = 0
             ctx.exchange_sl_rebuild_deadline_ns = 0
-            s.pause()
+            s.pause(BlockReason.REJECTIONS, ctx.instrument_id)
             s.log.error(
                 f"[{ctx.pair}] Protective stop denied before dispatch ({reason}); "
                 "preserving other protection and pending entry, pausing new risk until "
@@ -721,7 +725,7 @@ class OrderReconciler:
                 color=LogColor.RED,
             )
             if ctx.order_tracker.close_reject_count >= _CLOSE_REJECT_HALT_THRESHOLD:
-                s.pause()
+                s.pause(BlockReason.REJECTIONS, ctx.instrument_id)
                 s.log.error(
                     f"[{ctx.pair}] Close order refused "
                     f"{ctx.order_tracker.close_reject_count} consecutive times; pausing "

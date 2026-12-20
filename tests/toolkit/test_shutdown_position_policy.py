@@ -10,7 +10,11 @@ import pytest
 pytest.importorskip("nautilus_trader")
 
 from custos_toolkit_nautilus.adapter.coordinators import PairContextCoordinator  # noqa: E402
-from custos_toolkit_nautilus.adapter.strategy_core import NautilusStrategyCore  # noqa: E402
+from custos_toolkit_nautilus.adapter.strategy_core import (  # noqa: E402
+    BlockReason,
+    BlockReasons,
+    NautilusStrategyCore,
+)
 from custos_toolkit_nautilus.adapter.trading_strategy import (  # noqa: E402
     NautilusTradingStrategy,
 )
@@ -19,7 +23,7 @@ from custos_toolkit_nautilus.adapter.trading_strategy import (  # noqa: E402
 def test_prepare_shutdown_freezes_bar_hygiene_and_new_decisions() -> None:
     strategy = SimpleNamespace(
         _shutdown_position_policy=None,
-        _paused=False,
+        _block_reasons=BlockReasons(),
         _on_bar_risk_hygiene=MagicMock(),
         on_core_bar=MagicMock(),
         _log_error=MagicMock(),
@@ -29,7 +33,7 @@ def test_prepare_shutdown_freezes_bar_hygiene_and_new_decisions() -> None:
     NautilusStrategyCore.on_bar(strategy, object())
 
     assert strategy._shutdown_position_policy == "flatten"
-    assert strategy._paused is True
+    assert strategy._block_reasons.active() == frozenset({(BlockReason.MANUAL, None)})
     strategy._on_bar_risk_hygiene.assert_not_called()
     strategy.on_core_bar.assert_not_called()
 
