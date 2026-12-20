@@ -629,6 +629,7 @@ class StopLossSubmitter:
         quantity: Quantity | Decimal,
         stop_price: Decimal,
         tags: list[str] | None = None,
+        client_order_id: ClientOrderId | None = None,
     ) -> Order | None:
         """Build a protective stop-market order at a given (pre-computed) stop price.
 
@@ -646,6 +647,8 @@ class StopLossSubmitter:
             quantity: Stop quantity (usually position.quantity)
             stop_price: Pre-computed trigger price (not yet aligned)
             tags: Pass-through signal_id tag
+            client_order_id: The order's id when the caller names it; else the
+                factory's next one
 
         Returns:
             Stop market order; None when the instrument is missing.
@@ -669,6 +672,7 @@ class StopLossSubmitter:
             time_in_force=TimeInForce.GTC,
             reduce_only=read_order_form(self._cache, instrument_id, self._log.warning).reduce_only,
             tags=tags,
+            client_order_id=client_order_id,
         )
 
 

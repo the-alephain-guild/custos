@@ -135,9 +135,9 @@ class OrderReconciler:
             if s._mode.uses_native_trailing:
                 self.ensure_native_trailing_exists(ctx, position)
 
-            # 5. Strategy-priced stops cannot be told apart after a restart yet
+            # 5. Strategy-priced stops are taken back by their client order ids
             if s._mode.uses_strategy_stops:
-                s._protective_stops.mark_unreclaimed(ctx)
+                s._protective_stops.reclaim(ctx, position)
 
     def _holds_dust(self, ctx: PairContext, position: Position) -> bool:
         """Whether the position is dust, said when it is.

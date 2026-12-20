@@ -600,7 +600,7 @@ def test_a_restart_with_a_position_wires_fail_closed() -> None:
 
 def test_an_entry_while_unreclaimed_places_no_slot_stop() -> None:
     h = slot_harness()
-    h._protective_stops.mark_unreclaimed(h.ctx)
+    h._protective_stops.mark_unreclaimed(h.ctx, "a test")
     fill_entry(h, "1")
     assert h.sent == []
 

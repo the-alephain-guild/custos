@@ -54,9 +54,14 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, cast
 
 from nautilus_trader.common import LogColor
-from nautilus_trader.model import ClientOrderId, OmsType, Quantity
+from nautilus_trader.model import ClientOrderId, OmsType, OrderType, Quantity
 
 from custos_toolkit_nautilus.adapter.orders import StopLossSubmitter
+from custos_toolkit_nautilus.adapter.protective_order_ids import (
+    SlotOrderId,
+    owner_token,
+    parse_slot_order_id,
+)
 from custos_toolkit_nautilus.adapter.protective_replacement import (
     VenueCapabilities,
     VenueKey,
@@ -70,19 +75,23 @@ from custos_toolkit_nautilus.adapter.protective_slots import (
     StopDecision,
     decide_stop,
     is_tighter,
-    outer_bound,
+    slot_bound,
     stop_side,
     validate_slot_name,
 )
 from custos_toolkit_nautilus.adapter.signal_correlation import make_signal_tag
-from custos_toolkit_nautilus.adapter.strategy_core import read_cash_account, read_order_form
+from custos_toolkit_nautilus.adapter.strategy_core import (
+    order_only_reduces,
+    read_cash_account,
+    read_order_form,
+)
 
 if TYPE_CHECKING:
     from custos_toolkit.signals.types import Signal
     from nautilus_trader.model import OrderFilled, OrderUpdated
 
     from custos_toolkit_nautilus.adapter.pair_context import PairContext
-    from custos_toolkit_nautilus.adapter.runtime_types import Position
+    from custos_toolkit_nautilus.adapter.runtime_types import Order, Position
     from custos_toolkit_nautilus.adapter.trading_strategy import NautilusTradingStrategy
 
 SLOT_METADATA_KEY = "protective_slot"
@@ -429,8 +438,118 @@ class ProtectiveStopCoordinator:
             )
             self._cover(ctx, slot.name)
 
-    def mark_unreclaimed(self, ctx: PairContext) -> None:
-        """A position survived a restart and its slot stops cannot be told apart yet.
+    def reclaim(self, ctx: PairContext, position: Position) -> None:
+        """A position survived a restart: take its slot stops back from their ids.
+
+        Only the client order id survives a cache rebuilt from the venue, so it is
+        what says which slot of which position an order belongs to
+        (``adapter.protective_order_ids``). The newest position found is the one
+        open now; stops left over from an earlier one are cancelled. Within a slot,
+        the newest stop's price is the slot's; older stops at another price are what
+        a replacement was taking over from when the process stopped, and the
+        replacement is finished. A part's quantity is what its stops still cover.
+
+        What a slot's entries cost is not on the venue. With no part, the position's
+        average is the position-wide slot's own; with parts, every slot keeps the
+        price its stop rested at as its bound, so it may tighten but not loosen.
+
+        Anything it cannot account for fails closed (``mark_unreclaimed``): a
+        reduce-only order on the protective side whose id is not this strategy's
+        slot order, a slot order that is not a resting stop, or no position-wide
+        stop for the position.
+        """
+        s = self._strategy
+        slots = ctx.protective_slots
+        owner = owner_token(str(s.strategy_id))
+        side = stop_side(position.is_long)
+        cash_account = read_cash_account(s.cache, ctx.instrument_id, s.log.warning)
+        strategy_id = s.strategy_id if cash_account else None
+        ours: list[tuple[SlotOrderId, Order]] = []
+        unknown: list[str] = []
+        for order in s.cache.orders_open(instrument_id=ctx.instrument_id):
+            if order.side != side or not order_only_reduces(
+                order, cash_account=cash_account, strategy_id=strategy_id
+            ):
+                continue
+            parsed = parse_slot_order_id(str(order.client_order_id))
+            if parsed is None or parsed.owner != owner:
+                unknown.append(str(order.client_order_id))
+            elif order.order_type != OrderType.STOP_MARKET:
+                unknown.append(f"{order.client_order_id} ({order.order_type.name})")
+            else:
+                ours.append((parsed, order))
+        if unknown:
+            self.mark_unreclaimed(
+                ctx, f"protective orders that are not its slot stops rest: {', '.join(unknown)}"
+            )
+            return
+        if not ours:
+            self.mark_unreclaimed(ctx, "no slot stop rests for it")
+            return
+        current = max(parsed.cycle for parsed, _ in ours)
+        stale = [order for parsed, order in ours if parsed.cycle != current]
+        by_slot: dict[str, list[tuple[SlotOrderId, Order]]] = {}
+        for parsed, order in sorted(ours, key=lambda pair: pair[0].sequence):
+            if parsed.cycle == current:
+                by_slot.setdefault(parsed.slot, []).append((parsed, order))
+        if POSITION_SLOT not in by_slot:
+            self.mark_unreclaimed(ctx, "its position-wide stop is gone")
+            return
+
+        slots.adopt_cycle(current, max(p.sequence for p, _ in ours if p.cycle == current) + 1)
+        superseding: dict[str, tuple[ClientOrderId, Decimal, tuple[ClientOrderId, ...]]] = {}
+        for name, found in by_slot.items():
+            newest = found[-1][1]
+            price = Decimal(str(newest.trigger_price))
+            kept = [o for _, o in found if Decimal(str(o.trigger_price)) == price]
+            older = tuple(
+                o.client_order_id
+                for _, o in found
+                if Decimal(str(o.trigger_price)) != price
+            )
+            if name == POSITION_SLOT:
+                slots.position.stop_price = price
+            else:
+                covered = sum((Decimal(str(o.leaves_qty)) for o in kept), Decimal("0"))
+                slots.restore_part(name, covered, price)
+            for _, order in found:
+                slots.attach_order(name, order.client_order_id, Decimal(str(order.quantity)))
+            if older:
+                superseding[name] = (newest.client_order_id, price, older)
+        quantity = Decimal(str(position.quantity))
+        average = Decimal(str(position.avg_px_open)) if position.avg_px_open else Decimal("0")
+        if slots.parts:
+            slots.position.carried_bound = slots.position.stop_price
+        elif average > 0:
+            slots.record_position_fill(quantity, average)
+        self._refresh_position(ctx, position)
+        for order in stale:
+            order_id = order.client_order_id
+            slots.attach_order(POSITION_SLOT, order_id, Decimal(str(order.quantity)))
+            slots.retire_order(order_id)
+            self._cancel(ctx, order_id)
+        now_ns = s.clock.timestamp_ns()
+        for name, (incoming, price, older) in superseding.items():
+            replacement = Replacement(
+                incoming=incoming, price=price, retiring=older, started_ns=now_ns
+            )
+            slots.begin_replacement(name, replacement)
+            self._take_over(ctx, name, replacement)
+        s.log.warning(
+            f"[{ctx.pair}] Reclaimed slot stops after the restart: "
+            + ", ".join(
+                f"{slot.name} at {slot.stop_price} for {slot.quantity}"
+                for slot in slots.all_slots()
+            )
+            + f"; {len(stale)} left from an earlier position cancelled, "
+            + f"{sum(len(o) for _, _, o in superseding.values())} replaced stops cancelled",
+            color=LogColor.YELLOW,
+        )
+        for slot in slots.all_slots():
+            self._cover(ctx, slot.name)
+
+    def mark_unreclaimed(self, ctx: PairContext, reason: str) -> None:
+        """A position survived a restart and its slot stops cannot be accounted for.
 
         Fail closed: the venue's resting stops stay untouched, no slot stop is placed
         or moved, and new risk is paused until the position is handled by hand.
@@ -438,9 +557,9 @@ class ProtectiveStopCoordinator:
         ctx.protective_slots.unreclaimed = True
         self._strategy.pause()
         self._strategy.log.error(
-            f"[{ctx.pair}] An open position was found at start; strategy-priced stops "
-            "are not reclaimed after a restart, so its resting stops are left as they are "
-            "and new risk is paused",
+            f"[{ctx.pair}] An open position was found at start and its slot stops cannot "
+            f"be reclaimed ({reason}); its resting stops are left as they are and new "
+            "risk is paused",
             color=LogColor.RED,
         )
 
@@ -807,13 +926,14 @@ class ProtectiveStopCoordinator:
         """The loosest stop ``slot`` may carry now, from its own entries' average."""
         is_long = self._is_long(ctx)
         tick_size = self._tick_size(ctx)
-        if is_long is None or tick_size is None or slot.average_entry <= 0:
+        if is_long is None or tick_size is None:
             return None
-        return outer_bound(
-            slot.average_entry,
+        return slot_bound(
+            slot.bound_average,
             Decimal(str(self._strategy.config.risk.trade.max_loss_pct)),
             tick_size,
             is_long=is_long,
+            carried=slot.carried_bound,
         )
 
     def _decide(
@@ -831,11 +951,12 @@ class ProtectiveStopCoordinator:
         return decide_stop(
             current=current,
             requested=requested,
-            average_entry=slot.average_entry,
+            average_entry=slot.bound_average,
             max_loss_pct=Decimal(str(self._strategy.config.risk.trade.max_loss_pct)),
             tick_size=tick_size,
             is_long=is_long,
             loosen_reason=loosen_reason,
+            carried_bound=slot.carried_bound,
         )
 
     def _initial_price(self, ctx: PairContext, slot: ProtectiveSlot) -> Decimal | None:
@@ -977,6 +1098,7 @@ class ProtectiveStopCoordinator:
         tags = [make_signal_tag(ctx.active_signal_id)] if ctx.active_signal_id else None
         last = self._reference_price(ctx)
         through = at_market or (last is not None and (price >= last if is_long else price <= last))
+        client_order_id = self._next_order_id(ctx, name)
         if through:
             order = s.order_factory.market(
                 instrument_id=ctx.instrument_id,
@@ -984,6 +1106,7 @@ class ProtectiveStopCoordinator:
                 quantity=order_quantity,
                 reduce_only=read_order_form(s.cache, ctx.instrument_id, s.log.warning).reduce_only,
                 tags=tags,
+                client_order_id=client_order_id,
             )
         else:
             order = cast(StopLossSubmitter, ctx.sl_submitter).create_order_from_price(
@@ -992,6 +1115,7 @@ class ProtectiveStopCoordinator:
                 quantity=order_quantity,
                 stop_price=price,
                 tags=tags,
+                client_order_id=client_order_id,
             )
             if order is None:
                 return None
@@ -1032,6 +1156,14 @@ class ProtectiveStopCoordinator:
                 color=LogColor.RED,
             )
         return order_id
+
+    def _next_order_id(self, ctx: PairContext, name: str) -> ClientOrderId:
+        """The id of the next order of slot ``name``: whose it is, which position, when."""
+        s = self._strategy
+        cycle, sequence = ctx.protective_slots.take_sequence(s.clock.timestamp_ns() // 1_000_000)
+        return ClientOrderId(
+            SlotOrderId(owner_token(str(s.strategy_id)), cycle, sequence, name).encode()
+        )
 
     def _held(self, target: ProtectiveSlot, decision: StopDecision, reason: str) -> StopDecision:
         """A request that would have moved the stop, refused: the resting one stays."""

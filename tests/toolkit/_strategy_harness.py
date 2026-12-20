@@ -167,7 +167,7 @@ class Harness:
         self.on_trade_closed = MagicMock()
 
     def order(self, kind, **kw) -> NS:
-        oid = f"O-{len(self.orders) + 1}"
+        oid = kw.get("client_order_id") or f"O-{len(self.orders) + 1}"
         order = NS(
             client_order_id=oid,
             strategy_id=self.strategy_id,

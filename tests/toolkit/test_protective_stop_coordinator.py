@@ -103,7 +103,7 @@ def test_a_refused_slot_stop_takes_nothing_else_down_and_is_restored_after_a_coo
 
 def test_a_position_found_at_start_is_left_alone_and_new_risk_paused() -> None:
     h = _harness()
-    h._protective_stops.mark_unreclaimed(h.ctx)
+    h._protective_stops.mark_unreclaimed(h.ctx, "a test")
     h.pause.assert_called_once()
     h._protective_stops.maintain(h.ctx)
     assert h.sent == []

@@ -38,6 +38,8 @@ class Order(Protocol):
     @property
     def is_reduce_only(self) -> bool: ...
     @property
+    def leaves_qty(self) -> Quantity: ...
+    @property
     def order_type(self) -> OrderType: ...
     @property
     def price(self) -> Price | None: ...
@@ -139,6 +141,7 @@ class OrderFactory(Protocol):
         time_in_force: TimeInForce,
         reduce_only: bool = ...,
         tags: list[str] | None = ...,
+        client_order_id: ClientOrderId | None = ...,
     ) -> Order: ...
     def limit(
         self,
@@ -161,6 +164,7 @@ class OrderFactory(Protocol):
         time_in_force: TimeInForce,
         reduce_only: bool = ...,
         tags: list[str] | None = ...,
+        client_order_id: ClientOrderId | None = ...,
     ) -> Order: ...
     def trailing_stop_market(
         self,

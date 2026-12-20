@@ -602,6 +602,60 @@ def test_on_a_declared_backtest_a_part_is_replaced_for_its_own_quantity(tmp_path
         engine.dispose()
 
 
+# ---- after a restart ---------------------------------------------------------------
+
+
+def _restart_and_reclaim(s: _Scripted, ctx, _bar) -> None:
+    """Forget every slot, the way a fresh process starts, and take them back from the
+    orders the venue holds."""
+    from custos_toolkit_nautilus.adapter.protective_slots import ProtectiveSlots
+
+    ctx.protective_slots = ProtectiveSlots()
+    (position,) = s.cache.positions_open(instrument_id=ctx.instrument_id)
+    s._protective_stops.reclaim(ctx, position)
+    s.reclaimed = {
+        slot.name: (slot.quantity, slot.stop_price) for slot in ctx.protective_slots.all_slots()
+    }
+    return None
+
+
+def test_on_the_engine_a_restart_takes_the_slots_back_and_they_still_work(tmp_path) -> None:
+    engine, strategy, owned = _run(
+        tmp_path,
+        {**_OPEN_AND_ADD, 3: _restart_and_reclaim, 4: _protect("106", slot="addon")},
+        _PRICES,
+        [
+            ("100", "100", "100", "100"),
+            ("100", "106", "99", "105"),
+            ("110", "110", "110", "110"),
+            ("110", "111", "109", "110"),
+            ("110", "111", "109", "110"),
+            ("110", "110", "105.5", "107"),  # through the replaced part stop at 106 only
+            ("107", "108", "106.5", "107"),
+        ],
+        declared=True,
+    )
+    try:
+        assert strategy.reclaimed == {
+            POSITION_SLOT: (Decimal("8"), Decimal("90")),
+            "addon": (Decimal("2"), Decimal("104")),
+        }
+        slots = strategy._contexts[_INSTRUMENT.id].protective_slots
+        assert not slots.unreclaimed
+        (decision,) = strategy.decisions
+        assert decision.action is StopAction.REPLACE
+        old, new = sorted(_orders(engine, owned["addon"]), key=lambda o: o.ts_init)
+        assert old.trigger_price.as_decimal() == Decimal("104")
+        assert old.filled_qty.as_decimal() == 0
+        assert new.trigger_price.as_decimal() == Decimal("106")
+        assert new.filled_qty.as_decimal() == Decimal("2")
+        assert _net(engine) == Decimal("6")
+        assert slots.parts == {}
+        assert slots.over_reductions == 0
+    finally:
+        engine.dispose()
+
+
 def test_strategy_priced_stops_are_refused_on_a_spot_connector(tmp_path) -> None:
     with pytest.raises(ValueError, match="needs a margin account"):
         _config(tmp_path, connector="binance")
