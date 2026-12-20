@@ -107,26 +107,28 @@ def is_tighter(candidate: Decimal, than: Decimal, *, is_long: bool) -> bool:
     return candidate > than if is_long else candidate < than
 
 
-def slot_bound(
-    average_entry: Decimal,
-    max_loss_pct: Decimal,
-    tick_size: Decimal,
-    *,
-    is_long: bool,
-    carried: Decimal | None = None,
+def slot_outer_bound(
+    slot: ProtectiveSlot, max_loss_pct: Decimal, tick_size: Decimal, *, is_long: bool
 ) -> Decimal | None:
-    """The loosest stop a slot may carry: from its entries' average, and no looser
-    than a bound ``carried`` over a restart. None when there is neither."""
-    measured = (
-        outer_bound(average_entry, max_loss_pct, tick_size, is_long=is_long)
-        if average_entry > 0
-        else None
-    )
-    if carried is None:
-        return measured
-    if measured is None:
-        return carried
-    return measured if is_tighter(measured, carried, is_long=is_long) else carried
+    """The loosest stop ``slot`` may carry; None when nothing bounds it yet.
+
+    A slot that carries a bound over a restart knows only that its earlier entries
+    averaged no worse than that bound allows: ``bound / (1 - max_loss_pct)`` for a
+    long (``1 + max_loss_pct`` for a short). Entries after the restart are averaged
+    in at that estimate, which puts the result at or inside the true bound.
+    """
+    if slot.carried_bound is None:
+        average = slot.average_entry
+        if average <= 0:
+            return None
+        return outer_bound(average, max_loss_pct, tick_size, is_long=is_long)
+    if slot.entry_quantity <= 0:
+        return slot.carried_bound
+    factor = Decimal("1") - max_loss_pct if is_long else Decimal("1") + max_loss_pct
+    earlier = slot.carried_bound / factor
+    total = slot.carried_quantity + slot.entry_quantity
+    average = (earlier * slot.carried_quantity + slot.entry_average * slot.entry_quantity) / total
+    return outer_bound(average, max_loss_pct, tick_size, is_long=is_long)
 
 
 def decide_stop(
@@ -138,18 +140,20 @@ def decide_stop(
     tick_size: Decimal,
     is_long: bool,
     loosen_reason: str | None = None,
-    carried_bound: Decimal | None = None,
+    bound: Decimal | None = None,
 ) -> StopDecision:
-    """Decide what a request for ``requested`` does to a slot whose stop is ``current``."""
+    """Decide what a request for ``requested`` does to a slot whose stop is ``current``.
+
+    The outer bound is measured from ``average_entry`` unless ``bound`` gives it.
+    """
     if requested <= 0:
         return StopDecision(StopAction.REFUSED, None, reason="stop price must be positive")
     if loosen_reason is not None and not loosen_reason.strip():
         return StopDecision(StopAction.REFUSED, None, reason="a loosening needs a stated reason")
 
     aligned = align_stop_price_to_tick(requested, tick_size, stop_side(is_long))
-    bound = slot_bound(
-        average_entry, max_loss_pct, tick_size, is_long=is_long, carried=carried_bound
-    )
+    if bound is None and average_entry > 0:
+        bound = outer_bound(average_entry, max_loss_pct, tick_size, is_long=is_long)
     if bound is None:
         return StopDecision(StopAction.REFUSED, current, reason="the slot has no entry to bound it")
     held_to_bound = is_tighter(bound, aligned, is_long=is_long)
@@ -213,9 +217,11 @@ class ProtectiveSlot:
     # Used while the slot has no entries of its own (the position-wide slot of a
     # position opened by part entries only): the position's average.
     fallback_average: Decimal = Decimal("0")
-    # A slot reclaimed after a restart whose own entries are no longer known keeps
-    # the price its stop rested at as its bound: it may tighten, never loosen past it.
+    # A slot reclaimed after a restart: what its entries cost is no longer known, so
+    # the price its stop rested at is kept as its bound, for the quantity it held
+    # then. It may tighten, never loosen past it.
     carried_bound: Decimal | None = None
+    carried_quantity: Decimal = Decimal("0")
 
     @property
     def average_entry(self) -> Decimal:
@@ -224,16 +230,18 @@ class ProtectiveSlot:
             return self.entry_average
         return self.fallback_average
 
-    @property
-    def bound_average(self) -> Decimal:
-        """The average the outer bound is measured from: the slot's own entries, else
-        the position's, except for a slot carrying a bound over a restart, whose
-        earlier entries are unknown and so are not stood in for by the position's."""
-        if self.entry_quantity > 0:
-            return self.entry_average
-        if self.carried_bound is not None:
-            return Decimal("0")
-        return self.fallback_average
+    def shrink_own_to(self, quantity: Decimal) -> None:
+        """What the slot's own entries hold is now at most ``quantity``; an exit leaves
+        the average of what remains as it was."""
+        total = self.carried_quantity + self.entry_quantity
+        if total <= quantity:
+            return
+        if self.carried_quantity <= 0:
+            self.entry_quantity = quantity
+            return
+        scale = quantity / total
+        self.carried_quantity *= scale
+        self.entry_quantity *= scale
 
     def add_entry(self, quantity: Decimal, price: Decimal) -> None:
         total = self.entry_quantity + quantity
@@ -318,8 +326,7 @@ class ProtectiveSlots:
         shrunk = self.cap_parts_to(quantity)
         parts = sum((p.quantity for p in self._parts.values()), Decimal("0"))
         own = max(quantity - parts, Decimal("0"))
-        if self._position.entry_quantity > own:
-            self._position.entry_quantity = own
+        self._position.shrink_own_to(own)
         return shrunk
 
     def record_position_fill(self, quantity: Decimal, price: Decimal) -> None:
@@ -354,7 +361,7 @@ class ProtectiveSlots:
             del self._parts[name]
             return None
         slot.quantity = remaining
-        slot.entry_quantity = remaining
+        slot.shrink_own_to(remaining)
         return slot
 
     def cap_parts_to(self, position_quantity: Decimal) -> list[str]:
@@ -445,14 +452,19 @@ class ProtectiveSlots:
         return self.repair_deadlines.get(name, 0)
 
     def take_sequence(self, now_ms: int) -> tuple[int, int]:
-        """The cycle and sequence of the next slot order; a flat position's first order
-        opens a new cycle, numbered from ``now_ms`` and above every earlier one."""
+        """The cycle and sequence of the next slot order.
+
+        A flat position's first order opens a new cycle, numbered from ``now_ms`` and
+        above every earlier one. The sequence is the milliseconds since the cycle
+        began, or one more than the last when that is higher, so it keeps growing
+        across a restart that only knows the orders still open.
+        """
         if self.cycle is None:
             self.cycle = max(now_ms, self._last_cycle + 1)
             self._last_cycle = self.cycle
             self.next_sequence = 0
-        sequence = self.next_sequence
-        self.next_sequence += 1
+        sequence = max(self.next_sequence, now_ms - self.cycle)
+        self.next_sequence = sequence + 1
         return self.cycle, sequence
 
     def adopt_cycle(self, cycle: int, next_sequence: int) -> None:
@@ -470,6 +482,7 @@ class ProtectiveSlots:
             quantity=quantity,
             stop_price=stop_price,
             carried_bound=stop_price,
+            carried_quantity=quantity,
         )
         self._parts[name] = slot
         return slot

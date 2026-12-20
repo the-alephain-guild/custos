@@ -4,20 +4,23 @@ A venue hands an order's client order id back unchanged, and a cache rebuilt fro
 the venue after a restart keeps it, while the tags an order was sent with are gone.
 So the id is where a slot order records whose it is:
 
-    PS <owner:4> <cycle:8> <sequence:4> <slot:1-8>
+    PS <owner:4> <cycle:8> <sequence:7> <slot:1-8>
 
 - ``owner`` is a short digest of the strategy id, so another strategy's slot orders
   on the same instrument are not taken for this one's.
 - ``cycle`` numbers the position the order protects: it is set when a flat position
   takes its first slot order, from the time in milliseconds, and always grows, so
   an order left over from an earlier position is told apart from the current ones.
-- ``sequence`` counts the orders of one cycle in the order they were sent, so the
-  newest of two stops of one slot is known.
+- ``sequence`` orders the orders of one cycle: the milliseconds since the cycle
+  began, or one more than the last when that is higher. So the newest of two stops
+  of one slot is known, and an order after a restart never takes the id of one
+  sent before it, open or finished.
 - ``slot`` is the slot's name, last because it is the only field whose length varies.
 
 Every field but the marker is lowercase base 36. The whole id is ASCII letters and
-digits, at most 26 characters: within what every connector the strategy mode trades
-on accepts (the strictest takes letters and digits only, fewer than 33).
+digits, at most 29 characters: within what every connector the strategy mode trades
+on accepts (the strictest takes letters and digits only, fewer than 33). A sequence
+covers about two and a half years of one position.
 """
 
 from __future__ import annotations
@@ -31,7 +34,7 @@ _MARKER = "PS"
 _DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
 _OWNER_LENGTH = 4
 _CYCLE_LENGTH = 8
-_SEQUENCE_LENGTH = 4
+_SEQUENCE_LENGTH = 7
 _OWNER_AT = len(_MARKER)
 _CYCLE_AT = _OWNER_AT + _OWNER_LENGTH
 _SEQUENCE_AT = _CYCLE_AT + _CYCLE_LENGTH

@@ -606,13 +606,13 @@ def test_on_a_declared_backtest_a_part_is_replaced_for_its_own_quantity(tmp_path
 
 
 def _restart_and_reclaim(s: _Scripted, ctx, _bar) -> None:
-    """Forget every slot, the way a fresh process starts, and take them back from the
-    orders the venue holds."""
+    """Forget every slot, the way a fresh process starts, and run the start-up
+    recovery over the orders the venue holds. The engine's cache keeps the orders'
+    tags; the reclaim reads only their ids, which the tag-free harness tests show."""
     from custos_toolkit_nautilus.adapter.protective_slots import ProtectiveSlots
 
     ctx.protective_slots = ProtectiveSlots()
-    (position,) = s.cache.positions_open(instrument_id=ctx.instrument_id)
-    s._protective_stops.reclaim(ctx, position)
+    s._reconciler.recover_from_existing_positions()
     s.reclaimed = {
         slot.name: (slot.quantity, slot.stop_price) for slot in ctx.protective_slots.all_slots()
     }
@@ -652,6 +652,35 @@ def test_on_the_engine_a_restart_takes_the_slots_back_and_they_still_work(tmp_pa
         assert _net(engine) == Decimal("6")
         assert slots.parts == {}
         assert slots.over_reductions == 0
+    finally:
+        engine.dispose()
+
+
+def test_on_the_engine_an_order_after_a_restart_never_takes_a_finished_orders_id(
+    tmp_path,
+) -> None:
+    """The engine takes an order with an id it already holds and drops the old one, fill
+    and all; an id used before the restart must not come back."""
+    engine, _strategy, owned = _run(
+        tmp_path,
+        {**_OPEN_AND_ADD, 4: _restart_and_reclaim, 5: _enter("220", "addon")},
+        _PRICES,
+        [
+            ("100", "100", "100", "100"),
+            ("100", "106", "99", "105"),
+            ("110", "110", "110", "110"),
+            ("110", "110", "103", "105"),  # through the part stop at 104
+            ("105", "106", "104.5", "105"),
+            ("105", "106", "104.5", "105"),
+            ("105", "106", "104.5", "105"),
+        ],
+        declared=True,
+    )
+    try:
+        first, second = sorted(_orders(engine, owned["addon"]), key=lambda o: o.ts_init)
+        assert first.client_order_id != second.client_order_id
+        assert first.filled_qty.as_decimal() == Decimal("2"), "the first part's fill is kept"
+        assert second.trigger_price.as_decimal() == Decimal("104")
     finally:
         engine.dispose()
 

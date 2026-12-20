@@ -75,7 +75,7 @@ from custos_toolkit_nautilus.adapter.protective_slots import (
     StopDecision,
     decide_stop,
     is_tighter,
-    slot_bound,
+    slot_outer_bound,
     stop_side,
     validate_slot_name,
 )
@@ -444,14 +444,17 @@ class ProtectiveStopCoordinator:
         Only the client order id survives a cache rebuilt from the venue, so it is
         what says which slot of which position an order belongs to
         (``adapter.protective_order_ids``). The newest position found is the one
-        open now; stops left over from an earlier one are cancelled. Within a slot,
-        the newest stop's price is the slot's; older stops at another price are what
-        a replacement was taking over from when the process stopped, and the
-        replacement is finished. A part's quantity is what its stops still cover.
+        open now; stops left over from an earlier one are cancelled. Where the venue
+        replaces, the newest stop's price is the slot's, and older stops at another
+        price are what a replacement was taking over from when the process stopped:
+        the replacement is finished. Where it does not, a slot never moved its stop,
+        so every stop counts and the first one's price is the slot's. A part's
+        quantity is what its stops still cover.
 
-        What a slot's entries cost is not on the venue. With no part, the position's
-        average is the position-wide slot's own; with parts, every slot keeps the
-        price its stop rested at as its bound, so it may tighten but not loosen.
+        What a slot's entries cost is not on the venue, and the position's average
+        still counts parts that have left. So every slot keeps the price its stop
+        rested at as its bound: it may tighten but not loosen, and an add after the
+        restart is bounded from that price (``slot_outer_bound``).
 
         Anything it cannot account for fails closed (``mark_unreclaimed``): a
         reduce-only order on the protective side whose id is not this strategy's
@@ -497,16 +500,20 @@ class ProtectiveStopCoordinator:
             return
 
         slots.adopt_cycle(current, max(p.sequence for p, _ in ours if p.cycle == current) + 1)
+        capabilities, _venue = self._capabilities(ctx)
+        replaces = capabilities is not None and capabilities.place_then_cancel
         superseding: dict[str, tuple[ClientOrderId, Decimal, tuple[ClientOrderId, ...]]] = {}
         for name, found in by_slot.items():
-            newest = found[-1][1]
+            # Where the venue replaces, two prices in one slot are a replacement the
+            # restart interrupted, and the newest is the slot's. Elsewhere a slot never
+            # moves its stop; a second price is quantity an add covered at a tighter
+            # bound, so every stop counts and the first one's price is the slot's.
+            newest = found[-1][1] if replaces else found[0][1]
             price = Decimal(str(newest.trigger_price))
-            kept = [o for _, o in found if Decimal(str(o.trigger_price)) == price]
-            older = tuple(
-                o.client_order_id
-                for _, o in found
-                if Decimal(str(o.trigger_price)) != price
-            )
+            kept = [
+                o for _, o in found if not replaces or Decimal(str(o.trigger_price)) == price
+            ]
+            older = tuple(o.client_order_id for _, o in found if o not in kept)
             if name == POSITION_SLOT:
                 slots.position.stop_price = price
             else:
@@ -516,13 +523,14 @@ class ProtectiveStopCoordinator:
                 slots.attach_order(name, order.client_order_id, Decimal(str(order.quantity)))
             if older:
                 superseding[name] = (newest.client_order_id, price, older)
+        # The position's average counts entries of parts that have since left, so it
+        # does not stand in for the position-wide slot's own.
         quantity = Decimal(str(position.quantity))
-        average = Decimal(str(position.avg_px_open)) if position.avg_px_open else Decimal("0")
-        if slots.parts:
-            slots.position.carried_bound = slots.position.stop_price
-        elif average > 0:
-            slots.record_position_fill(quantity, average)
+        parts = sum((part.quantity for part in slots.parts.values()), Decimal("0"))
+        slots.position.carried_bound = slots.position.stop_price
+        slots.position.carried_quantity = max(quantity - parts, Decimal("0"))
         self._refresh_position(ctx, position)
+        self._check_oversize(ctx, quantity)
         for order in stale:
             order_id = order.client_order_id
             slots.attach_order(POSITION_SLOT, order_id, Decimal(str(order.quantity)))
@@ -928,12 +936,11 @@ class ProtectiveStopCoordinator:
         tick_size = self._tick_size(ctx)
         if is_long is None or tick_size is None:
             return None
-        return slot_bound(
-            slot.bound_average,
+        return slot_outer_bound(
+            slot,
             Decimal(str(self._strategy.config.risk.trade.max_loss_pct)),
             tick_size,
             is_long=is_long,
-            carried=slot.carried_bound,
         )
 
     def _decide(
@@ -951,12 +958,12 @@ class ProtectiveStopCoordinator:
         return decide_stop(
             current=current,
             requested=requested,
-            average_entry=slot.bound_average,
+            average_entry=slot.average_entry,
             max_loss_pct=Decimal(str(self._strategy.config.risk.trade.max_loss_pct)),
             tick_size=tick_size,
             is_long=is_long,
             loosen_reason=loosen_reason,
-            carried_bound=slot.carried_bound,
+            bound=self._bound(ctx, slot),
         )
 
     def _initial_price(self, ctx: PairContext, slot: ProtectiveSlot) -> Decimal | None:
