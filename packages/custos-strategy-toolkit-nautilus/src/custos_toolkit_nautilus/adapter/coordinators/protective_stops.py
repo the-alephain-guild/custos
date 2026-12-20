@@ -58,6 +58,8 @@ from nautilus_trader.model import ClientOrderId, OmsType, OrderType, Quantity
 
 from custos_toolkit_nautilus.adapter.orders import StopLossSubmitter
 from custos_toolkit_nautilus.adapter.protective_order_ids import (
+    CYCLE_LIMIT,
+    SEQUENCE_LIMIT,
     SlotOrderId,
     owner_token,
     parse_slot_order_id,
@@ -137,6 +139,10 @@ class ProtectiveStopCoordinator:
 
     def __init__(self, strategy: NautilusTradingStrategy) -> None:
         self._strategy = strategy
+        # The highest cycle any instrument of this strategy has used or found. Client
+        # order ids are unique across the whole strategy, and the id carries no
+        # instrument, so no two instruments may share a cycle.
+        self._cycle_floor = -1
 
     # ---- entry side -------------------------------------------------------------
 
@@ -458,8 +464,9 @@ class ProtectiveStopCoordinator:
 
         Anything it cannot account for fails closed (``mark_unreclaimed``): a
         reduce-only order on the protective side whose id is not this strategy's
-        slot order, a slot order that is not a resting stop, or no position-wide
-        stop for the position.
+        slot order, a slot order that is not a resting stop or has no trigger price,
+        no position-wide stop for the position, or ids with no successor left. All of
+        it is checked before anything is taken back or cancelled.
         """
         s = self._strategy
         slots = ctx.protective_slots
@@ -479,6 +486,8 @@ class ProtectiveStopCoordinator:
                 unknown.append(str(order.client_order_id))
             elif order.order_type != OrderType.STOP_MARKET:
                 unknown.append(f"{order.client_order_id} ({order.order_type.name})")
+            elif order.trigger_price is None:
+                unknown.append(f"{order.client_order_id} (no trigger price)")
             else:
                 ours.append((parsed, order))
         if unknown:
@@ -498,8 +507,13 @@ class ProtectiveStopCoordinator:
         if POSITION_SLOT not in by_slot:
             self.mark_unreclaimed(ctx, "its position-wide stop is gone")
             return
+        next_sequence = max(p.sequence for p, _ in ours if p.cycle == current) + 1
+        if next_sequence >= SEQUENCE_LIMIT or current + 1 >= CYCLE_LIMIT:
+            self.mark_unreclaimed(ctx, "its slot orders leave no id for the next one")
+            return
 
-        slots.adopt_cycle(current, max(p.sequence for p, _ in ours if p.cycle == current) + 1)
+        slots.adopt_cycle(current, next_sequence)
+        self._cycle_floor = max(self._cycle_floor, *(p.cycle for p, _ in ours))
         capabilities, _venue = self._capabilities(ctx)
         replaces = capabilities is not None and capabilities.place_then_cancel
         superseding: dict[str, tuple[ClientOrderId, Decimal, tuple[ClientOrderId, ...]]] = {}
@@ -1167,7 +1181,10 @@ class ProtectiveStopCoordinator:
     def _next_order_id(self, ctx: PairContext, name: str) -> ClientOrderId:
         """The id of the next order of slot ``name``: whose it is, which position, when."""
         s = self._strategy
-        cycle, sequence = ctx.protective_slots.take_sequence(s.clock.timestamp_ns() // 1_000_000)
+        cycle, sequence = ctx.protective_slots.take_sequence(
+            s.clock.timestamp_ns() // 1_000_000, floor=self._cycle_floor
+        )
+        self._cycle_floor = max(self._cycle_floor, cycle)
         return ClientOrderId(
             SlotOrderId(owner_token(str(s.strategy_id)), cycle, sequence, name).encode()
         )

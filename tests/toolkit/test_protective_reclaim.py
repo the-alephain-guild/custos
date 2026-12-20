@@ -16,14 +16,19 @@ from custos_toolkit_nautilus.adapter.coordinators import (
     ProtectiveStopCoordinator,
 )
 from custos_toolkit_nautilus.adapter.protective_order_ids import (
+    CYCLE_LIMIT,
+    SEQUENCE_LIMIT,
     SlotOrderId,
     owner_token,
     parse_slot_order_id,
 )
 from custos_toolkit_nautilus.adapter.protective_slots import (
     POSITION_SLOT,
+    ProtectiveSlot,
     ProtectiveSlots,
+    SlotKind,
     StopAction,
+    slot_outer_bound,
 )
 from nautilus_trader.model import ClientOrderId, OrderSide, OrderType, Price
 
@@ -87,6 +92,15 @@ def test_slot_orders_carry_their_slot_and_owner_in_the_id() -> None:
     assert [r.slot for r in read if r] == [POSITION_SLOT, "addon"]
     assert {r.owner for r in read if r} == {owner_token(str(h.strategy_id))}
     assert [r.sequence for r in read if r] == [0, 1]
+
+
+def test_two_instruments_opening_in_the_same_millisecond_never_share_an_id() -> None:
+    """Client order ids are unique across the strategy and carry no instrument."""
+    h = _registered()
+    other = NS(protective_slots=ProtectiveSlots())
+    first = h._protective_stops._next_order_id(h.ctx, POSITION_SLOT)
+    second = h._protective_stops._next_order_id(other, POSITION_SLOT)
+    assert first != second
 
 
 # ---- the restart ------------------------------------------------------------------------
@@ -294,6 +308,23 @@ def test_an_add_after_a_restart_is_bounded_inside_the_true_bound() -> None:
     bound = h._protective_stops._bound(h.ctx, h.ctx.protective_slots.position)
     assert bound == Decimal("93.00")
     assert bound >= Decimal("88.00"), "never looser than the true bound"
+
+
+def test_after_a_restart_a_short_add_is_bounded_from_above() -> None:
+    """A short's 110 stop bounds its earlier entries at 110 / 1.2 = 91.67 at least; an
+    add of the same size at 80 averages to 85.83, a bound of 103 (rounded down, the
+    tighter side for a short). Were those entries at 91.67, the true bound is 103."""
+    slot = ProtectiveSlot(
+        "addon",
+        SlotKind.PART,
+        quantity=Decimal("1"),
+        stop_price=Decimal("110"),
+        carried_bound=Decimal("110"),
+        carried_quantity=Decimal("1"),
+    )
+    slot.add_entry(Decimal("1"), Decimal("80"))
+    bound = slot_outer_bound(slot, Decimal("0.2"), Decimal("0.01"), is_long=False)
+    assert bound == Decimal("103.00")
 
 
 def test_a_reclaimed_part_that_partly_left_averages_an_add_by_what_remains() -> None:
@@ -561,6 +592,53 @@ def test_a_slot_order_that_is_not_a_resting_stop_fails_closed() -> None:
         h, SlotOrderId(found.owner, found.cycle, 9, POSITION_SLOT).encode(), "1", "85"
     )
     exit_order.order_type = OrderType.MARKET
+    _restart(h)
+    sent = len(h.sent)
+    h._protective_stops.reclaim(h.ctx, h.position)
+    _assert_failed_closed(h, sent)
+
+
+def test_an_instrument_opening_after_a_restart_numbers_above_every_cycle_found() -> None:
+    """Even on a clock that has not moved past the cycle the restart found."""
+    h = _registered()
+    fill_entry(h, "1")
+    accept(h, stops(h)[0])
+    found = parse_slot_order_id(str(stops(h)[0].client_order_id))
+    assert found is not None
+    _restart(h)
+    h.now_ns = found.cycle * 1_000_000
+    h._protective_stops.reclaim(h.ctx, h.position)
+    other = NS(protective_slots=ProtectiveSlots())
+    opened = parse_slot_order_id(str(h._protective_stops._next_order_id(other, POSITION_SLOT)))
+    assert opened is not None
+    assert opened.cycle > found.cycle
+
+
+def test_a_slot_stop_without_a_trigger_price_fails_closed() -> None:
+    h = _registered()
+    fill_entry(h, "1")
+    accept(h, stops(h)[0])
+    stops(h)[0].trigger_price = None
+    _restart(h)
+    sent = len(h.sent)
+    h._protective_stops.reclaim(h.ctx, h.position)
+    _assert_failed_closed(h, sent)
+
+
+@pytest.mark.parametrize(
+    ("cycle_at_limit", "sequence"),
+    [(False, SEQUENCE_LIMIT - 1), (True, 0)],
+    ids=["last sequence", "last cycle"],
+)
+def test_slot_ids_that_leave_no_successor_fail_closed(cycle_at_limit: bool, sequence: int) -> None:
+    h = _registered()
+    fill_entry(h, "1")
+    first = stops(h)[0]
+    found = parse_slot_order_id(str(first.client_order_id))
+    assert found is not None
+    first.is_closed = True
+    cycle = CYCLE_LIMIT - 1 if cycle_at_limit else found.cycle
+    _resting(h, SlotOrderId(found.owner, cycle, sequence, POSITION_SLOT).encode(), "1", "90")
     _restart(h)
     sent = len(h.sent)
     h._protective_stops.reclaim(h.ctx, h.position)

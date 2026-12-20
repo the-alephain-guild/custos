@@ -451,16 +451,17 @@ class ProtectiveSlots:
     def repair_deadline(self, name: str) -> int:
         return self.repair_deadlines.get(name, 0)
 
-    def take_sequence(self, now_ms: int) -> tuple[int, int]:
+    def take_sequence(self, now_ms: int, *, floor: int = -1) -> tuple[int, int]:
         """The cycle and sequence of the next slot order.
 
         A flat position's first order opens a new cycle, numbered from ``now_ms`` and
-        above every earlier one. The sequence is the milliseconds since the cycle
+        above every earlier one and above ``floor``, the highest cycle the strategy's
+        other instruments have taken. The sequence is the milliseconds since the cycle
         began, or one more than the last when that is higher, so it keeps growing
         across a restart that only knows the orders still open.
         """
         if self.cycle is None:
-            self.cycle = max(now_ms, self._last_cycle + 1)
+            self.cycle = max(now_ms, self._last_cycle + 1, floor + 1)
             self._last_cycle = self.cycle
             self.next_sequence = 0
         sequence = max(self.next_sequence, now_ms - self.cycle)
