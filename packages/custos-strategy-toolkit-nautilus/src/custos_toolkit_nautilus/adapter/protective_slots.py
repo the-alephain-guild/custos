@@ -297,6 +297,17 @@ class ProtectiveSlots:
         self.cycle: int | None = None
         self.next_sequence = 0
         self._last_cycle = -1
+        # The position as the toolkit counts it from its fills: side, quantity, and
+        # what it cost, weighted at each fill's exact price. None for a cost that is
+        # not known (a position found after a restart without a record of it).
+        self.held_long: bool | None = None
+        self.held_quantity = Decimal("0")
+        self.held_average: Decimal | None = Decimal("0")
+
+    @property
+    def last_cycle(self) -> int:
+        """The highest cycle these slots have taken or adopted."""
+        return self._last_cycle
 
     @property
     def position(self) -> ProtectiveSlot:
@@ -328,6 +339,36 @@ class ProtectiveSlots:
         own = max(quantity - parts, Decimal("0"))
         self._position.shrink_own_to(own)
         return shrunk
+
+    def track_fill(self, *, is_long: bool | None, quantity_after: Decimal, price: Decimal) -> None:
+        """A fill left the position at ``quantity_after`` on side ``is_long``.
+
+        A fill that grows the position on its side is weighted into the cost at
+        ``price``; an exit leaves the cost as it was; a fill that opens a position, or
+        takes it through zero to the other side, starts the cost at ``price``.
+        """
+        before = self.held_quantity
+        if quantity_after <= 0 or is_long is None:
+            self.held_long = None
+            self.held_quantity = Decimal("0")
+            self.held_average = Decimal("0")
+            return
+        if self.held_long is None or before <= 0 or is_long != self.held_long:
+            self.held_long = is_long
+            self.held_quantity = quantity_after
+            self.held_average = price
+            return
+        if quantity_after > before and self.held_average is not None:
+            added = quantity_after - before
+            self.held_average = (self.held_average * before + price * added) / quantity_after
+        self.held_quantity = quantity_after
+
+    def restore_held(self, *, is_long: bool, quantity: Decimal, average: Decimal | None) -> None:
+        """The position is ``quantity`` on side ``is_long`` at ``average``, as recorded
+        elsewhere; None when what it cost is not known."""
+        self.held_long = is_long
+        self.held_quantity = quantity
+        self.held_average = average
 
     def record_position_fill(self, quantity: Decimal, price: Decimal) -> None:
         """An entry made for the position-wide slot filled ``quantity`` at ``price``."""
@@ -504,3 +545,6 @@ class ProtectiveSlots:
         self.unreclaimed = False
         self.cycle = None
         self.next_sequence = 0
+        self.held_long = None
+        self.held_quantity = Decimal("0")
+        self.held_average = Decimal("0")

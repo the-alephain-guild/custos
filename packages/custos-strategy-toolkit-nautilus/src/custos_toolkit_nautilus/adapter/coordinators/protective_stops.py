@@ -251,8 +251,16 @@ class ProtectiveStopCoordinator:
         position-wide slot to the position the venue now reports."""
         s = self._strategy
         slots = ctx.protective_slots
-        slots.see_price(Decimal(str(event.last_px)), int(event.ts_event))
+        fill_price = Decimal(str(event.last_px))
+        slots.see_price(fill_price, int(event.ts_event))
         quantity = Decimal(str(event.last_qty))
+        # The engine applied the fill to the position before reporting it.
+        held = s.cache.positions_open(instrument_id=ctx.instrument_id)
+        slots.track_fill(
+            is_long=held[0].is_long if held else None,
+            quantity_after=Decimal(str(held[0].quantity)) if held else Decimal("0"),
+            price=fill_price,
+        )
         retired_from = slots.retired_from(event.client_order_id)
         owner = slots.owner_of(event.client_order_id)
         # The fill is accounted first, so whatever is covered next sees the slot as
@@ -471,6 +479,10 @@ class ProtectiveStopCoordinator:
         """
         s = self._strategy
         slots = ctx.protective_slots
+        # The venue says how much is held, not what it cost.
+        slots.restore_held(
+            is_long=position.is_long, quantity=Decimal(str(position.quantity)), average=None
+        )
         owner = owner_token(str(s.strategy_id))
         side = stop_side(position.is_long)
         cash_account = read_cash_account(s.cache, ctx.instrument_id, s.log.warning)
