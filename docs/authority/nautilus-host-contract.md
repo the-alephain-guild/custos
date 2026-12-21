@@ -113,12 +113,23 @@ or logged for it, and it gets none of what follows.
   is the daemon's `--production-state-root`. The id must be written as a canonical UUID.
   Every level is checked by the toolkit's own rules: a real directory, owned by this
   user or root, writable by nobody else, under parents that are the same (a root-owned
-  sticky parent excepted). A missing one is made with mode `0700` and synced into its
-  parent; one that is there and unfit is refused under
-  `protective_checkpoint_directory_unsafe`, not put right. The sandbox keeps no position
-  over a restart and gets none. It is separate from the runner's state database: the
-  toolkit writes its file from inside the strategy's callbacks and under its own lock,
-  and that database admits its registered tables only.
+  sticky parent excepted). A missing one under the state root is made with mode `0700`;
+  the state root itself is not made. At every deployment each level is synced into its
+  parent, also one that was there: an earlier attempt may have made it and failed before
+  that. The sandbox keeps no position over a restart and gets none. It is separate from
+  the runner's state database: the toolkit writes its file from inside the strategy's
+  callbacks and under its own lock, and that database admits its registered tables only.
+- **A directory found unfit** is refused for good, under
+  `protective_checkpoint_directory_unsafe`, and not put right: a level that is a link or
+  no directory, belongs to somebody else, or can be written to by others. **One that could
+  not be looked at or made** is tried again like any dependency that is not available. So
+  is one the system answers an error for, one access to is denied, and one that is not
+  there, such as a state root on a volume not mounted yet. None of these says that the
+  directory breaks a rule, and a refusal for good would leave the instance down for what
+  may pass. If it does not pass, the command runs out of attempts as for any dependency.
+- **This holds for every toolkit strategy** on testnet and live, whatever its stop mode:
+  the host does not read the mode, though only `sl_tp_mode: strategy` uses the directory.
+  A state root whose parent directories others can write to stops all of them.
 - **Without a state root** testnet and live declare the environment only and log
   `protective_checkpoint_directory_not_declared`. The toolkit then takes whatever it
   finds at a start strictly: an instrument with a position or with stops of its own is
@@ -144,7 +155,9 @@ Papertrade opening and the local host declare the environment only, a local run 
 One process writes a checkpoint directory. The toolkit locks it when the strategy
 starts and lets go when the strategy is disposed of, so the host disposes of every node
 whose run is over, also one that ended or failed without a stop. The instance's next
-run in the same process then finds the directory free.
+run in the same process then finds the directory free. The lock is let go in the
+toolkit's `on_dispose`: a strategy that overrides it must call `super().on_dispose()`,
+or its instance cannot be started again before the runner is restarted.
 
 ## Signed opening preparation
 

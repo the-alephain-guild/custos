@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -61,7 +62,8 @@ def declare_run(
     """Declare the run environment and, on testnet and live with a state root, the
     instance's checkpoint directory. Raises ``EngineDeploymentRefused`` for a toolkit
     build without checkpoints on testnet or live and for a directory that does not meet
-    the checks."""
+    the checks, and ``EngineDependencyUnavailable``, which is tried again, for one that
+    could not be looked at or made."""
     declare_environment = getattr(strategy, "declare_run_environment", None)
     if not callable(declare_environment):
         return
@@ -87,7 +89,7 @@ def declare_run(
         )
         return
     directory = prepare_checkpoint_directory(state_root, instance_id)
-    declare_directory(directory)
+    _judged(declare_directory, directory)
     _log.info(
         "protective_checkpoint_directory_declared",
         deployment_instance_id=instance_id,
@@ -101,7 +103,8 @@ def prepare_checkpoint_directory(state_root: Path, instance_id: str) -> Path:
     Every level is checked by the toolkit's own rules (a real directory, owned by this
     user or root, writable by nobody else, under parents that are the same) and made with
     mode 0700 if it is not there. One that is there and does not meet them is refused, not
-    put right."""
+    put right. The state root itself is not made: a missing one may be a volume that is not
+    mounted yet, which a directory made in its place would hide."""
     try:
         canonical = str(UUID(instance_id)) == instance_id
     except ValueError:
@@ -111,7 +114,10 @@ def prepare_checkpoint_directory(state_root: Path, instance_id: str) -> Path:
             "protective_checkpoint_instance_invalid",
             "a checkpoint directory is named by the deployment instance's canonical UUID",
         )
-    _checked(state_root)
+    # Lazy, like every use of the toolkit here: this module is importable without it.
+    from custos_toolkit_nautilus.adapter.protective_checkpoint import check_directory
+
+    _judged(check_directory, state_root)
     directory = state_root
     for part in (*PROTECTIVE_CHECKPOINTS.parts, instance_id):
         parent, directory = directory, directory / part
@@ -121,16 +127,16 @@ def prepare_checkpoint_directory(state_root: Path, instance_id: str) -> Path:
             raise EngineDependencyUnavailable(
                 f"the checkpoint directory {directory} cannot be made ({error.strerror})"
             ) from None
-        _checked(directory)
+        _judged(check_directory, directory)
     return directory
 
 
 def _make_private(parent: Path, directory: Path) -> None:
-    try:
+    with suppress(FileExistsError):
         os.mkdir(directory, mode=0o700)
-    except FileExistsError:
-        return
     # So that a crash right after the first checkpoint does not take the directory with it.
+    # Also for one that is there: an earlier attempt may have made it and got no further, and
+    # syncing what is below it does not save its own entry in the parent.
     descriptor = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         os.fsync(descriptor)
@@ -138,15 +144,20 @@ def _make_private(parent: Path, directory: Path) -> None:
         os.close(descriptor)
 
 
-def _checked(directory: Path) -> None:
-    # Lazy, like every use of the toolkit here: this module is importable without it.
+def _judged(look: Callable[[Path], object], directory: Path) -> None:
+    """Have ``look`` judge ``directory`` by the toolkit's rules. One found unfit stays so
+    until somebody changes it: the deployment is refused for good. One that could not be
+    looked at (an error of the disk, access denied, not there) is not known to be unfit, and
+    the deployment is tried again."""
     from custos_toolkit_nautilus.adapter.protective_checkpoint import (
         CheckpointDirectoryError,
-        check_directory,
+        CheckpointDirectoryUnreadable,
     )
 
     try:
-        check_directory(directory)
+        look(directory)
+    except CheckpointDirectoryUnreadable as error:
+        raise EngineDependencyUnavailable(str(error)) from None
     except CheckpointDirectoryError as error:
         raise EngineDeploymentRefused(
             "protective_checkpoint_directory_unsafe", str(error)

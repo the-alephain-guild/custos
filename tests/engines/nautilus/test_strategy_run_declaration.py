@@ -8,6 +8,7 @@ deployment built nothing and holds nothing.
 from __future__ import annotations
 
 import asyncio
+import errno
 import gc
 import inspect
 import os
@@ -21,6 +22,7 @@ from structlog.testing import capture_logs
 
 pytest.importorskip("nautilus_trader")
 
+from custos_toolkit_nautilus.adapter import protective_checkpoint  # noqa: E402
 from nautilus_trader.common import Environment  # noqa: E402
 from nautilus_trader.config import LoggerConfig  # noqa: E402
 from nautilus_trader.live import LiveNode  # noqa: E402
@@ -373,6 +375,104 @@ def test_every_level_made_is_synced_into_its_parent(root, monkeypatch) -> None:
     parents = (root, root / "state", leaf.parent)
     assert synced == [path.stat().st_ino for path in parents]
     assert UUID(leaf.name) == UUID(_INSTANCE)
+
+
+@pytest.mark.parametrize("call", ["open", "fsync"])
+@pytest.mark.parametrize("level", [0, 1, 2])
+def test_a_level_made_and_not_synced_is_synced_by_the_next_attempt(
+    root, monkeypatch, call, level
+) -> None:
+    """It is there by then. Whether its parent was synced after it was made, nothing says."""
+    leaf = _directory(root, {"deployment_instance_id": _INSTANCE})
+    parents = [root, root / "state", leaf.parent]
+    failing, synced = [True], []
+    opened, fsync = os.open, os.fsync
+
+    def fails_at_the_level(path) -> bool:
+        return failing[0] and Path(path) == parents[level]
+
+    def open_(path, flags, *args, **options):
+        if call == "open" and flags & os.O_DIRECTORY and fails_at_the_level(path):
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return opened(path, flags, *args, **options)
+
+    def fsync_(descriptor: int) -> None:
+        inode = os.fstat(descriptor).st_ino
+        if call == "fsync" and failing[0] and inode == parents[level].stat().st_ino:
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        synced.append(inode)
+        fsync(descriptor)
+
+    monkeypatch.setattr(strategy_run_declaration.os, "open", open_)
+    monkeypatch.setattr(strategy_run_declaration.os, "fsync", fsync_)
+    with pytest.raises(EngineDependencyUnavailable, match="cannot be made"):
+        prepare_checkpoint_directory(root, _INSTANCE)
+    failing[0] = False
+    synced.clear()
+    assert prepare_checkpoint_directory(root, _INSTANCE) == leaf
+    assert synced == [path.stat().st_ino for path in parents]
+
+
+def _once(monkeypatch, at: Path, code: int) -> None:
+    """The next look at ``at`` fails, and only that one."""
+    lstat, left = Path.lstat, [True]
+
+    def fails(self: Path):
+        if self == at and left:
+            left.clear()
+            raise OSError(code, os.strerror(code))
+        return lstat(self)
+
+    monkeypatch.setattr(Path, "lstat", fails)
+
+
+@pytest.mark.parametrize("code", [errno.EIO, errno.EACCES, errno.ENOENT], ids=errno.errorcode.get)
+@pytest.mark.parametrize("where", ["above the root", "the root", "its own"])
+async def test_a_directory_that_could_not_be_looked_at_is_a_failure_that_may_pass(
+    root, monkeypatch, where, code
+) -> None:
+    """Nothing is known to be wrong with it: the next attempt deploys."""
+    spec = _of("testnet")
+    at = {"above the root": root.parent, "the root": root, "its own": _directory(root, spec)}
+    strategy, host = _Toolkit(spec), _host(root)
+    _once(monkeypatch, at[where], code)
+    with pytest.raises(EngineDependencyUnavailable, match=os.strerror(code)):
+        await _deploy(host, spec, strategy)
+    assert FakeBuilder.instances == [] and host._active_nodes == {}
+    await _deploy(host, spec, _Toolkit(spec))
+    await host.stop(spec["deployment_instance_id"])
+
+
+@pytest.mark.parametrize(
+    ("kind", "raised"),
+    [
+        ("CheckpointDirectoryUnreadable", EngineDependencyUnavailable),
+        ("CheckpointDirectoryError", EngineDeploymentRefused),
+    ],
+)
+async def test_what_the_strategy_finds_of_the_directory_is_told_apart_too(
+    root, kind, raised
+) -> None:
+    """It looks again when it is told, right after the host did."""
+
+    class _LooksAgain(_Toolkit):
+        def declare_checkpoint_directory(self, path: Path) -> None:
+            raise getattr(protective_checkpoint, kind)(path, "a test")
+
+    spec = _of("testnet")
+    host = _host(root)
+    with pytest.raises(raised, match="a test"):
+        await _deploy(host, spec, _LooksAgain(spec))
+    assert FakeBuilder.instances == [] and host._active_nodes == {}
+
+
+async def test_a_state_root_that_is_not_there_is_a_failure_that_may_pass(root) -> None:
+    """A volume not mounted yet. It is not made: only what goes under it is."""
+    root.rmdir()
+    spec = _of("testnet")
+    with pytest.raises(EngineDependencyUnavailable, match="cannot be read"):
+        await _deploy(_host(root), spec, _Toolkit(spec))
+    assert not root.exists()
 
 
 # ---- the reconciliation --------------------------------------------------------------------
