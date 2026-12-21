@@ -425,7 +425,6 @@ class CheckpointKeeper:
         asks for: which instrument is quarantined is not known yet. Only the slots' own
         orders and cancels, which the recovery decides, go out."""
         self._unjudged = True
-        self._start_failed = False
 
     def start_judged(self) -> None:
         """The start's recovery is over: the strategy's calls are judged by what is
@@ -926,7 +925,7 @@ class CheckpointKeeper:
         """Whether a cancel of all of ``instrument_id``'s orders may go out as one: the
         start has judged what it found, and it is not quarantined or its position is being
         closed."""
-        return not self._start_keeps(instrument_id) and (
+        return not self._unjudged and (
             str(instrument_id) not in self._frozen or self._being_closed(instrument_id)
         )
 

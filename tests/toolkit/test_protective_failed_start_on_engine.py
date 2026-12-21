@@ -262,6 +262,53 @@ def test_what_was_never_judged_stays_as_it_is_after_the_failure(tmp_path, place,
     assert seen["answer"] in (None, False)
 
 
+@pytest.mark.parametrize("run", ["testnet", "backtest"])
+def test_with_nothing_left_to_judge_nothing_is_held_back_after_the_failure(tmp_path, run) -> None:
+    """The start had judged everything as recorded before it failed, or is a backtest's,
+    which judges nothing."""
+    seen: dict = {}
+
+    def start_again(s: _Logged, ctx) -> None:
+        _found(s, ctx, seen)
+        _fail_to_start(s, _PLACES["the hook" if run == "backtest" else "after the judgement"])
+        order = _limit(s)
+        seen["answer"], seen["entry"] = s.submit_order(order), order.client_order_id
+        s.cancel_order(seen["stop"])
+        _later(s, 1000, "look", lambda: look(s))
+
+    def look(s: _Logged) -> None:
+        seen["now"] = [_status(s, seen[name]) for name in ("entry", "stop")]
+
+    directory = _private(tmp_path.resolve() / "checkpoint") if run == "testnet" else None
+    strategy = _strategy(tmp_path, {0: _enter("600")}, {1: start_again}, run=None, directory=None)
+    if directory is None:
+        strategy.declare_run_environment(run, use_reduce_only=True)
+    else:
+        strategy.declare_run_environment(run)
+        strategy.declare_checkpoint_directory(directory)
+    _run(_engine(strategy, _bars(4)))
+    assert (seen["answer"], seen["now"]) == (None, ["ACCEPTED", "CANCELED"])
+
+
+def test_a_flattens_close_in_a_list_gets_no_leave_after_the_failure(tmp_path) -> None:
+    """It goes out by itself, as everywhere."""
+    seen: dict = {}
+
+    def start_again(s: _Logged, ctx) -> None:
+        _found(s, ctx, seen)
+        _fail_to_start(s, _PLACES["the hook"])
+        s.order_tracker_for(_INSTRUMENT.id).record_reduce_only_refusal()
+        s.prepare_shutdown("flatten")
+        held = _holding(s)
+        s.close_all_positions_with_fallback(_INSTRUMENT.id)
+        del s.submit_order
+        seen["answer"] = s.submit_order_list(held)
+        _later(s, 1000, "look", lambda: seen.update(held=_held(s)))
+
+    _run(_engine(_strategy(tmp_path, {0: _enter("600")}, {1: start_again}), _bars(4)))
+    assert (seen["answer"], seen["held"]) == (False, [D("6")])
+
+
 def test_a_close_nobody_declared_gets_no_leave_after_the_failure(tmp_path) -> None:
     """The plain form of a runner's containment is an order like any other then."""
     seen: dict = {}
