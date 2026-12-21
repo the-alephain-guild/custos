@@ -123,6 +123,7 @@ async def test_nothing_is_confirmed_and_the_node_is_released(
     (said,) = [e for e in events if e["event"] == "nt_shutdown_policy_not_carried_out"]
     assert (said["log_level"], said["position_policy"]) == ("warning", position_policy)
     assert not runs.strategy._started
+    assert runs.strategy._shutdown_position_policy == "preserve"
     assert (runs.held, _open(runs)) == ([6.0], left)
     # What is left at the venue is not known, which is not the same as nothing.
     assert runs.host.stop_residue(runs.instance) is None

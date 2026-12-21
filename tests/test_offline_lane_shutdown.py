@@ -211,6 +211,18 @@ async def test_a_flatten_cut_short_is_no_clean_shutdown(tmp_path: Path, asked_be
     assert (last["health"], last["stop_summary"]["outcome"]) == ("unhealthy", "flatten_unfinished")
 
 
+async def test_a_run_still_there_is_not_said_to_have_lost_its_node(tmp_path: Path) -> None:
+    """The flatten cut short was an earlier run's, and this one does not stop in time."""
+    lane, stop, engine, jetstream, _ = await _start(
+        tmp_path, [_message()], engine_type=_CutShortEngine, shutdown_deadline=0.05
+    )
+    await _until(lambda: engine.deployed)
+    engine.unfinished, engine.stop_delay = True, 5
+    stop.set()
+    assert await asyncio.wait_for(lane, timeout=2) == 1
+    assert _statuses(jetstream)[-1]["stop_summary"]["outcome"] == "stop_timed_out"
+
+
 async def test_a_failing_stop_does_not_skip_the_other_deployments(tmp_path: Path) -> None:
     lane, stop, engine, _, _ = await _start(tmp_path, [_message("first"), _message("second")])
     await _until(lambda: len(engine.deployed) == 2)

@@ -191,6 +191,7 @@ async def test_a_flatten_cut_short_by_the_end_of_the_run_is_said_to_be_unfinishe
     assert not again.node_was_running and not again.stopped_gracefully
     assert "nt_stop_flatten_still_unfinished" in _events(events)
     assert runs.host.flatten_unfinished(runs.instance)
+    assert runs.host.stop_residue(runs.instance) is None, "what is left is not known"
 
 
 async def test_the_next_run_guards_what_a_cut_short_flatten_left_and_can_close_it(runs) -> None:
@@ -262,6 +263,31 @@ async def test_a_run_that_ends_in_the_last_wait_is_judged_by_what_it_left(runs, 
     assert runs.host.flatten_unfinished(runs.instance) is held
 
 
+async def test_a_run_that_goes_on_is_not_flat_for_having_been_seen_so_once(runs) -> None:
+    """An order may still be on its way back to it: only a run that is over has said all."""
+    await runs.deploy(policy=_policy("flatten"))
+    watched = _Watched(runs, leased=False)
+    runs.host._shutdown_policies[runs.instance] = nautilus_host._ShutdownPolicy("flatten", 0.02)
+    runs.host._shutdown_poll_secs = 0.1
+    with pytest.raises(RuntimeError, match="flatten confirmation timed out"):
+        await watched.stop()
+    watched.assert_kept()
+
+
+async def test_a_run_whose_end_cannot_be_read_leaves_the_flatten_unfinished(runs) -> None:
+    await runs.deploy(policy=_policy("flatten"))
+    watched = _Watched(runs, leased=False)
+    await _while_signing(watched, "over")
+
+    def unreadable(_runtime):
+        raise RuntimeError("shutdown venue state could not be confirmed")
+
+    runs.host._open_venue_state = unreadable
+    with pytest.raises(EngineFlattenUnfinished):
+        await watched.stop()
+    watched.assert_released()
+
+
 @pytest.mark.parametrize("held", [False, True])
 async def test_a_stop_cancelled_as_the_run_ends_is_unfinished_only_if_something_is_left(
     runs, held
@@ -281,8 +307,10 @@ async def test_a_stop_cancelled_as_the_run_ends_is_unfinished_only_if_something_
 
 
 async def test_a_close_that_went_out_before_its_answer_failed_leaves_nothing(runs) -> None:
-    """The run ended with it, and the cache has the position closed by then."""
+    """The run ended with it, and the cache has the position closed by then: also one that an
+    earlier run had left."""
     await _entered(runs, policy=_policy("flatten"))
+    runs.host._unfinished_flattens.add(runs.instance)
     watched = _Watched(runs, leased=False)
     closes = runs.host.flatten_positions
 
@@ -580,6 +608,22 @@ async def test_a_reap_that_is_cancelled_itself_leaves_nobody_waiting(
     node.released.set()
     for _ in range(5):
         await asyncio.sleep(0)
+    assert node.disposed
+    await _runs_again(host, spec, instance)
+
+
+async def test_a_run_that_fails_at_last_is_reaped_as_any_other(monkeypatch) -> None:
+    host, spec, instance, node = await _outlasting(monkeypatch)
+    waits = node.released.wait
+
+    async def fails() -> None:
+        await waits()
+        raise RuntimeError("the event loop of the node died")
+
+    node.released.wait = fails
+    boundary = await host.stop_at_boundary(instance)
+    node.released.set()
+    assert await asyncio.wait_for(boundary.reap, timeout=2) > boundary.stop_requested_at
     assert node.disposed
     await _runs_again(host, spec, instance)
 

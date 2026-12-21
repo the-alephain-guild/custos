@@ -29,6 +29,9 @@ from custos.core.engine_protocol import (  # noqa: E402
 )
 from custos.core.execution_reservation_store import RunnerOpeningGateClosed  # noqa: E402
 from custos.engines.nautilus.host import NtTradingNodeHost  # noqa: E402
+from custos.engines.nautilus.runner_safety import (  # noqa: E402
+    NautilusCachedOrderSemantics,
+)
 from tests.engines.nautilus.test_protective_stops_through_the_host import (  # noqa: E402
     _dropped_on_this_thread,  # noqa: F401 - what a module of real strategies needs
     _entered,
@@ -155,15 +158,16 @@ async def test_what_could_add_risk_is_withdrawn_all_the_same(runs) -> None:
     assert runs.held == [6.0]
 
 
+@pytest.mark.parametrize("ready", [True, False], ids=["ready", "never ready"])
 @pytest.mark.parametrize("adds_risk", [True, False], ids=["entries", "what only reduces"])
 async def test_with_nothing_held_a_shut_gate_does_not_keep_the_stop_from_ending(
-    runs, adds_risk
+    runs, adds_risk, ready
 ) -> None:
     """Orders alone protect nothing, whatever they would do, and cancels pass."""
     await runs.deploy(policy=_FLATTEN)
     _limit(runs, OrderSide.BUY, "50")
     _limit(runs, OrderSide.BUY, "49")
-    _gated(runs, "awaiting release")
+    _gated(runs, "awaiting release", ready=ready)
     if not adds_risk:
         runs.host._risk_increasing_orders = lambda *_args: []
     boundary = await asyncio.wait_for(runs.host.stop_at_boundary(runs.instance), timeout=5)
@@ -243,6 +247,22 @@ async def test_the_first_stop_of_a_process_says_that_the_position_is_bare(runs) 
     assert not refused.protection_withdrawn and not refused.position_protected
     (said,) = [e for e in events if e["event"] == "nt_shutdown_flatten_not_admitted"]
     assert said["position_protected"] is False
+
+
+async def test_a_position_whose_stops_cannot_be_read_is_not_called_protected(
+    runs, monkeypatch
+) -> None:
+    await _entered(runs, policy=_FLATTEN)
+    _gated(runs, "awaiting release")
+
+    def unreadable(*_args) -> bool:
+        raise RuntimeError("order leaves quantity is not a decimal")
+
+    monkeypatch.setattr(NautilusCachedOrderSemantics, "position_is_protected", unreadable)
+    with capture_logs() as events:
+        refused = await _stop_refused(runs)
+    assert not refused.position_protected
+    assert "nt_position_protection_unjudged" in [e["event"] for e in events]
 
 
 # ---- a run that was never ready --------------------------------------------------------------

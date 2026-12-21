@@ -614,6 +614,26 @@ def test_an_unfit_parent_above_one_that_was_not_shown_is_said(
     assert type(refused.value) is CheckpointDirectoryError
 
 
+def test_a_parent_that_cannot_be_one_is_said_before_one_that_was_not_shown(
+    directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    child = _private(directory / "child")
+    _lstat_fails(monkeypatch, child, errno.EIO)
+    _lstat_fails(monkeypatch, directory, errno.ELOOP)
+    with pytest.raises(CheckpointDirectoryError, match=os.strerror(errno.ELOOP)) as refused:
+        check_directory(child)
+    assert type(refused.value) is CheckpointDirectoryError
+
+
+def test_a_sticky_directory_open_to_all_is_a_parent_only() -> None:
+    root_tmp = Path(os.path.realpath("/tmp"))
+    value = root_tmp.lstat()
+    if not (value.st_uid == 0 and value.st_mode & stat.S_ISVTX and value.st_mode & 0o002):
+        pytest.skip(f"{root_tmp} is not a root-owned sticky directory open to all")
+    with pytest.raises(CheckpointDirectoryError, match="refused: writable by group or others"):
+        check_directory(root_tmp)
+
+
 @pytest.mark.parametrize("ask", [check_directory, checkpoint_module.CheckpointDirectory.open])
 def test_a_directory_not_there_under_parents_that_are_fit_may_come(directory: Path, ask) -> None:
     with pytest.raises(CheckpointDirectoryUnreadable, match="No such file") as refused:

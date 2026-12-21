@@ -151,14 +151,56 @@ async def test_a_preserving_stop_leaves_a_protective_order_on_its_way(slow) -> N
 
 
 async def test_a_flatten_waits_for_its_own_close_and_does_not_withdraw_it(slow) -> None:
-    """The close is on its way far longer than the host waits before it would ask again."""
+    """The close is on its way far longer than the host waits before it would ask again. And it
+    is not sent before the venue has said that the stop is gone."""
     strategy = await _entered_slowly(slow, "flatten")
     (stop,) = _open(slow)
     slow.host._shutdown_close_retry_secs = 0
+    slow.host._containment_confirm_secs = 0
     asked = _cancelled(strategy)
+    closes, resting = slow.host.flatten_positions, []
+
+    async def closes_with(*args) -> None:
+        resting.append(_open(slow))
+        await closes(*args)
+
+    slow.host.flatten_positions = closes_with
     await asyncio.wait_for(slow.stop(), timeout=10)
     assert slow.held == [] and slow.resting == []
     assert set(asked) == {stop}
+    assert resting and not any(resting)
+
+
+async def test_an_entry_on_its_way_is_withdrawn_while_no_close_would_go_out(slow) -> None:
+    strategy = await _entered_slowly(slow, "flatten")
+    slow.venue.quiet = True
+    entry = _limit(slow, OrderSide.BUY, "50")
+    await _turns(3)
+    slow.venue.tick()
+    assert _status(slow, entry) == "SUBMITTED"
+    asked = _cancelled(strategy)
+    _gated(slow, "awaiting release")
+    refused = await _stop_refused(slow)
+    assert refused.position_protected and asked == [entry]
+
+
+async def test_containment_is_not_confirmed_over_an_entry_it_could_not_ask_about(slow) -> None:
+    """The account's allowance of requests is spent, so its cancel waits for a later one."""
+    await slow.deploy()
+    slow.venue.quiet = True
+    slow.host._containment_confirm_secs = 0.02
+    entry = _limit(slow, OrderSide.BUY, "50")
+    await _turns(3)
+    slow.venue.tick()
+    slow.strategy.cancel_order = lambda *_args: None
+    with capture_logs() as events:
+        await slow.host.flatten_positions(slow.instance, "drawdown_breach")
+    assert _status(slow, entry) == "SUBMITTED"
+    names = [e["event"] for e in events]
+    assert "nt_containment_not_confirmed" in names and "nt_containment_confirmed" not in names
+    del slow.strategy.cancel_order
+    slow.venue.quiet = False
+    await slow.stop()
 
 
 async def test_containment_withdraws_an_entry_on_its_way_and_waits_for_the_word(slow) -> None:
@@ -230,7 +272,8 @@ async def test_containment_does_not_withdraw_its_own_close_beside_a_protective_s
 
 def test_the_orders_judged_are_the_open_the_unanswered_and_the_emulated_each_once() -> None:
     resting, changing, sent, held = (
-        SimpleNamespace(client_order_id=name) for name in ("resting", "changing", "sent", "held")
+        SimpleNamespace(client_order_id=name, is_reduce_only=False)
+        for name in ("resting", "changing", "sent", "held")
     )
     cache = SimpleNamespace(
         positions_open=lambda: ["position"],
@@ -238,8 +281,12 @@ def test_the_orders_judged_are_the_open_the_unanswered_and_the_emulated_each_onc
         orders_inflight=lambda: [changing, sent],
         orders_emulated=lambda: [held],
     )
-    positions, orders = NtTradingNodeHost._open_venue_state(SimpleNamespace(cache=cache))
+    runtime = SimpleNamespace(cache=cache)
+    positions, orders = NtTradingNodeHost._open_venue_state(runtime)
     assert (positions, orders) == (["position"], [resting, changing, sent, held])
+    # One that is being changed rests there. One nobody can judge counts as adding risk.
+    split = NtTradingNodeHost()._resting_and_adding("instance", runtime, orders)
+    assert split == ([resting, changing, held], [sent])
 
 
 # ---- orders that filled in part --------------------------------------------------------------
