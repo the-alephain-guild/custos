@@ -175,6 +175,10 @@ class _PlainOrder:
     instrument_id: str = "vBTC_vUSDC.SODEX_SPOT"
     strategy_id: str = "S-1"
 
+    @property
+    def leaves_qty(self) -> str:
+        return self.quantity
+
 
 class _SlowClose(_ShutdownAwareStrategy):
     def close_all_positions_with_fallback(self, instrument_id: str) -> None:

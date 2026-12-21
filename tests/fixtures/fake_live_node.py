@@ -27,6 +27,15 @@ class FakeCache:
     def __init__(self) -> None:
         self.positions: list = []
         self.orders: list = []
+        # Sent and not answered yet, and held by the emulator: neither is open.
+        self.in_flight: list = []
+        self.emulated: list = []
+
+    def orders_inflight(self) -> list:
+        return list(self.in_flight)
+
+    def orders_emulated(self) -> list:
+        return list(self.emulated)
 
     def positions_open(self, instrument_id=None) -> list:
         if instrument_id is None:

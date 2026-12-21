@@ -3020,24 +3020,46 @@ class NtTradingNodeHost:
 
     @staticmethod
     def _open_venue_state(runtime: _NodeRuntime) -> tuple[list, list]:
+        """The open positions, and every order that may still trade, each once: those that
+        rest at the venue, those it has not answered yet and those the emulator holds."""
+        cache = runtime.cache
         try:
-            positions = list(runtime.cache.positions_open())
-            orders = list(runtime.cache.orders_open())
+            positions = list(cache.positions_open())
+            orders = {
+                str(order.client_order_id): order
+                for group in (cache.orders_open, cache.orders_inflight, cache.orders_emulated)
+                for order in group()
+            }
         except Exception as exc:  # noqa: BLE001 - an unreadable venue cache is not confirmation
             raise RuntimeError("shutdown venue state could not be confirmed") from exc
-        return positions, orders
+        return positions, list(orders.values())
 
-    @staticmethod
-    def _orders_in_flight(runtime: _NodeRuntime) -> bool:
-        """Whether an order was sent that the venue had not answered yet, which is not open."""
-        in_flight = getattr(runtime.cache, "orders_inflight", None)
-        return callable(in_flight) and bool(in_flight())
+    def _resting_and_adding(
+        self, deployment_instance_id: str, runtime: _NodeRuntime, orders: list
+    ) -> tuple[list, list]:
+        """Those of ``orders`` that are at rest, and those not answered yet that could add
+        exposure.
+
+        For whoever closes the position. Its close is on its way until it is answered, beside
+        the protection still there: judged together, one of the two would be one too many, and
+        the close would be withdrawn. So the ones on their way are judged by themselves, and
+        one that only reduces is in neither list: it is waited for."""
+        open_ids = {str(order.client_order_id) for order in runtime.cache.orders_open()}
+        unanswered = [
+            order
+            for order in runtime.cache.orders_inflight()
+            if str(order.client_order_id) not in open_ids
+        ]
+        unanswered_ids = {str(order.client_order_id) for order in unanswered}
+        resting = [order for order in orders if str(order.client_order_id) not in unanswered_ids]
+        return resting, self._risk_increasing_orders(deployment_instance_id, runtime, unanswered)
 
     @staticmethod
     def _risk_increasing_orders(
         deployment_instance_id: str, runtime: _NodeRuntime, orders: list
     ) -> list:
-        """The working orders that could add exposure, judged as the submission gate does.
+        """The working orders that could add exposure, judged as the submission gate does,
+        except that an order at work is judged by what is left of it to fill.
 
         By what each order would do to its strategy's open position, not by its
         reduce-only flag: a spot venue refuses that flag, so its exits carry none, and
@@ -3058,8 +3080,8 @@ class NtTradingNodeHost:
             try:
                 instrument_id = semantics.order_instrument_id(order)
                 already = claimed.get(instrument_id, Decimal(0))
-                if semantics.order_is_risk_reducing(order, already):
-                    claimed[instrument_id] = already + semantics.order_quantity(order)
+                if semantics.resting_order_is_risk_reducing(order, already):
+                    claimed[instrument_id] = already + semantics.resting_quantity(order)
                     continue
             except Exception as exc:  # noqa: BLE001 - unjudged counts as risk-increasing
                 _log.error(
@@ -3164,7 +3186,7 @@ class NtTradingNodeHost:
             over = runtime.task.done()
             positions, orders = self._open_venue_state(runtime)
             positions = self._without_dust(deployment_instance_id, runtime, positions)
-            if over and (positions or orders or self._orders_in_flight(runtime)):
+            if over and (positions or orders):
                 raise EngineFlattenUnfinished
             if not positions and not orders:
                 stable_polls = self._shutdown_stable_polls if over else stable_polls + 1
@@ -3181,6 +3203,8 @@ class NtTradingNodeHost:
             instrument_ids = self._instrument_ids(positions, orders)
             if not instrument_ids:
                 raise RuntimeError("shutdown venue state has no instrument identity")
+            resting, on_the_way = self._resting_and_adding(deployment_instance_id, runtime, orders)
+            orders = resting + on_the_way
 
             # Resting protection is canceled before the close so Binance does not
             # reject the exact reduce-only market close with -2022. A just-submitted
@@ -3199,9 +3223,9 @@ class NtTradingNodeHost:
                 protective: list = []
                 if positions and self._close_gate(deployment_instance_id) is not None:
                     # What could add risk goes first, and whatever the gate says of a close.
-                    adding = self._risk_increasing_orders(deployment_instance_id, runtime, orders)
-                    protective = [o for o in orders if all(o is not other for other in adding)]
-                    orders = adding
+                    adding = self._risk_increasing_orders(deployment_instance_id, runtime, resting)
+                    protective = [o for o in resting if all(o is not other for other in adding)]
+                    orders = adding + on_the_way
                 for order in orders:
                     discipline.cancel(canceler, order)
                 for order in protective:
@@ -4144,6 +4168,9 @@ class NtTradingNodeHost:
         while True:
             try:
                 positions, orders = self._open_venue_state(runtime)
+                resting, on_the_way = self._resting_and_adding(
+                    deployment_instance_id, runtime, orders
+                )
             except Exception as exc:  # noqa: BLE001 - unreadable is not confirmed
                 # Neither "it worked" nor a reason to sit here until the deadline:
                 # the cache will not answer, and waiting for it to change its mind
@@ -4156,14 +4183,16 @@ class NtTradingNodeHost:
                 )
                 return
             positions = self._without_dust(deployment_instance_id, runtime, positions)
-            risk_increasing = self._risk_increasing_orders(deployment_instance_id, runtime, orders)
+            risk_increasing = (
+                self._risk_increasing_orders(deployment_instance_id, runtime, resting) + on_the_way
+            )
             if not positions and not risk_increasing:
                 self._containment_confirmed.add(deployment_instance_id)
                 _log.info(
                     "nt_containment_confirmed",
                     deployment_instance_id=deployment_instance_id,
                     reason=reason,
-                    protective_order_count=len(orders),
+                    protective_order_count=len(resting),
                 )
                 return
             now = loop.time()
@@ -4234,6 +4263,7 @@ class NtTradingNodeHost:
         """
         try:
             _positions, orders = self._open_venue_state(runtime)
+            resting, on_the_way = self._resting_and_adding(deployment_instance_id, runtime, orders)
         except Exception as exc:  # noqa: BLE001 - closing the position outranks this
             # Containment's first duty is to close the position. An order list we
             # cannot read must not stop that from happening -- it is reported loudly
@@ -4246,7 +4276,9 @@ class NtTradingNodeHost:
                 error_type=type(exc).__name__,
             )
             return None
-        risk_increasing = self._risk_increasing_orders(deployment_instance_id, runtime, orders)
+        risk_increasing = (
+            self._risk_increasing_orders(deployment_instance_id, runtime, resting) + on_the_way
+        )
         if not risk_increasing:
             return 0
         canceler = self._canceler(runtime.strategies)

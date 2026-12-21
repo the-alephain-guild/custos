@@ -361,6 +361,20 @@ class NautilusCachedOrderSemantics:
             already_reducing,
         )
 
+    def resting_quantity(self, order: Any) -> Decimal:
+        """What is left to fill of an order that was sent."""
+        return _decimal(order.leaves_qty, field="order leaves quantity")
+
+    def resting_order_is_risk_reducing(self, order: Any, already_reducing: Decimal) -> bool:
+        """The same of an order that was sent, by what is left of it.
+
+        What it has filled is gone from the position as well, so its whole quantity says
+        more than it can still do: a sale of six that sold two of the six held would read as
+        one that sells two too many. Whether an order may go out, or be amended, is still
+        asked of its whole quantity.
+        """
+        return self._reduces_exposure(order, self.resting_quantity(order), already_reducing)
+
     def _reduces_exposure(
         self,
         order: Any,

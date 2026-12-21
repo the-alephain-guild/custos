@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import gc
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 from structlog.testing import capture_logs
@@ -240,7 +241,14 @@ async def test_an_order_nobody_answered_leaves_a_flatten_unfinished(runs) -> Non
     await runs.deploy(policy=_policy("flatten"))
     watched = _Watched(runs, leased=False)
     await _while_signing(watched, "over")
-    runs.host._orders_in_flight = lambda _runtime: True
+    state = runs.host._open_venue_state
+    sent = SimpleNamespace(client_order_id="sent", instrument_id="BTCUSDT-PERP.BINANCE")
+
+    def with_one_more(runtime):
+        positions, orders = state(runtime)
+        return positions, [*orders, sent]
+
+    runs.host._open_venue_state = with_one_more
     with pytest.raises(EngineFlattenUnfinished):
         await watched.stop()
     watched.assert_released()

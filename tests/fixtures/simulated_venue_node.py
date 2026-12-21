@@ -17,6 +17,7 @@ from decimal import Decimal
 
 from nautilus_trader.backtest import BacktestEngine
 from nautilus_trader.config import BacktestEngineConfig, LoggerConfig
+from nautilus_trader.execution import StaticLatencyModel
 from nautilus_trader.live import NodeState
 from nautilus_trader.model import (
     AccountType,
@@ -56,7 +57,9 @@ class _VenueController(Controller):
 class SimulatedVenue:
     """The engine, its clock and its price."""
 
-    def __init__(self, instrument, venue, currency, *, price: str = "100") -> None:
+    def __init__(
+        self, instrument, venue, currency, *, price: str = "100", answers_after_secs: int = 0
+    ) -> None:
         _VenueController.made.clear()
         self.engine = BacktestEngine(
             BacktestEngineConfig(
@@ -73,6 +76,10 @@ class SimulatedVenue:
             AccountType.MARGIN,
             base_currency=currency,
             starting_balances=[Money(1_000_000, currency)],
+            # Until then what was sent is on its way: submitted, and not open.
+            latency_model=StaticLatencyModel(base_latency_nanos=answers_after_secs * _SECOND_NS)
+            if answers_after_secs
+            else None,
         )
         self.engine.add_instrument(instrument)
         self.controller = _VenueController.made.pop()
@@ -92,11 +99,11 @@ class SimulatedVenue:
     def cache(self):
         return self.engine.cache
 
-    def tick(self, price: str | None = None) -> None:
-        """One second passes, at ``price`` if it moves."""
+    def tick(self, price: str | None = None, *, size: int = 1_000) -> None:
+        """One second passes, at ``price`` if it moves, with ``size`` to trade against."""
         self.price = price or self.price
         self._now += _SECOND_NS
-        self._run(self._ticks_at(self.price, self._now))
+        self._run(self._ticks_at(self.price, self._now, size))
 
     def bar(self, bar_type: BarType, ohlc: tuple[str, str, str, str] | None = None) -> None:
         """The next hour's bar, after the prices it summarises."""
@@ -117,8 +124,8 @@ class SimulatedVenue:
         self._now, self.price = end, closed
         self._run(data)
 
-    def _ticks_at(self, price: str, ts: int) -> list:
-        at, size = self.instrument.make_price(Decimal(price)), self.instrument.make_qty(1_000)
+    def _ticks_at(self, price: str, ts: int, size: int = 1_000) -> list:
+        at, size = self.instrument.make_price(Decimal(price)), self.instrument.make_qty(size)
         self._ticks += 1
         return [
             QuoteTick(self.instrument.id, at, at, size, size, ts, ts),

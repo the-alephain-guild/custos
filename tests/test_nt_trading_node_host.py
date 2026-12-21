@@ -462,7 +462,7 @@ async def test_external_source_flat_reader_and_local_clear_require_guarded_activ
 
         host._runner_safety_boundaries[instance_id] = Boundary()
         assert await host.external_source_flat_local_clear(testnet, "ETH-USDT")
-        host._active_nodes[instance_id].cache.orders.append(object())
+        host._active_nodes[instance_id].cache.orders.append(_VenueOrder(is_reduce_only=False))
         assert not await host.external_source_flat_local_clear(testnet, "ETH-USDT")
         host._active_nodes[instance_id].cache.orders.clear()
         exposure.reserved_notional = 1
@@ -830,6 +830,10 @@ class _VenueOrder:
     side: str = "OrderSide.BUY"
     is_quote_quantity: bool = False
     strategy_id: str = "S-1"
+
+    @property
+    def leaves_qty(self) -> str:
+        return self.quantity
 
 
 class _ShutdownAwareStrategy(_StrategyDouble):

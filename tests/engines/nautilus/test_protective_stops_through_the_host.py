@@ -102,8 +102,12 @@ class _GatedHost(NtTradingNodeHost):
 class _Runs:
     """One deployment instance and the venue it trades on."""
 
-    def __init__(self, tmp_path: Path, monkeypatch, *, root: bool = True) -> None:
-        self.venue = SimulatedVenue(_INSTRUMENT, _VENUE, _USDT)
+    def __init__(
+        self, tmp_path: Path, monkeypatch, *, root: bool = True, answers_after_secs: int = 0
+    ) -> None:
+        self.venue = SimulatedVenue(
+            _INSTRUMENT, _VENUE, _USDT, answers_after_secs=answers_after_secs
+        )
         monkeypatch.setattr(nautilus_host, "LiveNode", self.venue.node_type())
         self._directory = tmp_path
         self.root = tmp_path.resolve() / "arx"

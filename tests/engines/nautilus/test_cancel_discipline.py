@@ -72,6 +72,11 @@ class OrderCanceled:
 
 
 @dataclass
+class OrderAccepted:
+    client_order_id: str
+
+
+@dataclass
 class _Order:
     client_order_id: str
     is_reduce_only: bool = False
@@ -82,6 +87,10 @@ class _Order:
     side: str = "OrderSide.BUY"
     is_quote_quantity: bool = False
     strategy_id: str = "S-1"
+
+    @property
+    def leaves_qty(self) -> str:
+        return self.quantity
 
 
 class _Clock:
@@ -285,6 +294,28 @@ async def test_not_found_resolves_once_reconciliation_reports_the_order_closed(
     assert strategy.queries == ["ghost-1"]
     assert _events(logs, "nt_containment_confirmed")
     assert not host.attached(instance)
+
+
+@pytest.mark.asyncio
+async def test_an_order_the_venue_took_after_all_is_cancelled_again(
+    host, clock, sodex_texts
+) -> None:
+    """Its cancel overtook it: the venue did not know the order yet, and has it now."""
+    answers = [NOT_FOUND, CANCELED]
+    strategy, instance = await _deployed(host, "taken-after-all", lambda _id: answers.pop(0))
+    entry = _Order("entry-1")
+    strategy.node.cache.in_flight.append(entry)
+    strategy._order = lambda _id: entry
+    stopping = asyncio.create_task(host.stop(instance))
+    while not strategy.queries:
+        await asyncio.sleep(0)
+    assert strategy.cancels == ["entry-1"] and not stopping.done()
+
+    strategy.node.cache.in_flight.remove(entry)
+    strategy.node.cache.orders.append(entry)
+    strategy.on_order_event(OrderAccepted("entry-1"))
+    await asyncio.wait_for(stopping, timeout=2)
+    assert strategy.cancels == ["entry-1"] * 2
 
 
 @pytest.mark.asyncio
