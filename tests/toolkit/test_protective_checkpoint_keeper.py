@@ -19,7 +19,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 from custos_toolkit.signals.types import Signal, SignalDirection
-from custos_toolkit_nautilus.adapter.coordinators import TradeEventHandler
+from custos_toolkit_nautilus.adapter.coordinators import OrderReconciler, TradeEventHandler
 from custos_toolkit_nautilus.adapter.pair_context import PairContext
 from custos_toolkit_nautilus.adapter.protective_checkpoint import (
     CHECKPOINT_NAME,
@@ -33,7 +33,11 @@ from custos_toolkit_nautilus.adapter.protective_order_ids import (
     owner_token,
     parse_slot_order_id,
 )
-from custos_toolkit_nautilus.adapter.protective_slots import POSITION_SLOT, ProtectiveSlots
+from custos_toolkit_nautilus.adapter.protective_slots import (
+    POSITION_SLOT,
+    ProtectiveSlots,
+    StopAction,
+)
 from custos_toolkit_nautilus.adapter.strategy_core import BlockReason, BlockReasons
 from custos_toolkit_nautilus.adapter.trading_strategy import NautilusTradingStrategy
 from nautilus_trader.model import ClientOrderId, InstrumentId, OrderSide, OrderType, Price
@@ -69,6 +73,12 @@ def _with_reasons(h: Harness) -> BlockReasons:
     return reasons
 
 
+def _recover(h: Harness) -> None:
+    """The start's recovery, as the strategy runs it inside one event."""
+    OrderReconciler(h).recover_from_existing_positions()
+    h._checkpoint.after_recovery()
+
+
 def _opened(
     tmp_path: Path, *, run=None, prices: dict[str, Decimal] | None = None
 ) -> tuple[Harness, Path, BlockReasons]:
@@ -80,7 +90,7 @@ def _opened(
     directory = _directory(tmp_path)
     h._checkpoint.open(directory)
     with h._checkpoint.event():
-        h._checkpoint.after_recovery()
+        _recover(h)
     return h, directory, reasons
 
 
@@ -99,15 +109,18 @@ def _enter(
     h: Harness, quantity: str, *, price: str = "100", slot: str | None = None, held: str
 ) -> None:
     """An entry fill as the engine reports it: the fill, then the entry it was for."""
+    entry_id = ClientOrderId(f"E-{len(h.sent)}-{held}")
+    h.ctx.order_tracker.set_entry_order(entry_id, side=1)
     with h._checkpoint.event():
         h.position.quantity = Decimal(held)
         h.positions = [h.position]
         h._protective_stops.on_fill(
             h.ctx,
             NS(
-                client_order_id=ClientOrderId(f"E-{len(h.sent)}-{held}"),
+                client_order_id=entry_id,
                 last_qty=Decimal(quantity),
                 last_px=Price.from_str(price),
+                order_side=OrderSide.BUY,
                 ts_event=h.now_ns,
             ),
         )
@@ -1068,7 +1081,7 @@ def test_after_a_first_commit_that_failed_a_strategys_own_failure_is_no_quaranti
     h._checkpoint.open(directory)
     _failing_writes(h)
     with h._checkpoint.event():
-        h._checkpoint.after_recovery()
+        _recover(h)
     _a_bar_whose_indicator_fails(h)
     assert (BlockReason.QUARANTINED, _KEY) not in reasons.active()
     _working_writes(h)
@@ -1315,7 +1328,7 @@ def test_a_trade_result_hook_that_changed_a_slot_and_then_failed_quarantines_it(
     directory = _directory(tmp_path)
     h._checkpoint.open(directory)
     with h._checkpoint.event():
-        h._checkpoint.after_recovery()
+        _recover(h)
     _strategy_dispatch(h)
     NautilusTradingStrategy.on_order_filled(h, _entry_event(h, "1", "100", held="1"))
 
@@ -1346,7 +1359,7 @@ def _a_closed_position_beside_a_held_one(
     directory = _directory(tmp_path)
     h._checkpoint.open(directory)
     with h._checkpoint.event():
-        h._checkpoint.after_recovery()
+        _recover(h)
     _strategy_dispatch(h)
     NautilusTradingStrategy.on_order_filled(h, _entry_event(h, "1", "100", held="1"))
     with h._checkpoint.event():
@@ -1463,7 +1476,7 @@ def test_a_cancel_a_close_sent_while_writes_failed_is_kept_by_a_quarantine(tmp_p
 
 
 @pytest.mark.parametrize("written", [True, False])
-def test_a_stop_sent_after_a_quarantine_stays_with_the_section(tmp_path, written: bool) -> None:
+def test_a_guard_sent_after_a_quarantine_stays_with_the_section(tmp_path, written: bool) -> None:
     h, directory, _ = _opened(tmp_path)
     _enter(h, "1", held="1")
     (first,) = stops(h)
@@ -1474,39 +1487,94 @@ def test_a_stop_sent_after_a_quarantine_stays_with_the_section(tmp_path, written
     if not written:
         _failing_writes(h)
     _enter(h, "1", held="2")
-    h.clock.fire("protective-cover-")
-    (_, delta) = stops(h)
-    accept(h, delta)
+    (_, guard) = stops(h)
+    accept(h, guard)
     _working_writes(h)
     for _ in range(2):
         with h._checkpoint.event():
             pass
         section = _section(directory)
-        assert [i.order_id for i in section.intents] == [str(delta.client_order_id)]
+        assert [g.order_id for g in section.guards] == [str(guard.client_order_id)]
+        assert section.intents == ()
         assert (section.position, section.orders) == (frozen.position, frozen.orders)
 
 
-def test_a_replacement_begun_after_a_quarantine_stays_with_the_section(tmp_path) -> None:
+def test_a_replacement_under_way_at_a_quarantine_is_left_as_it_is(tmp_path) -> None:
+    """Neither its acceptance nor its timeout does anything, and no new one begins."""
     h, directory, _ = _opened(tmp_path, run=REGISTERED_RUN)
     _enter(h, "1", held="1")
     (old,) = stops(h)
     accept(h, old)
-    _half_way(h)
     with h._checkpoint.event():
         h._protective_stops.protect(h.ctx, Decimal("95"))
     new = stops(h)[-1]
-    assert new is not old
-    section = _section(directory)
-    assert [i.order_id for i in section.intents] == [str(new.client_order_id)]
-    (replacement,) = section.replacements
-    assert replacement.incoming == str(new.client_order_id) and not replacement.abandoned
+    _half_way(h)
+    frozen = _section(directory)
+    accept(h, new)
     h.clock.advance(31 * _SECOND)
-    section = _section(directory)
-    (replacement,) = section.replacements
-    assert replacement.abandoned
-    assert [(i.order_id, i.cancel_requested) for i in section.intents] == [
-        (str(new.client_order_id), True)
-    ]
+    decision = h._protective_stops.protect(h.ctx, Decimal("96"))
+    assert decision.action is StopAction.REFUSED and "quarantined" in decision.reason
+    assert stops(h) == [old, new]
+    assert h.cancelled == []
+    assert _section(directory) == frozen
+    slots = h.ctx.protective_slots
+    replacement = slots.replacement(POSITION_SLOT)
+    assert replacement is not None and not replacement.accepted
+    assert slots.owner_of(new.client_order_id) == POSITION_SLOT, "it still covers the slot"
+    assert slots.position.stop_price == Decimal("90.00")
+
+
+def test_nothing_is_written_for_a_cancel_or_a_stop_a_quarantine_refuses(tmp_path) -> None:
+    """Whichever way it is asked for: were it written, the file would say it had gone."""
+    h, directory, _ = _opened(tmp_path)
+    _enter(h, "1", held="1")
+    (stop,) = stops(h)
+    accept(h, stop)
+    _half_way(h)
+    before = (directory / CHECKPOINT_NAME).read_bytes()
+    h._protective_stops._cancel(h.ctx, stop.client_order_id)
+    h._protective_stops._chase(h.ctx, stop.client_order_id)
+    assert not h._checkpoint.note_cancel(h.ctx, [stop.client_order_id])
+    assert h._protective_stops._send(h.ctx, POSITION_SLOT, Decimal("1"), Decimal("90")) is None
+    assert (directory / CHECKPOINT_NAME).read_bytes() == before
+    assert h.cancelled == [] and stops(h) == [stop]
+
+
+def test_a_close_lets_out_a_quarantined_instruments_cancels_only_as_far_as_it_goes(
+    tmp_path,
+) -> None:
+    h, _directory, _ = _opened(tmp_path)
+    _enter(h, "1", held="1")
+    (stop,) = stops(h)
+    accept(h, stop)
+    _half_way(h)
+    keeper, own = h._checkpoint, {str(stop.client_order_id)}
+    elsewhere = InstrumentId.from_str("ETH-USDT.OKX")
+    with keeper.cancels_exempt(elsewhere):
+        assert keeper.refuses_cancel(h.instrument.id, own)
+    with keeper.cancels_exempt(h.instrument.id, [ClientOrderId("PS-other")]):
+        assert keeper.refuses_cancel(h.instrument.id, own)
+        assert keeper.refuses_cancel(h.instrument.id, None)
+    with keeper.cancels_exempt(h.instrument.id, [stop.client_order_id]):
+        assert not keeper.refuses_cancel(h.instrument.id, own)
+    with keeper.cancels_exempt(h.instrument.id):
+        assert not keeper.refuses_cancel(h.instrument.id, None)
+    assert keeper.refuses_cancel(h.instrument.id, own)
+
+
+def test_only_a_guard_is_an_order_a_quarantine_lets_out(tmp_path) -> None:
+    h, _directory, _ = _opened(tmp_path)
+    _enter(h, "1", held="1")
+    (stop,) = stops(h)
+    _half_way(h)
+    guard = NS(client_order_id=ClientOrderId("PS-guard"), side=OrderSide.SELL)
+    refuses = h._checkpoint.refuses_order
+    assert refuses(h.instrument.id, guard)
+    h.ctx.protective_slots.attach_guard(guard.client_order_id, Decimal("1"))
+    assert not refuses(h.instrument.id, guard)
+    assert refuses(h.instrument.id, stop)
+    h.ctx.protective_slots.detach_order(guard.client_order_id)
+    assert refuses(h.instrument.id, guard)
 
 
 def test_an_order_quarantined_as_unknown_keeps_what_was_sent_unwritten(tmp_path) -> None:
@@ -1640,7 +1708,7 @@ def test_one_instrument_quarantined_leaves_the_other_committing(tmp_path) -> Non
     directory = _directory(tmp_path)
     h._checkpoint.open(directory)
     with h._checkpoint.event():
-        h._checkpoint.after_recovery()
+        _recover(h)
     _enter(h, "1", held="1")
     with pytest.raises(RuntimeError), h._checkpoint.event():
         h.ctx.protective_slots.position.stop_price = Decimal("1")
@@ -1663,7 +1731,7 @@ def test_a_failure_that_changed_nothing_leaves_another_instruments_unwritten_cha
     directory = _directory(tmp_path)
     h._checkpoint.open(directory)
     with h._checkpoint.event():
-        h._checkpoint.after_recovery()
+        _recover(h)
     _failing_writes(h)
     with h._checkpoint.event():
         other.protective_slots.take_sequence(h.now_ns // 1_000_000)  # not written
@@ -1693,7 +1761,7 @@ def test_an_instrument_no_longer_configured_is_kept_as_found(tmp_path) -> None:
     h.positions = []
     h._checkpoint.open(directory)
     with h._checkpoint.event():
-        h._checkpoint.after_recovery()
+        _recover(h)
     _enter(h, "1", held="1")
     disk = _disk(directory)
     assert disk.section("SOL-USDT.OKX") == kept
@@ -1703,15 +1771,18 @@ def test_an_instrument_no_longer_configured_is_kept_as_found(tmp_path) -> None:
 # ---- across a restart ----------------------------------------------------------------
 
 
-def _restart(h: Harness, directory: Path) -> tuple[Harness, BlockReasons]:
+def _restart(
+    h: Harness, directory: Path, *, confirmed: bool = True
+) -> tuple[Harness, BlockReasons]:
     h._checkpoint.close()
     again = slot_harness()
+    again._reconciliation_confirmed = "binance_perpetual" if confirmed else None
     reasons = _with_reasons(again)
     again.positions = []
     again._checkpoint.open(directory)
     again._checkpoint.restore_numbering()
     with again._checkpoint.event():
-        again._checkpoint.after_recovery()
+        _recover(again)
     return again, reasons
 
 
@@ -1721,20 +1792,22 @@ def test_a_quarantine_survives_a_restart_and_a_refusal_pause_does_not(tmp_path) 
     with pytest.raises(RuntimeError), h._checkpoint.event():
         h.ctx.protective_slots.take_sequence(h.now_ns // 1_000_000)
         raise RuntimeError("half way")
-    _h, after = _restart(h, directory)
+    _h, after = _restart(h, directory, confirmed=False)
     assert after.active() == frozenset({(BlockReason.QUARANTINED, _KEY)})
     assert _section(directory).state == "quarantined"
 
 
-def _start_again(h: Harness, directory: Path) -> None:
-    """The same strategy object started once more: its pairs are built anew."""
+def _start_again(h: Harness, directory: Path, *, confirmed: bool = False) -> None:
+    """The same strategy object started once more, on a flat venue: its pairs are built
+    anew. Unless ``confirmed``, nothing says the venue is really flat."""
+    h._reconciliation_confirmed = "binance_perpetual" if confirmed else None
     for ctx in h._contexts.values():
         ctx.protective_slots = ProtectiveSlots()
     h.positions = []
     h._checkpoint.open(directory)
     with h._checkpoint.event():
         h._checkpoint.restore_numbering()
-        h._checkpoint.after_recovery()
+        _recover(h)
 
 
 def test_a_reset_keeps_a_quarantine_that_could_not_be_written(tmp_path) -> None:
@@ -1773,7 +1846,7 @@ def test_a_reset_writes_a_quarantine_once_more_and_then_lets_go_of_it(tmp_path) 
     directory = _directory(tmp_path)
     h._checkpoint.open(directory)
     with h._checkpoint.event():
-        h._checkpoint.after_recovery()
+        _recover(h)
     with h._checkpoint.event():
         other.protective_slots.attach_order(POSITION_SLOT, ClientOrderId("PS-other"), Decimal("1"))
         h.order(
@@ -1796,7 +1869,7 @@ def test_a_reset_writes_a_quarantine_once_more_and_then_lets_go_of_it(tmp_path) 
     assert not reasons
     assert not h.log.error.called
     _start_again(h, directory)
-    assert reasons.active() == frozenset({(BlockReason.QUARANTINED, _KEY)})
+    assert (BlockReason.QUARANTINED, _KEY) in reasons.active()
 
 
 def test_a_quarantine_kept_over_a_reset_keeps_the_stop_sent_unwritten(tmp_path) -> None:
@@ -1826,7 +1899,7 @@ def test_a_start_that_takes_no_stop_back_leaves_a_kept_quarantine_as_it_was(tmp_
     h.ctx.protective_slots.unreclaimed = True
     h._checkpoint.open(directory)
     with h._checkpoint.event():
-        h._checkpoint.after_recovery()
+        _recover(h)
     section = _section(directory)
     assert section.quarantine_reason == "an event failed after changing its slot state"
     assert [i.order_id for i in section.intents] == [str(stop.client_order_id)]
@@ -1868,6 +1941,22 @@ def test_a_kept_quarantine_outlasts_a_start_that_fails_and_a_file_that_cannot_be
     _start_again(h, directory)
     assert _section(directory).state == "quarantined"
     assert reasons.active() == frozenset({(BlockReason.QUARANTINED, _KEY)})
+
+
+@pytest.mark.parametrize("readable", [True, False])
+def test_a_kept_quarantine_ends_at_a_start_confirmed_flat_whatever_the_file_is(
+    tmp_path, readable: bool
+) -> None:
+    h, directory, reasons = _opened(tmp_path)
+    _failing_writes(h)
+    _half_way(h)
+    h._checkpoint.reset()
+    _working_writes(h)
+    if not readable:
+        (directory / CHECKPOINT_NAME).write_bytes(b"{")
+    _start_again(h, directory, confirmed=True)
+    assert (BlockReason.QUARANTINED, _KEY) not in reasons.active()
+    assert not h._checkpoint.is_quarantined(h.ctx)
 
 
 def test_numbering_after_a_reset_is_above_what_a_kept_quarantine_saw(tmp_path) -> None:
@@ -1939,7 +2028,7 @@ def test_a_position_whose_stops_are_not_taken_back_is_quarantined_on_disk(tmp_pa
     h._checkpoint.open(directory)
     with h._checkpoint.event():
         h._protective_stops.reclaim(h.ctx, h.position)
-        h._checkpoint.after_recovery()
+        _recover(h)
     section = _section(directory)
     assert section.state == "quarantined"
     assert (BlockReason.QUARANTINED, _KEY) in reasons.active()
@@ -2009,7 +2098,7 @@ def test_a_file_of_an_unknown_version_is_left_alone_and_pauses(tmp_path) -> None
     reasons = _with_reasons(h)
     h._checkpoint.open(directory)
     with h._checkpoint.event():
-        h._checkpoint.after_recovery()
+        _recover(h)
     fill_entry(h, "1")
     assert path.read_bytes() == b'{"format": 99}'
     assert reasons.active() == frozenset(

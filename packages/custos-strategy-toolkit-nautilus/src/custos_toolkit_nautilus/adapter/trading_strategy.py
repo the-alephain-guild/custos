@@ -440,13 +440,62 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         """The venue declared with ``declare_reconciliation_confirmed``, if any."""
         return self._reconciliation_confirmed
 
+    def confirm_instrument_flat(self, instrument_id: InstrumentId) -> bool:
+        """An operator confirms that ``instrument_id`` has no position and none of this
+        strategy's stops left at the venue; returns whether its quarantine was lifted.
+
+        For a venue whose reconciliation nothing confirms (``declare_reconciliation_confirmed``)
+        this is what ends the quarantine of an instrument whose position closed while the
+        strategy was down. Refused while a position is open or a protective order rests:
+        there is no way to end a quarantine that keeps the position.
+        """
+        if not self._mode.uses_strategy_stops:
+            raise RuntimeError("confirm_instrument_flat() needs sl_tp_mode: strategy")
+        if not self._started:
+            raise RuntimeError("confirm_instrument_flat() needs a strategy that has started")
+        return self._protective_stops.recovery.confirm_flat(instrument_id)
+
+    def submit_order(
+        self,
+        order: Any,
+        position_id: Any = None,
+        client_id: Any = None,
+        params: Any = None,
+    ) -> Any:
+        """Submit one order. For a quarantined instrument only the stop that covers what
+        its position lacks and the closing order of ``emergency_close`` go out; any other
+        is refused, and False is returned as for an order refused locally."""
+        if self._checkpoint.refuses_order(order.instrument_id, order):
+            return False
+        super().submit_order(order, position_id, client_id, params)
+        return None
+
+    def submit_order_list(
+        self,
+        order_list: Any,
+        position_id: Any = None,
+        client_id: Any = None,
+        params: Any = None,
+    ) -> Any:
+        """Submit a list of orders, or none of them if one is for a quarantined
+        instrument (see ``submit_order``). NautilusTrader takes a plain sequence of orders
+        or an object that holds one as ``orders``."""
+        orders = getattr(order_list, "orders", order_list)
+        if any(self._checkpoint.refuses_order(order.instrument_id, order) for order in orders):
+            return False
+        super().submit_order_list(order_list, position_id, client_id, params)
+        return None
+
     def cancel_order(self, order: Any, client_id: Any = None, params: Any = None) -> None:
         """Cancel one order. A cancel of a slot order is written to the checkpoint
         first, and not sent if that cannot be written: slot orders only reduce, and
         one left resting is safer than one the checkpoint does not know is going. A
         runner flattening before a stop (``prepare_shutdown("flatten")``) is the
         exception: its cancels go out regardless. A cancel the slots have just written
-        themselves goes out on that write."""
+        themselves goes out on that write.
+
+        No order of a quarantined instrument is cancelled, a slot order or not, unless as
+        part of ``emergency_close`` or of the cleanup after its position closed."""
         if not self._cancel_allowed(getattr(order, "client_order_id", order)):
             return
         super().cancel_order(order, client_id, params)
@@ -463,8 +512,11 @@ class NautilusTradingStrategy(NautilusStrategyCore):
 
         The orders are the ones NautilusTrader cancels here: open, on their way to the
         venue, and held by the emulator. If the slot orders' cancels cannot be written,
-        they stay and every other order is cancelled one by one.
+        they stay and every other order is cancelled one by one. For a quarantined
+        instrument nothing is cancelled (see ``cancel_order``).
         """
+        if self._checkpoint.refuses_cancel(instrument_id, None):
+            return
         if self._slot_cancels_written(instrument_id, order_side, client_id, strategy_only, params):
             super().cancel_all_orders(instrument_id, order_side, client_id, strategy_only, params)
 
@@ -532,11 +584,17 @@ class NautilusTradingStrategy(NautilusStrategyCore):
             super()._emergency_close_position(position)
 
     def _cancel_allowed(self, order_id: Any) -> bool:
-        """Whether a cancel of ``order_id`` may go out: anything but a slot order whose
-        cancel could not be written to the checkpoint."""
+        """Whether a cancel of ``order_id`` may go out: anything but an order of a
+        quarantined instrument and a slot order whose cancel could not be written to the
+        checkpoint. The quarantine is asked first, so that nothing is written for a cancel
+        that is not sent."""
+        order = self.cache.order(order_id)
+        if order is not None and self._checkpoint.refuses_cancel(
+            order.instrument_id, {str(order_id)}
+        ):
+            return False
         if not self._checkpoint.active:
             return True
-        order = self.cache.order(order_id)
         ctx = self._contexts.get(order.instrument_id) if order is not None else None
         if ctx is None or not self._checkpoint.is_slot_order(ctx, order_id):
             return True
@@ -725,6 +783,10 @@ class NautilusTradingStrategy(NautilusStrategyCore):
                     f"Checkpoint directory {self._checkpoint_directory} is not used: "
                     f"sl_tp_mode is {self._mode.value}, not strategy"
                 )
+        else:
+            # A second start judges what is there anew: a subclass's own on_reset may not
+            # have dropped what the first one held.
+            self._checkpoint.reset()
         try:
             # Step 1: log expected configuration before initialization
             self._log_config_summary()
@@ -762,7 +824,8 @@ class NautilusTradingStrategy(NautilusStrategyCore):
             self._pair_context_coordinator.subscribe_mark_prices()
 
             # 8. Recover from existing positions. Slot numbering continues above what the
-            # checkpoint saw, and the start's checkpoint is written once recovery is done.
+            # checkpoint saw. Until recovery has judged the slots by it nothing is committed,
+            # whatever the steps above did; then the start's checkpoint is written.
             with self._checkpoint.event():
                 self._checkpoint.restore_numbering()
                 self._reconciler.recover_from_existing_positions()

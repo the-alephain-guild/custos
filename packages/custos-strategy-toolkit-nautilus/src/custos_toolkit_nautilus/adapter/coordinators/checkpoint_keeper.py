@@ -50,14 +50,28 @@ state at the beginning cannot be read, the event is handled all the same and, sh
 fail, taken as having changed it. The section stays as written from then on, except for
 what went to the venue and was or could not be written ahead, before or since: its
 numbering, its cancel and abandonment marks, and the orders and replacements sent, which
-are kept as ``intents`` and ``replacements``. New risk is paused for it. An instrument
-the event did not change is committed as usual. A slot order that neither the cache nor
-what was written knows about is not made up: its instrument is quarantined.
+are kept as ``intents`` and ``replacements``, and the guards placed for it since
+(``coordinators.slot_quarantine``), kept as they now are. New risk is paused for it. An
+instrument the event did not change is committed as usual. A slot order that neither the
+cache nor what was written knows about is not made up: its instrument is quarantined.
+
+A quarantined instrument's orders are left alone. ``refuses_order`` and
+``refuses_cancel`` are asked at the strategy's own calls to the venue, whoever makes
+them, before anything is written ahead, and three things pass: a guard, the cancels of
+what is left once the venue reports the position closed, and an operator's
+``emergency_close`` (both ``cancels_exempt``). Whenever an
+instrument is quarantined, what its position lacks is covered before the event that did
+it is committed.
+
+At a start nothing is committed before the recovery has judged what the file says
+(``after_recovery``): the file is what the judgement goes by, and until then the slots in
+memory are empty. An instrument judged by a run without a directory, or with a file that
+cannot be read, is quarantined in memory only.
 
 A strategy reset and started again starts from the file, as a new one would. A
 quarantine the file does not know yet is the exception: the reset tries once more to
 write it, and failing that it is kept, its instrument stays paused, and the next start
-writes it.
+writes it. One held in memory only ends with the reset; the next start judges again.
 """
 
 from __future__ import annotations
@@ -94,11 +108,16 @@ from custos_toolkit_nautilus.adapter.protective_checkpoint import (
     write_checkpoint_file,
 )
 from custos_toolkit_nautilus.adapter.protective_order_ids import owner_token, parse_slot_order_id
-from custos_toolkit_nautilus.adapter.protective_slots import ProtectiveSlot, Replacement
+from custos_toolkit_nautilus.adapter.protective_slots import (
+    ProtectiveSlot,
+    Replacement,
+    stop_side,
+)
 from custos_toolkit_nautilus.adapter.strategy_core import BlockReason
 
 if TYPE_CHECKING:
     from custos_toolkit_nautilus.adapter.pair_context import PairContext
+    from custos_toolkit_nautilus.adapter.runtime_types import Order
     from custos_toolkit_nautilus.adapter.trading_strategy import NautilusTradingStrategy
 
 
@@ -129,6 +148,7 @@ class _Pending:
     """What one instrument's event wrote ahead so far."""
 
     intents: list[OrderRecord] = field(default_factory=list)
+    guards: list[OrderRecord] = field(default_factory=list)
     replacements: list[ReplacementRecord] = field(default_factory=list)
     cancels: set[str] = field(default_factory=set)
     abandoned: set[str] = field(default_factory=set)
@@ -173,6 +193,16 @@ class CheckpointKeeper:
         # directory could not be synced).
         self._durable: Checkpoint | None = None
         self._frozen: dict[str, SectionRecord] = {}
+        # Of those, the ones no file is to know of: judged without a directory, or with a
+        # file that cannot be read.
+        self._memory_only: set[str] = set()
+        # Quarantined since the last look at what their positions lack.
+        self._to_guard: set[str] = set()
+        # Quarantined instruments whose position the venue closed: released once nothing
+        # of theirs rests.
+        self._closing: set[str] = set()
+        # False from the start until the recovery has judged the file: no commit yet.
+        self._recovered = False
         self._facts: dict[str, OrderRecord] = {}
         self._cancelled: set[str] = set()
         # What was written ahead and is not yet in a whole commit, by instrument.
@@ -199,6 +229,11 @@ class CheckpointKeeper:
     def loaded(self) -> Checkpoint | None:
         """The checkpoint read at start, if there was a readable one."""
         return self._loaded
+
+    @property
+    def readable(self) -> bool:
+        """Whether the file found at start could be used (or there was none)."""
+        return self._writable
 
     def open(self, path: Path) -> None:
         """Check the directory again, hold it open, take its lock and read what it
@@ -292,6 +327,8 @@ class CheckpointKeeper:
         """The quarantined sections the file is not known to hold as they are now."""
         unsaved: dict[str, SectionRecord] = {}
         for key in list(self._frozen):
+            if key in self._memory_only:
+                continue
             section = self._frozen_section(key)
             if self._durable is None or self._durable.section(key) != section:
                 unsaved[key] = section
@@ -383,48 +420,35 @@ class CheckpointKeeper:
                 next_sequence=sequence,
             )
 
-    def after_recovery(self) -> None:
-        """Hold what the checkpoint read at start had quarantined and what a reset kept
-        quarantined, quarantine every instrument the start could not take back, and
-        write the start's checkpoint when this boundary closes."""
-        if not self.active:
-            return
-        s = self._strategy
-        for ctx in s._contexts.values():
-            key = str(ctx.instrument_id)
-            found = self._loaded.section(key) if self._loaded is not None else None
-            if key not in self._frozen and found is not None and found.state == "quarantined":
-                self._frozen[key] = found
-            held = self._frozen.get(key)
-            if held is not None:
-                s.pause(BlockReason.QUARANTINED, ctx.instrument_id, held.quarantine_reason or "")
-                s.log.error(
-                    f"[{ctx.pair}] Its slot stops were quarantined before the restart "
-                    f"({held.quarantine_reason}); new risk stays paused until the "
-                    "position is handled by hand",
-                    color=LogColor.RED,
-                )
-            elif not self._writable:
-                if self._holds_anything(ctx):
-                    s.pause(
-                        BlockReason.QUARANTINED,
-                        ctx.instrument_id,
-                        "the slot checkpoint found at start cannot be used",
-                    )
-            elif ctx.protective_slots.unreclaimed:
-                self.quarantine(ctx, "the slot stops found at start could not be taken back")
-        self._force_commit = True
+    def section_at_start(self, ctx: PairContext) -> SectionRecord | None:
+        """What is known of ``ctx``'s instrument from before this start: what a reset
+        kept, else what the file says."""
+        key = str(ctx.instrument_id)
+        kept = self._frozen.get(key)
+        if kept is not None:
+            return kept
+        return self._loaded.section(key) if self._loaded is not None else None
 
-    def _holds_anything(self, ctx: PairContext) -> bool:
-        s = self._strategy
-        if s.cache.positions_open(instrument_id=ctx.instrument_id):
-            return True
-        owner = owner_token(str(s.strategy_id))
-        for order in s.cache.orders_open(instrument_id=ctx.instrument_id):
-            parsed = parse_slot_order_id(str(order.client_order_id))
-            if order.is_reduce_only or (parsed is not None and parsed.owner == owner):
-                return True
-        return False
+    def kept_over_reset(self, ctx: PairContext) -> bool:
+        """Whether a quarantine of ``ctx``'s is held from before a reset."""
+        return str(ctx.instrument_id) in self._frozen
+
+    def unconfigured_sections(self) -> tuple[SectionRecord, ...]:
+        """The file's sections of instruments this strategy does not trade."""
+        if self._loaded is None:
+            return ()
+        configured = {str(ctx.instrument_id) for ctx in self._strategy._contexts.values()}
+        return tuple(s for s in self._loaded.sections if s.instrument_id not in configured)
+
+    def adopt_cancels(self, order_ids: Iterable[str]) -> None:
+        """Cancels the checkpoint says were asked for, of orders taken back from it."""
+        self._cancelled |= set(order_ids)
+
+    def after_recovery(self) -> None:
+        """The recovery has judged what was found at start: from here on events commit,
+        and the start's checkpoint is written when this boundary closes."""
+        self._recovered = True
+        self._force_commit = True
 
     # ---- event boundaries -----------------------------------------------------------
 
@@ -470,15 +494,30 @@ class CheckpointKeeper:
                 self._quarantine_changed(before, f"{what} failed after changing its slot state")
 
     def _close_event(self, failed: bool, entered: dict[str, SectionRecord | None]) -> None:
+        if failed:
+            self._quarantine_changed(entered, "an event failed after changing its slot state")
+        if self._to_guard and (self._recovered or not self.active):
+            self._guard_within_event(entered)
         if not self.active:
             return
         if not self._writable:
             # Nothing is written this run; what was written ahead has nowhere to go.
             self._pending.clear()
             return
+        if self._recovered:
+            self._commit()
+
+    def _guard_within_event(self, entered: dict[str, SectionRecord | None]) -> None:
+        """Guard what this event quarantined before it is committed: an answer sent back
+        at once is still part of it."""
+        self._depth += 1
+        try:
+            self.guard_quarantined()
+        finally:
+            self._depth -= 1
+        failed, self._failed = self._failed, False
         if failed:
             self._quarantine_changed(entered, "an event failed after changing its slot state")
-        self._commit()
 
     def _state_now(self) -> dict[str, SectionRecord | None]:
         """Each instrument's slot state as it would be written now, without what is read
@@ -531,9 +570,10 @@ class CheckpointKeeper:
         trigger_price: Decimal | None,
         quantity: Decimal,
         replacement: Replacement | None,
+        guard: bool = False,
     ) -> bool:
-        """Write ahead an order about to be sent. Returns whether it was written (always
-        True without a checkpoint)."""
+        """Write ahead an order about to be sent (``guard``: one for a quarantined
+        position). Returns whether it was written (always True without a checkpoint)."""
         if not self.active:
             return True
         record = OrderRecord(
@@ -547,7 +587,7 @@ class CheckpointKeeper:
         )
         self._facts[record.order_id] = record
         pending = self._pending_for(ctx)
-        pending.intents.append(record)
+        (pending.guards if guard else pending.intents).append(record)
         if replacement is not None:
             pending.replacements.append(self._replacement_record(slot, replacement))
         self._advance(ctx, pending)
@@ -580,10 +620,13 @@ class CheckpointKeeper:
         A cancel asked again is written again too: it goes out only while writes
         succeed, whatever an earlier write already said about it. Inside a close of
         positions (``cancels_exempt``) a cancel goes out even when it cannot be
-        written."""
+        written. A cancel of a quarantined instrument's order is refused before anything
+        is written, unless it is part of such a close."""
+        ids = {str(order_id) for order_id in order_ids}
+        if self.refuses_cancel(ctx.instrument_id, ids):
+            return False
         if not self.active:
             return True
-        ids = {str(order_id) for order_id in order_ids}
         if not ids and abandoning is None:
             return True
         pending = self._pending_for(ctx)
@@ -649,6 +692,7 @@ class CheckpointKeeper:
         orders = {r.order_id for r in (*section.orders, *section.guards, *section.intents)}
         incoming = {r.incoming for r in section.replacements}
         intents = (*section.intents, *(r for r in pending.intents if r.order_id not in orders))
+        guards = (*section.guards, *(r for r in pending.guards if r.order_id not in orders))
         replacements = (
             *section.replacements,
             *(r for r in pending.replacements if r.incoming not in incoming),
@@ -673,22 +717,32 @@ class CheckpointKeeper:
             next_sequence=max(section.next_sequence, pending.next_sequence),
             last_cycle=max(section.last_cycle, pending.last_cycle),
             orders=marked(section.orders),
-            guards=marked(section.guards),
+            guards=marked(guards),
             intents=marked(intents),
             replacements=abandoned(replacements),
         )
 
     # ---- quarantine -----------------------------------------------------------------
 
-    def quarantine(self, ctx: PairContext, reason: str) -> None:
+    def quarantine(
+        self,
+        ctx: PairContext,
+        reason: str,
+        *,
+        found: tuple[OrderRecord, ...] = (),
+    ) -> None:
         """Fail ``ctx``'s instrument closed in the checkpoint: its section as last on
-        disk, numbering advanced, quarantined; new risk paused for it."""
+        disk, numbering advanced, quarantined; new risk paused for it. Where there is no
+        section to go by, ``found`` is recorded as its orders: the strategy's own that
+        rest at the venue. Without a directory, or with a file that cannot be read, only
+        this run knows of it."""
         s = self._strategy
         key = str(ctx.instrument_id)
+        memory_only = not self.active or not self._writable
         source = self._on_disk if self._on_disk is not None else self._baseline
-        section = source.section(key) if source is not None else None
+        section = source.section(key) if source is not None and not memory_only else None
         if section is None:
-            section = SectionRecord(instrument_id=key, state="flat")
+            section = SectionRecord(instrument_id=key, state="flat", orders=found)
         slots = ctx.protective_slots
         self._frozen[key] = replace(
             section,
@@ -698,15 +752,121 @@ class CheckpointKeeper:
             next_sequence=max(section.next_sequence, slots.next_sequence),
             last_cycle=max(section.last_cycle, slots.last_cycle),
         )
+        if memory_only:
+            self._memory_only.add(key)
+        self._to_guard.add(key)
         s.pause(BlockReason.QUARANTINED, ctx.instrument_id, reason)
         s.log.error(
-            f"[{ctx.pair}] Slot stops quarantined: {reason}. The checkpoint keeps what was "
-            "last written for it; new risk is paused until the position is handled by hand",
+            f"[{ctx.pair}] Slot stops quarantined: {reason}. What rests at the venue is left "
+            "as it is; new risk is paused until the position is handled by hand",
             color=LogColor.RED,
         )
 
+    def hold(self, ctx: PairContext, section: SectionRecord) -> None:
+        """Keep ``ctx``'s instrument quarantined as ``section`` from before the start."""
+        s = self._strategy
+        key = str(ctx.instrument_id)
+        self._frozen[key] = section
+        self._to_guard.add(key)
+        reason = section.quarantine_reason or ""
+        s.pause(BlockReason.QUARANTINED, ctx.instrument_id, reason)
+        s.log.error(
+            f"[{ctx.pair}] Its slot stops were quarantined before the restart ({reason}); "
+            "new risk stays paused until the position is handled by hand",
+            color=LogColor.RED,
+        )
+
+    def release(self, ctx: PairContext, why: str) -> None:
+        """End ``ctx``'s quarantine: its position is gone and nothing of it rests."""
+        s = self._strategy
+        key = str(ctx.instrument_id)
+        self._frozen.pop(key, None)
+        self._memory_only.discard(key)
+        self._to_guard.discard(key)
+        self._closing.discard(key)
+        self._pending.pop(key, None)
+        s.lift_block(BlockReason.QUARANTINED, ctx.instrument_id)
+        s.log.warning(f"[{ctx.pair}] The quarantine is lifted: {why}", color=LogColor.YELLOW)
+
+    def guard_quarantined(self) -> None:
+        """Cover what the positions of the instruments quarantined since the last call
+        lack. Never raises: every bar looks again."""
+        s = self._strategy
+        wanted, self._to_guard = self._to_guard, set()
+        for ctx in list(s._contexts.values()):
+            if str(ctx.instrument_id) not in wanted:
+                continue
+            try:
+                s._protective_stops.quarantine.guard(ctx)
+            except Exception as exc:  # noqa: BLE001 — the event must still commit
+                s.log.error(
+                    f"[{ctx.pair}] What the quarantined position lacks could not be covered "
+                    f"({type(exc).__name__}: {exc}); the next bar tries again",
+                    color=LogColor.RED,
+                )
+
     def is_quarantined(self, ctx: PairContext) -> bool:
         return str(ctx.instrument_id) in self._frozen
+
+    def quarantined_section(self, ctx: PairContext) -> SectionRecord:
+        """What is on record of a quarantined instrument, what was written ahead since
+        included."""
+        return self._frozen_section(str(ctx.instrument_id))
+
+    def begin_release(self, ctx: PairContext) -> None:
+        """The venue closed the quarantined position: the quarantine ends once nothing of
+        it rests."""
+        self._closing.add(str(ctx.instrument_id))
+
+    def end_release(self, ctx: PairContext) -> None:
+        """A position is open again before the last one's orders were gone."""
+        self._closing.discard(str(ctx.instrument_id))
+
+    def releasing(self, ctx: PairContext) -> bool:
+        return str(ctx.instrument_id) in self._closing
+
+    def refuses_cancel(self, instrument_id: InstrumentId, order_ids: set[str] | None) -> bool:
+        """Whether cancels of ``order_ids`` (None: of everything the instrument has) are
+        refused, and said to be: the instrument is quarantined and no close of it is under
+        way that they are part of."""
+        key = str(instrument_id)
+        if key not in self._frozen or any(
+            exemption.instrument == key
+            and (
+                exemption.orders is None
+                or (order_ids is not None and order_ids <= exemption.orders)
+            )
+            for exemption in self._exempt
+        ):
+            return False
+        what = "of everything" if order_ids is None else f"of {', '.join(sorted(order_ids))}"
+        self._strategy.log.warning(
+            f"[{key}] A cancel {what} is not sent: the instrument is quarantined",
+            color=LogColor.YELLOW,
+        )
+        return True
+
+    def refuses_order(self, instrument_id: InstrumentId, order: Order) -> bool:
+        """Whether ``order`` is refused, and said to be: the instrument is quarantined and
+        it is neither a guard nor the closing order of an emergency close. A guard is known
+        by its id for as long as it is one: whoever stands between the slots and the venue
+        may send it on later."""
+        key = str(instrument_id)
+        order_id = order.client_order_id
+        if key not in self._frozen:
+            return False
+        ctx = self._strategy._contexts.get(instrument_id)
+        if ctx is not None and ctx.protective_slots.is_guard(order_id):
+            return False
+        if any(e.instrument == key and e.orders is None for e in self._exempt):
+            held = self._strategy.cache.positions_open(instrument_id=instrument_id)
+            if held and order.side == stop_side(held[0].is_long):
+                return False
+        self._strategy.log.error(
+            f"[{key}] Order {order_id} is not sent: the instrument is quarantined",
+            color=LogColor.RED,
+        )
+        return True
 
     def _frozen_section(self, key: str) -> SectionRecord:
         """The quarantined section, having taken in what was written ahead for it: once
@@ -765,6 +925,7 @@ class CheckpointKeeper:
             frozen = self._frozen_section(key)
             self._frozen[key] = replace(
                 frozen,
+                guards=self._guards_now(ctx, frozen.guards),
                 next_sequence=max(frozen.next_sequence, slots.next_sequence),
                 last_cycle=max(frozen.last_cycle, slots.last_cycle),
             )
@@ -783,6 +944,27 @@ class CheckpointKeeper:
             cycle_floor=s._protective_stops.cycle_floor,
             sections=tuple(sorted(sections, key=lambda section: section.instrument_id)),
         )
+
+    def _guards_now(
+        self, ctx: PairContext, guards: tuple[OrderRecord, ...]
+    ) -> tuple[OrderRecord, ...]:
+        """``guards`` as they are now, without those that are done."""
+        found: list[OrderRecord] = []
+        for record in guards:
+            order_id = ClientOrderId(record.order_id)
+            order = self._strategy.cache.order(order_id)
+            if order is None:
+                if ctx.protective_slots.is_guard(order_id):
+                    found.append(record)
+            elif not order.is_closed:
+                found.append(
+                    replace(
+                        record,
+                        quantity=_decimal(order.quantity),
+                        leaves=_decimal(order.leaves_qty),
+                    )
+                )
+        return tuple(found)
 
     def _empty(self) -> Checkpoint:
         strategy_id = str(self._strategy.strategy_id)

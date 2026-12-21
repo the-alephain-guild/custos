@@ -13,7 +13,7 @@ from decimal import Decimal
 from types import SimpleNamespace as NS
 
 from custos_toolkit_nautilus.adapter.protective_slots import ProtectiveSlots
-from nautilus_trader.model import ClientOrderId, Price
+from nautilus_trader.model import ClientOrderId, OrderSide, Price
 
 from tests.toolkit._protective_harness import REGISTERED_RUN, slot_harness
 from tests.toolkit._strategy_harness import Harness
@@ -85,6 +85,7 @@ def _fill(h: Harness, client_order_id: str, quantity: str, price: str, position:
             client_order_id=ClientOrderId(client_order_id),
             last_qty=Decimal(quantity),
             last_px=Price.from_str(price),
+            order_side=OrderSide.SELL if client_order_id.startswith("X") else OrderSide.BUY,
             ts_event=h.now_ns,
         ),
     )

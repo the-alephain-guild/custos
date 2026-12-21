@@ -141,6 +141,7 @@ def _two_instruments(tmp_path: Path, directory: Path, script: PairScript) -> Bac
     strategy = _Pairs(_config(tmp_path, pairs="BTC-USDT, ETH-USDT"), script, _PRICES)
     strategy.declare_run_environment("testnet")
     strategy.declare_checkpoint_directory(directory)
+    strategy.declare_reconciliation_confirmed("binance_perpetual")
     engine = _engine(strategy)
     engine.add_instrument(_ETH)
     engine.add_data(_market_data(strategy, _BARS, pair="ETH-USDT", instrument=_ETH))
@@ -270,6 +271,7 @@ def test_a_reset_ends_a_flattening_shutdowns_leave_to_cancel(tmp_path, forgets_t
     strategy = _Resets(_config(tmp_path), {0: _enter("600"), 1: first}, _PRICES)
     strategy.declare_run_environment("testnet")
     strategy.declare_checkpoint_directory(directory)
+    strategy.declare_reconciliation_confirmed("binance_perpetual")
     engine = _engine(strategy)
     try:
         engine.run()
@@ -614,7 +616,7 @@ def test_a_quarantine_not_written_before_a_reset_holds_the_next_run(tmp_path) ->
         ctx.protective_slots.take_sequence(0)
         raise RuntimeError("half way")
 
-    strategy = _declared(tmp_path, directory, {0: _enter("600"), 1: fail_half_way})
+    strategy = _declared(tmp_path, directory, {0: _enter("600"), 1: fail_half_way}, confirmed=False)
     engine = _engine(strategy)
     held = frozenset({(BlockReason.QUARANTINED, str(_INSTRUMENT.id))})
     try:

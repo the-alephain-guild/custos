@@ -42,6 +42,13 @@ gone, or anything open when the position went flat -- is cancelled and kept as
 retired until the venue is done with it, so a late answer about it is still a slot
 order's: a refusal of it is no failed close, and a fill of it is counted.
 
+A fill of no slot order and not of the entry the strategy is waiting for (an entry left
+resting over a restart, one its tracker had already let go of) is read by what it did to
+the position: what it added is the position-wide slot's entry; one that took the position
+through zero closes the old one's slots and opens new ones; one that does not add up
+quarantines the instrument (``coordinators.slot_quarantine``). A quarantined instrument's
+slots decide nothing, and every event of it is handled there.
+
 A part stop that the venue enlarges beyond its slot is counted and reported: such a
 stop would close more than its part when it triggers. So are slot stops closing more
 than their slot held.
@@ -56,9 +63,21 @@ from enum import Enum
 from typing import TYPE_CHECKING, Concatenate, ParamSpec, TypeVar, cast
 
 from nautilus_trader.common import LogColor
-from nautilus_trader.model import ClientOrderId, OmsType, OrderType, Quantity
+from nautilus_trader.model import ClientOrderId, OmsType, OrderSide, OrderType, Quantity
 
+from custos_toolkit_nautilus.adapter.coordinators.slot_quarantine import (
+    GUARD,
+    REPAIR_COOLDOWN_NS,
+    SlotQuarantine,
+    resting_orders,
+)
+from custos_toolkit_nautilus.adapter.coordinators.slot_recovery import SlotRecovery
 from custos_toolkit_nautilus.adapter.orders import StopLossSubmitter
+from custos_toolkit_nautilus.adapter.protective_judgement import (
+    FillEffect,
+    fill_effect,
+    own_slot_orders,
+)
 from custos_toolkit_nautilus.adapter.protective_order_ids import (
     CYCLE_LIMIT,
     SEQUENCE_LIMIT,
@@ -67,6 +86,7 @@ from custos_toolkit_nautilus.adapter.protective_order_ids import (
     parse_slot_order_id,
 )
 from custos_toolkit_nautilus.adapter.protective_replacement import (
+    RunEnvironment,
     VenueCapabilities,
     VenueKey,
     capabilities_for,
@@ -84,6 +104,7 @@ from custos_toolkit_nautilus.adapter.protective_slots import (
     validate_slot_name,
 )
 from custos_toolkit_nautilus.adapter.signal_correlation import make_signal_tag
+from custos_toolkit_nautilus.adapter.spot_inventory import read_dust
 from custos_toolkit_nautilus.adapter.strategy_core import (
     BlockReason,
     order_only_reduces,
@@ -100,9 +121,6 @@ if TYPE_CHECKING:
     from custos_toolkit_nautilus.adapter.trading_strategy import NautilusTradingStrategy
 
 SLOT_METADATA_KEY = "protective_slot"
-# Between two attempts to restore a slot's missing coverage, so a venue that keeps
-# refusing a stop is not asked again on every bar.
-_REPAIR_COOLDOWN_NS = 30_000_000_000
 # How long after a fill the position-wide stop's coverage is checked, so a venue's own
 # resizing of resting reduce-only orders has been reported by then.
 _SETTLE_NS = 1_000_000_000
@@ -169,6 +187,8 @@ class ProtectiveStopCoordinator:
         # order ids are unique across the whole strategy, and the id carries no
         # instrument, so no two instruments may share a cycle.
         self._cycle_floor = -1
+        self.quarantine = SlotQuarantine(strategy, self)
+        self.recovery = SlotRecovery(strategy, self)
 
     @property
     def cycle_floor(self) -> int:
@@ -193,6 +213,10 @@ class ProtectiveStopCoordinator:
         """An entry lot filled: grow its slot and make sure every slot is covered."""
         s = self._strategy
         if position is None or quantity is None:
+            return
+        if self._quarantined(ctx):
+            # The fill itself was counted, and what it added is guarded.
+            self.quarantine.guard(ctx)
             return
         slots = ctx.protective_slots
         if slots.unreclaimed:
@@ -240,6 +264,8 @@ class ProtectiveStopCoordinator:
         s = self._strategy
         slots = ctx.protective_slots
         target = slots.slot(slot)
+        if self._quarantined(ctx):
+            return self._refused(ctx, slot, "the instrument is quarantined")
         if slots.unreclaimed:
             return self._refused(ctx, slot, "slot stops are not reclaimed after the restart")
         if target is None or target.quantity <= 0:
@@ -268,6 +294,9 @@ class ProtectiveStopCoordinator:
     @_in_event
     def on_accepted(self, ctx: PairContext, client_order_id: ClientOrderId) -> None:
         """The venue accepted an order: a replacing stop now takes over its slot."""
+        if self._quarantined(ctx):
+            self.quarantine.on_accepted(ctx, client_order_id)
+            return
         slots = ctx.protective_slots
         if slots.is_done(client_order_id):
             return
@@ -292,6 +321,7 @@ class ProtectiveStopCoordinator:
         fill_price = Decimal(str(event.last_px))
         slots.see_price(fill_price, int(event.ts_event))
         quantity = Decimal(str(event.last_qty))
+        before = slots.held_signed
         # The engine applied the fill to the position before reporting it.
         held = s.cache.positions_open(instrument_id=ctx.instrument_id)
         slots.track_fill(
@@ -299,6 +329,9 @@ class ProtectiveStopCoordinator:
             quantity_after=Decimal(str(held[0].quantity)) if held else Decimal("0"),
             price=fill_price,
         )
+        if self._quarantined(ctx):
+            self.quarantine.on_fill(ctx, event)
+            return
         retired_from = slots.retired_from(event.client_order_id)
         owner = slots.owner_of(event.client_order_id)
         # The fill is accounted first, so whatever is covered next sees the slot as
@@ -315,6 +348,8 @@ class ProtectiveStopCoordinator:
             self._refresh_position(ctx, positions[0])
         self._retire_orders_of_gone_parts(ctx)
         if owner is None:
+            if retired_from is None and self._unexplained(ctx, event.client_order_id):
+                self._account_unexplained(ctx, event, before)
             return
         replacement = slots.replacement(owner)
         if replacement is not None and replacement.incoming == event.client_order_id:
@@ -322,6 +357,56 @@ class ProtectiveStopCoordinator:
             self._take_over(ctx, owner, replacement)
         else:
             self._settle_replacement(ctx, owner)
+
+    def _unexplained(self, ctx: PairContext, client_order_id: ClientOrderId) -> bool:
+        """Whether nothing says what an order that filled was for. Slots not taken back
+        after a restart explain nothing, and nothing is done for them."""
+        slots = ctx.protective_slots
+        return not (
+            slots.unreclaimed
+            or slots.is_done(client_order_id)
+            or ctx.order_tracker.entry_order_id == client_order_id
+        )
+
+    def _account_unexplained(
+        self, ctx: PairContext, event: OrderFilled, before: Decimal
+    ) -> None:
+        """Account a fill by what it did to the position (``fill_effect``)."""
+        s = self._strategy
+        slots = ctx.protective_slots
+        price = Decimal(str(event.last_px))
+        quantity = Decimal(str(event.last_qty))
+        filled = quantity if event.order_side == OrderSide.BUY else -quantity
+        after = slots.held_signed
+        effect = fill_effect(before, filled, after)
+        if effect in (FillEffect.REDUCED, FillEffect.CLOSED):
+            return
+        if effect is FillEffect.UNCLEAR:
+            s._checkpoint.quarantine(
+                ctx,
+                f"a fill of {event.client_order_id} that nothing explains does not add up "
+                f"({before} and {filled} are not {after})",
+                found=own_slot_orders(
+                    resting_orders(s, ctx), owner_token(str(s.strategy_id))
+                ),
+            )
+            return
+        s.log.warning(
+            f"[{ctx.pair}] A fill of {event.client_order_id} that nothing explains took the "
+            f"position from {before} to {after}; what it opened is the position-wide slot's",
+            color=LogColor.YELLOW,
+        )
+        if effect is FillEffect.TURNED:
+            self._cancel_all_slots(ctx)
+            slots.track_fill(is_long=after > 0, quantity_after=abs(after), price=price)
+            slots.close_settled = True
+            self._refresh_position(ctx, s.cache.positions_open(instrument_id=ctx.instrument_id)[0])
+            quantity = abs(after)
+        slots.record_position_fill(quantity, price)
+        if slots.position.stop_price is None:
+            self._cover(ctx, POSITION_SLOT)
+        else:
+            self._cover_once_settled(ctx)
 
     @_in_event
     def on_updated(self, ctx: PairContext, event: OrderUpdated) -> None:
@@ -344,6 +429,9 @@ class ProtectiveStopCoordinator:
 
     @_in_event
     def on_canceled(self, ctx: PairContext, client_order_id: ClientOrderId) -> None:
+        if self._quarantined(ctx):
+            self.quarantine.on_canceled(ctx, client_order_id)
+            return
         slots = ctx.protective_slots
         owner = slots.owner_of(client_order_id)
         slots.detach_order(client_order_id)
@@ -375,6 +463,10 @@ class ProtectiveStopCoordinator:
         quantity leaves at the market instead. A slot refused several times in a row
         pauses new risk.
         """
+        if self._quarantined(ctx):
+            return self.quarantine.on_refused(
+                ctx, client_order_id, reason=reason, at_once=_would_trigger_at_once(reason)
+            )
         s = self._strategy
         slots = ctx.protective_slots
         if slots.is_done(client_order_id):
@@ -408,7 +500,7 @@ class ProtectiveStopCoordinator:
             return True
         refusals = slots.refusals.get(owner, 0) + 1
         slots.refusals[owner] = refusals
-        slots.repair_deadlines[owner] = s.clock.timestamp_ns() + _REPAIR_COOLDOWN_NS
+        slots.repair_deadlines[owner] = s.clock.timestamp_ns() + REPAIR_COOLDOWN_NS
         s.log.error(
             f"[{ctx.pair}] Slot {owner} stop {client_order_id} was refused ({reason}); "
             f"its other stops stay, coverage is restored after a cooldown "
@@ -436,7 +528,7 @@ class ProtectiveStopCoordinator:
         slots = ctx.protective_slots
         owner = slots.owner_of(client_order_id) or slots.retired_from(client_order_id)
         if owner is None:
-            return slots.is_done(client_order_id)
+            return slots.is_done(client_order_id) or slots.is_guard(client_order_id)
         self._strategy.log.warning(
             f"[{ctx.pair}] Cancel of slot {owner}'s stop {client_order_id} was refused "
             f"({reason}); it is asked again later",
@@ -450,6 +542,17 @@ class ProtectiveStopCoordinator:
 
         The venue closed the position, so these cancels go out even while the checkpoint
         cannot be written: a stop left resting protects nothing."""
+        slots = ctx.protective_slots
+        settled, slots.close_settled = slots.close_settled, False
+        if settled and self._strategy.cache.positions_open(instrument_id=ctx.instrument_id):
+            return 0
+        if self._quarantined(ctx):
+            return self.quarantine.on_position_closed(ctx)
+        return self._cancel_all_slots(ctx)
+
+    def _cancel_all_slots(self, ctx: PairContext) -> int:
+        """Cancel every slot order not yet done and retire the slots, as part of a close
+        the venue reported."""
         slots = ctx.protective_slots
         cancelled = 0
         order_ids = slots.order_ids()
@@ -468,6 +571,9 @@ class ProtectiveStopCoordinator:
     def maintain(self, ctx: PairContext) -> None:
         """Forget orders that are done, push replacements and retired orders along, and
         restore any coverage that went missing."""
+        if self._quarantined(ctx):
+            self.quarantine.maintain(ctx)
+            return
         s = self._strategy
         slots = ctx.protective_slots
         for order_id in [*slots.retired_ids(), *slots.superseded]:
@@ -495,7 +601,7 @@ class ProtectiveStopCoordinator:
                 continue
             if slot.stop_price is None or slot.quantity <= self._covered(ctx, slot.name):
                 continue
-            slots.repair_deadlines[slot.name] = now_ns + _REPAIR_COOLDOWN_NS
+            slots.repair_deadlines[slot.name] = now_ns + REPAIR_COOLDOWN_NS
             s.log.error(
                 f"[{ctx.pair}] Slot {slot.name} coverage is short; placing the missing stop",
                 color=LogColor.RED,
@@ -648,6 +754,24 @@ class ProtectiveStopCoordinator:
             color=LogColor.RED,
         )
 
+    def _quarantined(self, ctx: PairContext) -> bool:
+        return self._strategy._checkpoint.is_quarantined(ctx)
+
+    def open_position(self, ctx: PairContext) -> Position | None:
+        """The position held; None also for one too small to be sold, which no stop can
+        protect."""
+        s = self._strategy
+        positions = s.cache.positions_open(instrument_id=ctx.instrument_id)
+        position: Position | None = positions[0] if positions else None
+        if position is None or position.is_closed:
+            return None
+        latest = s.cache.bar(ctx.bar_type)
+        price = None if latest is None else Decimal(str(latest.close))
+        quantity = Decimal(str(position.quantity))
+        if read_dust(s.cache, ctx.instrument_id, quantity, price, s.log.warning) is not None:
+            return None
+        return position
+
     # ---- replacement ----------------------------------------------------------------
 
     def _capabilities(self, ctx: PairContext) -> tuple[VenueCapabilities | None, str]:
@@ -657,6 +781,14 @@ class ProtectiveStopCoordinator:
         declaration = s.run_declaration
         if declaration is None:
             return None, f"connector={connector} run=undeclared"
+        environment = declaration.environment
+        if (
+            environment in (RunEnvironment.TESTNET, RunEnvironment.LIVE)
+            and s.checkpoint_directory is None
+        ):
+            # What a replacement leaves on the way can only be told apart after a restart
+            # by the checkpoint.
+            return None, f"connector={connector} run={environment.value} checkpoint=none"
         cash = read_cash_account(s.cache, ctx.instrument_id, lambda _message: None)
         if cash is None:
             return None, f"connector={connector} account=unreadable"
@@ -664,7 +796,7 @@ class ProtectiveStopCoordinator:
             connector=connector,
             margin_account=not cash,
             hedging=s.config.oms_type == OmsType.HEDGING,
-            environment=declaration.environment,
+            environment=environment,
             use_reduce_only=declaration.use_reduce_only,
         )
         return capabilities_for(key), key.describe()
@@ -790,6 +922,8 @@ class ProtectiveStopCoordinator:
             )
 
     def _retry_cancels(self, ctx: PairContext, name: str, replacement: Replacement) -> None:
+        if self._quarantined(ctx):
+            return
         if ctx.protective_slots.replacement(name) is not replacement or not replacement.accepted:
             return
         if self._strategy.clock.timestamp_ns() < replacement.next_cancel_ns:
@@ -824,6 +958,8 @@ class ProtectiveStopCoordinator:
 
     def _time_out(self, ctx: PairContext, name: str, incoming: ClientOrderId) -> None:
         """A replacing stop not accepted in time is given up; the old one stays."""
+        if self._quarantined(ctx):
+            return
         slots = ctx.protective_slots
         replacement = slots.replacement(name)
         if replacement is None or replacement.incoming != incoming or replacement.accepted:
@@ -1102,6 +1238,9 @@ class ProtectiveStopCoordinator:
         s = self._strategy
 
         def settled() -> None:
+            if self._quarantined(ctx):
+                self.quarantine.guard(ctx)
+                return
             positions = s.cache.positions_open(instrument_id=ctx.instrument_id)
             if not positions or ctx.protective_slots.unreclaimed:
                 return
@@ -1189,6 +1328,7 @@ class ProtectiveStopCoordinator:
         *,
         at_market: bool = False,
         replacing: tuple[ClientOrderId, ...] | None = None,
+        guard: bool = False,
     ) -> ClientOrderId | _Held | None:
         """Place one stop for ``quantity`` of slot ``name`` at ``price``.
 
@@ -1202,9 +1342,18 @@ class ProtectiveStopCoordinator:
         written, a replacing stop is held back (``_Held.BACK``): the slot's resting
         stops still protect it. Any other stop or exit is sent all the same, since
         without it quantity would rest unprotected.
+
+        For a quarantined instrument only a ``guard`` goes out, and no slot owns it.
         """
         s = self._strategy
         slots = ctx.protective_slots
+        if self._quarantined(ctx) and not guard:
+            s.log.error(
+                f"[{ctx.pair}] Slot {name}: no stop is placed for {quantity}, the instrument "
+                "is quarantined",
+                color=LogColor.RED,
+            )
+            return None
         instrument = s.cache.instrument(ctx.instrument_id)
         is_long = self._is_long(ctx)
         if instrument is None or is_long is None:
@@ -1258,6 +1407,7 @@ class ProtectiveStopCoordinator:
             trigger_price=None if through else price,
             quantity=order_quantity.as_decimal(),
             replacement=replacement,
+            guard=guard,
         ):
             if replacement is not None:
                 s.log.error(
@@ -1273,11 +1423,16 @@ class ProtectiveStopCoordinator:
                 "checkpoint; it is sent all the same, since nothing else covers it",
                 color=LogColor.RED,
             )
-        slots.attach_order(name, order_id, order_quantity.as_decimal())
+        if guard:
+            slots.attach_guard(order_id, order_quantity.as_decimal())
+        else:
+            slots.attach_order(name, order_id, order_quantity.as_decimal())
         if replacement is not None:
             slots.begin_replacement(name, replacement)
         if cast(bool | None, s.submit_order(order)) is False:
             slots.detach_order(order_id)
+            if guard:
+                slots.repair_deadlines[GUARD] = now_ns + REPAIR_COOLDOWN_NS
             if replacing is not None:
                 slots.end_replacement(name)
             s.log.error(
@@ -1301,7 +1456,8 @@ class ProtectiveStopCoordinator:
             )
         else:
             s.log.info(
-                f"[{ctx.pair}] Slot {name} stop {order_id}: {order_quantity} at {price}",
+                f"[{ctx.pair}] {'Guard' if guard else f'Slot {name}'} stop {order_id}: "
+                f"{order_quantity} at {price}",
                 color=LogColor.RED,
             )
         return order_id

@@ -95,8 +95,10 @@ class Harness:
         self.bars: list[NS] = [NS(close=Decimal("105"))]
         self.cache = NS(
             instrument=lambda _: self.instrument,
-            positions_open=lambda **kw: self.positions,
-            orders_open=lambda **kw: [o for o in self.orders.values() if o.is_open],
+            positions_open=lambda instrument_id=None, **kw: self.of(instrument_id, self.positions),
+            orders_open=lambda instrument_id=None, **kw: self.of(
+                instrument_id, [o for o in self.orders.values() if o.is_open]
+            ),
             # In flight to the venue or held by the emulator: none unless a test says so.
             orders_inflight=lambda **kw: [],
             orders_emulated=lambda **kw: [],
@@ -175,11 +177,19 @@ class Harness:
         self.lift_block = MagicMock()
         self.on_trade_closed = MagicMock()
 
+    def of(self, instrument_id: object, found: list[NS]) -> list[NS]:
+        """Those of ``found`` that are ``instrument_id``'s. With one instrument traded
+        everything is its own, whatever a test made of the instrument meanwhile."""
+        if instrument_id is None or len(self._contexts) == 1:
+            return found
+        return [each for each in found if each.instrument_id == instrument_id]
+
     def order(self, kind, **kw) -> NS:
         oid = kw.get("client_order_id") or f"O-{len(self.orders) + 1}"
         order = NS(
             client_order_id=oid,
             strategy_id=self.strategy_id,
+            instrument_id=kw.get("instrument_id", self.instrument.id),
             order_type=kind,
             quantity=kw["quantity"],
             side=kw["order_side"],

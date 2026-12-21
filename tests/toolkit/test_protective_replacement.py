@@ -19,7 +19,7 @@ from custos_toolkit_nautilus.adapter.protective_replacement import (
     capabilities_for,
 )
 from custos_toolkit_nautilus.adapter.protective_slots import POSITION_SLOT, StopAction
-from nautilus_trader.model import OrderSide, OrderType
+from nautilus_trader.model import OrderSide, OrderType, Price
 
 from tests.toolkit._protective_harness import (
     REGISTERED_RUN,
@@ -594,7 +594,11 @@ def test_a_restart_with_a_position_wires_fail_closed() -> None:
     h.cache.bar = lambda _bar_type: NS(close=Decimal("100"), ts_event=0)
     OrderReconciler(h).recover_from_existing_positions()
     h.pause.assert_called_once()
-    assert h.sent == []
+    # Nothing says what the position is, so it gets one stop, at a price of its own
+    # average: a tick inside the 80 its bound would be.
+    assert [(o.quantity.as_decimal(), o.trigger_price) for o in h.sent] == [
+        (Decimal("1"), Price.from_str("80.01"))
+    ]
     assert h._protective_stops.protect(h.ctx, Decimal("95")).action is StopAction.REFUSED
 
 

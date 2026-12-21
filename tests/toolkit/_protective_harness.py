@@ -78,6 +78,10 @@ def slot_harness(
     h.config.oms_type = OmsType.NETTING
     h.cache.account_for_venue = lambda _venue: NS(account_type="MARGIN")
     h.run_declaration = run
+    # The start-up reconciliation is known to have seen the venue; a test that is about
+    # not knowing says so.
+    h._reconciliation_confirmed = "binance_perpetual"
+    h.checkpoint_directory = None
     table = {POSITION_SLOT: Decimal("90"), **(prices or {})}
     h.protective_stop_price = lambda _ctx, slot, _avg: table.get(slot)
     h._protective_stops = ProtectiveStopCoordinator(h)

@@ -69,10 +69,14 @@ def _engine(strategy: _Scripted, bars=_BARS) -> BacktestEngine:
     return engine
 
 
-def _declared(tmp_path: Path, directory: Path, script: Script | None = None) -> _Scripted:
+def _declared(
+    tmp_path: Path, directory: Path, script: Script | None = None, *, confirmed: bool = True
+) -> _Scripted:
     strategy = _strategy(tmp_path, script)
     strategy.declare_run_environment("testnet")
     strategy.declare_checkpoint_directory(directory)
+    if confirmed:
+        strategy.declare_reconciliation_confirmed("binance_perpetual")
     return strategy
 
 

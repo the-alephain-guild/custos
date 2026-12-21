@@ -274,6 +274,9 @@ class ProtectiveSlots:
         self._orders: dict[ClientOrderId, tuple[str, Decimal]] = {}
         # Orders no slot owns any more, by the slot that last owned them.
         self._retired: dict[ClientOrderId, str] = {}
+        # Stops placed for a quarantined position, and what each was placed for. No slot
+        # owns them.
+        self._guards: dict[ClientOrderId, Decimal] = {}
         self._replacements: dict[str, Replacement] = {}
         # Old stops a replacement took over from: still the slot's, being cancelled.
         self.superseded: set[ClientOrderId] = set()
@@ -291,6 +294,9 @@ class ProtectiveSlots:
         # of the rest of the position.
         self.over_reductions = 0
         self.unreclaimed = False
+        # A fill took the position through zero and the slots already protect the new one:
+        # the report that the old one closed, which follows, is not about them.
+        self.close_settled = False
         # The position these slots protect, as numbered in slot order ids, and the
         # sequence the next slot order of it takes. A new position always takes a
         # higher number than the last one.
@@ -305,6 +311,9 @@ class ProtectiveSlots:
         self.held_long: bool | None = None
         self.held_quantity = Decimal("0")
         self.held_average: Decimal | None = Decimal("0")
+        # A holding found at start that is too small to be a position, signed: the next
+        # fill adds to it all the same.
+        self.remainder = Decimal("0")
 
     @property
     def last_cycle(self) -> int:
@@ -350,6 +359,7 @@ class ProtectiveSlots:
         takes it through zero to the other side, starts the cost at ``price``.
         """
         before = self.held_quantity
+        self.remainder = Decimal("0")
         if quantity_after <= 0 or is_long is None:
             self.held_long = None
             self.held_quantity = Decimal("0")
@@ -371,6 +381,14 @@ class ProtectiveSlots:
         self.held_long = is_long
         self.held_quantity = quantity
         self.held_average = average
+
+    @property
+    def held_signed(self) -> Decimal:
+        """What is held as counted, a remainder included: positive for a long, negative
+        for a short."""
+        if self.held_long is None:
+            return self.remainder
+        return self.held_quantity if self.held_long else -self.held_quantity
 
     def record_position_fill(self, quantity: Decimal, price: Decimal) -> None:
         """An entry made for the position-wide slot filled ``quantity`` at ``price``."""
@@ -434,6 +452,7 @@ class ProtectiveSlots:
         """Forget an order the venue is done with."""
         known = self._orders.pop(order_id, None) is not None
         known = self._retired.pop(order_id, None) is not None or known
+        known = self._guards.pop(order_id, None) is not None or known
         self.superseded.discard(order_id)
         if known and order_id not in self._done:
             self._done.append(order_id)
@@ -453,6 +472,27 @@ class ProtectiveSlots:
         if entry is not None:
             self._retired[order_id] = entry[0]
         self.superseded.discard(order_id)
+
+    def attach_guard(self, order_id: ClientOrderId, quantity: Decimal) -> None:
+        """Record that ``order_id`` was placed for ``quantity`` of a quarantined position."""
+        self._guards[order_id] = quantity
+
+    def is_guard(self, order_id: ClientOrderId) -> bool:
+        return order_id in self._guards
+
+    def guard_ids(self) -> list[ClientOrderId]:
+        return list(self._guards)
+
+    def guards_sent(self) -> dict[ClientOrderId, Decimal]:
+        """Each guard and the quantity it was placed for."""
+        return dict(self._guards)
+
+    def hold_retired(self, order_id: ClientOrderId) -> None:
+        """No slot owns ``order_id`` any more, whether one did or not (a restart finds
+        orders no slot knows), and the venue may not be done with it."""
+        self._guards.pop(order_id, None)
+        self.retire_order(order_id)
+        self._retired.setdefault(order_id, POSITION_SLOT)
 
     def retired_from(self, order_id: ClientOrderId) -> str | None:
         """The slot a retired order last belonged to; None if it is not retired."""
@@ -488,8 +528,8 @@ class ProtectiveSlots:
         return [oid for oid, (owner, _) in self._orders.items() if name is None or owner == name]
 
     def tracked_order_ids(self) -> list[ClientOrderId]:
-        """Every order this bookkeeping answers for: owned and retired."""
-        return [*self._orders, *self._retired]
+        """Every order this bookkeeping answers for: owned, retired, and guards."""
+        return [*self._orders, *self._retired, *self._guards]
 
     def repair_deadline(self, name: str) -> int:
         return self.repair_deadlines.get(name, 0)
@@ -539,15 +579,24 @@ class ProtectiveSlots:
         self._parts[name] = slot
         return slot
 
+    def restore_slot(self, slot: ProtectiveSlot) -> None:
+        """A slot as a checkpoint recorded it."""
+        if slot.kind is SlotKind.POSITION:
+            self._position = slot
+        else:
+            self._parts[validate_slot_name(slot.name)] = slot
+
     def clear(self) -> None:
         """The position is flat: every slot retires.
 
-        Owned orders are forgotten; retire the ones still live first. Retired orders
-        stay until the venue is done with them.
+        Owned orders and guards are forgotten; retire the ones still live first. Retired
+        orders stay until the venue is done with them. A quarantine is not the slots' to
+        end and stays.
         """
         self._position = ProtectiveSlot(POSITION_SLOT, SlotKind.POSITION)
         self._parts.clear()
         self._orders.clear()
+        self._guards.clear()
         self._replacements.clear()
         self.superseded.clear()
         self.repair_deadlines.clear()
