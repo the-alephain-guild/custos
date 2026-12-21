@@ -121,7 +121,9 @@ or logged for it, and it gets none of what follows.
   callbacks and under its own lock, and that database admits its registered tables only.
 - **A directory found unfit** is refused for good, under
   `protective_checkpoint_directory_unsafe`, and not put right: a level that is a link or
-  no directory, belongs to somebody else, or can be written to by others. **One that could
+  no directory, belongs to somebody else, or can be written to by others. Every level that
+  can be looked at is judged, also above one that is not there: a path below a link to
+  nothing is unfit. **One that could
   not be looked at or made** is tried again like any dependency that is not available. So
   is one the system answers an error for, one access to is denied, and one that is not
   there, such as a state root on a volume not mounted yet. None of these says that the
@@ -275,6 +277,29 @@ refusal of the runner's and produces no signed record of one.
 
 ## Stop boundary
 
+**A shutdown policy is carried out only by a run that was up**: one that reached
+NautilusTrader's Running state, which it enters in the step in which its start-up
+reconciliation has returned and its trader has started. Before that its cache is empty
+because nothing was read. A stop of a run that is still connecting or reconciling, or whose
+start failed, ends the run and releases the node all the same, logs
+`nt_shutdown_policy_not_carried_out` and confirms neither a flat account nor a preserved
+one. Whatever an earlier run left at the venue, a position or a resting entry, stays there.
+The account is not valued, and what is left is reported as unknown. A signed stop is then
+applied as one that found no node: it carries no valuation, for the cause
+`engine_not_running_at_stop` (or `process_exit_before_confirmation`, where an earlier
+attempt of the command had not come to an end), whatever the policy was. The host knows of a
+run being up because it looked at it while it was; one it never saw there counts as one that
+was not. The platform's Papertrade has evidence of its own for what its account holds and is
+not judged by this.
+
+**A stop, and containment, judge every order that may still trade**: those that rest at the
+venue, those it has not answered yet and those the emulator holds. What only reduces the
+position is kept, what could add risk is withdrawn, and neither policy is confirmed while
+an order of the second kind is unanswered. The unanswered close of a stop or of containment
+is waited for and not withdrawn. An order at work is measured by what is left of it to
+fill; whether an order may be sent or amended is judged by its whole quantity. A `preserve`
+stop looks at the orders only: it is confirmed over a position that has no stop as well.
+
 A `flatten` policy withdraws every resting order, protective ones included, before it
 closes. If it times out, fails or is cancelled while the node runs, the host calls
 the strategy's `shutdown_incomplete()`, if it has one, which covers again what is still
@@ -296,19 +321,37 @@ reserves anything. If the answer is no:
   reports `engine_stop_incomplete` with reason `flatten_not_admitted`;
 - the position stays open. It is closed by a stop asked for once the gate admits it, or by
   hand at the venue;
-- orders that could add risk are withdrawn all the same, and with nothing held but resting
-  orders the stop goes on as before.
+- while the gate waits for its release, cancels pass it. Orders that could add risk are
+  withdrawn all the same, and with nothing held but resting orders the stop goes on as it
+  does with the gate open.
 
 **A signed stop, pause, archive or replacement is itself a newer command, and it shuts the
-gate of the running node.** The node's orders and its cancels are both refused then, so
-such a command cannot close a position under a `flatten` policy: it fails in this way for as long
-as something is held. Closing it by hand, and cancelling the instance's orders at the venue,
-is what lets the command pass.
+gate of the running node.** The node's orders and its cancels are both refused then:
+
+- under a `flatten` policy with something held, the command fails at once in the way above,
+  for as long as something is held;
+- with an order that could add risk still at work, it cannot be withdrawn. The command fails
+  once its confirmation time has run out, under either policy and with nothing held as well.
+  The order may still fill, and no stop can be placed for what it opens;
+- under `preserve` with nothing but protective orders at work, the command passes and they
+  stay. So does a `flatten` with neither a position nor an order.
+
+Closing the position by hand, and cancelling the instance's orders at the venue, is what lets
+the command pass.
 
 If the gate shuts after some protective orders were withdrawn, the strategy is asked to
 cover the position again and the gate refuses that too. **The position is then without the
-withdrawn stops until the gate opens**; the strategy asks again on every bar.
-`protection_withdrawn` in the log says which of the two it was.
+withdrawn stops until the gate opens**; the strategy asks again on every bar. The log and
+the error say how the position is left: `position_protected` is whether stops for all of it
+rested at the venue at that moment, read from the orders there, so that a stop tried again
+and the first one after a restart say it too. `protection_withdrawn` says only whether this
+stop withdrew any protective order itself.
+
+**A run that was never ready is not held to its `flatten`.** The gate is released to a run
+that was ready only, so the stop that cleans up after a failed start would be refused for
+good. Where such a run holds a position and no close would go out, it is stopped as under
+`preserve`, its stops left at the venue, and `nt_shutdown_flatten_left_as_preserve` is
+logged. A lane without that gate flattens it as it always did.
 
 A strategy told of a flatten that was given up goes on as one that preserves its positions,
 in every stop mode: if its node ends after that, as when the runner's process does, its
@@ -325,14 +368,18 @@ the close, and not the stops that were withdrawn for it. **The position may then
 the venue without protection.** The host stops waiting at once, does not call
 `shutdown_incomplete()`, logs `nt_shutdown_flatten_cut_short` and raises
 `EngineFlattenUnfinished`. A run that ended with no position, no open order and none in
-flight counts as flat. What guards the position is the instance's next run: a toolkit
-strategy in `sl_tp_mode: strategy` covers it at its start. Until a later run is ready or
-has been stopped in its turn:
+flight counts as flat, also where the stop saw it only after its time had run out. What
+guards the position is the instance's next run: a toolkit
+strategy in `sl_tp_mode: strategy` covers it at its start. Until a later run was ready, or
+was up and has been stopped in its turn as its policy says:
 
-- a stop finds no node to stop and reports `stopped_gracefully` false;
+- a stop finds no node to stop, or one that never came up, and reports `stopped_gracefully`
+  false;
 - a signed stop, pause or archive is not applied, however often it is tried. It fails with
   `engine_stop_incomplete` and reason `flatten_unfinished`, and once its attempts run out
-  it is refused as exhausted. A command that runs the instance is not held back.
+  it is refused as exhausted. A command that runs the instance is not held back;
+- the offline lane reports its stop unhealthy and tries it again, and its shutdown ends with
+  the outcome `flatten_unfinished` and a failing exit code.
 
 This is kept in memory. After a restart of the runner a stop of the instance is applied
 again as one whose process ended before it was confirmed, which does not say that the
