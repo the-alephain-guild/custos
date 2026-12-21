@@ -826,7 +826,9 @@ async def test_a_stop_the_order_gate_kept_from_closing_is_tried_again(
     class _Shut(_StopBoundaryEngine):
         async def stop_at_boundary(self, deployment_instance_id: str):
             raise EngineFlattenNotAdmitted(
-                "awaiting_opening_release", protection_withdrawn=withdrawn
+                "awaiting_opening_release",
+                protection_withdrawn=withdrawn,
+                position_protected=not withdrawn,
             )
 
     store = _StopBoundaryStore()

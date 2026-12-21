@@ -21,8 +21,12 @@ pytest.importorskip("nautilus_trader")
 
 from custos_toolkit_nautilus.adapter.sltp_mode import SLTPMode  # noqa: E402
 from nautilus_trader.model import OrderSide  # noqa: E402
+from nautilus_trader.trading import Strategy  # noqa: E402
 
-from custos.core.engine_protocol import EngineFlattenNotAdmitted  # noqa: E402
+from custos.core.engine_protocol import (  # noqa: E402
+    EngineFlattenNotAdmitted,
+    EngineReadinessChecks,
+)
 from custos.core.execution_reservation_store import RunnerOpeningGateClosed  # noqa: E402
 from custos.engines.nautilus.host import NtTradingNodeHost  # noqa: E402
 from tests.engines.nautilus.test_protective_stops_through_the_host import (  # noqa: E402
@@ -79,9 +83,11 @@ def runs(tmp_path, monkeypatch):
     _over(made)
 
 
-def _gated(runs: _Runs, state: str = "released") -> _Gate:
+def _gated(runs: _Runs, state: str = "released", *, ready: bool = True) -> _Gate:
+    """The run was ready before, as one has to be for its gate to be released."""
     gate = _Gate()
     gate.state = state
+    runs.host._active_nodes[runs.instance].seen.ready = ready
     runs.host.boundary.platform_opening_gate = gate
     runs.host._runner_safety_boundaries[runs.instance] = runs.host.boundary
     return gate
@@ -121,11 +127,12 @@ async def test_no_protective_order_is_withdrawn_while_no_close_would_go_out(runs
     with capture_logs() as events:
         refused = await _stop_refused(runs)
     assert (refused.reason_code, refused.protection_withdrawn) == (_REASON[state], False)
-    assert "no order that protects it was withdrawn" in str(refused)
+    assert refused.position_protected and "stops for all of it rest at the venue" in str(refused)
     assert (runs.held, runs.resting) == ([6.0], resting)
     assert runs.host.refusals == [], "nothing was asked of the gate that it had to refuse"
     (said,) = [e for e in events if e["event"] == "nt_shutdown_flatten_not_admitted"]
     assert (said["log_level"], said["reason_code"]) == ("error", _REASON[state])
+    assert (said["protection_withdrawn"], said["position_protected"]) == (False, True)
     assert not runs.host.flatten_unfinished(runs.instance), "the node runs on"
     assert strategy._shutdown_position_policy == "preserve"
 
@@ -182,7 +189,9 @@ async def test_a_gate_that_shuts_half_way_ends_the_withdrawing(runs, state) -> N
     strategy.cancel_order = shuts_after_the_first
     refused = await _stop_refused(runs)
     assert (refused.reason_code, refused.protection_withdrawn) == (_REASON[state], True)
-    assert "protective orders were withdrawn" in str(refused)
+    # Which of the two it was says whether the position is still protected.
+    assert refused.position_protected is (asked == [target])
+    assert "this stop had withdrawn protective orders" in str(refused)
     assert len(asked) == 1 and _open(runs) == {stop, target} - set(asked)
     assert runs.held == [6.0]
 
@@ -203,6 +212,12 @@ async def test_a_gate_that_shuts_before_the_close_leaves_what_the_contract_says(
     refused = await _stop_refused(runs)
     assert refused.protection_withdrawn and runs.held == [6.0]
     assert runs.resting == []
+    assert not refused.position_protected and "no stops for all of it" in str(refused)
+
+    # The stop tried again withdraws nothing. The position is as bare as it was.
+    again = await _stop_refused(runs)
+    assert not again.protection_withdrawn and not again.position_protected
+    assert "no stops for all of it" in str(again)
     assert {r.reason_code for r in runs.host.refusals} == {"awaiting_opening_release"}
     strategy.cancel_order = cancel
 
@@ -212,6 +227,89 @@ async def test_a_gate_that_shuts_before_the_close_leaves_what_the_contract_says(
     assert runs.stops == _STOPS
     await runs.stop()
     assert runs.held == []
+
+
+async def test_the_first_stop_of_a_process_says_that_the_position_is_bare(runs) -> None:
+    """Whatever took the stop away did so before this process: nothing here remembers it."""
+    strategy = await _entered(runs, policy=_FLATTEN)
+    runs.venue.quiet = True
+    (stop,) = _open(runs)
+    Strategy.cancel_order(strategy, stop)
+    runs.venue.tick()
+    assert (runs.held, runs.resting) == ([6.0], [])
+    _gated(runs, "awaiting release")
+    with capture_logs() as events:
+        refused = await _stop_refused(runs)
+    assert not refused.protection_withdrawn and not refused.position_protected
+    (said,) = [e for e in events if e["event"] == "nt_shutdown_flatten_not_admitted"]
+    assert said["position_protected"] is False
+
+
+# ---- a run that was never ready --------------------------------------------------------------
+
+
+@_SHUT
+async def test_a_run_never_ready_is_stopped_with_its_stops_left_where_no_close_goes_out(
+    runs, state
+) -> None:
+    """Its gate would never be released, so the stop would be refused for good and the instance
+    could neither be stopped nor started. As when its start fails with a position held."""
+    strategy = await _entered(runs, policy=_FLATTEN)
+    entry = None
+    if state == "awaiting release":  # a superseded gate lets no cancel out either
+        entry = _limit(runs, OrderSide.BUY, "50")
+    _gated(runs, state, ready=False)
+    with capture_logs() as events:
+        boundary = await asyncio.wait_for(runs.host.stop_at_boundary(runs.instance), timeout=5)
+    assert boundary.node_was_running and boundary.stopped_gracefully
+    assert (runs.held, runs.stops) == ([6.0], _STOPS) and entry not in _open(runs)
+    assert strategy._shutdown_position_policy == "preserve"
+    names = [event["event"] for event in events]
+    assert "nt_shutdown_preserve_confirmed" in names
+    assert "nt_shutdown_flatten_confirmed" not in names
+    (said,) = [e for e in events if e["event"] == "nt_shutdown_flatten_left_as_preserve"]
+    assert (said["log_level"], said["reason_code"]) == ("warning", _REASON[state])
+    assert runs.host.refusals == []
+
+    await runs.deploy(policy=_FLATTEN)
+    await runs.stop()
+    assert runs.held == []
+
+
+async def test_a_flatten_an_earlier_run_left_unfinished_is_still_so_after_that(runs) -> None:
+    """The shut gate let this run place no stop either, so it took nothing over."""
+    await _entered(runs, policy=_FLATTEN)
+    runs.host._unfinished_flattens.add(runs.instance)
+    _gated(runs, "awaiting release", ready=False)
+    await runs.stop()
+    assert runs.host.flatten_unfinished(runs.instance)
+
+
+async def test_a_run_never_ready_is_flattened_where_the_gate_lets_a_close_out(runs) -> None:
+    await _entered(runs, policy=_FLATTEN)
+    _gated(runs, "released", ready=False)
+    await runs.stop()
+    assert (runs.held, runs.resting) == ([], [])
+
+
+@pytest.mark.parametrize("ask", ["wait_ready", "deployment_ready"])
+async def test_a_run_that_was_ready_once_is_not_left_with_its_position_open(runs, ask) -> None:
+    """Its gate can be released, or was: the stop fails, and can be asked for again."""
+    await _entered(runs, policy=_FLATTEN)
+    _gated(runs, "awaiting release", ready=False)
+    host, checks = runs.host, runs.host._readiness_checks
+
+    async def ready(*_args) -> EngineReadinessChecks:
+        return EngineReadinessChecks.all_ready()
+
+    host._readiness_checks = ready
+    if ask == "wait_ready":
+        await host.wait_ready(host._lifecycle_authorities[runs.instance], timeout_secs=1)
+    else:
+        assert await host.deployment_ready(runs.instance)
+    host._readiness_checks = checks
+    assert (await _stop_refused(runs)).position_protected
+    assert (runs.held, runs.stops) == ([6.0], _STOPS)
 
 
 @pytest.mark.parametrize("mode", [SLTPMode.STRATEGY, SLTPMode.EXCHANGE])

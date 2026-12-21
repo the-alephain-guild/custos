@@ -374,6 +374,50 @@ def test_a_spot_sale_filled_in_part_is_judged_by_what_is_left_of_it() -> None:
     assert strategy.submitted_again == [False]
 
 
+_LONG = {"is_long": True, "is_short": False}
+_SHORT = {"is_long": False, "is_short": True}
+
+
+def _stop_order(side: str = "SELL", left: str = "6", **changes) -> SimpleNamespace:
+    return SimpleNamespace(
+        **{
+            "side": f"OrderSide.{side}",
+            "leaves_qty": left,
+            "order_type": "STOP_MARKET",
+            "is_reduce_only": True,
+            "is_quote_quantity": False,
+            "is_pending_cancel": False,
+            "strategy_id": "S-1",
+            **changes,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("side", "orders", "protected"),
+    [
+        (_LONG, [_stop_order()], True),
+        (_SHORT, [_stop_order("BUY")], True),
+        (_LONG, [_stop_order(left="4"), _stop_order(left="2")], True),
+        (_LONG, [_stop_order(left="5")], False),
+        (_LONG, [], False),
+        (_LONG, [_stop_order("BUY")], False),
+        (_LONG, [_stop_order(is_pending_cancel=True)], False),
+        (_LONG, [_stop_order(is_quote_quantity=True)], False),
+        (_LONG, [_stop_order(order_type="LIMIT")], False),
+        (_LONG, [_stop_order(order_type="MARKET_IF_TOUCHED")], False),
+        (_LONG, [_stop_order(order_type="TRAILING_STOP_MARKET")], True),
+        # Without the flag, as on a spot venue: the holder's own only.
+        (_LONG, [_stop_order(is_reduce_only=False)], True),
+        (_LONG, [_stop_order(is_reduce_only=False, strategy_id="S-2")], False),
+    ],
+)
+def test_a_position_is_protected_by_stops_that_rest_for_all_of_it(side, orders, protected) -> None:
+    position = SimpleNamespace(instrument_id="X", quantity="6", strategy_id="S-1", **side)
+    cache = SimpleNamespace(orders_open=lambda instrument_id: orders)
+    assert NautilusCachedOrderSemantics(cache).position_is_protected(position) is protected
+
+
 def test_what_a_part_filled_sale_claims_of_the_position_is_what_is_left_of_it() -> None:
     """Four are held, three are left of the first: the second fits, a third one does not."""
     strategy = _judge([5, 1, 1])

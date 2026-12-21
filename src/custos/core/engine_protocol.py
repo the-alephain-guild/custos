@@ -67,24 +67,34 @@ class EngineFlattenNotAdmitted(RuntimeError):
     """A stop that was to close every position was given up, for the order gate would have
     let no close out. The node runs on.
 
-    ``protection_withdrawn`` is false when the gate was shut from the start: then every
-    order that protects the position is where it was. It is true when the gate shut after
-    some of them had been withdrawn; the strategy is asked to protect the position again,
-    and the gate may refuse that too.
+    ``position_protected`` says how the position is left: whether stops for all of it rested
+    at the venue when the stop was given up. It is read then, and not concluded from what
+    this stop did: an earlier one may have withdrawn them, also in a process that is gone.
+    ``protection_withdrawn`` says only whether this stop withdrew any order that protects the
+    position before the gate shut. The strategy is asked to protect the position again, and
+    the gate may refuse that too.
     """
 
-    def __init__(self, reason_code: str, *, protection_withdrawn: bool) -> None:
+    def __init__(
+        self, reason_code: str, *, protection_withdrawn: bool, position_protected: bool
+    ) -> None:
         super().__init__(
-            f"the order gate lets no close out ({reason_code}): "
+            f"the order gate lets no close out ({reason_code}): the position stays open, and "
             + (
-                "protective orders were withdrawn before it shut, and none can replace them "
-                "until it opens"
+                "stops for all of it rest at the venue"
+                if position_protected
+                else "no stops for all of it rest at the venue, nor can any be placed until the "
+                "gate opens"
+            )
+            + (
+                "; this stop had withdrawn protective orders before the gate shut"
                 if protection_withdrawn
-                else "the position stays open and no order that protects it was withdrawn"
+                else ""
             )
         )
         self.reason_code = reason_code
         self.protection_withdrawn = protection_withdrawn
+        self.position_protected = position_protected
 
 
 # Runtime invariant: every Decimal-declared money field on the snapshot

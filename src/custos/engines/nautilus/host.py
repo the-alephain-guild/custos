@@ -347,6 +347,8 @@ class _SeenOfRun:
 
     # It was Running.
     up: bool = False
+    # It satisfied every readiness check once, without which no order gate is released.
+    ready: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -3006,6 +3008,26 @@ class NtTradingNodeHost:
         policy: _ShutdownPolicy,
     ) -> None:
         strategies = runtime.strategies
+        reason_code = (
+            self._close_out_of_reach(deployment_instance_id, runtime)
+            if policy.position_policy == "flatten"
+            else None
+        )
+        if reason_code is not None:
+            # What is remembered of an earlier flatten stays: this run could place no stop.
+            _log.warning(
+                "nt_shutdown_flatten_left_as_preserve",
+                deployment_instance_id=deployment_instance_id,
+                reason_code=reason_code,
+            )
+            self._prepare_shutdown(strategies, "preserve")
+            await self._preserve_and_confirm_shutdown(
+                deployment_instance_id,
+                runtime,
+                strategies,
+                timeout_secs=policy.confirmation_timeout_secs,
+            )
+            return
         self._prepare_shutdown(strategies, policy.position_policy)
         if policy.position_policy == "flatten":
             try:
@@ -3049,6 +3071,24 @@ class NtTradingNodeHost:
             )
         # This run was up, and so had taken over whatever an earlier one left.
         self._unfinished_flattens.discard(deployment_instance_id)
+
+    def _close_out_of_reach(self, deployment_instance_id: str, runtime: _NodeRuntime) -> str | None:
+        """Why the gate would let no close out for a position held by a run that was never
+        ready; None where there is no such reason.
+
+        The gate is released to a run that was ready. A stop that fails until then, as that of
+        a run whose start failed, would fail for good: the instance could be neither stopped
+        nor started again. Such a run is stopped with the position and its stops left."""
+        boundary = self._close_gate(deployment_instance_id)
+        if runtime.seen.ready or boundary is None:
+            return None
+        try:
+            positions, _orders = self._open_venue_state(runtime)
+        except RuntimeError:
+            return None
+        if not self._without_dust(deployment_instance_id, runtime, positions):
+            return None
+        return boundary.close_refusal()
 
     @staticmethod
     def _log_flatten_confirmed(deployment_instance_id: str) -> None:
@@ -3351,13 +3391,41 @@ class NtTradingNodeHost:
         reason_code = boundary.close_refusal() if boundary is not None else None
         if reason_code is None:
             return
+        position_protected = self._positions_protected(deployment_instance_id)
         _log.error(
             "nt_shutdown_flatten_not_admitted",
             deployment_instance_id=deployment_instance_id,
             reason_code=reason_code,
             protection_withdrawn=protection_withdrawn,
+            position_protected=position_protected,
         )
-        raise EngineFlattenNotAdmitted(reason_code, protection_withdrawn=protection_withdrawn)
+        raise EngineFlattenNotAdmitted(
+            reason_code,
+            protection_withdrawn=protection_withdrawn,
+            position_protected=position_protected,
+        )
+
+    def _positions_protected(self, deployment_instance_id: str) -> bool:
+        """Whether stops for all of every position held rest at the venue now. False too where
+        that cannot be told."""
+        from custos.engines.nautilus.runner_safety import NautilusCachedOrderSemantics
+
+        runtime = self._active_nodes.get(deployment_instance_id)
+        if runtime is None:
+            return False
+        try:
+            positions = self._without_dust(
+                deployment_instance_id, runtime, list(runtime.cache.positions_open())
+            )
+            semantics = NautilusCachedOrderSemantics(runtime.cache)
+            return all(semantics.position_is_protected(position) for position in positions)
+        except Exception as exc:  # noqa: BLE001 - not told is not protected
+            _log.error(
+                "nt_position_protection_unjudged",
+                deployment_instance_id=deployment_instance_id,
+                error_type=type(exc).__name__,
+            )
+            return False
 
     def stop_residue(self, deployment_instance_id: str) -> dict[str, int] | None:
         """What a stop has yet to see withdrawn, counted by why each order is still open.
@@ -3476,6 +3544,7 @@ class NtTradingNodeHost:
                 raise RuntimeError("engine task exited before readiness")
             checks = await self._readiness_checks(authority, runtime)
             if checks.ready:
+                runtime.seen.ready = True
                 # Its start took over what an earlier run's flatten may have left open.
                 self._unfinished_flattens.discard(instance_id)
                 return EngineReadyReceipt.from_authority(
@@ -3506,6 +3575,8 @@ class NtTradingNodeHost:
         if authority is None or runtime is None:
             return False
         checks = await self._readiness_checks(authority, runtime)
+        if checks.ready:
+            runtime.seen.ready = True
         return checks.ready
 
     async def _readiness_checks(

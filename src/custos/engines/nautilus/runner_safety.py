@@ -375,6 +375,27 @@ class NautilusCachedOrderSemantics:
         """
         return self._reduces_exposure(order, self.resting_quantity(order), already_reducing)
 
+    def position_is_protected(self, position: Any) -> bool:
+        """Whether stops that rest at the venue would close all of ``position``.
+
+        One the venue has not answered yet is not known to rest there, and one whose cancel
+        is under way is about to be gone."""
+        closing = "sell" if bool(position.is_long) else "buy"
+        covered = Decimal(0)
+        for order in self._cache.orders_open(instrument_id=position.instrument_id):
+            if (
+                "STOP" in str(order.order_type)
+                and _order_side(order) == closing
+                and not bool(order.is_pending_cancel)
+                and not bool(order.is_quote_quantity)
+                and (
+                    bool(order.is_reduce_only)
+                    or str(order.strategy_id) == str(position.strategy_id)
+                )
+            ):
+                covered += self.resting_quantity(order)
+        return covered >= _decimal(position.quantity, field="open position quantity")
+
     def _reduces_exposure(
         self,
         order: Any,
