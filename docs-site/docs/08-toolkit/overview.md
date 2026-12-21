@@ -49,6 +49,10 @@ The runner keeps asking to sign that log until it is recorded; if it is still un
 
 Before upgrading the runner image or its engine, republish every live strategy against the new image's toolkit and engine, or it will be refused after the upgrade. [Upgrade paths](/release-governance/upgrade-paths#live-runner-upgrades) gives the order and the pre-upgrade check.
 
+## Stops
+
+`risk.trade.sl_tp_mode` decides how a position is protected. In `exchange` and `hybrid` the toolkit rests a stop at the exchange that it prices from the configuration, in `native_trailing` the exchange trails it, and in `tick` there is no stop loss. In `strategy` your strategy sets the prices itself; see [strategy-priced stops](/toolkit/strategy-priced-stops).
+
 ## Development checks
 
 `make toolkit-typecheck` checks the base and Nautilus packages. Run the relevant contract tests when changing strategy integration, and use matching toolkit package versions.

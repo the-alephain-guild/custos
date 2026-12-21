@@ -49,6 +49,10 @@ runner 会持续尝试签这条日志，直到记录下来；部署停止时若�
 
 升级 runner 镜像或其引擎之前，要先用新镜像的工具包与引擎重新发布每个 live 策略，否则升级后会被拒绝。先后顺序与升级前检查见[升级路径](/release-governance/upgrade-paths#live-runner-upgrades)。
 
+## 止损 {#stops}
+
+持仓怎样保护由 `risk.trade.sl_tp_mode` 决定。`exchange` 与 `hybrid` 模式下，工具包按配置算出止损价并挂到交易所；`native_trailing` 模式由交易所追踪；`tick` 模式没有止损。`strategy` 模式下由你的策略自己定价，见[策略自定价格的止损](/toolkit/strategy-priced-stops)。
+
 ## 开发检查
 
 `make toolkit-typecheck` 检查 base 和 Nautilus 包。修改策略集成时运行相关契约测试，并使用匹配版本的工具包。

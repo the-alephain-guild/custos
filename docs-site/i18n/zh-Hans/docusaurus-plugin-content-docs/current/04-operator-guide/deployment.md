@@ -53,6 +53,8 @@ key id 应采用生成的策略输出中的值。私有 registry 需同时设置
 
 持久化身份元数据、机器/交易所金库、age identity、能力、传输授权和事实数据库。为产物缓存、隔离与激活目录配置合适的本地存储。`--production-state-root` 可将可变的签名通道路径绑定在同一持久化根下，会拒绝离线选择和不安全目录。
 
+在 testnet 与 live 上启动基于工具包的策略之前，runner 会检查状态根目录及其上的每一级目录。它们必须属于运行 runner 的用户或 root，并且其他用户不能写，否则部署会被拒绝。见[权限要求](/operator-guide/strategy-priced-stops#permissions)。
+
 不要让不同 runner 进程共享状态根。离线通道通过 `--offline-state` 使用独立 SQLite 数据库，不把它作为签名业务权威。
 
 ## 每个 runner 进程一个实例

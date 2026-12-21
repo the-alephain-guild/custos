@@ -46,6 +46,7 @@ const sidebars = {
         'operator-guide/credential-vault',
         'operator-guide/readiness-health',
         'operator-guide/runtime-log-observability',
+        'operator-guide/strategy-priced-stops',
         'operator-guide/emergency-playbook',
         'operator-guide/troubleshooting',
       ],
@@ -88,6 +89,7 @@ const sidebars = {
       label: 'VIII · Strategy Toolkit',
       items: [
         'toolkit/overview',
+        'toolkit/strategy-priced-stops',
         'toolkit/artifact-signing',
         'toolkit/artifact-materialization',
       ],
