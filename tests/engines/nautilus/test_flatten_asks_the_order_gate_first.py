@@ -170,8 +170,10 @@ async def test_with_nothing_held_a_shut_gate_does_not_keep_the_stop_from_ending(
     _gated(runs, "awaiting release", ready=ready)
     if not adds_risk:
         runs.host._risk_increasing_orders = lambda *_args: []
-    boundary = await asyncio.wait_for(runs.host.stop_at_boundary(runs.instance), timeout=5)
+    with capture_logs() as events:
+        boundary = await asyncio.wait_for(runs.host.stop_at_boundary(runs.instance), timeout=5)
     assert boundary.stopped_gracefully and _open(runs) == set()
+    assert "nt_shutdown_flatten_confirmed" in [event["event"] for event in events]
     assert not runs.host.attached(runs.instance)
 
 

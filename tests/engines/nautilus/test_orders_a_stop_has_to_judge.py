@@ -192,13 +192,14 @@ async def test_containment_is_not_confirmed_over_an_entry_it_could_not_ask_about
     entry = _limit(slow, OrderSide.BUY, "50")
     await _turns(3)
     slow.venue.tick()
-    slow.strategy.cancel_order = lambda *_args: None
+    allowance = slow.host._cancel_discipline(slow.instance)._partition
+    allowance.take = lambda: False
     with capture_logs() as events:
         await slow.host.flatten_positions(slow.instance, "drawdown_breach")
     assert _status(slow, entry) == "SUBMITTED"
     names = [e["event"] for e in events]
     assert "nt_containment_not_confirmed" in names and "nt_containment_confirmed" not in names
-    del slow.strategy.cancel_order
+    del allowance.take
     slow.venue.quiet = False
     await slow.stop()
 
