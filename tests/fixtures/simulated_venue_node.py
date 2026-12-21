@@ -88,6 +88,9 @@ class SimulatedVenue:
         self.quiet = False
         # Why the next start is not made at all: a reconciliation that failed.
         self.reconciliation_error: Exception | None = None
+        # While set, a run that starts gets no further than connecting: it has read nothing
+        # of the venue, its cache is empty and its strategy is not started.
+        self.connecting = False
         # What ends the run that is on, by itself, at its next step.
         self.run_error: Exception | None = None
         self.builders: list[_Builder] = []
@@ -180,15 +183,32 @@ class _Handle:
         self.stopping.set()
 
 
+class _RunCache:
+    """The cache of one run, which holds nothing until its reconciliation has read the venue."""
+
+    _READS = ("positions_open", "orders_open", "orders_inflight", "orders_emulated")
+
+    def __init__(self, cache) -> None:
+        self._cache = cache
+        self.reconciled = False
+
+    def __getattr__(self, name: str):
+        if name in self._READS and not self.reconciled:
+            return lambda *_args, **_kwargs: []
+        return getattr(self._cache, name)
+
+
 class _Node:
     """One run of one strategy at the venue. However it ends, stopped, failed or cancelled,
-    the strategy is stopped with it, as NautilusTrader stops its trader."""
+    the strategy is stopped with it, as NautilusTrader stops its trader. A stop asked for
+    before the reconciliation ends the run without its strategy having been started."""
 
     def __init__(self, venue: SimulatedVenue) -> None:
         self._venue = venue
         self._handle = _Handle()
         self._strategy = None
-        self.cache, self.portfolio = venue.cache, venue.engine.portfolio
+        self.cache = _RunCache(venue.cache) if venue.connecting else venue.cache
+        self.portfolio = venue.engine.portfolio
         self.disposals = 0
 
     @property
@@ -206,8 +226,17 @@ class _Node:
         venue, strategy_id = self._venue, self._strategy.strategy_id
         self._handle.state = NodeState.STARTING
         try:
+            while venue.connecting:
+                if self._handle.stopping.is_set():
+                    return
+                if venue.run_error is not None:
+                    error, venue.run_error = venue.run_error, None
+                    raise error
+                await asyncio.sleep(0)
             if venue.reconciliation_error is not None:
                 raise venue.reconciliation_error
+            if isinstance(self.cache, _RunCache):
+                self.cache.reconciled = True
             try:
                 venue.controller.start_strategy(strategy_id)
             except BaseException:

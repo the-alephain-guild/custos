@@ -19,7 +19,7 @@ import asyncio
 import functools
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
 from hashlib import sha256
@@ -316,6 +316,7 @@ class _NodeRuntime:
     strategies: tuple
     reconciliation_enabled: bool
     recovered_opening_fact_bridge: RunnerFactEventBridge | None = None
+    seen: _SeenOfRun = field(default_factory=lambda: _SeenOfRun())
 
     @property
     def is_running(self) -> bool:
@@ -323,7 +324,29 @@ class _NodeRuntime:
         the trader has started -- and therefore once the connect and reconciliation
         phases have passed."""
         state = getattr(self.handle, "state", None)
-        return NodeState is not None and state == NodeState.RUNNING
+        running = NodeState is not None and state == NodeState.RUNNING
+        if running:
+            self.seen.up = True
+        return running
+
+    @property
+    def has_run(self) -> bool:
+        """Whether the run is or was Running, as far as anybody here looked while it was.
+
+        The one evidence that its cache holds what the venue holds, and that its strategy
+        was started. Nautilus enters that state from Starting only, in the same step in
+        which the start-up reconciliation has returned and the trader has started, and
+        does not enter it once a stop was asked for. The states after it do not say
+        whether it was passed, so a run nobody saw there counts as one that never was."""
+        return self.is_running or self.seen.up
+
+
+@dataclass(slots=True)
+class _SeenOfRun:
+    """What the host saw of a run that its state no longer says once it is over."""
+
+    # It was Running.
+    up: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -735,6 +758,8 @@ class NtTradingNodeHost:
         self._stopping: set[str] = set()
         # Instances whose run ended before the flatten of its stop was confirmed.
         self._unfinished_flattens: set[str] = set()
+        # Instances whose last run was stopped before it had read anything of the venue.
+        self._stopped_unread: set[str] = set()
         self._stop_timeout_secs = _STOP_TIMEOUT_SECS
         self._reap_timeout_secs = _REAP_TIMEOUT_SECS
         # deployment_instance_id -> the background reap of a run that outlived its
@@ -1820,6 +1845,7 @@ class NtTradingNodeHost:
                 self._runner_safety_boundaries[deployment_instance_id] = runner_safety_boundary
             self._cancel_disciplines[deployment_instance_id] = discipline
             self._dust_at_stop.pop(deployment_instance_id, None)
+            self._stopped_unread.discard(deployment_instance_id)
             node.add_strategy(strategy)
             # Captured before the run: run_async moves the node into the awaitable, and
             # reaching for these through the node afterwards raises.
@@ -2551,6 +2577,8 @@ class NtTradingNodeHost:
         )
         currency = self._settlement_currencies.get(deployment_instance_id)
         held_papertrade = self._papertrade_runtimes.get(deployment_instance_id)
+        # The platform's Papertrade has evidence of its own for what its account holds.
+        up = held_papertrade is not None or runtime.has_run
         try:
             # A toolkit difference still unsigned is signed once more now, while the
             # node and its fact context still exist; the node's end drops the context.
@@ -2559,7 +2587,11 @@ class NtTradingNodeHost:
             # Before the node is asked to stop, while the strategy is still Running
             # and therefore still receiving the events these bridges depend on.
             if held_papertrade is None:
-                await self._apply_shutdown_policy(deployment_instance_id, runtime, policy)
+                up = runtime.has_run
+                if up:
+                    await self._apply_shutdown_policy(deployment_instance_id, runtime, policy)
+                else:
+                    self._pass_over_shutdown_policy(deployment_instance_id, runtime, policy)
             elif held_papertrade.execution_released:
                 if verified_stop is None:
                     held_papertrade.require_flat_stop(cache=runtime.cache)
@@ -2585,7 +2617,7 @@ class NtTradingNodeHost:
             raise
         try:
             return await self._end_run_at_boundary(
-                deployment_instance_id, runtime, requested_at, currency, held_papertrade
+                deployment_instance_id, runtime, requested_at, currency, held_papertrade, up
             )
         except BaseException:
             # Not where the node was released, or left to a reap, on the way here.
@@ -2623,8 +2655,12 @@ class NtTradingNodeHost:
         requested_at: datetime,
         currency: str | None,
         held_papertrade: PapertradeClosedOpening | None,
+        up: bool,
     ) -> EngineStopBoundary:
-        """The shutdown policy is carried out: end the run, value it and release the node."""
+        """The shutdown policy is carried out: end the run, value it and release the node.
+
+        A run that was never ``up`` is ended and released all the same. Its account was not
+        read from the venue, so it is not valued, and it counts as no engine running."""
         task = runtime.task
         stopped_gracefully = True
         run_task_failed = False
@@ -2661,7 +2697,10 @@ class NtTradingNodeHost:
             )
         valuation = None
         valuation_failure = None
-        if stopped_gracefully and not run_task_failed and task.done():
+        if not up:
+            self._dust_at_stop[deployment_instance_id] = None
+            self._stopped_unread.add(deployment_instance_id)
+        elif stopped_gracefully and not run_task_failed and task.done():
             valuation, valuation_failure = self._value_stop_boundary(
                 deployment_instance_id, runtime, currency
             )
@@ -2681,7 +2720,7 @@ class NtTradingNodeHost:
                 reap = self._reap_later(deployment_instance_id, runtime)
                 return EngineStopBoundary(
                     stop_requested_at=requested_at,
-                    node_was_running=True,
+                    node_was_running=up,
                     stopped_gracefully=False,
                     run_task_failed=run_task_failed,
                     reaped=False,
@@ -2703,8 +2742,11 @@ class NtTradingNodeHost:
         _log.info("nt_stop_completed", deployment_instance_id=deployment_instance_id)
         return EngineStopBoundary(
             stop_requested_at=requested_at,
-            node_was_running=True,
-            stopped_gracefully=stopped_gracefully,
+            node_was_running=up,
+            # A run that never was up closed nothing an earlier one had left open.
+            stopped_gracefully=(
+                stopped_gracefully and (up or not self.flatten_unfinished(deployment_instance_id))
+            ),
             run_task_failed=run_task_failed,
             reaped=True,
             # Placed after the boundary read: the node was already stopped when the
@@ -2925,6 +2967,33 @@ class NtTradingNodeHost:
             return False
         return True
 
+    @staticmethod
+    def _prepare_shutdown(strategies: tuple, position_policy: str) -> None:
+        for strategy in strategies:
+            prepare = getattr(strategy, "prepare_shutdown", None)
+            if callable(prepare):
+                prepare(position_policy)
+            else:
+                pause = getattr(strategy, "pause", None)
+                if callable(pause):
+                    pause()
+
+    def _pass_over_shutdown_policy(
+        self, deployment_instance_id: str, runtime: _NodeRuntime, policy: _ShutdownPolicy
+    ) -> None:
+        """Carry no policy out for a run that never came up. Its cache holds nothing because
+        nothing was read, so it can neither show that a position is closed nor that no entry
+        rests, and its strategy was not started and could send nothing. What is at the venue
+        stays as it is. Should the strategy be stopped all the same, it withdraws no
+        protection."""
+        self._prepare_shutdown(runtime.strategies, "preserve")
+        _log.warning(
+            "nt_shutdown_policy_not_carried_out",
+            deployment_instance_id=deployment_instance_id,
+            position_policy=policy.position_policy,
+            reason="the run never came up",
+        )
+
     async def _apply_shutdown_policy(
         self,
         deployment_instance_id: str,
@@ -2932,15 +3001,7 @@ class NtTradingNodeHost:
         policy: _ShutdownPolicy,
     ) -> None:
         strategies = runtime.strategies
-        for strategy in strategies:
-            prepare = getattr(strategy, "prepare_shutdown", None)
-            if callable(prepare):
-                prepare(policy.position_policy)
-            else:
-                pause = getattr(strategy, "pause", None)
-                if callable(pause):
-                    pause()
-
+        self._prepare_shutdown(strategies, policy.position_policy)
         if policy.position_policy == "flatten":
             try:
                 await self._flatten_and_confirm_shutdown(
@@ -2973,12 +3034,12 @@ class NtTradingNodeHost:
                 strategies,
                 timeout_secs=policy.confirmation_timeout_secs,
             )
-        # The run this stop found had taken over whatever an earlier one left.
+        # This run was up, and so had taken over whatever an earlier one left.
         self._unfinished_flattens.discard(deployment_instance_id)
 
     def flatten_unfinished(self, deployment_instance_id: str) -> bool:
         """Whether a run of this instance ended before the flatten its stop had declared was
-        confirmed, and no later run has come up since.
+        confirmed, and no later run of it has been ready, or up and stopped, since.
 
         Its position may be open at the venue with its stops withdrawn, and nothing here can
         reach it: only a new run guards or closes it. Known for as long as this process
@@ -3277,11 +3338,13 @@ class NtTradingNodeHost:
 
         Empty once the node is gone: a confirmed stop leaves nothing it was asked to
         withdraw, and protection a preserve stop keeps is not residue. None when the
-        venue state cannot be read.
+        venue state cannot be read, or was not by the node that is gone, or a flatten was cut
+        short.
         """
         runtime = self._active_nodes.get(deployment_instance_id)
         if runtime is None or runtime.task.done():
-            return {}
+            unknown = deployment_instance_id in self._stopped_unread
+            return None if unknown or self.flatten_unfinished(deployment_instance_id) else {}
         policy = self._shutdown_policies.get(deployment_instance_id)
         try:
             _positions, orders = self._open_venue_state(runtime)
