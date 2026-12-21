@@ -51,7 +51,9 @@ fail, taken as having changed it. The section stays as written from then on, exc
 what went to the venue and was or could not be written ahead, before or since: its
 numbering, its cancel and abandonment marks, and the orders and replacements sent, which
 are kept as ``intents`` and ``replacements``, and the guards placed for it since
-(``coordinators.slot_quarantine``), kept as they now are. New risk is paused for it. An
+(``coordinators.slot_quarantine``), kept as they now are. Its position goes from it once
+the venue closed that position (``position_ended``): the stop price recorded beside it is
+what a guard goes by, and holds for no other position. New risk is paused for it. An
 instrument the event did not change is committed as usual. A slot order that neither the
 cache nor what was written knows about is not made up: its instrument is quarantined.
 
@@ -220,6 +222,9 @@ class CheckpointKeeper:
         # Of those, the ones no file is to know of: judged without a directory, or with a
         # file that cannot be read.
         self._memory_only: set[str] = set()
+        # Instruments whose position closed since the last commit: what the file has of it is
+        # about no position any more.
+        self._ended: set[str] = set()
         # Quarantined since the last look at what their positions lack.
         self._to_guard: set[str] = set()
         # Quarantined instruments whose position the venue closed: released once nothing
@@ -763,6 +768,8 @@ class CheckpointKeeper:
         sections = {section.instrument_id: section for section in base.sections}
         for key, frozen in self._frozen.items():
             sections[key] = frozen
+        for key in self._ended & set(sections):
+            sections[key] = replace(sections[key], position=None)
         for key, pending in self._pending.items():
             section = sections.get(key) or SectionRecord(instrument_id=key, state="flat")
             sections[key] = self._apply(section, pending, frozen=key in self._frozen)
@@ -831,6 +838,8 @@ class CheckpointKeeper:
         section = source.section(key) if source is not None and not memory_only else None
         if section is None:
             section = SectionRecord(instrument_id=key, state="flat", orders=found)
+        if key in self._ended:
+            section = replace(section, position=None)
         slots = ctx.protective_slots
         self._frozen[key] = replace(
             section,
@@ -864,11 +873,24 @@ class CheckpointKeeper:
             color=LogColor.RED,
         )
 
+    def position_ended(self, ctx: PairContext) -> None:
+        """The venue closed the position ``ctx``'s instrument had until now. What is on
+        record says nothing about the next one, whichever side it is on: a quarantined
+        section keeps everything but the position, any other is written anew with the next
+        commit."""
+        key = str(ctx.instrument_id)
+        frozen = self._frozen.get(key)
+        if frozen is None:
+            self._ended.add(key)
+        else:
+            self._frozen[key] = replace(frozen, position=None)
+
     def release(self, ctx: PairContext, why: str) -> None:
         """End ``ctx``'s quarantine: its position is gone and nothing of it rests."""
         s = self._strategy
         key = str(ctx.instrument_id)
         self._frozen.pop(key, None)
+        self._ended.add(key)
         self._memory_only.discard(key)
         self._to_guard.discard(key)
         self._closing.discard(key)
@@ -1125,6 +1147,7 @@ class CheckpointKeeper:
             # What is on disk is the whole state already: it is what was committed.
             self._baseline = self._on_disk
             self._pending.clear()
+            self._ended.clear()
             return
         written = self._write(document)
         if written is _Written.FAILED:
@@ -1133,6 +1156,7 @@ class CheckpointKeeper:
         self._force_commit = False
         self._baseline = self._on_disk
         self._pending.clear()
+        self._ended.clear()
         if written is _Written.DURABLE and self._write_failed:
             self._lift_write_failure()
 

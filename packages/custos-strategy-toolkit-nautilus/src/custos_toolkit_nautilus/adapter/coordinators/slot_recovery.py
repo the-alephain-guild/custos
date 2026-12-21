@@ -265,9 +265,19 @@ class SlotRecovery:
             s._checkpoint.quarantine(
                 ctx, seen.judgement.reason, found=own_slot_orders(seen.orders, self._owner)
             )
+        if self._recorded_is_gone(seen):
+            s._checkpoint.position_ended(ctx)
         self._know_orders(seen)
         self._continue_numbering(seen)
         self._count_held(ctx)
+
+    def _recorded_is_gone(self, seen: _Seen) -> bool:
+        """Whether the venue is known to hold the recorded position no more: it holds one on
+        the other side, or none, and that report is confirmed."""
+        if seen.held is None:
+            return self._venue_confirmed()
+        then = None if seen.section is None else seen.section.position
+        return then is not None and (then.side == "LONG") != seen.held.is_long
 
     def _know_orders(self, seen: _Seen) -> None:
         """Give the slots the strategy's orders that rest, each as the checkpoint has it;

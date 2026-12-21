@@ -47,8 +47,8 @@ from tests.toolkit.test_protective_checkpoint_keeper import (
     _working_writes,
 )
 from tests.toolkit.test_protective_restart import (
-    _EMERGENCY,
     _QUARANTINED,
+    _RECORDED,
     _bar,
     _edit,
     _gone,
@@ -104,7 +104,8 @@ def test_a_stop_that_is_no_stop_any_more_covers_nothing(tmp_path) -> None:
     _restart(h, directory)
     reason = _section(directory).quarantine_reason
     assert reason is not None and reason.startswith(Finding.TYPE_CHANGED.value)
-    assert _placed(h) == [(D("2"), _EMERGENCY)]
+    # Nor does it give the price: the file has what the stop's was.
+    assert _placed(h) == [(D("2"), _RECORDED)]
     _bar(h)
     assert len(h.sent) == 1
 

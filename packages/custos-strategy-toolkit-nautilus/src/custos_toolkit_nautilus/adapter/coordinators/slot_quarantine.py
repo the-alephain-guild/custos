@@ -9,7 +9,10 @@ What the position has that nothing covers gets one more stop, a guard. It is loo
 when the quarantine begins, with every fill and on every bar: the position less the open
 quantity of the stops that count (``coverage``), so a guard on its way counts too. A
 guard the venue refuses is tried again after a cooldown; one refused for triggering at
-once leaves at the market instead. While the runner flattens before a stop nothing is
+once leaves at the market instead. Its price is that of the tightest position-wide stop
+left. With none left it is the one the checkpoint has for this position, unless the bound
+of the position's average is tighter; a price the market has passed by then takes the
+quantity out at the market. While the runner flattens before a stop nothing is
 guarded: the position is being closed, and a stop would be in the way. If the runner gives
 that up, what is still held is guarded again at once.
 
@@ -38,6 +41,7 @@ from custos_toolkit_nautilus.adapter.protective_judgement import (
     guard_for,
     orders_considered,
     own_slot_orders,
+    recorded_stop,
 )
 from custos_toolkit_nautilus.adapter.protective_order_ids import owner_token
 from custos_toolkit_nautilus.adapter.protective_slots import POSITION_SLOT
@@ -178,19 +182,16 @@ class SlotQuarantine:
         needed = guard_for(
             held,
             covered,
+            recorded=recorded_stop(section, held),
             max_loss_pct=Decimal(str(s.config.risk.trade.max_loss_pct)),
             tick_size=tick_size,
         )
         if needed is None:
             return
-        source = (
-            "an emergency price from the position's average"
-            if needed.emergency
-            else "its tightest position-wide stop's price"
-        )
         s.log.error(
             f"[{ctx.pair}] {needed.quantity} of the quarantined position "
-            f"{held.quantity} is not covered; guarding it at {needed.price} ({source})",
+            f"{held.quantity} is not covered; guarding it at {needed.price} "
+            f"({needed.source.value})",
             color=LogColor.RED,
         )
         self._stops._send(

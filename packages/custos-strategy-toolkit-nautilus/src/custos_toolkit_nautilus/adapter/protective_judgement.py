@@ -267,14 +267,21 @@ class Coverage:
     tightest: Decimal | None
 
 
+class PriceSource(Enum):
+    """Where a guard's price comes from."""
+
+    RESTING = "its tightest position-wide stop's price"
+    RECORDED = "the stop price recorded for it"
+    EMERGENCY = "an emergency price from the position's average"
+
+
 @dataclass(frozen=True)
 class GuardOrder:
-    """One more stop for what nothing covers. ``emergency``: there was no position-wide
-    stop to take the price from, so it comes from the position's average."""
+    """One more stop for what nothing covers."""
 
     quantity: Decimal
     price: Decimal
-    emergency: bool
+    source: PriceSource
 
 
 def own_slot_orders(orders: Iterable[RestingOrder], owner: str) -> tuple[OrderRecord, ...]:
@@ -346,24 +353,46 @@ def coverage(
     return Coverage(quantity, tightest)
 
 
+def recorded_stop(section: SectionRecord, held: HeldPosition) -> Decimal | None:
+    """The position-wide stop price ``section`` has for ``held``; None when it has none for
+    it: nothing is recorded, or it is about a position on the other side.
+
+    A section whose position the venue has closed since has no position any more. One on the
+    same side opened later is another position, and what the slots say is not about it.
+    """
+    then = section.position
+    if then is None or (then.side == "LONG") != held.is_long:
+        return None
+    return next((s.stop_price for s in section.slots if s.name == POSITION_SLOT), None)
+
+
 def guard_for(
-    held: HeldPosition, covered: Coverage, *, max_loss_pct: Decimal, tick_size: Decimal
+    held: HeldPosition,
+    covered: Coverage,
+    *,
+    recorded: Decimal | None,
+    max_loss_pct: Decimal,
+    tick_size: Decimal,
 ) -> GuardOrder | None:
     """The stop that covers what nothing covers; None when nothing is missing.
 
     It rests at the tightest position-wide stop's price. Without one, at the outer bound
     of the position's average, one tick tighter: that average is rounded to a tick, so
     the bound of the true one may lie a tick inside. It is never looser than the bound
-    of the position as a whole, though it can be looser than the slot's own.
+    of the position as a whole, though it can be looser than the slot's own. Where a stop
+    price is ``recorded`` for this position (``recorded_stop``) and is tighter than that,
+    it is taken instead: that a stop is gone does not give the position more room.
     """
     missing = held.quantity - covered.quantity
     if missing <= 0:
         return None
     if covered.tightest is not None:
-        return GuardOrder(missing, covered.tightest, emergency=False)
+        return GuardOrder(missing, covered.tightest, PriceSource.RESTING)
     bound = outer_bound(held.average, max_loss_pct, tick_size, is_long=held.is_long)
     price = bound + tick_size if held.is_long else bound - tick_size
-    return GuardOrder(missing, price, emergency=True)
+    if recorded is not None and is_tighter(recorded, price, is_long=held.is_long):
+        return GuardOrder(missing, recorded, PriceSource.RECORDED)
+    return GuardOrder(missing, price, PriceSource.EMERGENCY)
 
 
 def continue_numbering(

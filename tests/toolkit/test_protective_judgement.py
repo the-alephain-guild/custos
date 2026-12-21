@@ -12,6 +12,7 @@ from custos_toolkit_nautilus.adapter.protective_checkpoint import (
     OrderRecord,
     PositionRecord,
     SectionRecord,
+    SlotRecord,
 )
 from custos_toolkit_nautilus.adapter.protective_judgement import (
     Coverage,
@@ -19,6 +20,7 @@ from custos_toolkit_nautilus.adapter.protective_judgement import (
     Finding,
     HeldPosition,
     Outcome,
+    PriceSource,
     RestingOrder,
     continue_numbering,
     coverage,
@@ -27,6 +29,7 @@ from custos_toolkit_nautilus.adapter.protective_judgement import (
     judge,
     judge_without_checkpoint,
     own_slot_orders,
+    recorded_stop,
     same_average,
 )
 from custos_toolkit_nautilus.adapter.protective_order_ids import (
@@ -424,18 +427,83 @@ def test_the_tightest_of_several_stops_gives_the_price(is_long, tightest) -> Non
 # ---- the guard -----------------------------------------------------------------------------------
 
 
+def _guard(held: HeldPosition, covered: Coverage, recorded: Decimal | None = None, **changes):
+    options = {"max_loss_pct": D("0.2"), "tick_size": D("0.01"), **changes}
+    return guard_for(held, covered, recorded=recorded, **options)
+
+
 def test_nothing_missing_needs_no_guard() -> None:
     for quantity in ("2", "3"):
         covered = Coverage(D(quantity), D("90"))
-        assert guard_for(_HELD, covered, max_loss_pct=D("0.2"), tick_size=D("0.01")) is None
+        assert _guard(_HELD, covered, recorded=D("95")) is None
 
 
 def test_a_guard_takes_what_is_missing_at_the_tightest_stops_price() -> None:
-    guard = guard_for(
-        _HELD, Coverage(D("0.5"), D("95")), max_loss_pct=D("0.2"), tick_size=D("0.01")
-    )
+    for recorded in (None, D("90"), D("97")):
+        guard = _guard(_HELD, Coverage(D("0.5"), D("95")), recorded)
+        assert guard is not None
+        assert (guard.quantity, guard.price) == (D("1.5"), D("95"))
+        assert guard.source is PriceSource.RESTING
+
+
+@pytest.mark.parametrize(
+    ("is_long", "recorded", "price", "source"),
+    [
+        (True, "95", "95", PriceSource.RECORDED),
+        (True, "80.02", "80.02", PriceSource.RECORDED),
+        (True, "80.01", "80.01", PriceSource.EMERGENCY),
+        (True, "70", "80.01", PriceSource.EMERGENCY),
+        (True, None, "80.01", PriceSource.EMERGENCY),
+        (False, "105", "105", PriceSource.RECORDED),
+        (False, "119.98", "119.98", PriceSource.RECORDED),
+        (False, "119.99", "119.99", PriceSource.EMERGENCY),
+        (False, "130", "119.99", PriceSource.EMERGENCY),
+        (False, None, "119.99", PriceSource.EMERGENCY),
+    ],
+)
+def test_without_a_stop_the_guard_takes_the_recorded_price_if_it_is_tighter(
+    is_long, recorded, price, source
+) -> None:
+    held = HeldPosition(is_long=is_long, quantity=D("2"), average=D("100"))
+    guard = _guard(held, Coverage(D("0.5"), None), None if recorded is None else D(recorded))
     assert guard is not None
-    assert (guard.quantity, guard.price, guard.emergency) == (D("1.5"), D("95"), False)
+    assert (guard.quantity, guard.price, guard.source) == (D("1.5"), D(price), source)
+
+
+def _slot_at(price: str | None, name: str = "position") -> SlotRecord:
+    return SlotRecord(
+        name=name,
+        kind="position" if name == "position" else "part",
+        quantity=D("2"),
+        entry_quantity=D("2"),
+        entry_average=D("100"),
+        fallback_average=D("100"),
+        carried_bound=None,
+        carried_quantity=D("0"),
+        stop_price=None if price is None else D(price),
+        cost_source="fills",
+    )
+
+
+def test_the_recorded_stop_is_the_position_wide_ones_of_the_position_held() -> None:
+    long, short = _HELD, replace(_HELD, is_long=False)
+    recorded = _SECTION.position
+    assert recorded is not None and recorded.side == "LONG"
+    section = replace(_SECTION, slots=(_slot_at("97", "addon"), _slot_at("90")))
+    assert recorded_stop(section, long) == D("90")
+    assert recorded_stop(section, short) is None
+    of_a_short = replace(section, position=replace(recorded, side="SHORT"))
+    assert (recorded_stop(of_a_short, short), recorded_stop(of_a_short, long)) == (D("90"), None)
+    # Its size and its average may have changed: it is the same position.
+    assert recorded_stop(section, replace(long, quantity=D("5"), average=D("120"))) == D("90")
+
+
+def test_with_no_position_no_slot_or_no_price_nothing_is_recorded() -> None:
+    section = replace(_SECTION, slots=(_slot_at("90"),))
+    assert recorded_stop(replace(section, position=None), _HELD) is None
+    assert recorded_stop(replace(section, slots=()), _HELD) is None
+    assert recorded_stop(replace(section, slots=(_slot_at("97", "addon"),)), _HELD) is None
+    assert recorded_stop(replace(section, slots=(_slot_at(None),)), _HELD) is None
 
 
 @pytest.mark.parametrize(
@@ -449,8 +517,8 @@ def test_without_a_stop_the_guard_is_inside_the_bound_of_the_true_average(
     is_long, true_average, reported, price
 ) -> None:
     held = HeldPosition(is_long=is_long, quantity=D("1"), average=D(reported))
-    guard = guard_for(held, Coverage(D("0"), None), max_loss_pct=D("0.02"), tick_size=D("0.01"))
-    assert guard is not None and guard.emergency
+    guard = _guard(held, Coverage(D("0"), None), max_loss_pct=D("0.02"))
+    assert guard is not None and guard.source is PriceSource.EMERGENCY
     assert guard.price == D(price)
     if is_long:
         assert guard.price >= D(true_average) * D("0.98")

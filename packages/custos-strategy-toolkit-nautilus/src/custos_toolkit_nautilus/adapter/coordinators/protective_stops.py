@@ -322,7 +322,7 @@ class ProtectiveStopCoordinator:
         fill_price = Decimal(str(event.last_px))
         slots.see_price(fill_price, int(event.ts_event))
         quantity = Decimal(str(event.last_qty))
-        before = slots.held_signed
+        before, was_long = slots.held_signed, slots.held_long
         # The engine applied the fill to the position before reporting it.
         held = s.cache.positions_open(instrument_id=ctx.instrument_id)
         slots.track_fill(
@@ -330,6 +330,8 @@ class ProtectiveStopCoordinator:
             quantity_after=Decimal(str(held[0].quantity)) if held else Decimal("0"),
             price=fill_price,
         )
+        if was_long is not None and slots.held_long is not was_long:
+            s._checkpoint.position_ended(ctx)
         if self._quarantined(ctx):
             self.quarantine.on_fill(ctx, event)
             return
@@ -566,6 +568,7 @@ class ProtectiveStopCoordinator:
         settled, slots.close_settled = slots.close_settled, False
         if settled and self._strategy.cache.positions_open(instrument_id=ctx.instrument_id):
             return 0
+        self._strategy._checkpoint.position_ended(ctx)
         if self._quarantined(ctx):
             return self.quarantine.on_position_closed(ctx)
         return self._cancel_all_slots(ctx)

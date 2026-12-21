@@ -67,6 +67,8 @@ _QUARANTINED = (BlockReason.QUARANTINED, _KEY)
 # What a stop from the position's average of 100 comes to with max_loss_pct 0.2: the
 # bound at 80, a tick inside.
 _EMERGENCY = D("80.01")
+# The stop price the file has for the position; tighter, so it is what a guard takes.
+_RECORDED = D("90.00")
 
 
 # ---- the two processes ---------------------------------------------------------------
@@ -403,7 +405,7 @@ _DIFFERENCES: list[tuple[str, Change, Finding, list]] = [
         Finding.STRANGER,
         [],
     ),
-    ("side", _venue(side=OrderSide.BUY), Finding.SIDE_CHANGED, [(D("2"), _EMERGENCY)]),
+    ("side", _venue(side=OrderSide.BUY), Finding.SIDE_CHANGED, [(D("2"), _RECORDED)]),
     ("type", _venue(order_type=OrderType.MARKET), Finding.TYPE_CHANGED, []),
     (
         "trigger price",
@@ -428,7 +430,7 @@ _DIFFERENCES: list[tuple[str, Change, Finding, list]] = [
         "the stop gone",
         lambda _h, _d, s: close(s),
         Finding.ORDER_GONE,
-        [(D("2"), _EMERGENCY)],
+        [(D("2"), _RECORDED)],
     ),
     ("a superseded stop gone", _with_another("orders", state="superseded"), Finding.ORDER_GONE, []),
     ("a retired stop gone", _with_another("orders", state="retired"), Finding.ORDER_GONE, []),
@@ -1010,7 +1012,7 @@ def test_a_refused_guard_waits_out_a_cooldown_and_is_placed_again(tmp_path) -> N
     assert _section(directory).guards == ()
     h.now_ns += 31 * _SECOND
     _bar(h)
-    assert _placed(h) == [(D("2"), _EMERGENCY)] * 2
+    assert _placed(h) == [(D("2"), _RECORDED)] * 2
     assert h.sent[1].client_order_id != guard.client_order_id
     assert [g.order_id for g in _section(directory).guards] == [str(h.sent[1].client_order_id)]
 
@@ -1037,7 +1039,7 @@ def test_a_guard_refused_locally_waits_out_the_same_cooldown(tmp_path) -> None:
 def test_a_guard_that_would_trigger_at_once_leaves_at_the_market(tmp_path) -> None:
     h, directory, guard, _ = _naked(tmp_path)
     reject(h, guard, "Order would immediately trigger. (-2021)")
-    assert _placed(h) == [(D("2"), _EMERGENCY), (D("2"), None)]
+    assert _placed(h) == [(D("2"), _RECORDED), (D("2"), None)]
     exit_order = h.sent[1]
     assert exit_order.order_type is OrderType.MARKET and exit_order.is_reduce_only
     assert [g.order_type for g in _section(directory).guards] == ["MARKET"]
@@ -1069,8 +1071,8 @@ def test_a_stop_cancelled_by_hand_is_missed_on_the_next_bar_not_at_once(tmp_path
     cancel_confirmed(h, stop)
     assert h.sent == [guard]
     _bar(h)
-    # The guard gives no price, and the position-wide stop is gone.
-    assert _placed(h)[1:] == [(D("2"), _EMERGENCY)]
+    # The guard gives no price, and the position-wide stop is gone: the file has it.
+    assert _placed(h)[1:] == [(D("2"), _RECORDED)]
 
 
 def test_a_guard_goes_out_though_it_cannot_be_written(tmp_path) -> None:
@@ -1078,7 +1080,7 @@ def test_a_guard_goes_out_though_it_cannot_be_written(tmp_path) -> None:
     close(stop)
 
     reasons = _restart(h, directory, writer=_no_space)
-    assert _placed(h) == [(D("2"), _EMERGENCY)]
+    assert _placed(h) == [(D("2"), _RECORDED)]
     assert reasons.active() == frozenset(
         {_QUARANTINED, (BlockReason.PERSISTENCE_UNAVAILABLE, None)}
     )
@@ -1198,7 +1200,7 @@ def test_a_stop_found_at_the_start_and_refused_is_no_failed_close(tmp_path) -> N
     assert reasons.active() == frozenset({_QUARANTINED})
     h.now_ns += 31 * _SECOND
     _bar(h)
-    assert _placed(h)[1:] == [(D("2"), _EMERGENCY)]
+    assert _placed(h)[1:] == [(D("2"), _RECORDED)]
 
 
 def test_what_is_found_resting_is_numbered_above_whoever_it_was(tmp_path) -> None:

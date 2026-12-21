@@ -442,10 +442,9 @@ def _resting(s: _Watched, ctx) -> list[tuple[Decimal, Decimal]]:
     return [(o.quantity.as_decimal(), o.trigger_price.as_decimal()) for o in stops]
 
 
-def _guarded_at(script) -> Decimal:
-    """Where the position's stop comes back: a quarantined one's slot decides nothing, so
-    with its stop gone the price is the one from the position's average."""
-    return D("80.1") if script is _ENTER_AND_FAIL else D("90.0")
+# Where the position's stop comes back. A quarantined one's slot decides nothing, but the
+# file has the price.
+_WHERE_IT_WAS = D("90.0")
 
 
 @_scripts
@@ -489,7 +488,7 @@ def test_a_flatten_that_did_not_finish_leaves_a_stop_at_once(tmp_path, script, a
         engine.dispose()
     assert seen["sent at once"] == [("STOP_MARKET", D("6"))]
     assert len(seen["on file"]) == 1
-    assert seen["rests"] == seen["later"] == [(D("6"), _guarded_at(script))]
+    assert seen["rests"] == seen["later"] == [(D("6"), _WHERE_IT_WAS)]
     assert held == [D("6")] and _MANUAL in reasons
 
 
@@ -518,7 +517,7 @@ def test_after_an_unfinished_flatten_the_stops_are_kept_up_and_nothing_is_decide
 
     strategy = _watched(tmp_path, directory, script, {2: shut_down})
     _run(_engine(strategy, _bars(8)))
-    assert seen["rests"] == [(D("6"), _guarded_at(script))]
+    assert seen["rests"] == [(D("6"), _WHERE_IT_WAS)]
     assert seen["decided"] == 0
 
 
@@ -669,7 +668,7 @@ def test_a_guard_refused_during_the_flatten_is_not_counted_on_after_it(tmp_path)
     strategy = _watched(tmp_path, directory, _ENTER_AND_FAIL, {2: shut_down})
     _run(_engine(strategy, _bars(5)))
     assert (seen["held"], seen["answers"], seen["counted on"]) == (1, [False], [])
-    assert seen["rests"] == [(D("6"), D("80.1"))]
+    assert seen["rests"] == [(D("6"), _WHERE_IT_WAS)]
 
 
 @pytest.mark.parametrize("sent_on", [True, False], ids=["accepted", "never answered"])
@@ -764,8 +763,7 @@ def test_one_instrument_that_cannot_be_covered_keeps_no_other_from_it(tmp_path) 
     }
     engine = _two_instruments(tmp_path, directory, script)
     _run(engine)
-    # The first one's guard is priced from its average: its slot decides nothing now.
-    assert seen["rests"] == [[(D("6"), D("80.1"))], [(D("6"), D("90.0"))]]
+    assert seen["rests"] == [[(D("6"), _WHERE_IT_WAS)]] * 2
     assert seen["reasons"] == frozenset({_QUARANTINED, _MANUAL}), "the other one is not"
 
 
