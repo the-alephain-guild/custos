@@ -542,6 +542,9 @@ class NautilusTradingStrategy(NautilusStrategyCore):
     def _close_order_built(self, order: Any) -> None:
         self._checkpoint.close_built(order)
 
+    def _exit_order_built(self, order: Any) -> None:
+        self._checkpoint.exit_built(order)
+
     def modify_order(
         self,
         client_order_id: ClientOrderId,

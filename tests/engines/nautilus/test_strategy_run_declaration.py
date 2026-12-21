@@ -8,6 +8,7 @@ deployment built nothing and holds nothing.
 from __future__ import annotations
 
 import asyncio
+import gc
 import inspect
 import os
 import stat
@@ -98,6 +99,7 @@ def _fake_nodes(monkeypatch):
     yield
     FakeLiveNode.instances.clear()
     FakeBuilder.instances.clear()
+    gc.collect()  # a real node or strategy may only be dropped on this thread
 
 
 @pytest.fixture

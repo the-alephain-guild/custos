@@ -214,6 +214,9 @@ class Harness:
             reduce_only=False,
         )
 
+    def _exit_order_built(self, order) -> None:
+        self._checkpoint.exit_built(order)
+
     def submit_order(self, order) -> None:
         self.sent.append(order)
 

@@ -869,6 +869,10 @@ class NautilusStrategyCore(Strategy, ABC):
         """``order`` closes a position and is submitted next. A subclass that refuses
         orders at ``submit_order`` lets this one pass by it."""
 
+    def _exit_order_built(self, order: "Order") -> None:
+        """``order`` does what an exit signal asks and is submitted next. A subclass whose
+        position may be gone by the time the order is sent on measures it then."""
+
     # ---- Emergency close (Crucible graceful-close layer) ----
 
     def emergency_close(self) -> None:

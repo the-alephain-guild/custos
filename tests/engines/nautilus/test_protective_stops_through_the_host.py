@@ -9,6 +9,7 @@ the strategy's file says and what the host reports.
 from __future__ import annotations
 
 import asyncio
+import gc
 from decimal import Decimal
 from pathlib import Path
 
@@ -177,11 +178,20 @@ class _Runs:
         return document.section(_KEY)
 
 
+def _over(runs: _Runs) -> None:
+    """Strategies and engines may only be dropped on the thread that made them, so not by a
+    later collection."""
+    runs.venue.close()
+    runs.strategy = None
+    runs.host._active_nodes.clear()
+    gc.collect()
+
+
 @pytest.fixture
 def runs(tmp_path, monkeypatch):
     made = _Runs(tmp_path, monkeypatch)
     yield made
-    made.venue.close()
+    _over(made)
 
 
 async def _entered(runs: _Runs, **options) -> _Scripted:
@@ -285,7 +295,7 @@ async def test_without_a_state_root_the_next_run_covers_and_waits(tmp_path, monk
         assert not (runs.root / "state").exists()
         await runs.stop()
     finally:
-        runs.venue.close()
+        _over(runs)
 
 
 # ---- a flatten that does not finish ----------------------------------------------------------
