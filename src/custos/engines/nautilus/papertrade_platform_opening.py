@@ -73,6 +73,7 @@ from custos.engines.nautilus.production_preflight import (
 )
 from custos.engines.nautilus.runner_safety import NautilusCachedOrderSemantics
 from custos.engines.nautilus.runtime_storage import NativeJournalProbe
+from custos.engines.nautilus.strategy_run_declaration import declare_run
 from custos.engines.nautilus.strategy_trading_scope import require_authorized_trading_scope
 from custos.local.production_vault import session_address
 
@@ -285,6 +286,13 @@ def _require_papertrade_strategy(artifact: ActivatedEngineArtifactV1, spec: dict
         )
     strategy = artifact.create_strategy()
     require_authorized_trading_scope(strategy, spec, _papertrade_instrument_ids)
+    # No state root: this lane gives a strategy no checkpoint directory yet.
+    declare_run(
+        strategy,
+        instance_id=str(spec["deployment_instance_id"]),
+        trading_mode=str(spec["trading_mode"]),
+        state_root=None,
+    )
     config = getattr(strategy, "config", None)
     trading = config.trading
     pairs = getattr(trading, "pairs", None)

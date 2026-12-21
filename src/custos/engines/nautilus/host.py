@@ -114,6 +114,10 @@ from custos.engines.nautilus.portfolio_snapshot import (
 from custos.engines.nautilus.settlement import settlement_currency_for_pairs
 from custos.engines.nautilus.sodex_opening_inventory import SodexOpeningInventoryCollector
 from custos.engines.nautilus.strategy_event_forwarding import StrategyEventForwarder
+from custos.engines.nautilus.strategy_run_declaration import (
+    confirm_reconciliation_at_start,
+    declare_run,
+)
 from custos.engines.nautilus.strategy_trading_scope import require_authorized_trading_scope
 from custos.engines.nautilus.venues import (
     venue_for_connector,
@@ -665,6 +669,7 @@ class NtTradingNodeHost:
         native_runtime_artifact_identity: NativeRuntimeArtifactIdentity | None = None,
         platform_process_fence: PlatformExecutionProcessFence | None = None,
         state_store: RunnerStateStore | None = None,
+        state_root: Path | None = None,
         ledger_credential_resolver: LedgerCredentialResolver | None = None,
         papertrade_stop_credential_resolver: RunnerCredentialResolverV1 | None = None,
         runtime_toolkit_identity: Callable[
@@ -682,6 +687,9 @@ class NtTradingNodeHost:
         self._lifecycle_authorities: dict[str, EngineLifecycleAuthority] = {}
         self._okx_ledger_slots: dict[str, OkxLedgerOwnerSlot] = {}
         self._state_store = state_store
+        # Where the runner keeps what outlives it. Without one no strategy is given a
+        # place for the checkpoint of its protective stops.
+        self._state_root = state_root
         self._ledger_credential_resolver = ledger_credential_resolver
         self._papertrade_stop_credential_resolver = papertrade_stop_credential_resolver
         # deployment_instance_id -> signed fact scope plus independent venue ledger adapter.
@@ -1655,6 +1663,12 @@ class NtTradingNodeHost:
 
         venue = _venue_module_for(identity.connector)
         require_authorized_trading_scope(strategy, spec, venue.build_instrument_id_strings)
+        declare_run(
+            strategy,
+            instance_id=deployment_instance_id,
+            trading_mode=identity.trading_mode,
+            state_root=self._state_root,
+        )
         # Refuse before anything reaches the venue: an account check that went out
         # directly would already be the connection the proxy was named to prevent.
         data_config_for_mode = self._venue_function(venue, "build_data_client_config_for_mode")
@@ -1775,6 +1789,12 @@ class NtTradingNodeHost:
                 cancel_discipline=discipline,
                 source_authority=lifecycle_authority,
                 okx_ledger_slot=ledger_slot,
+            )
+            confirm_reconciliation_at_start(
+                strategy,
+                instance_id=deployment_instance_id,
+                connector=identity.connector,
+                reconciliation=reconciliation,
             )
         except Exception:
             self._dispose_and_release_node(deployment_instance_id, node)
