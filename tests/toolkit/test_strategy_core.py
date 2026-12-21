@@ -196,6 +196,7 @@ def _make_emergency_stub():
     # fail-safe swallow the resulting AttributeError and report a green no-op.
     for name in (
         "emergency_close",
+        "_emergency_close_position",
         "_close_position_with_fallback",
         "order_tracker_for",
         "_log_warning",

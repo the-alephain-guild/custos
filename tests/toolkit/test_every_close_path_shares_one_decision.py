@@ -51,6 +51,7 @@ from custos_toolkit_nautilus.adapter.strategy_core import (
 
 _CLOSE_METHODS = (
     "emergency_close",
+    "_emergency_close_position",
     "close_all_positions_with_fallback",
     "_close_position_with_fallback",
     "order_tracker_for",

@@ -452,8 +452,9 @@ class ProtectiveStopCoordinator:
         cannot be written: a stop left resting protects nothing."""
         slots = ctx.protective_slots
         cancelled = 0
-        with self._strategy._checkpoint.cancels_exempt():
-            for order_id in slots.order_ids():
+        order_ids = slots.order_ids()
+        with self._strategy._checkpoint.cancels_exempt(ctx.instrument_id, order_ids):
+            for order_id in order_ids:
                 if self._is_live(order_id):
                     slots.retire_order(order_id)
                     self._cancel(ctx, order_id)
@@ -768,7 +769,7 @@ class ProtectiveStopCoordinator:
             ctx, [order.client_order_id for order in to_cancel]
         ):
             for order in to_cancel:
-                s.cancel_order(order)
+                self._send_written_cancel(order)
             sent = True
         if sent:
             replacement.cancels_sent += 1
@@ -898,7 +899,13 @@ class ProtectiveStopCoordinator:
             ctx, [order_id], abandoning=order_id if abandoning else None
         ):
             return
-        s.cancel_order(order)
+        self._send_written_cancel(order)
+
+    def _send_written_cancel(self, order: Order) -> None:
+        """Send a cancel ``note_cancel`` has just let go, on that one write."""
+        s = self._strategy
+        with s._checkpoint.cancel_written(order.client_order_id):
+            s.cancel_order(order)
 
     def _chase(self, ctx: PairContext, order_id: ClientOrderId) -> None:
         """Push an order that should be gone: cancel it again, or, while a cancel for
@@ -912,7 +919,7 @@ class ProtectiveStopCoordinator:
             return
         if not s._checkpoint.note_cancel(ctx, [order_id]):
             return
-        s.cancel_order(order)
+        self._send_written_cancel(order)
 
     def _arm(self, ctx: PairContext, name: str, at_ns: int, action: Callable[[], None]) -> None:
         """Run ``action`` at ``at_ns``; a failure is logged, the per-bar backstop retries."""

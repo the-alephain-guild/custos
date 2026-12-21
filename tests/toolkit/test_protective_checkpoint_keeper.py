@@ -791,6 +791,133 @@ def test_an_order_written_ahead_stays_on_disk_after_its_commit_failed(tmp_path) 
         assert record.cancel_requested
 
 
+def _two_stops(h: Harness) -> tuple[NS, NS]:
+    """A position whose own stop and whose part's stop both rest."""
+    _enter(h, "1", held="1")
+    _enter(h, "0.5", slot="addon", price="110", held="1.5")
+    first, second = stops(h)
+    for order in (first, second):
+        accept(h, order)
+        order.instrument_id = h.instrument.id
+    return first, second
+
+
+def _marked(directory: Path) -> set[str]:
+    section = _section(directory)
+    return {o.order_id for o in (*section.orders, *section.intents) if o.cancel_requested}
+
+
+def test_a_cancel_held_back_is_not_written_as_asked(tmp_path) -> None:
+    h, directory, _ = _opened(tmp_path, prices={"addon": Decimal("104")})
+    held, sent = _two_stops(h)
+    with h._checkpoint.event():
+        _writes_in_turn(h, False)
+        assert not NautilusTradingStrategy._cancel_allowed(h, held.client_order_id)
+        assert NautilusTradingStrategy._cancel_allowed(h, sent.client_order_id)
+        assert _marked(directory) == {str(sent.client_order_id)}
+
+
+def test_a_cancel_held_back_leaves_an_earlier_one_of_the_same_stop_written(tmp_path) -> None:
+    """The first cancel went out and its commit failed; the second is held back. The
+    file must go on saying that one was sent."""
+    h, directory, _ = _opened(tmp_path, prices={"addon": Decimal("104")})
+    first, second = _two_stops(h)
+    _writes_in_turn(h, True, False, False)
+    with h._checkpoint.event():
+        assert NautilusTradingStrategy._cancel_allowed(h, first.client_order_id)
+        h.ctx.protective_slots.take_sequence(h.now_ns // 1_000_000)  # something to commit
+    with h._checkpoint.event():
+        assert not NautilusTradingStrategy._cancel_allowed(h, first.client_order_id)
+        assert NautilusTradingStrategy._cancel_allowed(h, second.client_order_id)
+        assert _marked(directory) == {str(first.client_order_id), str(second.client_order_id)}
+
+
+def test_a_timeout_whose_cancel_is_held_back_is_not_written_as_abandoned(tmp_path) -> None:
+    h, directory, _ = _opened(tmp_path, run=REGISTERED_RUN)
+    _enter(h, "1", held="1")
+    (old,) = stops(h)
+    accept(h, old)
+    with h._checkpoint.event():
+        h._protective_stops.protect(h.ctx, Decimal("95"))
+    new = stops(h)[-1]
+    old.instrument_id = h.instrument.id
+    with h._checkpoint.event():
+        _writes_in_turn(h, False)
+        h.clock.advance(31 * _SECOND)
+        assert h.cancelled == []
+        assert NautilusTradingStrategy._cancel_allowed(h, old.client_order_id)
+        (replacement,) = _section(directory).replacements
+        assert replacement.incoming == str(new.client_order_id)
+        assert not replacement.abandoned
+        assert _marked(directory) == {str(old.client_order_id)}
+
+
+def test_a_close_lets_out_the_cancels_it_names_and_nothing_once_it_is_over(tmp_path) -> None:
+    h, _directory_, _ = _opened(tmp_path, prices={"addon": Decimal("104")})
+    named, other = _two_stops(h)
+    _failing_writes(h)
+    keeper = h._checkpoint
+    with h._checkpoint.event():
+        with keeper.cancels_exempt(h.instrument.id, [named.client_order_id]):
+            assert NautilusTradingStrategy._cancel_allowed(h, named.client_order_id)
+            assert not NautilusTradingStrategy._cancel_allowed(h, other.client_order_id)
+        with keeper.cancels_exempt(InstrumentId.from_str("ETH-USDT.OKX")):
+            assert not NautilusTradingStrategy._cancel_allowed(h, named.client_order_id)
+        with pytest.raises(RuntimeError), keeper.cancels_exempt(h.instrument.id):
+            assert NautilusTradingStrategy._cancel_allowed(h, other.client_order_id)
+            raise RuntimeError("the close failed")
+        for order in (named, other):
+            assert not NautilusTradingStrategy._cancel_allowed(h, order.client_order_id)
+
+
+def test_the_cleanup_of_a_closed_position_exempts_only_the_stops_it_cancels(tmp_path) -> None:
+    """A stop retired earlier is not one the cleanup cancels: a call back that cancels it
+    meanwhile waits for a write."""
+    h, _directory_, _ = _opened(tmp_path, prices={"addon": Decimal("104")})
+    resting, retired = _two_stops(h)
+    with h._checkpoint.event():
+        h.ctx.protective_slots.retire_order(retired.client_order_id)
+    _failing_writes(h)
+    let_out: list[bool] = []
+    original = h.cancel_order
+
+    def cancel(order: NS) -> None:
+        original(order)
+        let_out.append(NautilusTradingStrategy._cancel_allowed(h, retired.client_order_id))
+
+    h.cancel_order = cancel  # type: ignore[method-assign]
+    h.positions = []
+    h._protective_stops.on_position_closed(h.ctx)
+    assert h.cancelled == [resting.client_order_id]
+    assert let_out == [False]
+
+
+def test_a_cancel_a_close_sent_unwritten_is_in_the_next_write(tmp_path) -> None:
+    h, directory, _ = _opened(tmp_path, prices={"addon": Decimal("104")})
+    first, second = _two_stops(h)
+    with h._checkpoint.event():
+        _writes_in_turn(h, False)
+        with h._checkpoint.cancels_exempt(h.instrument.id):
+            assert NautilusTradingStrategy._cancel_allowed(h, first.client_order_id)
+        assert _marked(directory) == set()
+        assert NautilusTradingStrategy._cancel_allowed(h, second.client_order_id)
+        assert _marked(directory) == {str(first.client_order_id), str(second.client_order_id)}
+
+
+def test_a_written_cancel_that_never_reached_the_strategy_lets_no_later_one_out(tmp_path) -> None:
+    h, _directory_, _ = _opened(tmp_path)
+    _enter(h, "1", held="1")
+    (stop,) = stops(h)
+    accept(h, stop)
+    stop.instrument_id = h.instrument.id
+    with h._checkpoint.event():
+        # The harness's own cancel_order stands for one that does not get to the gate.
+        h._protective_stops._cancel(h.ctx, stop.client_order_id)
+        assert h.cancelled == [stop.client_order_id]
+        _failing_writes(h)
+        assert not NautilusTradingStrategy._cancel_allowed(h, stop.client_order_id)
+
+
 def test_a_replacing_stop_held_back_is_not_written_with_the_next_order(tmp_path) -> None:
     h, directory, _ = _opened(tmp_path, run=REGISTERED_RUN)
     _enter(h, "1", held="1")
@@ -1101,6 +1228,12 @@ def test_a_refusal_delivered_from_inside_submit_is_committed_with_its_event(tmp_
     assert at_refusal.position is None, "the refusal's own event did not commit"
     after = _section(directory)
     assert after.intents == () and after.position is not None
+    # The refusal was handled, not only delivered: nothing keeps the refused stop, and
+    # the slot waits out its cooldown before it is covered again.
+    assert after.orders == ()
+    slots = h.ctx.protective_slots
+    assert slots.owner_of(stop.client_order_id) is None
+    assert slots.repair_deadline(POSITION_SLOT) > h.now_ns
 
 
 def test_a_failing_timer_after_changing_a_slot_quarantines(tmp_path) -> None:

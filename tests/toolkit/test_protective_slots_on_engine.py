@@ -65,6 +65,7 @@ def _config(
     max_loss_pct: str = "0.2",
     direction: str = "long",
     connector: str = "binance_perpetual",
+    pairs: str = "BTC-USDT",
 ) -> NautilusTradingStrategyConfig:
     (directory / "config.yaml").write_text(
         "strategy:\n"
@@ -73,7 +74,7 @@ def _config(
         "  connector:\n"
         f"    value: {connector}\n"
         "  pairs:\n"
-        "    value: [BTC-USDT]\n"
+        f"    value: [{pairs}]\n"
         "  direction:\n"
         f"    value: {direction}\n"
         "  order_type:\n"
@@ -176,24 +177,30 @@ def _exit(amount: str | None = None):
     return act
 
 
-def _market_data(strategy: _Scripted, ohlc: list[tuple[str, str, str, str]]) -> list:
+def _market_data(
+    strategy: _Scripted,
+    ohlc: list[tuple[str, str, str, str]],
+    *,
+    pair: str = "BTC-USDT",
+    instrument=_INSTRUMENT,
+) -> list:
     """Ticks walking each bar's open, high, low and close, then the bar itself.
 
     The simulated venue builds its market from ticks; the bar is what the strategy
     decides on, so it arrives after the prices it summarises.
     """
-    bar_type = strategy._derive_bar_type_for_pair("BTC-USDT")
-    size = _INSTRUMENT.make_qty(1_000)
+    bar_type = strategy._derive_bar_type_for_pair(pair)
+    size = instrument.make_qty(1_000)
     data: list = []
     for i, (o, h, low, c) in enumerate([ohlc[0], *ohlc], start=1):
         ts = i * _HOUR_NS
         for step, px in enumerate((o, h, low, c)):
-            price = _INSTRUMENT.make_price(Decimal(px))
+            price = instrument.make_price(Decimal(px))
             tick_ts = ts - (4 - step) * 1_000
-            data.append(QuoteTick(_INSTRUMENT.id, price, price, size, size, tick_ts, tick_ts))
+            data.append(QuoteTick(instrument.id, price, price, size, size, tick_ts, tick_ts))
             data.append(
                 TradeTick(
-                    _INSTRUMENT.id,
+                    instrument.id,
                     price,
                     size,
                     AggressorSide.NO_AGGRESSOR,

@@ -93,6 +93,7 @@ from custos_toolkit_nautilus.adapter.protective_checkpoint import (
 )
 from custos_toolkit_nautilus.adapter.protective_replacement import RunDeclaration, RunEnvironment
 from custos_toolkit_nautilus.adapter.protective_slots import POSITION_SLOT, StopDecision
+from custos_toolkit_nautilus.adapter.runtime_types import Position
 from custos_toolkit_nautilus.adapter.signal_correlation import (
     generate_signal_id,
 )
@@ -322,9 +323,11 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         Here the checkpoint directory is let go and what the checkpoint kept of the run
         is dropped, so the strategy can be started again. Subclasses that override this
         for their own state need not call it: a start that finds the directory still
-        held by this strategy lets it go first.
+        held by this strategy lets it go first. The shutdown declared with
+        ``prepare_shutdown`` ends here too, the pause it set stays.
         """
         self._checkpoint.reset()
+        self._shutdown_position_policy = None
 
     def on_trade_closed(self, ctx: PairContext, realized_pnl: Decimal) -> None:
         """Optional hook: receive the trade result (realized PnL) after a position closes.
@@ -442,7 +445,8 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         first, and not sent if that cannot be written: slot orders only reduce, and
         one left resting is safer than one the checkpoint does not know is going. A
         runner flattening before a stop (``prepare_shutdown("flatten")``) is the
-        exception: its cancels go out regardless."""
+        exception: its cancels go out regardless. A cancel the slots have just written
+        themselves goes out on that write."""
         if not self._cancel_allowed(getattr(order, "client_order_id", order)):
             return
         super().cancel_order(order, client_id, params)
@@ -519,12 +523,13 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         if allowed:
             super().cancel_orders(allowed, client_id, params)
 
-    def emergency_close(self) -> None:
-        """Close every position (see the base class). Its cancels go out even while
-        the checkpoint cannot be written: an operator is closing the positions, and a
-        resting stop would only get in the close's way."""
-        with self._checkpoint.cancels_exempt():
-            super().emergency_close()
+    def _emergency_close_position(self, position: Position) -> None:
+        """Close one position of ``emergency_close`` (see the base class). The cancels
+        of its instrument's stops go out even while the checkpoint cannot be written:
+        an operator is closing the position, and a resting stop would only get in the
+        close's way. Other instruments' stops wait for their own turn."""
+        with self._checkpoint.cancels_exempt(position.instrument_id):
+            super()._emergency_close_position(position)
 
     def _cancel_allowed(self, order_id: Any) -> bool:
         """Whether a cancel of ``order_id`` may go out: anything but a slot order whose
@@ -534,6 +539,8 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         order = self.cache.order(order_id)
         ctx = self._contexts.get(order.instrument_id) if order is not None else None
         if ctx is None or not self._checkpoint.is_slot_order(ctx, order_id):
+            return True
+        if self._checkpoint.take_written_cancel(order_id):
             return True
         if self._checkpoint.note_cancel(ctx, [order_id]):
             return True
@@ -705,6 +712,10 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         writer refuses to start. Should the start fail after that, the lock is let go,
         so a later start can take it.
         """
+        if self._started:
+            # Only a reset leads to a second start, and a subclass's own on_reset may
+            # not have ended the last run's shutdown.
+            self._shutdown_position_policy = None
         self._started = True
         if self._checkpoint_directory is not None:
             if self._mode.uses_strategy_stops:

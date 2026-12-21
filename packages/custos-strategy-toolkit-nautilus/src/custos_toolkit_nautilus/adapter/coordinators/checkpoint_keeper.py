@@ -28,10 +28,18 @@ since without it quantity would rest unprotected. No cancel of a slot order is s
 not even one sent before and asked again: those orders only reduce, and they stay until
 a write succeeds. Three closes of positions are the exception, and their cancels go out
 regardless: the runner's flatten before a stop (it declared ``prepare_shutdown`` with
-``flatten``), an operator's ``emergency_close``, and the cleanup after the venue reports
-the position closed. Each ends with the position flat, where a stop protects nothing. A
+``flatten``, which holds until the strategy is reset), an operator's
+``emergency_close``, and the cleanup after the venue reports the position closed. Each
+ends with the position flat, where a stop protects nothing. The last two are leave for
+the instrument being closed only (the cleanup: for the orders it cancels), so what the
+strategy cancels elsewhere when it is called back meanwhile is held back as ever. A
 write renamed into place whose directory could not be synced is a failed write for all
 of this, yet the file reads as the new version, so what is written next builds on it.
+
+One cancel is written once. The slots write ahead the cancels they decide and the
+strategy's ``cancel_order`` lets each out on that write (``cancel_written``); a cancel
+from anywhere else is written by ``cancel_order`` itself. Either way every attempt is
+written anew: asking again is another cancel.
 
 An event that fails with an exception after changing an instrument's slot state
 quarantines that instrument: its section is written as it was last on disk, with the
@@ -56,7 +64,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from nautilus_trader.common import LogColor
-from nautilus_trader.model import ClientOrderId, OrderType
+from nautilus_trader.model import ClientOrderId, InstrumentId, OrderType
 
 from custos_toolkit_nautilus.adapter.protective_checkpoint import (
     Checkpoint,
@@ -94,6 +102,18 @@ class _Written(Enum):
     # a crash may still bring back the old one.
     IN_PLACE = "in place"
     FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class _Exemption:
+    """A close in progress: whose cancels go out even when they cannot be written."""
+
+    instrument: str
+    # The orders the close cancels; None: every slot order of the instrument.
+    orders: frozenset[str] | None = None
+
+    def covers(self, instrument: str, order_ids: set[str]) -> bool:
+        return instrument == self.instrument and (self.orders is None or order_ids <= self.orders)
 
 
 @dataclass
@@ -153,8 +173,10 @@ class CheckpointKeeper:
         self._write_failed = False
         self._force_commit = False
         self._write_sequence = 0
-        # Inside a close of positions (cancels_exempt), how deep.
-        self._exempt = 0
+        # The closes of positions in progress (cancels_exempt), innermost last.
+        self._exempt: list[_Exemption] = []
+        # Cancels written ahead and about to pass through cancel_order (cancel_written).
+        self._written_cancels: set[str] = set()
 
     # ---- lifecycle ------------------------------------------------------------------
 
@@ -240,23 +262,51 @@ class CheckpointKeeper:
         self._clear()
 
     @contextmanager
-    def cancels_exempt(self) -> Iterator[None]:
-        """Cancels sent inside go out even when they cannot be written ahead: they are
-        part of closing positions (an operator's emergency close, the cleanup after
-        the venue reports a position closed), where a resting stop has nothing left to
-        protect and would only get in the close's way. A cancel that is not written is
-        logged; the mark goes into the next write that succeeds."""
-        self._exempt += 1
+    def cancels_exempt(
+        self, instrument_id: InstrumentId, order_ids: Iterable[ClientOrderId] | None = None
+    ) -> Iterator[None]:
+        """Cancels of ``instrument_id``'s slot orders (only ``order_ids``, if given) sent
+        inside go out even when they cannot be written ahead: they are part of closing
+        its position (an operator's emergency close, the cleanup after the venue reports
+        the position closed), where a resting stop has nothing left to protect and would
+        only get in the close's way. A cancel of anything else sent meanwhile, by code
+        called back from inside, is held to its write as ever. A cancel that is not
+        written is logged; the mark goes into the next write that succeeds."""
+        orders = None if order_ids is None else frozenset(str(o) for o in order_ids)
+        self._exempt.append(_Exemption(str(instrument_id), orders))
         try:
             yield
         finally:
-            self._exempt -= 1
+            self._exempt.pop()
 
-    @property
-    def _cancels_exempt(self) -> bool:
-        # The runner's flatten before a stop cancels by id, each on its own; what it
-        # declared with prepare_shutdown is what tells those cancels apart.
-        return self._exempt > 0 or self._strategy._shutdown_position_policy == "flatten"
+    def _cancels_exempt(self, ctx: PairContext, order_ids: set[str]) -> bool:
+        # The runner's flatten before a stop closes every position and cancels by id,
+        # each on its own; what it declared with prepare_shutdown is what tells those
+        # cancels apart.
+        if self._strategy._shutdown_position_policy == "flatten":
+            return True
+        key = str(ctx.instrument_id)
+        return any(exemption.covers(key, order_ids) for exemption in self._exempt)
+
+    @contextmanager
+    def cancel_written(self, order_id: ClientOrderId) -> Iterator[None]:
+        """``note_cancel`` just let a cancel of ``order_id`` go: the one sent inside
+        through the strategy's ``cancel_order`` is that one, and is not written again."""
+        key = str(order_id)
+        self._written_cancels.add(key)
+        try:
+            yield
+        finally:
+            self._written_cancels.discard(key)
+
+    def take_written_cancel(self, order_id: ClientOrderId) -> bool:
+        """Whether this cancel of ``order_id`` is the one written just now; it is taken
+        for one cancel only."""
+        key = str(order_id)
+        if key not in self._written_cancels:
+            return False
+        self._written_cancels.discard(key)
+        return True
 
     # ---- the start ------------------------------------------------------------------
 
@@ -489,7 +539,7 @@ class CheckpointKeeper:
             pending.abandoned.add(abandon)
         self._advance(ctx, pending)
         if not self._write_ahead():
-            if not self._cancels_exempt:
+            if not self._cancels_exempt(ctx, ids):
                 pending.cancels -= added
                 if newly_abandoned and abandon is not None:
                     pending.abandoned.discard(abandon)

@@ -879,17 +879,21 @@ class NautilusStrategyCore(Strategy, ABC):
             return
 
         for pos in positions:
-            # Cancel and close use separate try blocks: cancel is a best-effort
-            # step to lower -2022 risk; if it fails we must still attempt the
-            # close and never skip it.
-            try:
-                self.cancel_all_orders(pos.instrument_id)
-            except Exception as exc:
-                self._log_warning(f"emergency_close cancel {pos.instrument_id} failed: {exc}")
-            try:
-                self._close_position_with_fallback(pos)
-            except Exception as exc:
-                self._log_warning(f"emergency_close {pos.instrument_id} failed: {exc}")
+            self._emergency_close_position(pos)
+
+    def _emergency_close_position(self, position: "Position") -> None:
+        """Cancel ``position``'s instrument's orders, then close it. Never propagates."""
+        # Cancel and close use separate try blocks: cancel is a best-effort
+        # step to lower -2022 risk; if it fails we must still attempt the
+        # close and never skip it.
+        try:
+            self.cancel_all_orders(position.instrument_id)
+        except Exception as exc:
+            self._log_warning(f"emergency_close cancel {position.instrument_id} failed: {exc}")
+        try:
+            self._close_position_with_fallback(position)
+        except Exception as exc:
+            self._log_warning(f"emergency_close {position.instrument_id} failed: {exc}")
 
     # ---- Logging helpers (self.log may be unavailable in tests) ----
 
