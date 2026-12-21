@@ -187,6 +187,14 @@ def _over(runs: _Runs) -> None:
     gc.collect()
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _dropped_on_this_thread():
+    """What a test's event loop still held is free only once that loop is closed. Strategies
+    and nodes may only be dropped on the thread that made them, so they go here."""
+    yield
+    gc.collect()
+
+
 @pytest.fixture
 def runs(tmp_path, monkeypatch):
     made = _Runs(tmp_path, monkeypatch)

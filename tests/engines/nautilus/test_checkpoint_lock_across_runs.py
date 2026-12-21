@@ -106,6 +106,14 @@ class _FailsToStart(_Scripted):
         raise RuntimeError("an indicator could not be built")
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _dropped_on_this_thread():
+    """What a test's event loop still held is free only once that loop is closed. Strategies
+    and nodes may only be dropped on the thread that made them, so they go here."""
+    yield
+    gc.collect()
+
+
 @pytest.fixture
 def run(monkeypatch, tmp_path):
     monkeypatch.setattr(nautilus_host, "LiveNode", _OfflineNodeType)
