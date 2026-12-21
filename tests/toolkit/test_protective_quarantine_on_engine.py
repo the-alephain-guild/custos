@@ -300,9 +300,9 @@ def test_on_a_cash_account_a_sell_is_what_only_reduces(tmp_path, how) -> None:
         _fail_half_way(s, ctx, bar)
 
     def ask(s: _Watched, ctx) -> None:
-        # With no order marked reduce-only the position reads as not covered, and is
-        # guarded besides its stop.
+        # Told by whose sell it is, the stop covers the position: no guard beside it.
         seen["stops"] = _slot_stops(s, ctx)
+        assert len(seen["stops"]) == 1
         assert not any(s.cache.order(o).is_reduce_only for o in seen["stops"])
         ids = [*seen["stops"], seen["exit"], seen["entry"]]
         if how == "one by one":
@@ -326,6 +326,32 @@ def test_on_a_cash_account_a_sell_is_what_only_reduces(tmp_path, how) -> None:
     )
     strategy.declare_run_environment("testnet")
     strategy.declare_checkpoint_directory(directory)
+    _run(_cash_engine(strategy, _bars(5)))
+    assert seen["stops"] and seen["kept"] == {"ACCEPTED"}
+    assert seen["entry's"] == "CANCELED"
+
+
+def test_on_a_cash_account_a_position_is_guarded_once(tmp_path) -> None:
+    """The guard carries no reduce-only flag either, and is counted on every bar after."""
+    directory = _private(tmp_path.resolve() / "checkpoint")
+    seen: list = []
+
+    def lose_the_stop(s: _Watched, ctx) -> None:
+        for order_id in _slot_stops(s, ctx):
+            s._venue_cancel_order(order_id, None, None)
+
+    def look(s: _Watched, ctx) -> None:
+        guards = [s.cache.order(o) for o in _slot_stops(s, ctx)]
+        seen.append([(o.quantity.as_decimal(), o.is_reduce_only) for o in guards])
+
+    strategy = _watched(
+        tmp_path, directory, _ENTER_AND_FAIL, {2: lose_the_stop, 4: look, 5: look, 7: look}
+    )
+    _run(_cash_engine(strategy, _bars(10)))
+    assert seen == [[(D("6"), False)]] * 3
+
+
+def _cash_engine(strategy: _Watched, bars: list) -> BacktestEngine:
     engine = BacktestEngine(
         BacktestEngineConfig(logging=LoggerConfig(bypass_logging=True), run_analysis=False)
     )
@@ -337,10 +363,8 @@ def test_on_a_cash_account_a_sell_is_what_only_reduces(tmp_path, how) -> None:
     )
     engine.add_instrument(_SPOT)
     engine.add_strategy(strategy)
-    engine.add_data(_market_data(strategy, _bars(5), instrument=_SPOT))
-    _run(engine)
-    assert seen["stops"] and seen["kept"] == {"ACCEPTED"}
-    assert seen["entry's"] == "CANCELED"
+    engine.add_data(_market_data(strategy, bars, instrument=_SPOT))
+    return engine
 
 
 def test_with_nothing_quarantined_the_same_cancels_go_out(tmp_path) -> None:

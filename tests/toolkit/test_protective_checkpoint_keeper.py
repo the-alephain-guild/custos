@@ -35,6 +35,7 @@ from custos_toolkit_nautilus.adapter.protective_order_ids import (
 )
 from custos_toolkit_nautilus.adapter.protective_slots import (
     POSITION_SLOT,
+    GuardSent,
     ProtectiveSlots,
     StopAction,
 )
@@ -1595,7 +1596,8 @@ def test_only_a_guard_is_an_order_a_quarantine_lets_out(tmp_path) -> None:
     guard = NS(client_order_id=ClientOrderId("PS-guard"), side=OrderSide.SELL)
     refuses = h._checkpoint.refuses_order
     assert refuses(h.instrument.id, guard)
-    h.ctx.protective_slots.attach_guard(guard.client_order_id, Decimal("1"))
+    sent = GuardSent("SELL", "STOP_MARKET", Decimal("1"))
+    h.ctx.protective_slots.attach_guard(guard.client_order_id, sent)
     assert not refuses(h.instrument.id, guard)
     assert refuses(h.instrument.id, stop)
     h.ctx.protective_slots.detach_order(guard.client_order_id)

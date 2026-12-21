@@ -508,7 +508,10 @@ class CheckpointKeeper:
     def _close_event(self, failed: bool, entered: dict[str, SectionRecord | None]) -> None:
         if failed:
             self._quarantine_changed(entered, "an event failed after changing its slot state")
-        if self._to_guard and (self._recovered or not self.active):
+        while self._recovered or not self.active:
+            self._quarantine_unknown()
+            if not self._to_guard:
+                break
             self._guard_within_event(entered)
         if not self.active:
             return
@@ -518,6 +521,23 @@ class CheckpointKeeper:
             return
         if self._recovered:
             self._commit()
+
+    def _quarantine_unknown(self) -> None:
+        """Quarantine every instrument that has a slot order nobody knows, before the event is
+        committed: what its position lacks is still covered within it."""
+        if not self.active or not self._writable:
+            return
+        s = self._strategy
+        for ctx in s._contexts.values():
+            if str(ctx.instrument_id) in self._frozen:
+                continue
+            try:
+                self._build(ctx)
+            except _UnknownOrder as exc:
+                s.log.error(f"[{ctx.pair}] {exc}; nothing is made up for it", color=LogColor.RED)
+                self.quarantine(ctx, str(exc))
+            except Exception:  # noqa: BLE001, S112 — the commit meets it again and says so
+                continue
 
     def _guard_within_event(self, entered: dict[str, SectionRecord | None]) -> None:
         """Guard what this event quarantined before it is committed: an answer sent back
@@ -961,14 +981,8 @@ class CheckpointKeeper:
             key = str(ctx.instrument_id)
             configured.add(key)
             if key not in self._frozen:
-                try:
-                    sections.append(self._build(ctx))
-                    continue
-                except _UnknownOrder as exc:
-                    s.log.error(
-                        f"[{ctx.pair}] {exc}; nothing is made up for it", color=LogColor.RED
-                    )
-                    self.quarantine(ctx, str(exc))
+                sections.append(self._build(ctx))
+                continue
             slots = ctx.protective_slots
             frozen = self._frozen_section(key)
             self._frozen[key] = replace(

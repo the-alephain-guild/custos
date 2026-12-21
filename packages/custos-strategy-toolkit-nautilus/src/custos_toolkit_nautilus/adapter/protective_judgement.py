@@ -37,6 +37,8 @@ from custos_toolkit_nautilus.adapter.protective_slots import (
 # How far beyond half a tick two averages may differ and still be the same: the venue's
 # own rounding while it computes its average, not a tolerance that grows with the price.
 _AVERAGE_MARGIN = Decimal("0.000001")
+# What a slot or a guard ever is: a stop, or the exit at the market that takes its place.
+_PROTECTIVE_TYPES = frozenset({"STOP_MARKET", "MARKET"})
 
 
 @dataclass(frozen=True)
@@ -308,27 +310,30 @@ def coverage(
 ) -> Coverage:
     """What of ``held`` is covered, by the open quantity of the orders that count.
 
-    An order counts if it is the position-wide slot's or a guard, only reduces, is on the
-    side that protects the position as it is now, and is not on its way out: no cancel
-    was ever asked for it, and it was neither replaced nor let go by its slot. ``guards``
-    names guards sent and not yet in the section, ``leaving`` orders known to be going
-    from elsewhere.
+    An order counts if it is the position-wide slot's or a guard, only reduces, is a stop
+    (or a market order: an exit on its way), is on the side that protects the position as it
+    is now, and is not on its way out: no cancel was ever asked for it, and it was neither
+    replaced nor let go by its slot. ``guards`` names guards the slots know, in the section
+    or not yet, ``leaving`` orders known to be going from elsewhere. Whoever names an order
+    here, what the section says against it holds.
     """
-    position_wide = {
-        record.order_id
-        for record in (*section.orders, *section.intents)
-        if record.slot == POSITION_SLOT and record.state == "live" and not record.cancel_requested
+    recorded = (*section.orders, *section.intents, *section.guards)
+    going = {r.order_id for r in recorded if r.cancel_requested or r.state != "live"}
+    going.update(leaving)
+    guarding = {r.order_id for r in section.guards} | set(guards)
+    named = guarding | {
+        r.order_id for r in (*section.orders, *section.intents) if r.slot == POSITION_SLOT
     }
-    guarding = {r.order_id for r in section.guards if not r.cancel_requested} | set(guards)
     side = protective_side(held.is_long)
     counted: dict[str, RestingOrder] = {
         order.order_id: order
         for order in orders
-        if (order.order_id in position_wide or order.order_id in guarding)
+        if order.order_id in named
+        and order.order_id not in going
         and order.reduces
+        and order.order_type in _PROTECTIVE_TYPES
         and order.side == side
         and not order.cancel_pending
-        and order.order_id not in leaving
     }
     tightest: Decimal | None = None
     for key, order in counted.items():

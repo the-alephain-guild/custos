@@ -1,0 +1,445 @@
+"""What counts as cover for a quarantined position, when its quarantine ends, what may go
+out for it, and in which order a start judges and acts, on the in-memory strategy.
+
+The first process and the restart are those of the restart tests. Each test here is about
+one rule, with everything around it as it would be in a run.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from decimal import Decimal
+from itertools import count
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+import pytest
+from custos_toolkit_nautilus.adapter.protective_checkpoint import (
+    CHECKPOINT_NAME,
+    decode_checkpoint,
+    encode_checkpoint,
+)
+from custos_toolkit_nautilus.adapter.protective_judgement import Finding
+from custos_toolkit_nautilus.adapter.protective_order_ids import owner_token
+from custos_toolkit_nautilus.adapter.protective_slots import POSITION_SLOT
+from nautilus_trader.model import ClientOrderId, InstrumentId, OrderSide, OrderType, StrategyId
+
+from tests.toolkit._protective_harness import (
+    accept,
+    cancel_confirmed,
+    close,
+    reject,
+)
+from tests.toolkit._strategy_harness import Harness
+from tests.toolkit.test_protective_checkpoint_keeper import (
+    _disk,
+    _enter,
+    _failing_writes,
+    _opened,
+    _second_instrument,
+    _section,
+    _working_writes,
+)
+from tests.toolkit.test_protective_restart import (
+    _EMERGENCY,
+    _QUARANTINED,
+    _bar,
+    _edit,
+    _gone,
+    _long_of_two,
+    _next_id,
+    _placed,
+    _quarantined,
+    _record,
+    _restart,
+    _unexplained,
+    _venue_order,
+)
+
+D = Decimal
+_SECOND = 1_000_000_000
+_ETH = InstrumentId.from_str("ETH-USDT.OKX")
+_NUMBERS = count(1)
+
+
+# ---- what covers ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("again", [False, True])
+def test_a_guard_whose_cancel_was_asked_before_the_restart_covers_nothing(tmp_path, again) -> None:
+    """It still rests and the slots know it, and the engine started again has no word of the
+    cancel: only the file says that it is going."""
+    h, directory, _stop, _ = _quarantined(tmp_path)
+    (guard,) = h.sent
+    _edit(
+        directory,
+        lambda section: replace(
+            section, guards=tuple(replace(g, cancel_requested=True) for g in section.guards)
+        ),
+    )
+    _restart(h, directory)
+    assert _placed(h) == [(D("1"), D("90.00"))]
+    (new,) = h.sent
+    accept(h, new)
+    if again:
+        _restart(h, directory)
+        sent = 0
+    else:
+        sent = 1
+    _bar(h)
+    cancel_confirmed(h, guard)
+    _bar(h)
+    assert len(h.sent) == sent, "the one put beside it covers"
+
+
+def test_a_stop_that_is_no_stop_any_more_covers_nothing(tmp_path) -> None:
+    h, directory, stop = _long_of_two(tmp_path)
+    stop.order_type = OrderType.LIMIT
+    _restart(h, directory)
+    reason = _section(directory).quarantine_reason
+    assert reason is not None and reason.startswith(Finding.TYPE_CHANGED.value)
+    assert _placed(h) == [(D("2"), _EMERGENCY)]
+    _bar(h)
+    assert len(h.sent) == 1
+
+
+def test_a_guard_on_its_way_covers_only_the_side_it_was_sent_for(tmp_path) -> None:
+    """The guard of the long has not reached the cache when the position turns over."""
+    h, _directory, _stop, _ = _quarantined(tmp_path)
+    _unexplained(h, "1", OrderSide.BUY, held="4")
+    on_its_way = h.sent[-1]
+    del h.orders[on_its_way.client_order_id]
+    _unexplained(h, "1", OrderSide.BUY, held="5")
+    assert _placed(h)[-1] == (D("1"), D("90.00")), "of the five, one is on its way"
+    del h.orders[h.sent[-1].client_order_id]
+    h.position.avg_px_open = 90.0
+    sent = len(h.sent)
+    _unexplained(h, "7", OrderSide.SELL, held="-2", price="90")
+    (guard,) = h.sent[sent:]
+    assert (guard.side, guard.quantity.as_decimal()) == (OrderSide.BUY, D("2"))
+    del h.orders[guard.client_order_id]
+    _unexplained(h, "1", OrderSide.SELL, held="-3", price="90")
+    assert [o.quantity.as_decimal() for o in h.sent[sent:]] == [D("2"), D("1")]
+
+
+def _on_cash(h: Harness) -> None:
+    held = NS(as_decimal=lambda: D("10"))
+    account = NS(account_type="CASH", balance_total=lambda _currency: held)
+    h.cache.account_for_venue = lambda _venue: account
+
+
+def test_on_a_cash_account_what_covers_carries_no_flag(tmp_path) -> None:
+    """There a stop is a plain sell of the strategy's own. It covers all the same, and so
+    does the guard for what it leaves, bar after bar and over another restart."""
+    h, directory, stop = _long_of_two(tmp_path)
+    _on_cash(h)
+    stop.is_reduce_only = False
+    h.position.quantity = D("3")
+    _restart(h, directory)
+    assert _placed(h) == [(D("1"), D("90.00"))]
+    (guard,) = h.sent
+    assert not guard.is_reduce_only
+    accept(h, guard)
+    for _ in range(3):
+        h.now_ns += 3600 * _SECOND
+        _bar(h)
+    assert len(h.sent) == 1
+    _restart(h, directory)
+    _bar(h)
+    assert h.sent == []
+
+
+def test_on_a_cash_account_another_strategys_sell_covers_nothing(tmp_path) -> None:
+    """The venue's orders are the account's: what somebody else sells is not this
+    position's, nor in the way of ending its quarantine."""
+    h, directory, stop = _long_of_two(tmp_path)
+    _on_cash(h)
+    stop.is_reduce_only = False
+    other = _venue_order(h, "theirs-1", "2", reduce_only=False)
+    other.strategy_id = StrategyId("Other-001")
+    assert not _restart(h, directory), "it is no stranger either"
+
+
+def test_an_exit_at_the_market_refused_like_a_stop_is_not_sent_again_at_once(tmp_path) -> None:
+    """A stop that would trigger at once leaves at the market. The same words about that
+    order are no reason for another: it waits like any refused guard."""
+    h, _directory, _stop, _ = _quarantined(tmp_path)
+    _unexplained(h, "1", OrderSide.BUY, held="4")
+    reject(h, h.sent[-1], "-2021: Order would immediately trigger")
+    exit_order = h.sent[-1]
+    assert exit_order.order_type is OrderType.MARKET
+    sent = len(h.sent)
+    reject(h, exit_order, "-2021: Order would immediately trigger")
+    assert len(h.sent) == sent
+    h.now_ns += 31 * _SECOND
+    _bar(h)
+    assert len(h.sent) == sent + 1
+
+
+def test_a_short_holding_too_small_to_buy_back_is_added_to_with_its_sign(tmp_path) -> None:
+    h, directory, _ = _opened(tmp_path)
+    h.position.quantity, h.position.is_long = D("0.0004"), False
+    h.positions = [h.position]
+    h.protective_stop_price = lambda *_args: None
+    assert not _restart(h, directory, confirmed=True)
+    _unexplained(h, "1", OrderSide.SELL, held="-1.0004")
+    assert not h._checkpoint.is_quarantined(h.ctx), "it adds up with what was there"
+    assert [o.side for o in h.sent] == [OrderSide.BUY]
+
+
+# ---- when a quarantine ends --------------------------------------------------------------------
+
+
+def _warned(h: Harness, what: str) -> int:
+    return sum(what in call.args[0] for call in h.log.warning.call_args_list)
+
+
+def test_a_quarantine_outlasts_the_position_while_anybodys_protective_order_rests(
+    tmp_path,
+) -> None:
+    """A stop placed by hand would act on whatever is opened next. It is not the strategy's
+    to cancel, so it is named, once, and the pause stays until it is gone."""
+    h, directory, stop, reasons = _quarantined(tmp_path)
+    (guard,) = h.sent
+    manual = _venue_order(h, "manual-1", "1")
+    entry = _venue_order(h, "manual-2", "1", side=OrderSide.BUY, reduce_only=False)
+    _gone(h)
+    h._protective_stops.on_position_closed(h.ctx)
+    cancel_confirmed(h, stop)
+    cancel_confirmed(h, guard)
+    for _ in range(3):
+        _bar(h)
+    assert _QUARANTINED in reasons.active() and _section(directory).state == "quarantined"
+    assert manual.client_order_id not in h.cancelled
+    assert _warned(h, "manual-1") == 1 and _warned(h, "manual-2") == 0
+    # The start judges it the same way.
+    assert _QUARANTINED in _restart(h, directory, confirmed=True).active()
+    close(manual)  # nothing tells the strategy of it
+    reasons = _restart(h, directory, confirmed=True)
+    assert not reasons and entry.is_open
+
+
+def test_the_quarantine_ends_on_the_bar_after_the_last_foreign_order_is_gone(tmp_path) -> None:
+    h, directory, stop, reasons = _quarantined(tmp_path)
+    (guard,) = h.sent
+    manual = _venue_order(h, "manual-1", "1", side=OrderSide.BUY)
+    _gone(h)
+    h._protective_stops.on_position_closed(h.ctx)
+    cancel_confirmed(h, stop)
+    cancel_confirmed(h, guard)
+    _bar(h)
+    assert _QUARANTINED in reasons.active(), "with nothing held, whatever only reduces counts"
+    close(manual)
+    _bar(h)
+    assert not reasons and _section(directory).state == "flat"
+
+
+def test_a_report_of_no_position_that_nothing_confirms_does_not_end_one(tmp_path) -> None:
+    """The cancel of the last stop is no word that the position is gone."""
+    h, directory, stop = _long_of_two(tmp_path)
+    _gone(h)
+    reasons = _restart(h, directory, confirmed=False)
+    cancel_confirmed(h, stop)
+    _bar(h)
+    assert _QUARANTINED in reasons.active() and _section(directory).state == "quarantined"
+
+
+def test_a_close_that_ended_one_quarantine_does_not_end_the_next(tmp_path) -> None:
+    h, _directory, stop, reasons = _quarantined(tmp_path)
+    (guard,) = h.sent
+    _gone(h)
+    h._protective_stops.on_position_closed(h.ctx)
+    cancel_confirmed(h, stop)
+    cancel_confirmed(h, guard)
+    assert not reasons
+    with h._checkpoint.event():
+        h._checkpoint.quarantine(h.ctx, "flat, and in doubt again")
+    _bar(h)
+    assert _QUARANTINED in reasons.active(), "no position has been closed since"
+
+
+def test_what_a_quarantine_sent_unwritten_is_not_written_once_it_ended(tmp_path) -> None:
+    """The next position's first stop is written ahead of itself alone: the last guard is
+    done, and a restart would miss it."""
+    h, directory, stop, reasons = _quarantined(tmp_path)
+    _failing_writes(h)
+    _unexplained(h, "1", OrderSide.BUY, held="4")
+    late = h.sent[-1]
+    accept(h, late)
+    _gone(h)
+    h._protective_stops.on_position_closed(h.ctx)
+    for order in (stop, *h.sent):
+        cancel_confirmed(h, order)
+    assert _QUARANTINED not in reasons.active()
+    _working_writes(h)
+    files: list[bytes] = []
+    submit = h.submit_order
+
+    def at_send(order: NS) -> None:
+        files.append((directory / CHECKPOINT_NAME).read_bytes())
+        submit(order)
+
+    h.submit_order = at_send
+    _enter(h, "1", held="1")
+    owner = owner_token("Harness-000")
+    ahead = decode_checkpoint(files[0], strategy_id="Harness-000", owner=owner)
+    (section,) = ahead.sections
+    named = {r.order_id for r in (*section.orders, *section.intents, *section.guards)}
+    assert str(h.sent[-1].client_order_id) in named
+    assert str(late.client_order_id) not in named
+
+
+# ---- the order of a start --------------------------------------------------------------------------
+
+
+def test_a_start_judges_everything_before_it_acts_and_guards_before_it_restores(tmp_path) -> None:
+    """The first instrument is as recorded, with a cancel to ask for again and a stop to
+    place; the second fails closed and wants a guard. The guard goes first all the same."""
+    h, directory, stop = _long_of_two(tmp_path)
+    other = _second_instrument(h)
+    h._contexts = {_ETH: other, h.instrument.id: h.ctx}
+    let_go = _venue_order(h, _next_id(stop, step=40))
+    let_go.instrument_id = _ETH
+    btc = _section(directory)
+    eth = replace(
+        btc,
+        instrument_id=str(_ETH),
+        orders=(_record(let_go, state="retired", cancel_requested=True),),
+        next_sequence=btc.next_sequence + 60,
+    )
+    path = directory / CHECKPOINT_NAME
+    path.write_bytes(encode_checkpoint(replace(_disk(directory), sections=(btc, eth))))
+    h.positions.append(
+        NS(
+            quantity=D("2"),
+            avg_px_open=D("100"),
+            is_long=True,
+            is_closed=False,
+            side="LONG",
+            instrument_id=_ETH,
+        )
+    )
+    h.position.quantity = D("3")
+    done: list[str] = []
+
+    def watch(harness: Harness) -> None:
+        recovery = harness._protective_stops.recovery
+        judge, submit, cancel = recovery._judge, harness.submit_order, harness.cancel_order
+
+        def judged(ctx):
+            seen = judge(ctx)
+            done.append(f"judged {ctx.pair}")
+            return seen
+
+        def submitted(order: NS) -> None:
+            done.append(f"placed for {order.instrument_id}")
+            submit(order)
+
+        def cancelled(order: NS, *_args) -> None:
+            done.append(f"cancelled for {order.instrument_id}")
+            cancel(order)
+
+        recovery._judge = judged
+        harness.submit_order, harness.cancel_order = submitted, cancelled
+
+    from custos_toolkit_nautilus.adapter.protective_checkpoint import write_checkpoint_file
+
+    def write(where: Path, data: bytes) -> None:
+        done.append("written")
+        write_checkpoint_file(where, data)
+
+    reasons = _restart(h, directory, also=watch, writer=write)
+    assert reasons.active() == frozenset({_QUARANTINED})
+    assert not h._checkpoint.is_quarantined(other)
+    assert done[:2] == ["judged ETH-USDT", "judged BTC-USDT"]
+    acts = [each for each in done if each != "written"]
+    assert acts[2:] == [
+        f"placed for {h.instrument.id}",
+        f"cancelled for {_ETH}",
+        f"placed for {_ETH}",
+    ]
+
+
+# ---- quarantined while the state is put together --------------------------------------------------
+
+
+def test_what_the_commit_quarantines_is_guarded_and_written_in_the_same_event(tmp_path) -> None:
+    """An order neither the cache nor the file knows is found when the event is over."""
+    h, directory, stop = _long_of_two(tmp_path)
+    with h._checkpoint.event():
+        h.position.quantity = D("3")
+        h.ctx.protective_slots.attach_order(POSITION_SLOT, ClientOrderId("UNKNOWN-1"), D("1"))
+    assert _placed(h)[1:] == [(D("1"), D("90.00"))]
+    section = _section(directory)
+    assert section.state == "quarantined" and "UNKNOWN-1" in (section.quarantine_reason or "")
+    assert [g.order_id for g in section.guards] == [str(h.sent[-1].client_order_id)]
+    assert [o.order_id for o in section.orders] == [str(stop.client_order_id)]
+    _bar(h)
+    assert len(h.sent) == 2
+
+
+def test_a_guard_refused_at_once_there_is_still_part_of_the_event(tmp_path) -> None:
+    h, directory, _stop = _long_of_two(tmp_path)
+    submit = h.submit_order
+
+    def refused(order: NS) -> None:
+        submit(order)
+        reject(h, order)
+
+    h.submit_order = refused
+    with h._checkpoint.event():
+        h.position.quantity = D("3")
+        h.ctx.protective_slots.attach_order(POSITION_SLOT, ClientOrderId("UNKNOWN-1"), D("1"))
+    assert len(h.sent) == 2
+    section = _section(directory)
+    assert section.state == "quarantined" and section.guards == ()
+
+
+def _long_of_two_each(tmp_path: Path) -> tuple[Harness, Path, NS]:
+    """Both instruments hold two, the second one with no stop and nothing said of it."""
+    h, directory, _stop = _long_of_two(tmp_path)
+    other = _second_instrument(h)
+    h.positions.append(NS(**{**vars(h.position), "instrument_id": _ETH}))
+    with h._checkpoint.event():
+        pass
+    return h, directory, other
+
+
+def test_an_instrument_quarantined_while_another_is_guarded_is_guarded_too(tmp_path) -> None:
+    """All within the event: the answer to the first one's guard fails half way through what
+    it does to the second."""
+    h, directory, other = _long_of_two_each(tmp_path)
+    submit = h.submit_order
+
+    def answered(order: NS) -> None:
+        submit(order)
+        if order.instrument_id == h.instrument.id:
+            with h._checkpoint.event():
+                other.protective_slots.take_sequence(0)
+                raise RuntimeError("half way")
+
+    h.submit_order = answered
+    with h._checkpoint.event():
+        h.position.quantity = D("3")
+        h._checkpoint.quarantine(h.ctx, "a test")
+    assert [(o.instrument_id, o.quantity.as_decimal()) for o in h.sent[1:]] == [
+        (h.instrument.id, D("1")),
+        (_ETH, D("2")),
+    ]
+    assert len(_section(directory, str(_ETH)).guards) == 1
+
+
+def test_a_state_that_cannot_be_put_together_keeps_no_other_position_unguarded(tmp_path) -> None:
+    h, _directory, other = _long_of_two_each(tmp_path)
+    build = h._checkpoint._build
+
+    def broken(ctx: NS):
+        if ctx is other:
+            raise ValueError("a section that cannot be built")
+        return build(ctx)
+
+    h._checkpoint._build = broken
+    with h._checkpoint.event():
+        h.position.quantity = D("3")
+        h._checkpoint.quarantine(h.ctx, "a test")
+    assert [o.quantity.as_decimal() for o in h.sent[1:]] == [D("1")]

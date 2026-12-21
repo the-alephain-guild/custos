@@ -249,6 +249,16 @@ class ProtectiveSlot:
         self.entry_quantity = total
 
 
+@dataclass(frozen=True)
+class GuardSent:
+    """A guard as it was sent. Until the cache has the order, this is all that says what it
+    covers, whatever the position has become meanwhile."""
+
+    side: str
+    order_type: str
+    quantity: Decimal
+
+
 class ProtectiveSlots:
     """The slots of one instrument's position.
 
@@ -276,7 +286,7 @@ class ProtectiveSlots:
         self._retired: dict[ClientOrderId, str] = {}
         # Stops placed for a quarantined position, and what each was placed for. No slot
         # owns them.
-        self._guards: dict[ClientOrderId, Decimal] = {}
+        self._guards: dict[ClientOrderId, GuardSent] = {}
         self._replacements: dict[str, Replacement] = {}
         # Old stops a replacement took over from: still the slot's, being cancelled.
         self.superseded: set[ClientOrderId] = set()
@@ -473,9 +483,9 @@ class ProtectiveSlots:
             self._retired[order_id] = entry[0]
         self.superseded.discard(order_id)
 
-    def attach_guard(self, order_id: ClientOrderId, quantity: Decimal) -> None:
-        """Record that ``order_id`` was placed for ``quantity`` of a quarantined position."""
-        self._guards[order_id] = quantity
+    def attach_guard(self, order_id: ClientOrderId, guard: GuardSent) -> None:
+        """Record that ``order_id`` was placed for a quarantined position, as ``guard``."""
+        self._guards[order_id] = guard
 
     def is_guard(self, order_id: ClientOrderId) -> bool:
         return order_id in self._guards
@@ -483,8 +493,8 @@ class ProtectiveSlots:
     def guard_ids(self) -> list[ClientOrderId]:
         return list(self._guards)
 
-    def guards_sent(self) -> dict[ClientOrderId, Decimal]:
-        """Each guard and the quantity it was placed for."""
+    def guards_sent(self) -> dict[ClientOrderId, GuardSent]:
+        """Each guard as it was placed."""
         return dict(self._guards)
 
     def hold_retired(self, order_id: ClientOrderId) -> None:

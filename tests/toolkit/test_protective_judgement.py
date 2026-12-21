@@ -348,6 +348,7 @@ _NO_COVER = [
     ("the other side", _record(_MAIN), _resting(_MAIN, side="BUY")),
     ("not only reducing", _record(_MAIN), _resting(_MAIN, reduces=False)),
     ("not recorded", _record(_OTHER), _resting(_MAIN)),
+    ("no stop any more", _record(_MAIN), _resting(_MAIN, order_type="LIMIT")),
 ]
 
 
@@ -381,6 +382,23 @@ def test_a_guard_on_the_wrong_side_or_going_does_not_count() -> None:
     assert coverage((_resting(_MAIN, side="BUY"),), section, _HELD).quantity == 0
     going = replace(_SECTION, orders=(), guards=(_record(_MAIN, cancel_requested=True),))
     assert coverage(_ORDERS, going, _HELD).quantity == 0
+    limit = (_resting(_MAIN, order_type="LIMIT"),)
+    assert coverage(limit, section, _HELD, guards={_MAIN}).quantity == 0
+
+
+@pytest.mark.parametrize("where", ["orders", "intents", "guards"])
+@pytest.mark.parametrize("against", [{"cancel_requested": True}, {"state": "retired"}])
+def test_what_the_record_says_against_an_order_holds_whoever_names_it(where, against) -> None:
+    """The slots know a guard found at a start, and not that its cancel was asked for."""
+    section = replace(_SECTION, **{"orders": (), where: (_record(_MAIN, **against),)})
+    assert coverage(_ORDERS, section, _HELD, guards={_MAIN}).quantity == 0
+
+
+def test_an_exit_at_the_market_on_its_way_covers_what_it_takes() -> None:
+    exits = (_resting(_MAIN, order_type="MARKET", trigger_price=None),)
+    section = replace(_SECTION, orders=(_record(_MAIN, order_type="MARKET", trigger_price=None),))
+    assert coverage(exits, section, _HELD) == Coverage(D("2"), None)
+    assert coverage(exits, _FLAT, _HELD, guards={_MAIN}) == Coverage(D("2"), None)
 
 
 def test_an_order_named_twice_counts_once() -> None:

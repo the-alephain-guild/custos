@@ -1262,6 +1262,9 @@ def test_a_quarantine_ends_once_the_venue_closed_the_position_and_its_stops_are_
     cancel_confirmed(h, guard)
     assert _section(directory).state == "quarantined"
     cancel_confirmed(h, late)
+    assert _section(directory).state == "quarantined", "the one placed by hand still rests"
+    close(foreign)
+    _bar(h)
     assert not reasons
     assert _section(directory).state == "flat"
     _enter(h, "1", held="1")

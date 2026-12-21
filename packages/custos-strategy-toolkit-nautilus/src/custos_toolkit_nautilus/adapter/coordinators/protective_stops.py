@@ -93,6 +93,7 @@ from custos_toolkit_nautilus.adapter.protective_replacement import (
 )
 from custos_toolkit_nautilus.adapter.protective_slots import (
     POSITION_SLOT,
+    GuardSent,
     ProtectiveSlot,
     Replacement,
     StopAction,
@@ -1408,14 +1409,18 @@ class ProtectiveStopCoordinator:
             if replacing is not None
             else None
         )
+        order_type, sent_quantity = (
+            "MARKET" if through else "STOP_MARKET",
+            order_quantity.as_decimal(),
+        )
         if not s._checkpoint.note_send(
             ctx,
             order_id,
             slot=name,
             side=side.name,
-            order_type="MARKET" if through else "STOP_MARKET",
+            order_type=order_type,
             trigger_price=None if through else price,
-            quantity=order_quantity.as_decimal(),
+            quantity=sent_quantity,
             replacement=replacement,
             guard=guard,
         ):
@@ -1434,9 +1439,9 @@ class ProtectiveStopCoordinator:
                 color=LogColor.RED,
             )
         if guard:
-            slots.attach_guard(order_id, order_quantity.as_decimal())
+            slots.attach_guard(order_id, GuardSent(side.name, order_type, sent_quantity))
         else:
-            slots.attach_order(name, order_id, order_quantity.as_decimal())
+            slots.attach_order(name, order_id, sent_quantity)
         if replacement is not None:
             slots.begin_replacement(name, replacement)
         if cast(bool | None, s.submit_order(order)) is False:

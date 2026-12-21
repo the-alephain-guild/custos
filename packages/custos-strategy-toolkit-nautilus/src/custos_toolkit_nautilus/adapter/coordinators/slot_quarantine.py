@@ -14,9 +14,11 @@ guarded: the position is being closed, and a stop would be in the way.
 
 The quarantine ends when the venue reports the position closed. What still rests of the
 strategy's slot orders is cancelled, and once the last one is done new risk is allowed
-again. A position the instrument has by then (a fill through zero, an entry that was
-still resting) keeps it quarantined: the closed position's stops cannot act on it, and
-it is guarded like any other. There is no way out that keeps the position.
+again. An order of anybody else's that only reduces, a stop placed by hand say, keeps it as
+it would at a start: it is named and left alone, and every bar looks again. A position
+the instrument has by then (a fill through zero, an entry that was still resting) keeps it
+quarantined: the closed position's stops cannot act on it, and it is guarded like any
+other. There is no way out that keeps the position.
 """
 
 from __future__ import annotations
@@ -33,10 +35,12 @@ from custos_toolkit_nautilus.adapter.protective_judgement import (
     RestingOrder,
     coverage,
     guard_for,
+    orders_considered,
     own_slot_orders,
 )
 from custos_toolkit_nautilus.adapter.protective_order_ids import owner_token
 from custos_toolkit_nautilus.adapter.protective_slots import POSITION_SLOT
+from custos_toolkit_nautilus.adapter.strategy_core import order_only_reduces, read_cash_account
 
 if TYPE_CHECKING:
     from nautilus_trader.model import OrderFilled
@@ -65,7 +69,7 @@ def held_position(position: Position) -> HeldPosition:
     )
 
 
-def _resting(order: Order) -> RestingOrder:
+def _resting(order: Order, *, cash_account: bool | None, strategy_id: object) -> RestingOrder:
     trigger = order.trigger_price if order.order_type == OrderType.STOP_MARKET else None
     return RestingOrder(
         order_id=str(order.client_order_id),
@@ -74,7 +78,7 @@ def _resting(order: Order) -> RestingOrder:
         trigger_price=None if trigger is None else Decimal(str(trigger)),
         quantity=Decimal(str(order.quantity)),
         leaves=Decimal(str(order.leaves_qty)),
-        reduces=order.is_reduce_only,
+        reduces=order_only_reduces(order, cash_account=cash_account, strategy_id=strategy_id),
         cancel_pending=order.is_pending_cancel,
     )
 
@@ -83,8 +87,11 @@ def resting_orders(
     strategy: NautilusTradingStrategy, ctx: PairContext, named: Iterable[str] = ()
 ) -> list[RestingOrder]:
     """Every order of ``ctx``'s instrument the venue may still act on: open, on its way
-    there or held by the emulator, and any of ``named`` that is not done."""
+    there or held by the emulator, and any of ``named`` that is not done. On a cash account
+    the strategy's own sells only reduce, whatever flag they carry."""
     cache = strategy.cache
+    # Asked on every bar and every fill: an account that cannot be read is said elsewhere.
+    cash_account = read_cash_account(cache, ctx.instrument_id, lambda _message: None)
     found: dict[str, Order] = {
         str(order.client_order_id): order
         for group in (cache.orders_open, cache.orders_inflight, cache.orders_emulated)
@@ -95,7 +102,11 @@ def resting_orders(
             order = cache.order(ClientOrderId(key))
             if order is not None and order.instrument_id == ctx.instrument_id:
                 found[key] = order
-    return [_resting(order) for order in found.values() if not order.is_closed]
+    return [
+        _resting(order, cash_account=cash_account, strategy_id=strategy.strategy_id)
+        for order in found.values()
+        if not order.is_closed
+    ]
 
 
 class SlotQuarantine:
@@ -107,6 +118,8 @@ class SlotQuarantine:
     ) -> None:
         self._strategy = strategy
         self._stops = stops
+        # The orders last said to keep a quarantine from ending, by instrument.
+        self._in_the_way: dict[str, frozenset[str]] = {}
 
     # ---- what is not covered ----------------------------------------------------------
 
@@ -136,18 +149,19 @@ class SlotQuarantine:
         named = [r.order_id for r in (*section.orders, *section.intents, *section.guards)]
         resting = resting_orders(s, ctx, [*named, *sorted(guards)])
         known = {order.order_id for order in resting}
-        # A guard the cache does not have yet is on its way for all that was asked.
+        # A guard the cache does not have yet is on its way for all that was asked, as it was
+        # sent: the position may have turned over since.
         resting += [
             RestingOrder(
                 order_id=str(order_id),
-                side="SELL" if held.is_long else "BUY",
-                order_type="STOP_MARKET",
+                side=guard.side,
+                order_type=guard.order_type,
                 trigger_price=None,
-                quantity=quantity,
-                leaves=quantity,
+                quantity=guard.quantity,
+                leaves=guard.quantity,
                 reduces=True,
             )
-            for order_id, quantity in slots.guards_sent().items()
+            for order_id, guard in slots.guards_sent().items()
             if str(order_id) not in known and s.cache.order(order_id) is None
         ]
         covered = coverage(
@@ -285,10 +299,25 @@ class SlotQuarantine:
                     self._stops._cancel(ctx, order_id)
 
     def _release_when_done(self, ctx: PairContext) -> None:
-        keeper = self._strategy._checkpoint
-        if (
-            keeper.releasing(ctx)
-            and not self._strategy.cache.positions_open(instrument_id=ctx.instrument_id)
-            and not self._own_orders(ctx)
-        ):
-            keeper.release(ctx, "the venue closed the position and none of its stops is left")
+        """End the quarantine of a position the venue closed, once nothing is left that a
+        start would hold it for: any order that only reduces, whosever. One that is not the
+        strategy's own slot order is not cancelled; it would act on the next position."""
+        s = self._strategy
+        keeper = s._checkpoint
+        if not keeper.releasing(ctx) or s.cache.positions_open(instrument_id=ctx.instrument_id):
+            return
+        own = {str(order_id) for order_id in self._own_orders(ctx)}
+        section = keeper.quarantined_section(ctx)
+        named = [r.order_id for r in (*section.orders, *section.intents, *section.guards)]
+        left = frozenset(orders_considered(resting_orders(s, ctx, named), section, None))
+        others, key = left - own, str(ctx.instrument_id)
+        if others and others != self._in_the_way.get(key):
+            s.log.warning(
+                f"[{ctx.pair}] The position is closed, and protective orders that are not this "
+                f"strategy's to cancel still rest ({', '.join(sorted(others))}): the quarantine "
+                "stays until they are gone",
+                color=LogColor.YELLOW,
+            )
+        self._in_the_way[key] = others
+        if not own and not others:
+            keeper.release(ctx, "the venue closed the position and no protective order is left")

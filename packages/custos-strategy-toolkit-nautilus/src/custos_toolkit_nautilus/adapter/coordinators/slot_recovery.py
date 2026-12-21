@@ -56,6 +56,7 @@ from custos_toolkit_nautilus.adapter.protective_judgement import (
 from custos_toolkit_nautilus.adapter.protective_order_ids import owner_token, parse_slot_order_id
 from custos_toolkit_nautilus.adapter.protective_replacement import RunEnvironment
 from custos_toolkit_nautilus.adapter.protective_slots import (
+    GuardSent,
     ProtectiveSlot,
     Replacement,
     SlotKind,
@@ -274,7 +275,9 @@ class SlotRecovery:
             record = known.get(key) or own[key]
             order_id = ClientOrderId(key)
             if key in guards:
-                slots.attach_guard(order_id, record.quantity)
+                slots.attach_guard(
+                    order_id, GuardSent(record.side, record.order_type, record.quantity)
+                )
                 continue
             slots.attach_order(record.slot, order_id, record.quantity)
             if record.state == "superseded":
@@ -427,4 +430,3 @@ class SlotRecovery:
             self._count_held(ctx)
             s._checkpoint.release(ctx, "an operator confirmed it flat and nothing rests")
         return True
-
