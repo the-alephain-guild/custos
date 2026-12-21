@@ -2438,8 +2438,9 @@ class NtTradingNodeHost:
         boundary = await self.stop_at_boundary(deployment_instance_id)
         if boundary.reap is not None:
             # Callers of a plain stop need the node gone before they continue, as
-            # they always have; only the signed stop command acts before the reap.
-            await boundary.reap
+            # they always have; only the signed stop command acts before the reap. One that
+            # is cancelled stops waiting, and the reap goes on without it.
+            await asyncio.shield(boundary.reap)
 
     async def stop_at_signed_boundary(self, verified) -> EngineStopBoundary:
         return await self.stop_at_boundary(
@@ -2543,6 +2544,8 @@ class NtTradingNodeHost:
             if verified_stop is not None:
                 runtime = await self._recover_papertrade_stop_node(verified_stop)
         if runtime is None:
+            # No node and no reap: nothing is being stopped, whatever an earlier stop left.
+            self._stopping.discard(deployment_instance_id)
             unfinished = self.flatten_unfinished(deployment_instance_id)
             if unfinished:
                 # Nothing runs that could close it, so this stop is no better than the one
@@ -2825,15 +2828,17 @@ class NtTradingNodeHost:
         return reap
 
     async def _reap_in_background(self, deployment_instance_id: str, runtime: _NodeRuntime):
-        """Wait for a run that outlived its cancellation, then release it."""
+        """Wait for a run that outlived its cancellation, then release it. A reap that is
+        cancelled itself gives the node back: the run's done-callback then releases it."""
         try:
             try:
-                await asyncio.shield(runtime.task)
-            except (asyncio.CancelledError, Exception):  # noqa: BLE001 — reaping the run task
-                if not runtime.task.done():
-                    raise
-            reaped_at = datetime.now(UTC)
-            await self._sign_toolkit_difference_within_stop(deployment_instance_id)
+                # However it ends: this neither cancels the run nor raises what it raised.
+                await asyncio.wait({runtime.task})
+                reaped_at = datetime.now(UTC)
+                await self._sign_toolkit_difference_within_stop(deployment_instance_id)
+            except BaseException:
+                self._give_node_back(deployment_instance_id, runtime)
+                raise
             self._release_stopped_node(deployment_instance_id, runtime)
             _log.info("nt_stop_reaped", deployment_instance_id=deployment_instance_id)
             return reaped_at

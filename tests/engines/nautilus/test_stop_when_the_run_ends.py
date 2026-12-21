@@ -507,6 +507,94 @@ async def test_a_cancelled_stop_leaves_a_run_that_outlasts_it_to_a_reap(monkeypa
     gc.collect()
 
 
+async def _outlasting(monkeypatch, *, leased: bool = False):
+    """A host whose node ends for neither its stop nor its cancellation, until it is let."""
+    monkeypatch.setattr(nautilus_host, "LiveNode", FakeLiveNodeType)
+    host = NtTradingNodeHost()
+    host._stop_timeout_secs = host._reap_timeout_secs = 0.02
+    spec = _spec("outlasts-its-stop")
+    await host.deploy(spec, _credential(), _Artifact())
+    instance = spec["deployment_instance_id"]
+    node = host._active_nodes[instance].node
+    node.stop_hangs = node.cancel_hangs = True
+    if leased:
+        host._platform_process_leases[instance] = _Lease()
+    return host, spec, instance, node
+
+
+async def _runs_again(host: NtTradingNodeHost, spec: dict, instance: str) -> None:
+    for registry in (host._stopping, host._active_nodes, host._pending_reaps):
+        assert instance not in registry
+    await host.deploy(spec, _credential(), _Artifact())
+    await host.stop(instance)
+    gc.collect()
+
+
+@_LEASED
+@pytest.mark.parametrize("waits", ["stop", "close"])
+async def test_who_waits_for_a_node_to_end_may_go_and_it_is_released(
+    monkeypatch, waits, leased
+) -> None:
+    """The wait is over at once, and the reap goes on."""
+    host, spec, instance, node = await _outlasting(monkeypatch, leased=leased)
+    waiting = asyncio.create_task(host.close() if waits == "close" else host.stop(instance))
+    while instance not in host._pending_reaps:
+        await asyncio.sleep(0.001)
+    for _ in range(5):
+        await asyncio.sleep(0)  # the stop has answered, and the reap is waited for
+    assert instance not in host._stops_in_flight and not waiting.done()
+    waiting.cancel()
+    await asyncio.wait({waiting}, timeout=0.1)
+    try:
+        assert waiting.cancelled() and not node.disposed
+        reap = host._pending_reaps[instance]
+    finally:
+        node.released.set()
+    await asyncio.wait_for(reap, timeout=2)
+    assert node.disposed
+    await _runs_again(host, spec, instance)
+
+
+@_LEASED
+@pytest.mark.parametrize("when", ["while the run goes on", "once it is over"])
+async def test_a_reap_that_is_cancelled_itself_leaves_nobody_waiting(
+    monkeypatch, when, leased
+) -> None:
+    """The node is then released as that of a run nobody stopped."""
+    host, spec, instance, node = await _outlasting(monkeypatch, leased=leased)
+    boundary = await host.stop_at_boundary(instance)
+    signing = asyncio.Event()
+
+    async def signs(_instance: str) -> None:
+        signing.set()
+        await asyncio.Event().wait()
+
+    if when == "once it is over":
+        host._sign_toolkit_difference_within_stop = signs
+        node.released.set()
+        await asyncio.wait_for(signing.wait(), timeout=2)
+        del host._sign_toolkit_difference_within_stop
+    boundary.reap.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await boundary.reap
+    node.released.set()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert node.disposed
+    await _runs_again(host, spec, instance)
+
+
+async def test_a_mark_left_with_no_node_does_not_keep_an_instance_from_running(monkeypatch) -> None:
+    monkeypatch.setattr(nautilus_host, "LiveNode", FakeLiveNodeType)
+    host, spec = NtTradingNodeHost(), _spec("a-mark-left")
+    instance = spec["deployment_instance_id"]
+    host._stopping.add(instance)
+    with pytest.raises(RuntimeError, match="still being stopped"):
+        await host.deploy(spec, _credential(), _Artifact())
+    await host.stop(instance)
+    await _runs_again(host, spec, instance)
+
+
 @_LEASED
 @pytest.mark.parametrize("what", ["_value_stop_boundary", "_position_dust_rows"])
 async def test_a_stop_that_fails_after_the_run_still_releases_the_node(runs, what, leased) -> None:
