@@ -551,7 +551,8 @@ class NautilusStrategyCore(Strategy, ABC):
     # Engine callbacks: NautilusTrader does NOT shield strategy callbacks from
     # exceptions — an uncaught error here exits the strategy process and can strand
     # an open position. The three callbacks below swallow, log, and skip the current
-    # bar/tick so the engine keeps delivering the next one.
+    # bar/tick so the engine keeps delivering the next one. A subclass that keeps a
+    # checkpoint commits a bar's hygiene and its decision as two events.
     def on_bar(self, bar: Bar) -> None:
         try:
             if self._shutdown_position_policy is not None:

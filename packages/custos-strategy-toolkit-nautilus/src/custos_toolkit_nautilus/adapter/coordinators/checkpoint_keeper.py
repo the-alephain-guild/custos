@@ -26,9 +26,12 @@ changed nothing. Meanwhile each order is judged on its own. A replacing stop is 
 sent (the slot's resting stops still protect it); every other stop and exit is sent,
 since without it quantity would rest unprotected. No cancel of a slot order is sent,
 not even one sent before and asked again: those orders only reduce, and they stay until
-a write succeeds. A write renamed into place whose directory could not be synced is a
-failed write for all of this, yet the file reads as the new version, so what is written
-next builds on it.
+a write succeeds. Three closes of positions are the exception, and their cancels go out
+regardless: the runner's flatten before a stop (it declared ``prepare_shutdown`` with
+``flatten``), an operator's ``emergency_close``, and the cleanup after the venue reports
+the position closed. Each ends with the position flat, where a stop protects nothing. A
+write renamed into place whose directory could not be synced is a failed write for all
+of this, yet the file reads as the new version, so what is written next builds on it.
 
 An event that fails with an exception after changing an instrument's slot state
 quarantines that instrument: its section is written as it was last on disk, with the
@@ -126,6 +129,10 @@ class CheckpointKeeper:
 
     def __init__(self, strategy: NautilusTradingStrategy) -> None:
         self._strategy = strategy
+        self.writer: Writer = write_checkpoint_file
+        self._clear()
+
+    def _clear(self) -> None:
         self._directory: CheckpointDirectory | None = None
         self._lock: CheckpointLock | None = None
         # False while the file found at start could not be read: nothing is written
@@ -146,7 +153,8 @@ class CheckpointKeeper:
         self._write_failed = False
         self._force_commit = False
         self._write_sequence = 0
-        self.writer: Writer = write_checkpoint_file
+        # Inside a close of positions (cancels_exempt), how deep.
+        self._exempt = 0
 
     # ---- lifecycle ------------------------------------------------------------------
 
@@ -163,7 +171,12 @@ class CheckpointKeeper:
         """Check the directory again, hold it open, take its lock and read what it
         holds. Raises if the lock is held elsewhere or the directory fails its checks;
         a file that cannot be read pauses new risk, is left as found, and nothing is
-        written this run."""
+        written this run.
+
+        A keeper still holding the directory from an earlier start of the same
+        strategy (one reset without its base reset running) starts over first."""
+        if self.active:
+            self.reset()
         directory = CheckpointDirectory.open(path)
         try:
             self._lock = CheckpointLock.acquire(directory)
@@ -214,6 +227,36 @@ class CheckpointKeeper:
         if self._directory is not None:
             self._directory.close()
             self._directory = None
+
+    def reset(self) -> None:
+        """Back to how a new strategy finds it: the directory let go, nothing kept of
+        the run, and the pauses this keeper set lifted. A start afterwards reads them
+        back from the file, as a new strategy would."""
+        s = self._strategy
+        self.close()
+        s.lift_block(BlockReason.PERSISTENCE_UNAVAILABLE)
+        for ctx in s._contexts.values():
+            s.lift_block(BlockReason.QUARANTINED, ctx.instrument_id)
+        self._clear()
+
+    @contextmanager
+    def cancels_exempt(self) -> Iterator[None]:
+        """Cancels sent inside go out even when they cannot be written ahead: they are
+        part of closing positions (an operator's emergency close, the cleanup after
+        the venue reports a position closed), where a resting stop has nothing left to
+        protect and would only get in the close's way. A cancel that is not written is
+        logged; the mark goes into the next write that succeeds."""
+        self._exempt += 1
+        try:
+            yield
+        finally:
+            self._exempt -= 1
+
+    @property
+    def _cancels_exempt(self) -> bool:
+        # The runner's flatten before a stop cancels by id, each on its own; what it
+        # declared with prepare_shutdown is what tells those cancels apart.
+        return self._exempt > 0 or self._strategy._shutdown_position_policy == "flatten"
 
     # ---- the start ------------------------------------------------------------------
 
@@ -429,7 +472,9 @@ class CheckpointKeeper:
         it is abandoned). Returns whether they may be sent.
 
         A cancel asked again is written again too: it goes out only while writes
-        succeed, whatever an earlier write already said about it."""
+        succeed, whatever an earlier write already said about it. Inside a close of
+        positions (``cancels_exempt``) a cancel goes out even when it cannot be
+        written."""
         if not self.active:
             return True
         ids = {str(order_id) for order_id in order_ids}
@@ -444,10 +489,16 @@ class CheckpointKeeper:
             pending.abandoned.add(abandon)
         self._advance(ctx, pending)
         if not self._write_ahead():
-            pending.cancels -= added
-            if newly_abandoned and abandon is not None:
-                pending.abandoned.discard(abandon)
-            return False
+            if not self._cancels_exempt:
+                pending.cancels -= added
+                if newly_abandoned and abandon is not None:
+                    pending.abandoned.discard(abandon)
+                return False
+            self._strategy.log.warning(
+                f"[{ctx.pair}] Cancels of slot orders {sorted(ids)} could not be written to "
+                "the checkpoint; they are sent all the same, as part of closing the position",
+                color=LogColor.YELLOW,
+            )
         self._cancelled |= ids
         key = str(ctx.instrument_id)
         if key in self._frozen:

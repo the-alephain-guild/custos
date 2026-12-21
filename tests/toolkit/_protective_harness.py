@@ -101,7 +101,7 @@ def slot_harness(
     h.query_order = lambda order: h.queried.append(order.client_order_id)
     recorded_cancel = h.cancel_order
 
-    def cancel_order(order) -> None:
+    def cancel_order(order, *_args) -> None:
         # The engine ignores a cancel of an order whose cancel is still unanswered.
         if order.is_pending_cancel or order.is_closed:
             return

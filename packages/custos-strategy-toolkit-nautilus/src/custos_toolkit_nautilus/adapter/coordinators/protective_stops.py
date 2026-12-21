@@ -446,14 +446,18 @@ class ProtectiveStopCoordinator:
 
     @_in_event
     def on_position_closed(self, ctx: PairContext) -> int:
-        """The position is flat: cancel every slot order not yet done and retire the slots."""
+        """The position is flat: cancel every slot order not yet done and retire the slots.
+
+        The venue closed the position, so these cancels go out even while the checkpoint
+        cannot be written: a stop left resting protects nothing."""
         slots = ctx.protective_slots
         cancelled = 0
-        for order_id in slots.order_ids():
-            if self._is_live(order_id):
-                slots.retire_order(order_id)
-                self._cancel(ctx, order_id)
-                cancelled += 1
+        with self._strategy._checkpoint.cancels_exempt():
+            for order_id in slots.order_ids():
+                if self._is_live(order_id):
+                    slots.retire_order(order_id)
+                    self._cancel(ctx, order_id)
+                    cancelled += 1
         slots.clear()
         return cancelled
 

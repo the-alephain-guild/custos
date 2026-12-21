@@ -97,6 +97,9 @@ class Harness:
             instrument=lambda _: self.instrument,
             positions_open=lambda **kw: self.positions,
             orders_open=lambda **kw: [o for o in self.orders.values() if o.is_open],
+            # In flight to the venue or held by the emulator: none unless a test says so.
+            orders_inflight=lambda **kw: [],
+            orders_emulated=lambda **kw: [],
             order=lambda oid: self.orders.get(oid),
             # Newest first, the way the real cache stores them: NautilusTrader's
             # add_bar does push_front, and its own docs say "Index 0 is the most
@@ -113,6 +116,8 @@ class Harness:
         self.clock = NS(timestamp_ns=lambda: self.now_ns)
         self.strategy_id = StrategyId("Harness-000")
         self._mode = mode
+        # What the runner's prepare_shutdown declared, if anything.
+        self._shutdown_position_policy: str | None = None
         self._order_signal_map: dict[str, str] = {}
         self._capital_allocator = None
         self._risk_controller = MagicMock()
@@ -202,7 +207,7 @@ class Harness:
     def submit_order(self, order) -> None:
         self.sent.append(order)
 
-    def cancel_order(self, order) -> None:
+    def cancel_order(self, order, *_args) -> None:
         self.cancelled.append(order.client_order_id)
 
     def cancel_all_orders(self, *args) -> None:

@@ -275,9 +275,11 @@ class TradeEventHandler:
         # strategies to retune, without overriding the heavy on_position_closed callback.
         # Run after close cleanup, and a failure of it is the strategy's own: it is
         # logged here, so the close the cleanup settled is not taken for an event that
-        # failed half way.
+        # failed half way. What the hook itself changed is judged all the same: an
+        # instrument whose slot state it changed before failing is quarantined.
         try:
-            s.on_trade_closed(ctx, realized_pnl)
+            with s._checkpoint.judged("on_trade_closed"):
+                s.on_trade_closed(ctx, realized_pnl)
         except Exception as exc:  # noqa: BLE001 — the hook is strategy code; the close is settled
             s.log.error(
                 f"[{ctx.pair}] on_trade_closed failed: {type(exc).__name__}: {exc}",

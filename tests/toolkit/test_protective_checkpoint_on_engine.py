@@ -301,6 +301,170 @@ def test_an_entry_on_the_engine_writes_its_stop_and_its_cost(tmp_path) -> None:
     assert section.intents == ()
 
 
+def _slot_stops(s: _Scripted, ctx) -> list:
+    return [
+        o.client_order_id
+        for o in s.cache.orders_open(instrument_id=ctx.instrument_id)
+        if s._checkpoint.is_slot_order(ctx, o.client_order_id)
+    ]
+
+
+def _writes_fail(s: _Scripted) -> None:
+    def full(_directory, _data: bytes) -> None:
+        raise OSError(28, "No space left on device")
+
+    s._checkpoint.writer = full
+
+
+def _venue_cancels(s: _Scripted) -> list:
+    """Record what reaches NautilusTrader's own cancel calls from now on."""
+    reached: list = []
+    one, every = s._venue_cancel_order, s._venue_cancel_all_orders
+
+    def cancel_one(order, client_id, params) -> None:
+        reached.append(getattr(order, "client_order_id", order))
+        one(order, client_id, params)
+
+    def cancel_every(instrument_id, *rest) -> None:
+        reached.append(instrument_id)
+        every(instrument_id, *rest)
+
+    s._venue_cancel_order = cancel_one
+    s._venue_cancel_all_orders = cancel_every
+    return reached
+
+
+@pytest.mark.parametrize("policy", ["flatten", "preserve"])
+def test_with_writes_failing_the_runners_cancel_goes_out_only_to_flatten(tmp_path, policy) -> None:
+    directory = _private(tmp_path.resolve() / "checkpoint")
+    seen: list = []
+
+    def shut_down(s: _Scripted, ctx, _bar) -> None:
+        ids = _slot_stops(s, ctx)
+        _writes_fail(s)
+        reached = _venue_cancels(s)
+        s.prepare_shutdown(policy)
+        for order_id in ids:  # as the runner cancels, by id
+            s.cancel_order(order_id)
+        seen.append((ids, list(reached)))
+
+    strategy = _declared(tmp_path, directory, {0: _enter("600"), 1: shut_down})
+    engine = _engine(strategy)
+    try:
+        engine.run()
+    finally:
+        engine.dispose()
+    ((ids, reached),) = seen
+    assert ids
+    assert reached == (ids if policy == "flatten" else [])
+
+
+def test_with_writes_failing_an_emergency_close_still_cancels_the_slot_stops(tmp_path) -> None:
+    directory = _private(tmp_path.resolve() / "checkpoint")
+    seen: list = []
+
+    def close_all(s: _Scripted, ctx, _bar) -> None:
+        assert _slot_stops(s, ctx)
+        _writes_fail(s)
+        reached = _venue_cancels(s)
+        s.emergency_close()
+        seen.append(list(reached))
+
+    strategy = _declared(tmp_path, directory, {0: _enter("600"), 1: close_all})
+    engine = _engine(strategy)
+    try:
+        engine.run()
+    finally:
+        engine.dispose()
+    assert seen == [[_INSTRUMENT.id]]
+
+
+def test_a_cancel_of_several_orders_writes_ahead_the_slot_stops_among_them(tmp_path) -> None:
+    directory = _private(tmp_path.resolve() / "checkpoint")
+    seen: list = []
+
+    def cancel_several(s: _Scripted, ctx, _bar) -> None:
+        ids = _slot_stops(s, ctx)
+        s.cancel_orders(ids)
+        (section,) = _read(directory, s).sections
+        seen.append((ids, {o.order_id for o in section.orders if o.cancel_requested}))
+
+    strategy = _declared(tmp_path, directory, {0: _enter("600"), 1: cancel_several})
+    engine = _engine(strategy)
+    try:
+        engine.run()
+    finally:
+        engine.dispose()
+    ((ids, marked),) = seen
+    assert ids and {str(order_id) for order_id in ids} <= marked
+
+
+def test_the_directory_stays_held_from_the_stop_until_the_strategy_is_disposed(
+    tmp_path,
+) -> None:
+    directory = _private(tmp_path.resolve() / "checkpoint")
+    strategy = _declared(tmp_path, directory, {0: _enter("600")})
+    engine = _engine(strategy)
+    try:
+        engine.run()  # the run ends with the strategy stopped
+        with pytest.raises(CheckpointLocked):
+            CheckpointLock.acquire(directory)
+    finally:
+        engine.dispose()
+    CheckpointLock.acquire(directory).release()
+
+
+def test_a_reset_lets_go_of_the_directory_and_a_second_run_takes_it(tmp_path) -> None:
+    directory = _private(tmp_path.resolve() / "checkpoint")
+    strategy = _declared(tmp_path, directory, {0: _enter("600")})
+    engine = _engine(strategy)
+    try:
+        engine.run()
+        written = _read(directory, strategy).write_sequence
+        engine.reset()
+        CheckpointLock.acquire(directory).release()
+        engine.run()
+        assert _read(directory, strategy).write_sequence > written
+    finally:
+        engine.dispose()
+
+
+def test_a_strategy_whose_own_reset_forgets_the_base_still_starts_again(tmp_path) -> None:
+    directory = _private(tmp_path.resolve() / "checkpoint")
+
+    class _OwnReset(_Scripted):
+        def on_reset(self) -> None:
+            self._bar_index = -2  # its own state only
+
+    strategy = _OwnReset(_config(tmp_path), {0: _enter("600")}, _PRICES)
+    strategy.declare_run_environment("testnet")
+    strategy.declare_checkpoint_directory(directory)
+    engine = _engine(strategy)
+    try:
+        engine.run()
+        engine.reset()
+        engine.run()
+    finally:
+        engine.dispose()
+    CheckpointLock.acquire(directory).release()
+
+
+def test_resume_lifts_an_operators_pause_and_keeps_a_quarantine(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The strategy's own ``resume()``, with the engine's transition taken as done: a
+    backtest refuses that transition both during a run and after it."""
+    from custos_toolkit_nautilus.adapter.strategy_core import BlockReason
+    from nautilus_trader.trading import Strategy
+
+    monkeypatch.setattr(Strategy, "resume", lambda _self: None)
+    strategy = _strategy(tmp_path)
+    strategy.pause()
+    strategy.pause(BlockReason.QUARANTINED, _INSTRUMENT.id, "held")
+    strategy.resume()
+    assert strategy.block_reasons == frozenset({(BlockReason.QUARANTINED, str(_INSTRUMENT.id))})
+
+
 def test_stopping_writes_the_cancel_of_every_slot_stop(tmp_path) -> None:
     directory = _private(tmp_path.resolve() / "checkpoint")
     strategy = _declared(tmp_path, directory, {0: _enter("600")})

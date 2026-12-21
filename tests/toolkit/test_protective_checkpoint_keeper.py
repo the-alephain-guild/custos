@@ -506,6 +506,29 @@ def test_with_writes_failing_a_short_slot_is_repaired(tmp_path) -> None:
 
 
 def test_with_writes_failing_no_slot_order_is_cancelled(tmp_path) -> None:
+    """A replacing stop that timed out: its cancel waits for a write that succeeds."""
+    h, directory, _ = _opened(tmp_path, run=REGISTERED_RUN)
+    _enter(h, "1", held="1")
+    (old,) = stops(h)
+    accept(h, old)
+    with h._checkpoint.event():
+        h._protective_stops.protect(h.ctx, Decimal("95"))
+    new = stops(h)[-1]
+    _failing_writes(h)
+    h.clock.advance(31 * _SECOND)
+    assert h.cancelled == []
+    _working_writes(h)
+    with h._checkpoint.event():
+        h._protective_stops.maintain(h.ctx)
+    assert h.cancelled == [new.client_order_id], "chased once a write succeeds"
+    marked = {o.order_id: o.cancel_requested for o in _section(directory).orders}
+    assert marked == {str(old.client_order_id): False, str(new.client_order_id): True}
+
+
+def test_with_writes_failing_the_stops_of_a_position_the_venue_closed_are_cancelled(
+    tmp_path,
+) -> None:
+    """Nothing is left for them to protect, and only the checkpoint is behind."""
     h, directory, _ = _opened(tmp_path)
     _enter(h, "1", held="1")
     (stop,) = stops(h)
@@ -514,14 +537,75 @@ def test_with_writes_failing_no_slot_order_is_cancelled(tmp_path) -> None:
     with h._checkpoint.event():
         h.positions = []
         h._protective_stops.on_position_closed(h.ctx)
-    assert h.cancelled == []
+    assert h.cancelled == [stop.client_order_id]
     _working_writes(h)
     with h._checkpoint.event():
-        h._protective_stops.maintain(h.ctx)
-    assert h.cancelled == [stop.client_order_id], "chased once a write succeeds"
+        pass
     assert {o.order_id: o.cancel_requested for o in _section(directory).orders} == {
         str(stop.client_order_id): True
     }
+
+
+@pytest.mark.parametrize(
+    ("policy", "sent"), [("flatten", True), ("preserve", False), (None, False)]
+)
+def test_with_writes_failing_only_a_shutdown_that_flattens_cancels_a_slot_order(
+    tmp_path, policy: str | None, sent: bool
+) -> None:
+    h, _directory_, _ = _opened(tmp_path)
+    _enter(h, "1", held="1")
+    (stop,) = stops(h)
+    accept(h, stop)
+    stop.instrument_id = h.instrument.id
+    _failing_writes(h)
+    h._shutdown_position_policy = policy
+    with h._checkpoint.event():
+        assert NautilusTradingStrategy._cancel_allowed(h, stop.client_order_id) is sent
+
+
+def test_a_cancel_of_all_writes_ahead_a_slot_order_still_on_its_way(tmp_path) -> None:
+    h, directory, _ = _opened(tmp_path)
+    _enter(h, "1", held="1")
+    (stop,) = stops(h)  # sent, not yet accepted: in flight, not open
+    stop.instrument_id = h.instrument.id
+    h.cache.orders_inflight = lambda **_kw: [stop]
+    with h._checkpoint.event():
+        assert NautilusTradingStrategy._slot_cancels_written(
+            h, h.instrument.id, None, None, True, None
+        )
+        section = _section(directory)
+        (record,) = [
+            r
+            for r in (*section.orders, *section.intents)
+            if r.order_id == str(stop.client_order_id)
+        ]
+        assert record.cancel_requested
+
+
+def test_with_writes_failing_a_cancel_of_all_keeps_slot_orders_and_cancels_the_rest(
+    tmp_path,
+) -> None:
+    h, _directory_, _ = _opened(tmp_path)
+    _enter(h, "1", held="1")
+    (stop,) = stops(h)
+    accept(h, stop)
+    on_its_way, emulated = (
+        h.order(
+            OrderType.LIMIT,
+            client_order_id=ClientOrderId(name),
+            quantity=h.instrument.make_qty(Decimal("1")),
+            order_side=OrderSide.BUY,
+        )
+        for name in ("ENTRY-1", "ENTRY-2")
+    )
+    h.cache.orders_inflight = lambda **_kw: [on_its_way]
+    h.cache.orders_emulated = lambda **_kw: [emulated]
+    _failing_writes(h)
+    with h._checkpoint.event():
+        assert not NautilusTradingStrategy._slot_cancels_written(
+            h, h.instrument.id, None, None, True, None
+        )
+    assert sorted(map(str, h.cancelled)) == ["ENTRY-1", "ENTRY-2"]
 
 
 def test_a_commit_in_place_but_not_synced_is_what_the_next_write_builds_on(
@@ -922,6 +1006,103 @@ def test_the_bar_hygiene_commits_once_what_it_settled(tmp_path) -> None:
     assert len([w for w in writes if b'"intents": []' in w]) == 1
 
 
+def _bar_dispatch(h: Harness, reasons: BlockReasons) -> NS:
+    """The strategy's own bar callback on the harness: its hygiene, then its decision."""
+    from functools import partial
+
+    from custos_toolkit_nautilus.adapter.coordinators import OrderReconciler
+    from custos_toolkit_nautilus.adapter.strategy_core import NautilusStrategyCore
+
+    h._block_reasons = reasons
+    h._reconciler = OrderReconciler(h)
+    h._sample_drawdown_baseline = lambda: None
+    h._log_error = partial(NautilusStrategyCore._log_error, h)
+    h._on_bar_risk_hygiene = partial(NautilusTradingStrategy._on_bar_risk_hygiene, h)
+    h.on_core_bar = partial(NautilusTradingStrategy.on_core_bar, h)
+    return NS(bar_type=NS(instrument_id=h.instrument.id))
+
+
+def _a_stop_gone_without_a_word(h: Harness) -> NS:
+    """The slot's stop finished at the venue unannounced: the hygiene replaces it."""
+    _enter(h, "1", held="1")
+    (stop,) = stops(h)
+    accept(h, stop)
+    stop.is_open = False
+    stop.is_closed = True
+    return stop
+
+
+def test_a_bar_commits_its_hygiene_before_a_decision_that_fails(tmp_path) -> None:
+    from custos_toolkit_nautilus.adapter.strategy_core import NautilusStrategyCore
+
+    h, directory, reasons = _opened(tmp_path)
+    gone = _a_stop_gone_without_a_word(h)
+    bar = _bar_dispatch(h, reasons)
+
+    def decide(_bar: object) -> None:
+        raise ZeroDivisionError("an indicator divided by zero")
+
+    h._process_bar = decide  # type: ignore[method-assign]
+    NautilusStrategyCore.on_bar(h, bar)
+    section = _section(directory)
+    assert section.state == "open"
+    assert {o.order_id for o in section.orders} == {str(stops(h)[-1].client_order_id)}
+    assert str(gone.client_order_id) not in {o.order_id for o in section.orders}
+    assert not reasons
+
+
+def test_a_bar_whose_hygiene_fails_after_changing_a_slot_quarantines(tmp_path) -> None:
+    from custos_toolkit_nautilus.adapter.strategy_core import NautilusStrategyCore
+
+    h, directory, reasons = _opened(tmp_path)
+    _a_stop_gone_without_a_word(h)
+    committed = _section(directory)
+    bar = _bar_dispatch(h, reasons)
+    upkeep = h._protective_stops.maintain
+
+    def maintain(ctx: PairContext) -> None:
+        upkeep(ctx)
+        raise RuntimeError("the hygiene failed after the upkeep")
+
+    h._protective_stops.maintain = maintain  # type: ignore[method-assign]
+    NautilusStrategyCore.on_bar(h, bar)
+    section = _section(directory)
+    assert section.state == "quarantined"
+    assert section.orders == committed.orders
+    assert (BlockReason.QUARANTINED, _KEY) in reasons.active()
+
+
+def test_a_refusal_delivered_from_inside_submit_is_committed_with_its_event(tmp_path) -> None:
+    from custos_toolkit_nautilus.adapter.coordinators import OrderReconciler
+
+    h, directory, _ = _opened(tmp_path)
+    h._reconciler = OrderReconciler(h)
+    inside: list[SectionRecord] = []
+
+    def submit(order: NS) -> None:
+        # The engine denies the order and calls back before submit_order returns.
+        h.sent.append(order)
+        order.is_closed = True
+        NautilusTradingStrategy.on_order_denied(
+            h,
+            NS(
+                instrument_id=h.instrument.id,
+                client_order_id=order.client_order_id,
+                reason="denied",
+            ),
+        )
+        inside.append(_section(directory))
+
+    h.submit_order = submit  # type: ignore[method-assign]
+    _enter(h, "1", held="1")
+    (stop,) = stops(h)
+    (at_refusal,) = inside
+    assert [i.order_id for i in at_refusal.intents] == [str(stop.client_order_id)]
+    assert at_refusal.position is None, "the refusal's own event did not commit"
+    after = _section(directory)
+    assert after.intents == () and after.position is not None
+
+
 def test_a_failing_timer_after_changing_a_slot_quarantines(tmp_path) -> None:
     h, directory, reasons = _opened(tmp_path)
     _enter(h, "1", held="1")
@@ -983,6 +1164,35 @@ def test_a_trade_result_hook_that_fails_does_not_quarantine(tmp_path) -> None:
     )
     assert _section(directory).state == "flat"
     assert not reasons
+
+
+def test_a_trade_result_hook_that_changed_a_slot_and_then_failed_quarantines_it(
+    tmp_path,
+) -> None:
+    h = slot_harness()
+    reasons = _with_reasons(h)
+    other = _second_instrument(h)
+    h.positions = []
+    directory = _directory(tmp_path)
+    h._checkpoint.open(directory)
+    with h._checkpoint.event():
+        h._checkpoint.after_recovery()
+    _strategy_dispatch(h)
+    NautilusTradingStrategy.on_order_filled(h, _entry_event(h, "1", "100", held="1"))
+
+    def hook(_ctx: object, _pnl: object) -> None:
+        other.protective_slots.take_sequence(h.now_ns // 1_000_000)
+        raise RuntimeError("the strategy's hook failed after numbering another stop")
+
+    h.on_trade_closed = hook  # type: ignore[method-assign]
+    h._sltp_coordinator.cancel_sl_tp_orders = lambda *_a, **_k: 0
+    h.positions = []
+    NautilusTradingStrategy.on_position_closed(
+        h, NS(instrument_id=h.instrument.id, realized_pnl=None, ts_event=h.now_ns)
+    )
+    assert _section(directory, "ETH-USDT.OKX").state == "quarantined"
+    assert _section(directory).state == "flat", "the close the cleanup settled is committed"
+    assert reasons.active() == frozenset({(BlockReason.QUARANTINED, "ETH-USDT.OKX")})
 
 
 # ---- two instruments in one file ------------------------------------------------------

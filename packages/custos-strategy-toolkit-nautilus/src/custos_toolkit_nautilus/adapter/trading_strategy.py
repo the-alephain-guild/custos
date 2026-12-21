@@ -45,6 +45,7 @@ from nautilus_trader.model import (
     Bar,
     BarType,
     ClientId,
+    ClientOrderId,
     InstrumentId,
     OrderAccepted,
     OrderCanceled,
@@ -318,19 +319,21 @@ class NautilusTradingStrategy(NautilusStrategyCore):
     def on_reset(self) -> None:
         """Optional hook: reset the strategy to its initial state.
 
-        Aligns with NautilusTrader's empty optional-hook convention -- most strategies
-        have no custom state to reset, so this defaults to a no-op; subclasses that need
-        it override.
+        Here the checkpoint directory is let go and what the checkpoint kept of the run
+        is dropped, so the strategy can be started again. Subclasses that override this
+        for their own state need not call it: a start that finds the directory still
+        held by this strategy lets it go first.
         """
-        pass
+        self._checkpoint.reset()
 
     def on_trade_closed(self, ctx: PairContext, realized_pnl: Decimal) -> None:
         """Optional hook: receive the trade result (realized PnL) after a position closes.
 
         Fires only **after** record_trade, capital release, SL/TP cleanup, and tracker
         reset have all completed -- placing it after cleanup is deliberate: if the hook
-        raises, on_position_closed's top-level exception guard catches it and the SL/TP
-        cancellation and tracker reset are never affected. Intended for martingale /
+        raises, the failure is logged and the SL/TP cancellation and tracker reset are
+        never affected. A slot state the hook changed before raising quarantines that
+        instrument (``sl_tp_mode: strategy`` with a checkpoint). Intended for martingale /
         adaptive strategies that retune by trade result, avoiding an override of the heavy
         on_position_closed callback. Defaults to a no-op.
         """
@@ -437,7 +440,9 @@ class NautilusTradingStrategy(NautilusStrategyCore):
     def cancel_order(self, order: Any, client_id: Any = None, params: Any = None) -> None:
         """Cancel one order. A cancel of a slot order is written to the checkpoint
         first, and not sent if that cannot be written: slot orders only reduce, and
-        one left resting is safer than one the checkpoint does not know is going."""
+        one left resting is safer than one the checkpoint does not know is going. A
+        runner flattening before a stop (``prepare_shutdown("flatten")``) is the
+        exception: its cancels go out regardless."""
         if not self._cancel_allowed(getattr(order, "client_order_id", order)):
             return
         super().cancel_order(order, client_id, params)
@@ -450,36 +455,76 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         strategy_only: bool = True,
         params: dict[Any, Any] | None = None,
     ) -> None:
-        """Cancel this instrument's open orders, slot orders written ahead first.
+        """Cancel this instrument's orders, slot orders written ahead first.
 
-        If the slot orders' cancels cannot be written, they stay and every other
-        order of this strategy on the instrument is cancelled one by one.
+        The orders are the ones NautilusTrader cancels here: open, on their way to the
+        venue, and held by the emulator. If the slot orders' cancels cannot be written,
+        they stay and every other order is cancelled one by one.
+        """
+        if self._slot_cancels_written(instrument_id, order_side, client_id, strategy_only, params):
+            super().cancel_all_orders(instrument_id, order_side, client_id, strategy_only, params)
+
+    def _slot_cancels_written(
+        self,
+        instrument_id: InstrumentId,
+        order_side: OrderSide | None,
+        client_id: ClientId | None,
+        strategy_only: bool,
+        params: dict[Any, Any] | None,
+    ) -> bool:
+        """Write ahead the cancels of the slot orders a cancel of all would reach.
+
+        False when they could not be written: the other orders have then been
+        cancelled one by one, and the slot orders stay.
         """
         ctx = self._contexts.get(instrument_id)
-        if ctx is not None and self._checkpoint.active:
-            side = OrderSide.NO_ORDER_SIDE if order_side is None else order_side
-            chosen = [
-                order
-                for order in self.cache.orders_open(instrument_id=instrument_id)
-                if side == OrderSide.NO_ORDER_SIDE or order.side == side
-            ]
-            slot_ids = {
-                order.client_order_id
-                for order in chosen
-                if self._checkpoint.is_slot_order(ctx, order.client_order_id)
-            }
-            if slot_ids and not self._checkpoint.note_cancel(ctx, slot_ids):
-                self.log.warning(
-                    f"[{ctx.pair}] Cancels of {len(slot_ids)} slot orders could not be "
-                    "written to the checkpoint; they stay, the other orders are cancelled",
-                    color=LogColor.YELLOW,
-                )
-                for order in chosen:
-                    mine = not strategy_only or order.strategy_id == self.strategy_id
-                    if order.client_order_id not in slot_ids and mine:
-                        super().cancel_order(order, client_id, params)
-                return
-        super().cancel_all_orders(instrument_id, order_side, client_id, strategy_only, params)
+        if ctx is None or not self._checkpoint.active:
+            return True
+        side = OrderSide.NO_ORDER_SIDE if order_side is None else order_side
+        strategy_id = self.strategy_id if strategy_only else None
+        cache = self.cache
+        reached: dict[Any, Any] = {}
+        for found in (
+            cache.orders_open(instrument_id=instrument_id, strategy_id=strategy_id),
+            cache.orders_inflight(instrument_id=instrument_id, strategy_id=strategy_id),
+            cache.orders_emulated(instrument_id=instrument_id, strategy_id=strategy_id),
+        ):
+            for order in found:
+                if side == OrderSide.NO_ORDER_SIDE or order.side == side:
+                    reached.setdefault(order.client_order_id, order)
+        slot_ids = {
+            order_id for order_id in reached if self._checkpoint.is_slot_order(ctx, order_id)
+        }
+        if not slot_ids or self._checkpoint.note_cancel(ctx, slot_ids):
+            return True
+        self.log.warning(
+            f"[{ctx.pair}] Cancels of {len(slot_ids)} slot orders could not be "
+            "written to the checkpoint; they stay, the other orders are cancelled",
+            color=LogColor.YELLOW,
+        )
+        for order_id, order in reached.items():
+            if order_id not in slot_ids:
+                self.cancel_order(order, client_id, params)
+        return False
+
+    def cancel_orders(
+        self,
+        client_order_ids: Sequence[ClientOrderId],
+        client_id: ClientId | None = None,
+        params: dict[Any, Any] | None = None,
+    ) -> None:
+        """Cancel several orders. A slot order's cancel is written to the checkpoint
+        first, and not sent if that cannot be written, as for ``cancel_order``."""
+        allowed = [order_id for order_id in client_order_ids if self._cancel_allowed(order_id)]
+        if allowed:
+            super().cancel_orders(allowed, client_id, params)
+
+    def emergency_close(self) -> None:
+        """Close every position (see the base class). Its cancels go out even while
+        the checkpoint cannot be written: an operator is closing the positions, and a
+        resting stop would only get in the close's way."""
+        with self._checkpoint.cancels_exempt():
+            super().emergency_close()
 
     def _cancel_allowed(self, order_id: Any) -> bool:
         """Whether a cancel of ``order_id`` may go out: anything but a slot order whose
@@ -813,8 +858,10 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         ctx = self._get_context_from_instrument(bar.bar_type.instrument_id)
         if ctx is None:
             return
-        # One checkpoint event, apart from the bar's decisions: an indicator that
-        # fails afterwards does not undo what the hygiene settled.
+        # A bar is two checkpoint events: this hygiene is committed first, then the
+        # decision (on_core_bar). Each is whole on its own, so an indicator that fails
+        # in the decision does not undo what the hygiene settled, while a failure here
+        # is judged against what this hygiene changed.
         with self._checkpoint.event():
             self._reconciler.sweep_stale_orders_for_pair(ctx)
             self._reconciler.ensure_exchange_sl_protection(ctx)
@@ -839,7 +886,8 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         controller.update_peak_equity(self._get_risk_equity())
 
     def on_core_bar(self, bar: Bar) -> None:
-        """Route bar to corresponding pair context, as one checkpoint event."""
+        """Route bar to corresponding pair context, as one checkpoint event: the bar's
+        second, after its hygiene's."""
         with self._checkpoint.event():
             self._process_bar(bar)
 
