@@ -296,9 +296,7 @@ class SlotRecovery:
                 ctx,
                 seen.judgement.reason,
                 found=own_slot_orders(seen.orders, self._owner),
-                unjudged=(
-                    seen.section if seen.judgement.finding is Finding.NEVER_JUDGED else None
-                ),
+                recorded=seen.section,
             )
         if self._recorded_is_gone(seen):
             s._checkpoint.position_ended(ctx)

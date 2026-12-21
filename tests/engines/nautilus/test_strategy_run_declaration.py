@@ -330,6 +330,13 @@ async def test_a_directory_others_could_change_is_refused_and_left_as_it_is(root
     assert FakeBuilder.instances == [] and host._active_nodes == {}
 
 
+def test_nothing_is_made_under_a_root_others_could_change(root) -> None:
+    root.chmod(0o770)
+    with pytest.raises(EngineDeploymentRefused):
+        prepare_checkpoint_directory(root, _INSTANCE)
+    assert list(root.iterdir()) == []
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root writes everywhere")
 def test_a_directory_that_cannot_be_made_is_a_failure_that_may_pass(root) -> None:
     root.chmod(0o500)

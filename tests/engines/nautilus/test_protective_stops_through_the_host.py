@@ -366,6 +366,12 @@ async def test_the_strategys_failure_to_cover_does_not_hide_the_stops(runs, how)
     assert (said["error_type"], said["log_level"]) == ("ValueError", "error")
 
 
+def test_a_strategy_of_another_kind_is_not_told_that_a_flatten_was_given_up() -> None:
+    with capture_logs() as events:
+        NtTradingNodeHost._give_up_flatten("instance", (object(),))
+    assert events == []
+
+
 async def test_a_flatten_that_finishes_is_not_given_up(runs) -> None:
     strategy = await _entered(runs, policy=_FLATTEN)
     given_up: list = []

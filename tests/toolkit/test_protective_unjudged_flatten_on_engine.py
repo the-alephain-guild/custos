@@ -9,12 +9,18 @@ the simulated venue holds afterwards.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from decimal import Decimal
 
 import pytest
 
 pytest.importorskip("nautilus_trader")
 
+from custos_toolkit_nautilus.adapter.protective_checkpoint import (  # noqa: E402
+    CHECKPOINT_NAME,
+    SectionRecord,
+    encode_checkpoint,
+)
 from custos_toolkit_nautilus.adapter.protective_order_ids import (  # noqa: E402
     parse_slot_order_id,
 )
@@ -29,6 +35,7 @@ from tests.toolkit.test_protective_checkpoint_cancels_on_engine import (  # noqa
 from tests.toolkit.test_protective_checkpoint_on_engine import (  # noqa: E402
     _engine,
     _private,
+    _read,
 )
 from tests.toolkit.test_protective_closes_on_engine import (  # noqa: E402
     _flatten_and_cancel,
@@ -37,6 +44,7 @@ from tests.toolkit.test_protective_closes_on_engine import (  # noqa: E402
     _resting,
 )
 from tests.toolkit.test_protective_failed_start_on_engine import (  # noqa: E402
+    _BEFORE_THE_JUDGEMENT,
     _fail,
     _fail_to_start,
     _found,
@@ -125,17 +133,90 @@ def test_a_stop_of_its_own_that_still_rests_counts(tmp_path, script, left, files
         _fail_to_start(s, _IN_THE_HOOK)
         if left != "6":
             NautilusStrategyCore.modify_order(s, seen["stop"], _INSTRUMENT.make_qty(D(left)))
-        _later(s, 1000, "gives-up", lambda: give_up(s))
+        _later(s, 1000, "gives-up", lambda: give_up(s, _ctx(s)))
 
-    def give_up(s: _Logged) -> None:
+    def give_up(s: _Logged, set_up) -> None:
         s.prepare_shutdown("flatten")
         s.shutdown_incomplete()
+        assert _ctx(s) is set_up, "what the failed start had set up is used"
         _later(s, 1000, "look", lambda: seen.update(rests=sorted(_resting(s, _ctx(s)))))
 
     strategy = _strategy(tmp_path, script, {2: start_again}, directory=directory)
     _run(_engine(strategy, _bars(5)))
     missing = [] if left == "6" else [(D("6") - D(left), _RECORDED)]
     assert seen["rests"] == [*missing, (D(left), _RECORDED)]
+
+
+def _rewrite(directory, s: _Logged, change) -> None:
+    """The file as another moment would have left it."""
+    document = _read(directory, s)
+    (directory / CHECKPOINT_NAME).write_bytes(encode_checkpoint(change(document)))
+
+
+def test_a_stop_of_its_own_the_file_does_not_know_counts(tmp_path) -> None:
+    """It went out while the file could not be written."""
+    directory = _private(tmp_path.resolve() / "checkpoint")
+    seen: dict = {}
+
+    def without_orders(document):
+        (section,) = document.sections
+        return replace(document, sections=(replace(section, orders=()),))
+
+    def start_again(s: _Logged, ctx) -> None:
+        _rewrite(directory, s, without_orders)
+        _fail_to_start(s, _IN_THE_HOOK)
+        s.prepare_shutdown("flatten")
+        s.shutdown_incomplete()
+        _later(s, 1000, "look", lambda: seen.update(rests=_resting(s, _ctx(s))))
+
+    strategy = _strategy(tmp_path, _ENTER, {1: start_again}, directory=directory)
+    _run(_engine(strategy, _bars(4)))
+    assert seen == {"rests": [(D("6"), _RECORDED)]}
+
+
+def test_a_position_the_file_has_no_order_of_is_numbered_above_every_other(tmp_path) -> None:
+    """The file has the instrument flat and a cycle of another one ahead of the clock."""
+    directory = _private(tmp_path.resolve() / "checkpoint")
+    seen: dict = {}
+
+    def flat_and_ahead(document):
+        (section,) = document.sections
+        seen["ahead"] = section.cycle + 100_000_000_000
+        flat = SectionRecord(instrument_id=section.instrument_id, state="flat")
+        return replace(document, cycle_floor=seen["ahead"], sections=(flat,))
+
+    def start_again(s: _Logged, ctx) -> None:
+        _rewrite(directory, s, flat_and_ahead)
+        _fail_to_start(s, _IN_THE_HOOK)
+        _known_before(s, seen)
+        _flatten_and_cancel(s)
+        _later(s, 1000, "gives-up", lambda: give_up(s))
+
+    def give_up(s: _Logged) -> None:
+        s.shutdown_incomplete()
+        (sent,) = [o for o in s.cache.orders() if o.client_order_id not in seen["before"]]
+        seen["cycle"] = parse_slot_order_id(str(sent.client_order_id)).cycle
+
+    strategy = _strategy(tmp_path, _ENTER, {1: start_again}, directory=directory)
+    _run(_engine(strategy, _bars(4)))
+    assert seen["cycle"] > seen["ahead"]
+
+
+def test_what_the_failed_start_had_quarantined_already_stays_as_it_is(tmp_path) -> None:
+    """A recovery that failed half way did so by itself, and the file says why."""
+    directory = _private(tmp_path.resolve() / "checkpoint")
+    seen: dict = {}
+
+    def start_again(s: _Logged, ctx) -> None:
+        _fail_to_start(s, _BEFORE_THE_JUDGEMENT["the recovery"])
+        seen["before"] = s._checkpoint.quarantined_section(_ctx(s)).quarantine_reason
+        s.prepare_shutdown("flatten")
+        s.shutdown_incomplete()
+        seen["after"] = s._checkpoint.quarantined_section(_ctx(s)).quarantine_reason
+
+    strategy = _strategy(tmp_path, _ENTER, {1: start_again}, directory=directory)
+    _run(_engine(strategy, _bars(4)))
+    assert seen["before"] == seen["after"] and "judged" not in seen["after"]
 
 
 def test_a_start_that_failed_before_it_knew_its_instruments_is_covered_too(tmp_path) -> None:

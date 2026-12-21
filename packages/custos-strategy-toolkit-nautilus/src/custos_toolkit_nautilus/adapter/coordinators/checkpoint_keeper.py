@@ -836,25 +836,21 @@ class CheckpointKeeper:
         reason: str,
         *,
         found: tuple[OrderRecord, ...] = (),
-        unjudged: SectionRecord | None = None,
+        recorded: SectionRecord | None = None,
     ) -> None:
         """Fail ``ctx``'s instrument closed in the checkpoint: its section as last on
         disk, numbering advanced, quarantined; new risk paused for it. Where there is no
         section to go by, ``found`` is recorded as its orders: the strategy's own that
         rest at the venue. Without a directory, or with a file that cannot be read, only
-        this run knows of it. So it is with what the file has of an instrument whose start
-        failed before it was judged (``unjudged``): ``found`` is added to it."""
+        this run knows of it: it goes by what the file has of it (``recorded``) and by
+        ``found`` where a start failed after reading the file and before judging it."""
         s = self._strategy
         key = str(ctx.instrument_id)
         memory_only = not self.active or not self._writable
         source = self._on_disk if self._on_disk is not None else self._baseline
         section = source.section(key) if source is not None and not memory_only else None
-        if section is None and unjudged is not None:
-            known = {
-                r.order_id for r in (*unjudged.orders, *unjudged.intents, *unjudged.guards)
-            }
-            more = tuple(r for r in found if r.order_id not in known)
-            section = replace(unjudged, orders=(*unjudged.orders, *more))
+        if section is None and recorded is not None:
+            section = replace(recorded, orders=(*found, *recorded.orders))
         if section is None:
             section = SectionRecord(instrument_id=key, state="flat", orders=found)
         if key in self._ended:
