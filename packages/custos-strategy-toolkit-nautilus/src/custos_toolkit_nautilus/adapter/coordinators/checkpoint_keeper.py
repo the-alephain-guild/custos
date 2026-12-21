@@ -7,27 +7,38 @@ enter a boundary, and only leaving the outermost one writes. Events delivered wh
 another is being handled (a refusal sent back from inside ``submit_order``, a request
 queued behind a replacement) are committed with it.
 
+A bar is two events: its hygiene (the stale-order sweep, the protection repairs, the
+slot upkeep) is committed first, then its decision. Each is whole on its own, so an
+indicator that fails in the decision does not undo what the hygiene settled.
+
 Within an event, what goes to the venue is written first. Before a slot order is sent
-the file is rewritten as last committed plus every order this event decided to send
-so far (``intents``) and every cancel it asked for, with the numbering advanced; before
-a cancel of a slot order is sent the same is done with the order marked as having a
-cancel requested (and a timed-out replacement marked abandoned). So a restart after a
-crash at any point knows every order that may be on the venue.
+the file is rewritten as last committed plus every order decided since (``intents``)
+and every cancel asked for since, with the numbering advanced; before a cancel of a
+slot order is sent the same is done with the order marked as having a cancel requested
+(and a timed-out replacement marked abandoned). What was written ahead stays in every
+later write until a whole commit succeeds, even across events whose commits failed. So
+a restart after a crash at any point knows every order that may be on the venue. A
+replacing stop held back because its write failed is taken out again: it never went.
 
 A write that fails pauses new risk for the whole strategy until a later commit writes
-the whole state; meanwhile each order is judged on its own. A replacing stop is not
+the whole state, durably; until then every event tries the commit again, even one that
+changed nothing. Meanwhile each order is judged on its own. A replacing stop is not
 sent (the slot's resting stops still protect it); every other stop and exit is sent,
-since without it quantity would rest unprotected. No cancel of a slot order is sent:
-those orders only reduce, and they stay until a write succeeds. A write renamed into
-place whose directory could not be synced is a failed write for all of this, yet the
-file reads as the new version, so what is written next builds on it.
+since without it quantity would rest unprotected. No cancel of a slot order is sent,
+not even one sent before and asked again: those orders only reduce, and they stay until
+a write succeeds. A write renamed into place whose directory could not be synced is a
+failed write for all of this, yet the file reads as the new version, so what is written
+next builds on it.
 
 An event that fails with an exception after changing an instrument's slot state
 quarantines that instrument: its section is written as it was last on disk, with the
-numbering advanced, marked quarantined; memory changed half way is not written. The
+numbering advanced, marked quarantined; memory changed half way is not written. What
+the event changed is judged against the instruments' state when it began, not against
+the last commit: a change a failed commit left unwritten is not this event's. The
 section stays as written from then on (only its numbering and cancel marks move), and
 new risk is paused for it. An instrument the event did not change is committed as
-usual.
+usual. A slot order that neither the cache nor what was written knows about is not
+made up: its instrument is quarantined.
 """
 
 from __future__ import annotations
@@ -95,6 +106,10 @@ class _Pending:
     last_cycle: int = -1
 
 
+class _UnknownOrder(Exception):
+    """A slot order known to neither the cache nor what was written for it."""
+
+
 def _iso(ns: int) -> str:
     seconds, rest = divmod(ns, 1_000_000_000)
     moment = datetime.fromtimestamp(seconds, tz=UTC) + timedelta(microseconds=rest // 1_000)
@@ -122,7 +137,10 @@ class CheckpointKeeper:
         self._frozen: dict[str, SectionRecord] = {}
         self._facts: dict[str, OrderRecord] = {}
         self._cancelled: set[str] = set()
+        # What was written ahead and is not yet in a whole commit, by instrument.
         self._pending: dict[str, _Pending] = {}
+        # Each instrument's slot state as the outermost event found it (None: unknown).
+        self._entered: dict[str, SectionRecord | None] = {}
         self._depth = 0
         self._failed = False
         self._write_failed = False
@@ -208,7 +226,9 @@ class CheckpointKeeper:
         coordinator = self._strategy._protective_stops
         floor = loaded.cycle_floor
         for section in loaded.sections:
-            floor = max(floor, section.last_cycle, section.cycle or -1)
+            floor = max(floor, section.last_cycle)
+            if section.cycle is not None:
+                floor = max(floor, section.cycle)
             for record in (*section.orders, *section.intents, *section.guards):
                 parsed = parse_slot_order_id(record.order_id)
                 if parsed is not None:
@@ -224,7 +244,9 @@ class CheckpointKeeper:
                 if parsed is not None and parsed.cycle == found.cycle:
                     sequence = max(sequence, parsed.sequence + 1)
             ctx.protective_slots.raise_numbering(
-                last_cycle=max(found.last_cycle, found.cycle or -1),
+                last_cycle=found.last_cycle
+                if found.cycle is None
+                else max(found.last_cycle, found.cycle),
                 cycle=found.cycle,
                 next_sequence=sequence,
             )
@@ -277,6 +299,8 @@ class CheckpointKeeper:
     def event(self) -> Iterator[None]:
         """One event's boundary; the outermost one commits. An exception passing
         through any of them marks the event as failed half way."""
+        if self._depth == 0:
+            self._entered = self._state_now()
         self._depth += 1
         try:
             yield
@@ -287,27 +311,63 @@ class CheckpointKeeper:
             self._depth -= 1
             if self._depth == 0:
                 failed, self._failed = self._failed, False
+                entered, self._entered = self._entered, {}
                 try:
-                    self._close_event(failed)
+                    self._close_event(failed, entered)
                 except Exception as exc:  # noqa: BLE001 — a commit must never stop the engine
                     self._note_write_failure(f"{type(exc).__name__}: {exc}")
-                finally:
-                    self._pending.clear()
 
-    def _close_event(self, failed: bool) -> None:
+    @contextmanager
+    def judged(self, what: str) -> Iterator[None]:
+        """Strategy code run inside an event, whose failure the caller logs and goes on
+        from: if it raises after changing an instrument's slot state, that instrument
+        is quarantined as if the event had failed."""
+        before = self._state_now()
+        try:
+            yield
+        except BaseException:
+            self._quarantine_changed(before, f"{what} failed after changing its slot state")
+            raise
+
+    def _close_event(self, failed: bool, entered: dict[str, SectionRecord | None]) -> None:
+        if not self.active:
+            return
+        if not self._writable:
+            # Nothing is written this run; what was written ahead has nowhere to go.
+            self._pending.clear()
+            return
+        if failed:
+            self._quarantine_changed(entered, "an event failed after changing its slot state")
+        self._commit()
+
+    def _state_now(self) -> dict[str, SectionRecord | None]:
+        """Each instrument's slot state as it would be written now, without what is read
+        from the cache when written; None where it cannot be built."""
+        if not self.active or not self._writable:
+            return {}
+        found: dict[str, SectionRecord | None] = {}
+        for ctx in self._strategy._contexts.values():
+            key = str(ctx.instrument_id)
+            if key in self._frozen:
+                continue
+            try:
+                found[key] = self._build(ctx).without_snapshots()
+            except _UnknownOrder:
+                found[key] = None
+        return found
+
+    def _quarantine_changed(self, before: dict[str, SectionRecord | None], reason: str) -> None:
+        """Quarantine every instrument whose slot state is not what ``before`` found."""
         if not self.active or not self._writable:
             return
-        s = self._strategy
-        if failed:
-            for ctx in s._contexts.values():
-                key = str(ctx.instrument_id)
-                if key in self._frozen:
-                    continue
-                base = self._baseline.section(key) if self._baseline is not None else None
-                built = self._build(ctx)
-                if base is None or built.without_snapshots() != base.without_snapshots():
-                    self.quarantine(ctx, "an event failed after changing its slot state")
-        self._commit()
+        now = self._state_now()
+        for ctx in self._strategy._contexts.values():
+            key = str(ctx.instrument_id)
+            if key not in now:
+                continue
+            found = before.get(key)
+            if found is None or now[key] is None or now[key] != found:
+                self.quarantine(ctx, reason)
 
     # ---- writing ahead --------------------------------------------------------------
 
@@ -344,6 +404,20 @@ class CheckpointKeeper:
         self._advance(ctx, pending)
         return self._write_ahead()
 
+    def withdraw_send(self, ctx: PairContext, order_id: ClientOrderId) -> None:
+        """``order_id`` was noted to be sent and is certainly not sent: it, and the
+        replacement it was for, are not written again. The numbering it took stays
+        taken."""
+        if not self.active:
+            return
+        key = str(order_id)
+        self._facts.pop(key, None)
+        pending = self._pending.get(str(ctx.instrument_id))
+        if pending is None:
+            return
+        pending.intents = [r for r in pending.intents if r.order_id != key]
+        pending.replacements = [r for r in pending.replacements if r.incoming != key]
+
     def note_cancel(
         self,
         ctx: PairContext,
@@ -352,21 +426,27 @@ class CheckpointKeeper:
         abandoning: ClientOrderId | None = None,
     ) -> bool:
         """Write ahead cancels about to be sent (and, for a timed-out replacement, that
-        it is abandoned). Returns whether they may be sent."""
+        it is abandoned). Returns whether they may be sent.
+
+        A cancel asked again is written again too: it goes out only while writes
+        succeed, whatever an earlier write already said about it."""
         if not self.active:
             return True
-        ids = {str(order_id) for order_id in order_ids} - self._cancelled
+        ids = {str(order_id) for order_id in order_ids}
         if not ids and abandoning is None:
             return True
         pending = self._pending_for(ctx)
+        added = ids - pending.cancels
         pending.cancels |= ids
-        if abandoning is not None:
-            pending.abandoned.add(str(abandoning))
+        abandon = None if abandoning is None else str(abandoning)
+        newly_abandoned = abandon is not None and abandon not in pending.abandoned
+        if abandon is not None:
+            pending.abandoned.add(abandon)
         self._advance(ctx, pending)
         if not self._write_ahead():
-            pending.cancels -= ids
-            if abandoning is not None:
-                pending.abandoned.discard(str(abandoning))
+            pending.cancels -= added
+            if newly_abandoned and abandon is not None:
+                pending.abandoned.discard(abandon)
             return False
         self._cancelled |= ids
         key = str(ctx.instrument_id)
@@ -475,15 +555,22 @@ class CheckpointKeeper:
 
     def _commit(self) -> None:
         document = self._compose()
-        if not self._force_commit and document.same_content(self._on_disk):
-            if self._write_failed:
-                self._lift_write_failure()
+        if (
+            not self._force_commit
+            and not self._write_failed
+            and document.same_content(self._on_disk)
+        ):
+            # What is on disk is the whole state already: it is what was committed.
+            self._baseline = self._on_disk
+            self._pending.clear()
             return
         written = self._write(document)
         if written is _Written.FAILED:
+            # What was written ahead stays in every later write until a commit lands.
             return
         self._force_commit = False
         self._baseline = self._on_disk
+        self._pending.clear()
         if written is _Written.DURABLE and self._write_failed:
             self._lift_write_failure()
 
@@ -510,8 +597,13 @@ class CheckpointKeeper:
                 )
                 self._frozen[key] = frozen
                 sections.append(frozen)
-            else:
+                continue
+            try:
                 sections.append(self._build(ctx))
+            except _UnknownOrder as exc:
+                s.log.error(f"[{ctx.pair}] {exc}; nothing is made up for it", color=LogColor.RED)
+                self.quarantine(ctx, str(exc))
+                sections.append(self._frozen[key])
         if self._loaded is not None:
             # An instrument the checkpoint knows and the configuration does not is kept
             # as it was found.
@@ -597,7 +689,9 @@ class CheckpointKeeper:
             state: OrderState = "superseded" if order_id in slots.superseded else "live"
             orders.append(self._order_record(order_id, name, state))
         for order_id in slots.retired_ids():
-            orders.append(self._order_record(order_id, slots.retired_from(order_id) or "", "retired"))
+            orders.append(
+                self._order_record(order_id, slots.retired_from(order_id) or "", "retired")
+            )
         return SectionRecord(
             instrument_id=key,
             state="open" if position is not None else "flat",
@@ -613,9 +707,7 @@ class CheckpointKeeper:
             ),
         )
 
-    def _order_record(
-        self, order_id: ClientOrderId, slot: str, state: OrderState
-    ) -> OrderRecord:
+    def _order_record(self, order_id: ClientOrderId, slot: str, state: OrderState) -> OrderRecord:
         key = str(order_id)
         known = self._facts.get(key)
         order = self._strategy.cache.order(order_id)
@@ -638,14 +730,8 @@ class CheckpointKeeper:
         elif known is not None:
             record = known
         else:
-            record = OrderRecord(
-                order_id=key,
-                slot=slot,
-                side="SELL",
-                order_type="STOP_MARKET",
-                trigger_price=None,
-                quantity=Decimal("0"),
-                leaves=Decimal("0"),
+            raise _UnknownOrder(
+                f"slot order {key} is known to neither the cache nor what was written for it"
             )
         return replace(record, slot=slot, state=state, cancel_requested=key in self._cancelled)
 
@@ -679,4 +765,3 @@ class CheckpointKeeper:
             queued_price=queued_price,
             queued_loosen_reason=queued_reason,
         )
-

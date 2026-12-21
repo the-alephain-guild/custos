@@ -37,6 +37,7 @@ from tests.toolkit._protective_harness import (
     REGISTERED_RUN,
     accept,
     cancel_confirmed,
+    cancel_refused,
     fill_entry,
     reject,
     slot_harness,
@@ -124,6 +125,20 @@ def _working_writes(h: Harness) -> None:
     from custos_toolkit_nautilus.adapter.protective_checkpoint import write_checkpoint_file
 
     h._checkpoint.writer = write_checkpoint_file
+
+
+def _writes_in_turn(h: Harness, *outcomes: bool) -> None:
+    """The next writes succeed or fail in this order; every one after them succeeds."""
+    from custos_toolkit_nautilus.adapter.protective_checkpoint import write_checkpoint_file
+
+    left = list(outcomes)
+
+    def writer(directory: Path, data: bytes) -> None:
+        if left and not left.pop(0):
+            raise OSError(28, "No space left on device")
+        write_checkpoint_file(directory, data)
+
+    h._checkpoint.writer = writer
 
 
 def _on_send(h: Harness, action: Callable[[NS], None]) -> None:
@@ -588,6 +603,141 @@ def test_a_write_ahead_that_succeeds_does_not_lift_the_pause(tmp_path) -> None:
     assert (BlockReason.PERSISTENCE_UNAVAILABLE, None) in reasons.active()
 
 
+def test_with_writes_still_failing_an_event_that_changes_nothing_keeps_the_pause(
+    tmp_path,
+) -> None:
+    h, _directory_, reasons = _opened(tmp_path)
+    _enter(h, "1", held="1")
+    (stop,) = stops(h)
+    accept(h, stop)
+    stop.instrument_id = h.instrument.id
+    attempted = _failing_writes(h)
+    with h._checkpoint.event():
+        assert not NautilusTradingStrategy._cancel_allowed(h, stop.client_order_id)
+    assert (BlockReason.PERSISTENCE_UNAVAILABLE, None) in reasons.active()
+    tried = len(attempted)
+    with h._checkpoint.event():
+        pass
+    assert (BlockReason.PERSISTENCE_UNAVAILABLE, None) in reasons.active()
+    assert len(attempted) > tried, "the commit is tried again, not taken as done"
+    _working_writes(h)
+    with h._checkpoint.event():
+        pass
+    assert (BlockReason.PERSISTENCE_UNAVAILABLE, None) not in reasons.active()
+
+
+def test_with_writes_failing_a_cancel_written_before_is_not_sent_again(tmp_path) -> None:
+    h, _directory_, _ = _opened(tmp_path, run=REGISTERED_RUN)
+    _enter(h, "1", held="1")
+    (old,) = stops(h)
+    accept(h, old)
+    with h._checkpoint.event():
+        h._protective_stops.protect(h.ctx, Decimal("95"))
+    new = stops(h)[-1]
+    h.clock.advance(31 * _SECOND)
+    assert h.cancelled == [new.client_order_id], "the timed-out stop's cancel is written and sent"
+    cancel_refused(h, new)
+    _failing_writes(h)
+    h.now_ns += 40 * _SECOND
+    with h._checkpoint.event():
+        h._protective_stops.maintain(h.ctx)
+    assert h.cancelled == [new.client_order_id], "not asked again while nothing can be written"
+    _working_writes(h)
+    with h._checkpoint.event():
+        h._protective_stops.maintain(h.ctx)
+    assert h.cancelled == [new.client_order_id, new.client_order_id]
+
+
+def test_a_cancel_written_ahead_stays_on_disk_after_its_commit_failed(tmp_path) -> None:
+    """The timeout's cancel and abandonment were written ahead, the commit after them
+    failed, and the fill that follows commits nothing either: the next write ahead
+    still says the replacing stop is being cancelled."""
+    h, directory, _ = _opened(tmp_path, run=REGISTERED_RUN)
+    _enter(h, "1", held="1")
+    (old,) = stops(h)
+    accept(h, old)
+    with h._checkpoint.event():
+        h._protective_stops.protect(h.ctx, Decimal("95"))
+    new = stops(h)[-1]
+    _writes_in_turn(h, True, False, False)
+    h.clock.advance(31 * _SECOND)
+    assert h.cancelled == [new.client_order_id]
+    _enter(h, "1", held="2")
+    seen: list[SectionRecord] = []
+    _on_send(h, lambda _order: seen.append(_section(directory)))
+    h.clock.fire("protective-cover-")
+    (at_send,) = seen
+    (record,) = [o for o in at_send.orders if o.order_id == str(new.client_order_id)]
+    assert record.cancel_requested
+    (replacement,) = [r for r in at_send.replacements if r.incoming == str(new.client_order_id)]
+    assert replacement.abandoned
+
+
+def test_a_cancel_written_ahead_by_an_event_that_changed_nothing_else_stays(tmp_path) -> None:
+    """The cancel was the event's only change, so its commit had nothing to add: the
+    next write ahead still carries it."""
+    h, directory, _ = _opened(tmp_path, prices={"addon": Decimal("104")})
+    _enter(h, "1", held="1")
+    _enter(h, "0.5", slot="addon", price="110", held="1.5")
+    first, second = stops(h)
+    for order in (first, second):
+        accept(h, order)
+        order.instrument_id = h.instrument.id
+    with h._checkpoint.event():
+        assert NautilusTradingStrategy._cancel_allowed(h, first.client_order_id)
+    with h._checkpoint.event():
+        assert NautilusTradingStrategy._cancel_allowed(h, second.client_order_id)
+        marked = {o.order_id for o in _section(directory).orders if o.cancel_requested}
+        assert marked == {str(first.client_order_id), str(second.client_order_id)}
+
+
+def test_an_order_written_ahead_stays_on_disk_after_its_commit_failed(tmp_path) -> None:
+    h, directory, _ = _opened(tmp_path)
+    _writes_in_turn(h, True, False)
+    _enter(h, "1", held="1")
+    (stop,) = stops(h)
+    stop.instrument_id = h.instrument.id
+    with h._checkpoint.event():
+        assert NautilusTradingStrategy._cancel_allowed(h, stop.client_order_id)
+        (record,) = [
+            r
+            for r in (*_section(directory).orders, *_section(directory).intents)
+            if r.order_id == str(stop.client_order_id)
+        ]
+        assert record.cancel_requested
+
+
+def test_a_replacing_stop_held_back_is_not_written_with_the_next_order(tmp_path) -> None:
+    h, directory, _ = _opened(tmp_path, run=REGISTERED_RUN)
+    _enter(h, "1", held="1")
+    (first,) = stops(h)
+    accept(h, first)
+    h.position.avg_px_open = Decimal("125")
+    _enter(h, "1", price="150", held="2")
+    _writes_in_turn(h, False)  # the replacement's write ahead fails, the cover's does not
+    seen: list[SectionRecord] = []
+    _on_send(h, lambda _order: seen.append(_section(directory)))
+    h.clock.fire("protective-cover-")
+    (at_send,) = seen
+    sent = {str(order.client_order_id) for order in stops(h)}
+    assert {intent.order_id for intent in at_send.intents} <= sent
+    assert at_send.replacements == ()
+
+
+def test_an_order_known_to_neither_the_cache_nor_the_checkpoint_is_not_made_up(
+    tmp_path,
+) -> None:
+    h, directory, reasons = _opened(tmp_path)
+    _enter(h, "1", held="1")
+    committed = _section(directory)
+    with h._checkpoint.event():
+        h.ctx.protective_slots.attach_order(POSITION_SLOT, ClientOrderId("UNKNOWN-1"), Decimal("1"))
+    section = _section(directory)
+    assert "UNKNOWN-1" not in {o.order_id for o in section.orders}
+    assert section.state == "quarantined" and section.orders == committed.orders
+    assert (BlockReason.QUARANTINED, _KEY) in reasons.active()
+
+
 # ---- an event that fails half way ---------------------------------------------------
 
 
@@ -675,17 +825,59 @@ def test_an_exception_after_an_order_was_written_ahead_keeps_it(tmp_path) -> Non
     assert section.next_sequence == h.ctx.protective_slots.next_sequence
 
 
-def test_a_strategys_own_failure_that_changed_no_slot_is_no_quarantine(tmp_path) -> None:
-    h, directory, reasons = _opened(tmp_path)
-
+def _a_bar_whose_indicator_fails(h: Harness) -> None:
     def calculate(_bar: object) -> None:
         raise ZeroDivisionError("an indicator divided by zero")
 
     h._process_bar = calculate  # type: ignore[method-assign]
     with pytest.raises(ZeroDivisionError):
         NautilusTradingStrategy.on_core_bar(h, NS(bar_type=NS(instrument_id=h.instrument.id)))
+
+
+def test_a_strategys_own_failure_that_changed_no_slot_is_no_quarantine(tmp_path) -> None:
+    h, directory, reasons = _opened(tmp_path)
+    _a_bar_whose_indicator_fails(h)
     assert _section(directory).state == "flat"
     assert not reasons
+
+
+def test_after_a_first_commit_that_failed_a_strategys_own_failure_is_no_quarantine(
+    tmp_path,
+) -> None:
+    h = slot_harness()
+    reasons = _with_reasons(h)
+    h.positions = []
+    h.position.quantity = Decimal("0")
+    directory = _directory(tmp_path)
+    h._checkpoint.open(directory)
+    _failing_writes(h)
+    with h._checkpoint.event():
+        h._checkpoint.after_recovery()
+    _a_bar_whose_indicator_fails(h)
+    assert (BlockReason.QUARANTINED, _KEY) not in reasons.active()
+    _working_writes(h)
+    with h._checkpoint.event():
+        pass
+    assert _section(directory).state == "flat"
+
+
+def test_what_a_failed_commit_left_unwritten_is_not_taken_for_a_later_events_change(
+    tmp_path,
+) -> None:
+    h, directory, reasons = _opened(tmp_path)
+    _enter(h, "1", held="1")
+    accept(h, stops(h)[0])
+    _failing_writes(h)
+    _enter(h, "1", held="2")  # its commit fails; memory has moved on from the file
+    h.clock.fire("protective-cover-")
+    _a_bar_whose_indicator_fails(h)
+    assert (BlockReason.QUARANTINED, _KEY) not in reasons.active()
+    _working_writes(h)
+    with h._checkpoint.event():
+        pass
+    section = _section(directory)
+    assert section.state == "open" and section.position is not None
+    assert section.position.quantity == Decimal("2")
 
 
 def test_a_bar_whose_decision_moved_a_stop_and_then_failed_quarantines(tmp_path) -> None:
@@ -826,6 +1018,25 @@ def test_one_instrument_quarantined_leaves_the_other_committing(tmp_path) -> Non
     assert reasons.active() == frozenset({(BlockReason.QUARANTINED, _KEY)})
 
 
+def test_a_failure_that_changed_nothing_leaves_another_instruments_unwritten_change(
+    tmp_path,
+) -> None:
+    h = slot_harness()
+    reasons = _with_reasons(h)
+    other = _second_instrument(h)
+    h.positions = []
+    directory = _directory(tmp_path)
+    h._checkpoint.open(directory)
+    with h._checkpoint.event():
+        h._checkpoint.after_recovery()
+    _failing_writes(h)
+    with h._checkpoint.event():
+        other.protective_slots.take_sequence(h.now_ns // 1_000_000)  # not written
+    with pytest.raises(RuntimeError), h._checkpoint.event():
+        raise RuntimeError("a callback failed before it changed anything")
+    assert not {reason for reason, _key in reasons.active()} & {BlockReason.QUARANTINED}
+
+
 def test_an_instrument_no_longer_configured_is_kept_as_found(tmp_path) -> None:
     directory = _directory(tmp_path)
     kept = SectionRecord(
@@ -937,6 +1148,24 @@ def test_an_instrument_new_to_the_checkpoint_numbers_above_every_cycle_it_saw(
         h.now_ns // 1_000_000, floor=h._protective_stops.cycle_floor
     )
     assert cycle > seen
+
+
+def test_a_cycle_numbered_zero_is_a_cycle_the_numbering_stays_above(tmp_path) -> None:
+    directory = _directory(tmp_path)
+    found = Checkpoint(
+        strategy_id="Harness-000",
+        owner=owner_token("Harness-000"),
+        sections=(SectionRecord(instrument_id=_KEY, state="flat", cycle=0, next_sequence=5),),
+    )
+    (directory / CHECKPOINT_NAME).write_bytes(encode_checkpoint(found))
+    (directory / CHECKPOINT_NAME).chmod(0o600)
+    h = slot_harness()
+    _with_reasons(h)
+    h.positions = []
+    h._checkpoint.open(directory)
+    h._checkpoint.restore_numbering()
+    assert h._protective_stops.cycle_floor == 0
+    assert h.ctx.protective_slots.last_cycle == 0
 
 
 def test_a_file_of_an_unknown_version_is_left_alone_and_pauses(tmp_path) -> None:

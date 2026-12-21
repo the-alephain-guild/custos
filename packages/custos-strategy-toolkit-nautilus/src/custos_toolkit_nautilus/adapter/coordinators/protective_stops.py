@@ -1254,6 +1254,8 @@ class ProtectiveStopCoordinator:
                     "written to the checkpoint; it is not sent and the resting stops stay",
                     color=LogColor.RED,
                 )
+                # It never goes out, so no later write may say it might have.
+                s._checkpoint.withdraw_send(ctx, order_id)
                 return _Held.BACK
             s.log.error(
                 f"[{ctx.pair}] Slot {name} order {order_id} could not be written to the "
