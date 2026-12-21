@@ -837,6 +837,7 @@ class NautilusStrategyCore(Strategy, ABC):
                 return
             quantity = sized.quantity
         order = build_close_order(self.order_factory, instrument, position, form, quantity)
+        self._close_order_built(order)
         if tracker is not None:
             tracker.add_close_order(order.client_order_id)
         if cast(bool | None, self.submit_order(order)) is False:
@@ -849,6 +850,10 @@ class NautilusStrategyCore(Strategy, ABC):
             return
         if form.spends_hatch and tracker is not None:
             tracker.mark_plain_close_submitted()
+
+    def _close_order_built(self, order: "Order") -> None:
+        """``order`` closes a position and is submitted next. A subclass that refuses
+        orders at ``submit_order`` lets this one pass by it."""
 
     # ---- Emergency close (Crucible graceful-close layer) ----
 

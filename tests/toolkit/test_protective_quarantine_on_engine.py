@@ -161,6 +161,38 @@ def test_an_order_for_a_quarantined_instrument_does_not_go_out(tmp_path, call) -
     assert seen == [({False}, True)]
 
 
+@pytest.mark.parametrize("call", ["modify_order", "modify_orders"])
+@pytest.mark.parametrize("quarantined", [True, False])
+def test_a_quarantined_instruments_stop_is_neither_moved_nor_made_smaller(
+    tmp_path, call, quarantined
+) -> None:
+    """NautilusTrader's own change of a resting order reaches the venue past both calls that
+    place and cancel. With nothing quarantined it still does."""
+    directory = _private(tmp_path.resolve() / "checkpoint")
+    seen: dict = {}
+
+    def change(s: _Watched, ctx) -> None:
+        (seen["stop"],) = _slot_stops(s, ctx)
+        what = (seen["stop"], _INSTRUMENT.make_qty(1), None, _INSTRUMENT.make_price(D("70")))
+        if call == "modify_order":
+            s.modify_order(*what)
+        else:
+            s.modify_orders([what])
+
+    def look(s: _Watched, _ctx) -> None:
+        stop = s.cache.order(seen["stop"])
+        seen["now"] = (stop.quantity.as_decimal(), stop.trigger_price.as_decimal())
+
+    script = _ENTER_AND_FAIL if quarantined else {0: _enter("600")}
+    strategy = _watched(tmp_path, directory, script, {2: change})
+    strategy._after[2] = lambda s, ctx: (
+        change(s, ctx),
+        _later(s, 1000, "look", lambda: look(s, ctx)),
+    )
+    _run(_engine(strategy, _bars(5)))
+    assert seen["now"] == ((D("6"), D("90.0")) if quarantined else (D("1"), D("70.0")))
+
+
 def test_an_order_list_goes_out_when_nothing_is_quarantined(tmp_path) -> None:
     """The override hands on what it is given."""
     directory = _private(tmp_path.resolve() / "checkpoint")
@@ -852,7 +884,8 @@ def test_a_quarantine_ends_when_the_venue_closed_the_position(tmp_path, how) -> 
 
 
 def test_an_emergency_close_opens_nothing_by_the_way(tmp_path) -> None:
-    """Its leave is for the order that closes the position, not for one that adds to it."""
+    """Its leave is for the closing order it builds, for no order of the strategy's own: not
+    one that adds to the position, nor one that would close it."""
     directory = _private(tmp_path.resolve() / "checkpoint")
     seen: dict = {}
 
@@ -882,7 +915,7 @@ def test_an_emergency_close_opens_nothing_by_the_way(tmp_path) -> None:
 
     strategy = _watched(tmp_path, directory, _ENTER_AND_FAIL, {2: close})
     _run(_engine(strategy, _bars(4)))
-    assert seen == {"entry": False, "exit": None}
+    assert seen == {"entry": False, "exit": False}
 
 
 # ---- a start on a real strategy ----------------------------------------------------------------

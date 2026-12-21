@@ -121,17 +121,22 @@ class SlotRecovery:
 
     # ---- the start ---------------------------------------------------------------------
 
+    @property
+    def goes_by_ids(self) -> bool:
+        """Whether this run judges nothing at its start: it keeps no position across one."""
+        declaration = self._strategy.run_declaration
+        return declaration is not None and declaration.environment in (
+            RunEnvironment.BACKTEST,
+            RunEnvironment.SANDBOX,
+        )
+
     def recover(self) -> None:
         """Judge every instrument, then act. One checkpoint event."""
         s = self._strategy
         with s._checkpoint.event():
-            declaration = s.run_declaration
             if s._checkpoint.active:
                 found = [self._judge(ctx) for ctx in s._contexts.values()]
-            elif declaration is not None and declaration.environment in (
-                RunEnvironment.BACKTEST,
-                RunEnvironment.SANDBOX,
-            ):
+            elif self.goes_by_ids:
                 self._recover_by_ids()
                 return
             else:

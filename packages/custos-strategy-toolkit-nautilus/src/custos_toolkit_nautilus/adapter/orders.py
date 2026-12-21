@@ -315,6 +315,10 @@ class OrderTracker:
         """Record that the one permitted plain close order has gone out."""
         self._plain_close_submitted = True
 
+    def plain_close_withheld(self) -> None:
+        """The plain close never left the process, so the one attempt is still there."""
+        self._plain_close_submitted = False
+
     @property
     def plain_close_submitted(self) -> bool:
         """Whether the single plain close attempt has already been made.

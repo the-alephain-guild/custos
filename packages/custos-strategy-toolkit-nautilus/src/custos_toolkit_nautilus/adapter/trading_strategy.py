@@ -56,6 +56,8 @@ from nautilus_trader.model import (
     OrderRejected,
     OrderSide,
     PositionClosed,
+    Price,
+    Quantity,
     QuoteTick,
     TradeTick,
 )
@@ -481,10 +483,14 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         params: Any = None,
     ) -> Any:
         """Submit one order. For a quarantined instrument only the stop that covers what
-        its position lacks and the closing order of ``emergency_close`` or of a runner
-        flattening before a stop go out; any other is refused, and False is returned as for
-        an order refused locally. While that runner flattens, no slot order goes out."""
+        its position lacks and the closing order the strategy itself builds
+        (``close_all_positions_with_fallback``, ``emergency_close``) go out; any other is
+        refused, and False is returned as for an order refused locally. While a runner
+        flattens before a stop, no slot order goes out. In ``sl_tp_mode: strategy`` nothing
+        goes out before the start has judged the stops it found, ``on_strategy_start``
+        included, except in a backtest or sandbox, where nothing is judged."""
         if self._checkpoint.refuses_order(order.instrument_id, order):
+            self._take_back(order)
             return False
         super().submit_order(order, position_id, client_id, params)
         return None
@@ -501,9 +507,56 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         or an object that holds one as ``orders``."""
         orders = getattr(order_list, "orders", order_list)
         if any(self._checkpoint.refuses_order(order.instrument_id, order) for order in orders):
+            for order in orders:
+                self._take_back(order)
             return False
         super().submit_order_list(order_list, position_id, client_id, params)
         return None
+
+    def _take_back(self, order: Any) -> None:
+        """``order`` was refused here and never goes out. Whoever asked for it may have been
+        told otherwise: a runner's order gate takes an order now and sends it on later. What
+        was noted of it as sent is taken back."""
+        ctx = self._contexts.get(order.instrument_id)
+        if ctx is None:
+            return
+        with self._checkpoint.event():
+            if self._mode.uses_strategy_stops:
+                self._protective_stops.on_withheld(ctx, order.client_order_id)
+            self._reconciler.settle_withheld(ctx, order)
+
+    def _close_order_built(self, order: Any) -> None:
+        self._checkpoint.close_built(order)
+
+    def modify_order(
+        self,
+        client_order_id: ClientOrderId,
+        quantity: Quantity | None = None,
+        price: Price | None = None,
+        trigger_price: Price | None = None,
+        client_id: ClientId | None = None,
+        params: dict[Any, Any] | None = None,
+    ) -> None:
+        """Change one order in place. Refused for a quarantined instrument, whose orders
+        stay as they are, and until the start has judged the stops it found (see
+        ``submit_order``). Slot stops are moved with ``protect()``, not with this."""
+        if self._checkpoint.refuses_change([client_order_id]):
+            return
+        super().modify_order(client_order_id, quantity, price, trigger_price, client_id, params)
+
+    def modify_orders(
+        self,
+        updates: Sequence[
+            tuple[ClientOrderId, Quantity | None, Price | None, Price | None]
+        ] = (),
+        client_id: ClientId | None = None,
+        params: dict[Any, Any] | None = None,
+    ) -> None:
+        """Change several orders in place, or none of them if one may not be changed (see
+        ``modify_order``). Each update names its order first."""
+        if self._checkpoint.refuses_change([update[0] for update in updates]):
+            return
+        super().modify_orders(updates, client_id, params)
 
     def cancel_order(self, order: Any, client_id: Any = None, params: Any = None) -> None:
         """Cancel one order. A cancel of a slot order is written to the checkpoint
@@ -515,7 +568,9 @@ class NautilusTradingStrategy(NautilusStrategyCore):
 
         No order that only reduces is cancelled for a quarantined instrument, a slot order
         or not, unless as part of ``emergency_close``, of that runner's flatten or of the
-        cleanup after its position closed. One that could add risk is."""
+        cleanup after its position closed. One that could add risk is. The same goes for
+        every instrument until the start has judged the stops it found (see
+        ``submit_order``), with no exception."""
         if not self._cancel_allowed(getattr(order, "client_order_id", order)):
             return
         super().cancel_order(order, client_id, params)
@@ -789,6 +844,12 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         A declared checkpoint directory is locked before anything else: a second
         writer refuses to start. Should the start fail after that, the lock is let go,
         so a later start can take it.
+
+        In ``sl_tp_mode: strategy`` what ``on_strategy_start`` does to the venue waits for
+        step 8 to judge the slot stops it finds: until then no order is sent or changed and
+        nothing that only reduces is cancelled, for any instrument (``submit_order`` returns
+        False). An entry left resting may be cancelled. A backtest or sandbox keeps no
+        position across a restart and is not held to this.
         """
         if self._started:
             # Only a reset leads to a second start, and a subclass's own on_reset may
@@ -807,6 +868,8 @@ class NautilusTradingStrategy(NautilusStrategyCore):
             # A second start judges what is there anew: a subclass's own on_reset may not
             # have dropped what the first one held.
             self._checkpoint.reset()
+        if self._mode.uses_strategy_stops and not self._protective_stops.recovery.goes_by_ids:
+            self._checkpoint.hold_until_judged()
         try:
             # Step 1: log expected configuration before initialization
             self._log_config_summary()
@@ -850,6 +913,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
                 self._checkpoint.restore_numbering()
                 self._reconciler.recover_from_existing_positions()
                 self._checkpoint.after_recovery()
+            self._checkpoint.start_judged()
 
             self.log.info(
                 f"Strategy started: {len(self._contexts)} pairs, sl_tp_mode={self._mode.value}",
@@ -874,6 +938,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
             # Step 2: log the actually-active configuration after initialization
             self._log_active_config()
         except BaseException:
+            self._checkpoint.start_judged()
             self._checkpoint.close()
             raise
 

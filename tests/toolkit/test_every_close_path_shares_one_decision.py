@@ -54,6 +54,7 @@ _CLOSE_METHODS = (
     "_emergency_close_position",
     "close_all_positions_with_fallback",
     "_close_position_with_fallback",
+    "_close_order_built",
     "order_tracker_for",
     "_log_warning",
 )

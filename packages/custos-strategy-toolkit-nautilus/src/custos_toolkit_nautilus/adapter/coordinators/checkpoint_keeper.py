@@ -55,22 +55,28 @@ are kept as ``intents`` and ``replacements``, and the guards placed for it since
 instrument the event did not change is committed as usual. A slot order that neither the
 cache nor what was written knows about is not made up: its instrument is quarantined.
 
-A quarantined instrument's stops are left alone. ``refuses_order`` and
-``refuses_cancel`` are asked at the strategy's own calls to the venue, whoever makes
-them, before anything is written ahead. A cancel is refused for an order that only
-reduces; one that could add risk may always be cancelled, for it could fill once nothing
-runs that would guard it. Four things pass: a guard, the cancels of what is left once the
-venue reports the position closed, an operator's ``emergency_close`` (both
-``cancels_exempt``), and the runner's flatten before a stop, its cancels and its close
-(``flattening``). That last leave ends with the shutdown: a strategy reset or started
-again does not have it. While it holds, no slot of any instrument places anything.
-Whenever an instrument is quarantined, what its position lacks is covered before the
-event that did it is committed.
+A quarantined instrument's stops are left alone. ``refuses_order``,
+``refuses_cancel`` and ``refuses_change`` are asked at the strategy's own calls to the
+venue, whoever makes them, before anything is written ahead. No order is changed in place.
+A cancel is refused for an order that only reduces; one that could add risk may always be
+cancelled, for it could fill once nothing runs that would guard it. Three cancels pass:
+what is left once the venue reports the position closed, an operator's ``emergency_close``
+(both ``cancels_exempt``), and the runner's flatten before a stop (``flattening``). Two
+orders pass, each known by its id however late whoever stands between the strategy and the
+venue sends it on: a guard, and a close the strategy itself built for the whole position,
+in whichever of its ways of closing one (``close_built``), as long as it can only close.
+
+The flatten's leave ends with the shutdown: a strategy reset or started again does not
+have it. While it holds, no slot of any instrument places anything. Whenever an instrument is quarantined, what its
+position lacks is covered before the event that did it is committed.
 
 At a start nothing is committed before the recovery has judged what the file says
 (``after_recovery``): the file is what the judgement goes by, and until then the slots in
-memory are empty. An instrument judged by a run without a directory, or with a file that
-cannot be read, is quarantined in memory only.
+memory are empty. Nor does anything of the strategy's own change what is at the venue
+before that, with or without a directory (``hold_until_judged``): its start hook runs
+first, and which instruments are quarantined is not known yet. An instrument judged by a
+run without a directory, or with a file that cannot be read, is quarantined in memory
+only.
 
 A strategy reset and started again starts from the file, as a new one would. A
 quarantine the file does not know yet is the exception: the reset tries once more to
@@ -226,6 +232,11 @@ class CheckpointKeeper:
         self._exempt: list[_Exemption] = []
         # Cancels written ahead and about to pass through cancel_order (cancel_written).
         self._written_cancels: set[str] = set()
+        # The closing orders the strategy built itself (close_built), each with the
+        # instrument whose position it closes.
+        self._closes: dict[str, str] = {}
+        # Whether a start is under way that has not judged what it finds yet.
+        self._unjudged = False
 
     # ---- lifecycle ------------------------------------------------------------------
 
@@ -394,6 +405,26 @@ class CheckpointKeeper:
         return True
 
     # ---- the start ------------------------------------------------------------------
+
+    def hold_until_judged(self) -> None:
+        """The start will judge the slot stops it finds. Until it has (``start_judged``),
+        nothing of the strategy's own changes what is at the venue, whatever its start hook
+        asks for: which instrument is quarantined is not known yet. Only the slots' own
+        orders and cancels, which the recovery decides, go out."""
+        self._unjudged = True
+
+    def start_judged(self) -> None:
+        """The start's recovery is over, or the start failed: the strategy's calls are
+        judged by what is quarantined from here on."""
+        self._unjudged = False
+
+    def _refused_in_start(self, what: str) -> bool:
+        self._strategy.log.error(
+            f"{what} is not sent: the strategy is starting, and nothing is changed at the "
+            "venue before the slot stops found are judged",
+            color=LogColor.RED,
+        )
+        return True
 
     def restore_numbering(self) -> None:
         """Number every slot order above what the checkpoint read at start (and a
@@ -655,7 +686,7 @@ class CheckpointKeeper:
         written. A cancel of a quarantined instrument's slot order is refused before
         anything is written, unless it is part of such a close."""
         ids = {str(order_id) for order_id in order_ids}
-        if self.refuses_cancel(ctx.instrument_id, ids):
+        if self._quarantine_keeps(ctx.instrument_id, ids):
             return False
         if not self.active:
             return True
@@ -866,17 +897,32 @@ class CheckpointKeeper:
         )
 
     def cancels_everything(self, instrument_id: InstrumentId) -> bool:
-        """Whether a cancel of all of ``instrument_id``'s orders may go out as one: it is
-        not quarantined, or its position is being closed."""
-        return str(instrument_id) not in self._frozen or self._being_closed(instrument_id)
+        """Whether a cancel of all of ``instrument_id``'s orders may go out as one: the
+        start has judged what it found, and it is not quarantined or its position is being
+        closed."""
+        return not self._unjudged and (
+            str(instrument_id) not in self._frozen or self._being_closed(instrument_id)
+        )
 
     def refuses_cancel(self, instrument_id: InstrumentId, order_ids: set[str]) -> bool:
+        """Whether cancels of ``order_ids`` are refused at the strategy's own calls, and said
+        to be: one of them only reduces, and either the start has not judged what it found
+        and the slots did not decide the cancel, or a quarantine keeps it."""
+        if self._unjudged and not order_ids <= self._written_cancels:
+            kept = sorted(i for i in order_ids if self._only_reduces(instrument_id, i))
+            if kept:
+                return self._refused_in_start(f"[{instrument_id}] A cancel of {', '.join(kept)}")
+        return self._quarantine_keeps(instrument_id, order_ids)
+
+    def _quarantine_keeps(self, instrument_id: InstrumentId, order_ids: set[str]) -> bool:
         """Whether cancels of ``order_ids`` are refused, and said to be: the instrument is
         quarantined, one of them only reduces, and no close of it is under way that they are
         part of."""
         key = str(instrument_id)
-        if self.cancels_everything(instrument_id) or any(
-            exemption.covers(key, order_ids) for exemption in self._exempt
+        if (
+            key not in self._frozen
+            or self._being_closed(instrument_id)
+            or any(exemption.covers(key, order_ids) for exemption in self._exempt)
         ):
             return False
         kept = sorted(i for i in order_ids if self._only_reduces(instrument_id, i))
@@ -906,15 +952,73 @@ class CheckpointKeeper:
             strategy_id=s.strategy_id,
         )
 
+    def refuses_change(self, order_ids: Iterable[ClientOrderId]) -> bool:
+        """Whether changing the orders ``order_ids`` in place is refused, and said to be: the
+        start has not judged what it found, or one is a quarantined instrument's, whose stop
+        would be loosened or made smaller by it. The slots never change an order. One the
+        cache does not have may be anybody's while anything is quarantined."""
+        ids = [str(order_id) for order_id in order_ids]
+        if self._unjudged:
+            return self._refused_in_start(f"A change of {', '.join(ids)}")
+        if not self._frozen:
+            return False
+        kept: list[str] = []
+        for key in ids:
+            order = self._strategy.cache.order(ClientOrderId(key))
+            if order is None or str(order.instrument_id) in self._frozen:
+                kept.append(key)
+        if not kept:
+            return False
+        self._strategy.log.error(
+            f"A change of {', '.join(ids)} is not sent: {', '.join(kept)} may be an order of a "
+            "quarantined instrument, and what rests for one stays as it is",
+            color=LogColor.RED,
+        )
+        return True
+
+    def close_built(self, order: Order) -> None:
+        """``order``, about to be submitted, was built by the strategy to close the position
+        of its instrument. It may go out for a quarantined one, whenever it arrives: whoever
+        stands between the strategy and the venue may send it on later. The leave is this
+        order's alone (``_closes_position``), and gone once it was refused."""
+        cache = self._strategy.cache
+        for key in list(self._closes):
+            sent = cache.order(ClientOrderId(key))
+            if sent is not None and sent.is_closed:
+                del self._closes[key]
+        self._closes[str(order.client_order_id)] = str(order.instrument_id)
+
+    def _closes_position(self, instrument_id: InstrumentId, order: Order) -> bool:
+        """Whether ``order`` is a close the strategy built and can only close: against the
+        position as it is now, and with every such close still working no larger than it."""
+        cache, own = self._strategy.cache, str(order.client_order_id)
+        key = str(instrument_id)
+        if self._closes.get(own) != key:
+            return False
+        held = cache.positions_open(instrument_id=instrument_id)
+        if not held or order.side != stop_side(held[0].is_long):
+            return False
+        working = Decimal("0")
+        for other, closes in self._closes.items():
+            sent = cache.order(ClientOrderId(other)) if closes == key else None
+            if sent is not None and not sent.is_closed:
+                working += _decimal(sent.leaves_qty)
+        return working + _decimal(order.quantity) <= _decimal(held[0].quantity)
+
     def refuses_order(self, instrument_id: InstrumentId, order: Order) -> bool:
-        """Whether ``order`` is refused, and said to be: the instrument is quarantined and
-        it is neither a guard nor the closing order of an emergency close or of the runner's
-        flatten before a stop. A guard is known by its id for as long as it is one: whoever
-        stands between the slots and the venue may send it on later. During that flatten a
-        slot order sent on so late is refused, a guard or not, quarantined or not."""
+        """Whether ``order`` is refused, and said to be: the start has not judged what it
+        found and it is no slot's, or the instrument is quarantined and it is neither a guard
+        nor a close the strategy built (``close_built``). Both are known by their ids for as
+        long as they are one: whoever stands between the slots and the venue may send them on
+        later. During the runner's flatten a slot order sent on so late is refused, a guard or
+        not, quarantined or not."""
         key = str(instrument_id)
         order_id = order.client_order_id
         ctx = self._strategy._contexts.get(instrument_id)
+        if self._unjudged and not (
+            ctx is not None and order_id in ctx.protective_slots.tracked_order_ids()
+        ):
+            return self._refused_in_start(f"[{key}] Order {order_id}")
         if self.flattening and ctx is not None and self.is_slot_order(ctx, order_id):
             self._strategy.log.warning(
                 f"[{key}] Slot order {order_id} is not sent: the runner is closing the "
@@ -926,10 +1030,9 @@ class CheckpointKeeper:
             return False
         if ctx is not None and ctx.protective_slots.is_guard(order_id):
             return False
-        if self._being_closed(instrument_id):
-            held = self._strategy.cache.positions_open(instrument_id=instrument_id)
-            if held and order.side == stop_side(held[0].is_long):
-                return False
+        if self._closes_position(instrument_id, order):
+            return False
+        self._closes.pop(str(order_id), None)
         self._strategy.log.error(
             f"[{key}] Order {order_id} is not sent: the instrument is quarantined",
             color=LogColor.RED,

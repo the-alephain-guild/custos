@@ -517,6 +517,25 @@ class ProtectiveStopCoordinator:
             )
         return True
 
+    def on_withheld(self, ctx: PairContext, client_order_id: ClientOrderId) -> None:
+        """A slot order was refused at the strategy's own ``submit_order`` and never goes
+        out. Whoever sent it knows already, unless a runner's order gate had taken it to send
+        on later; then its slot, or the quarantined position, still counts on it."""
+        slots = ctx.protective_slots
+        if client_order_id not in slots.tracked_order_ids():
+            return
+        owner = slots.owner_of(client_order_id)
+        if slots.is_guard(client_order_id):
+            slots.repair_deadlines[GUARD] = (
+                self._strategy.clock.timestamp_ns() + REPAIR_COOLDOWN_NS
+            )
+        slots.detach_order(client_order_id)
+        if owner is None:
+            return
+        replacement = slots.replacement(owner)
+        if replacement is not None and replacement.incoming == client_order_id:
+            slots.end_replacement(owner)
+
     @_in_event
     def on_cancel_refused(
         self, ctx: PairContext, client_order_id: ClientOrderId, reason: str

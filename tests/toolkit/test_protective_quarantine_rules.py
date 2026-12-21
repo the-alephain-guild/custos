@@ -443,3 +443,105 @@ def test_a_state_that_cannot_be_put_together_keeps_no_other_position_unguarded(t
         h.position.quantity = D("3")
         h._checkpoint.quarantine(h.ctx, "a test")
     assert [o.quantity.as_decimal() for o in h.sent[1:]] == [D("1")]
+
+
+# ---- what may go out --------------------------------------------------------------------------------
+
+
+def _order(h: Harness, side: OrderSide, quantity: str) -> NS:
+    """An order built and not sent: the cache does not have it."""
+    order = h.order(
+        OrderType.MARKET,
+        client_order_id=ClientOrderId(f"C-{next(_NUMBERS)}"),
+        order_side=side,
+        quantity=h.instrument.make_qty(D(quantity)),
+    )
+    del h.orders[order.client_order_id]
+    return order
+
+
+@pytest.mark.parametrize(
+    ("side", "quantity", "goes"),
+    [
+        (OrderSide.SELL, "3", True),
+        (OrderSide.SELL, "2", True),
+        (OrderSide.SELL, "3.001", False),
+        (OrderSide.BUY, "1", False),
+    ],
+)
+def test_a_close_built_for_a_quarantined_position_may_only_close_it(
+    tmp_path, side, quantity, goes
+) -> None:
+    h, _directory, _stop, _ = _quarantined(tmp_path)
+    refuses = h._checkpoint.refuses_order
+    order = _order(h, side, quantity)
+    assert refuses(h.instrument.id, order), "nobody said it was one"
+    order = _order(h, side, quantity)
+    h._checkpoint.close_built(order)
+    assert refuses(h.instrument.id, order) is not goes
+
+
+def test_the_leave_to_close_is_for_one_order_of_one_instrument(tmp_path) -> None:
+    h, _directory, _stop, _ = _quarantined(tmp_path)
+    other = _second_instrument(h)
+    with h._checkpoint.event():
+        h._checkpoint.quarantine(other, "a test")
+    refuses = h._checkpoint.refuses_order
+    built = _order(h, OrderSide.SELL, "1")
+    h._checkpoint.close_built(built)
+    assert refuses(h.instrument.id, _order(h, OrderSide.SELL, "1")), "another order"
+    h.positions.append(NS(**{**vars(h.position), "instrument_id": _ETH}))
+    assert refuses(_ETH, built), "another instrument"
+    assert refuses(h.instrument.id, built), "a leave refused once is gone"
+
+
+def test_closes_still_working_count_against_what_is_held(tmp_path) -> None:
+    h, _directory, _stop, _ = _quarantined(tmp_path)
+    refuses = h._checkpoint.refuses_order
+    first = _order(h, OrderSide.SELL, "2")
+    h._checkpoint.close_built(first)
+    assert not refuses(h.instrument.id, first)
+    h.orders[first.client_order_id] = first
+    second = _order(h, OrderSide.SELL, "2")
+    h._checkpoint.close_built(second)
+    assert refuses(h.instrument.id, second), "two and two are more than three"
+    first.leaves_qty = h.instrument.make_qty(D("1"))
+    third = _order(h, OrderSide.SELL, "2")
+    h._checkpoint.close_built(third)
+    assert not refuses(h.instrument.id, third), "one is left of the first"
+    fourth = _order(h, OrderSide.SELL, "3")
+    h._checkpoint.close_built(fourth)
+    close(first)  # cancelled with one unfilled
+    assert not refuses(h.instrument.id, fourth), "nothing is working"
+
+
+def test_closes_of_another_instrument_do_not_count_against_this_one(tmp_path) -> None:
+    h, _directory, _stop, _ = _quarantined(tmp_path)
+    _second_instrument(h)
+    elsewhere = _order(h, OrderSide.SELL, "2")
+    elsewhere.instrument_id = _ETH
+    h._checkpoint.close_built(elsewhere)
+    h.orders[elsewhere.client_order_id] = elsewhere
+    here = _order(h, OrderSide.SELL, "3")
+    h._checkpoint.close_built(here)
+    assert not h._checkpoint.refuses_order(h.instrument.id, here)
+
+
+def test_a_change_is_refused_for_a_quarantined_instrument_and_for_what_nobody_knows(
+    tmp_path,
+) -> None:
+    h, directory, stop = _long_of_two(tmp_path)
+    _second_instrument(h)
+    eth = _venue_order(h, "eth-1")
+    eth.instrument_id = _ETH
+    refuses = h._checkpoint.refuses_change
+    unknown = ClientOrderId("nobodys")
+    assert not refuses([stop.client_order_id, eth.client_order_id, unknown])
+    h._contexts.pop(_ETH)
+    h.position.quantity = D("3")
+    _restart(h, directory)
+    refuses = h._checkpoint.refuses_change
+    assert refuses([stop.client_order_id])
+    assert refuses([eth.client_order_id, stop.client_order_id]), "one of them is enough"
+    assert not refuses([eth.client_order_id])
+    assert refuses([unknown])

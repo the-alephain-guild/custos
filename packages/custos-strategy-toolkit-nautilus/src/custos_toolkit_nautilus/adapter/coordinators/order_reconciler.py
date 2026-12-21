@@ -752,6 +752,22 @@ class OrderReconciler:
             "not one this strategy tracks",
         )
 
+    def settle_withheld(self, ctx: PairContext, order: Order) -> None:
+        """Settle an order the strategy's own ``submit_order`` refused. Most callers were
+        told and have undone what they noted; what is still tracked here belongs to one that
+        was told the order went, by a runner's order gate that sent it on only now. A close
+        counts no refusal and spends no attempt: nobody was asked."""
+        tracker, order_id = ctx.order_tracker, order.client_order_id
+        if tracker.entry_order_id == order_id:
+            release_unfilled_entry(self._strategy, ctx)
+            tracker.clear_entry_order()
+            ctx.position_tracker.clear_pending_signal()
+            ctx.pending_entry_is_reversal = False
+        if order_id in tracker.close_order_ids and not order.is_reduce_only:
+            tracker.plain_close_withheld()
+        tracker.remove_order(order_id)
+        self._strategy._order_signal_map.pop(str(order_id), None)
+
     def handle_order_cancel_rejected(self, event: OrderCancelRejected) -> None:
         """
         Handle order cancel rejected event - clean up tracker anyway.
