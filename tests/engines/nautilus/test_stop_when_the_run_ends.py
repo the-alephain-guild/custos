@@ -236,6 +236,66 @@ async def test_with_nothing_held_a_flatten_is_finished_when_the_run_ends(runs, h
     assert not runs.host.flatten_unfinished(runs.instance)
 
 
+@pytest.mark.parametrize("held", [False, True])
+@_HOW
+async def test_a_run_that_ends_in_the_last_wait_is_judged_by_what_it_left(runs, how, held) -> None:
+    """The time is up when the host looks again. Nothing left is flat, whenever it is seen."""
+    if held:
+        await _entered(runs, policy=_policy("flatten"))
+    else:
+        await runs.deploy(policy=_policy("flatten"))
+    watched = _Watched(runs, leased=False)
+    runs.host._shutdown_policies[runs.instance] = nautilus_host._ShutdownPolicy("flatten", 0.02)
+    runs.host._shutdown_poll_secs = 0.1
+    stopping = asyncio.create_task(watched.stop())
+    await asyncio.sleep(0.01)  # it looked once, and waits past its time
+    watched.ask_to_end(how)
+    with capture_logs() as events:
+        if held:
+            with pytest.raises(EngineFlattenUnfinished):
+                await stopping
+        else:
+            _assert_stopped(watched, await stopping, how)
+    watched.assert_released()
+    assert ("nt_shutdown_flatten_confirmed" in _events(events)) is not held
+    assert ("nt_shutdown_flatten_unconfirmed" in _events(events)) is held
+    assert runs.host.flatten_unfinished(runs.instance) is held
+
+
+@pytest.mark.parametrize("held", [False, True])
+async def test_a_stop_cancelled_as_the_run_ends_is_unfinished_only_if_something_is_left(
+    runs, held
+) -> None:
+    await (_entered if held else _Runs.deploy)(runs, policy=_policy("flatten"))
+    watched = _Watched(runs, leased=False)
+    runs.host._shutdown_poll_secs = 60
+    stopping = asyncio.create_task(runs.host.stop(runs.instance))
+    await asyncio.sleep(0.01)
+    await watched.end("over")
+    (in_flight,) = runs.host._stops_in_flight.values()
+    in_flight.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stopping
+    watched.assert_released()
+    assert runs.host.flatten_unfinished(runs.instance) is held
+
+
+async def test_a_close_that_went_out_before_its_answer_failed_leaves_nothing(runs) -> None:
+    """The run ended with it, and the cache has the position closed by then."""
+    await _entered(runs, policy=_policy("flatten"))
+    watched = _Watched(runs, leased=False)
+    closes = runs.host.flatten_positions
+
+    async def closes_and_fails(*args) -> None:
+        await closes(*args)
+        await watched.end("over")
+        raise ConnectionError("the engine went away")
+
+    runs.host.flatten_positions = closes_and_fails
+    _assert_stopped(watched, await watched.stop(), "over")
+    assert runs.held == [] and not runs.host.flatten_unfinished(runs.instance)
+
+
 async def test_an_order_nobody_answered_leaves_a_flatten_unfinished(runs) -> None:
     """Sent when the run ended: it may have opened a position since."""
     await runs.deploy(policy=_policy("flatten"))

@@ -3016,6 +3016,14 @@ class NtTradingNodeHost:
                     # still be there with its stops already withdrawn.
                     self._give_up_flatten(deployment_instance_id, strategies)
                     raise
+                if self._holds_nothing(deployment_instance_id, runtime):
+                    # It was all closed before the run ended, also where the stop had run out
+                    # of time, failed or was cancelled before it looked again.
+                    self._unfinished_flattens.discard(deployment_instance_id)
+                    self._log_flatten_confirmed(deployment_instance_id)
+                    if isinstance(error, Exception):
+                        return
+                    raise
                 # Nothing runs that could send a stop, so the strategies are not asked for one.
                 self._unfinished_flattens.add(deployment_instance_id)
                 _log.error(
@@ -3036,6 +3044,19 @@ class NtTradingNodeHost:
             )
         # This run was up, and so had taken over whatever an earlier one left.
         self._unfinished_flattens.discard(deployment_instance_id)
+
+    @staticmethod
+    def _log_flatten_confirmed(deployment_instance_id: str) -> None:
+        _log.info("nt_shutdown_flatten_confirmed", deployment_instance_id=deployment_instance_id)
+
+    def _holds_nothing(self, deployment_instance_id: str, runtime: _NodeRuntime) -> bool:
+        """Whether the cache has no position and no order that may still trade. One that
+        cannot be read does not show that."""
+        try:
+            positions, orders = self._open_venue_state(runtime)
+        except RuntimeError:
+            return False
+        return not orders and not self._without_dust(deployment_instance_id, runtime, positions)
 
     def flatten_unfinished(self, deployment_instance_id: str) -> bool:
         """Whether a run of this instance ended before the flatten its stop had declared was
@@ -3252,10 +3273,7 @@ class NtTradingNodeHost:
             if not positions and not orders:
                 stable_polls = self._shutdown_stable_polls if over else stable_polls + 1
                 if stable_polls >= self._shutdown_stable_polls:
-                    _log.info(
-                        "nt_shutdown_flatten_confirmed",
-                        deployment_instance_id=deployment_instance_id,
-                    )
+                    self._log_flatten_confirmed(deployment_instance_id)
                     return
                 await asyncio.sleep(self._shutdown_poll_secs)
                 continue
@@ -3300,6 +3318,9 @@ class NtTradingNodeHost:
             await asyncio.sleep(self._shutdown_poll_secs)
         positions, orders = self._open_venue_state(runtime)
         positions = self._without_dust(deployment_instance_id, runtime, positions)
+        if runtime.task.done() and not positions and not orders:
+            self._log_flatten_confirmed(deployment_instance_id)
+            return
         _log.error(
             "nt_shutdown_flatten_unconfirmed",
             deployment_instance_id=deployment_instance_id,
