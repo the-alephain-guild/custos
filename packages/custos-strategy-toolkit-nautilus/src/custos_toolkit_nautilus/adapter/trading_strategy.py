@@ -321,9 +321,9 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         """Optional hook: reset the strategy to its initial state.
 
         Here the checkpoint directory is let go and what the checkpoint kept of the run
-        is dropped, so the strategy can be started again. Subclasses that override this
-        for their own state need not call it: a start that finds the directory still
-        held by this strategy lets it go first. The shutdown declared with
+        is dropped, so the strategy can be started again; a quarantine that could not be
+        written to it is kept until it is. Subclasses that override this for their own
+        state need not call it: a start does the same first. The shutdown declared with
         ``prepare_shutdown`` ends here too, the pause it set stays.
         """
         self._checkpoint.reset()

@@ -24,6 +24,7 @@ from custos_toolkit_nautilus.adapter.pair_context import PairContext
 from custos_toolkit_nautilus.adapter.protective_checkpoint import (
     CHECKPOINT_NAME,
     Checkpoint,
+    CheckpointLock,
     SectionRecord,
     decode_checkpoint,
     encode_checkpoint,
@@ -1723,6 +1724,203 @@ def test_a_quarantine_survives_a_restart_and_a_refusal_pause_does_not(tmp_path) 
     _h, after = _restart(h, directory)
     assert after.active() == frozenset({(BlockReason.QUARANTINED, _KEY)})
     assert _section(directory).state == "quarantined"
+
+
+def _start_again(h: Harness, directory: Path) -> None:
+    """The same strategy object started once more: its pairs are built anew."""
+    for ctx in h._contexts.values():
+        ctx.protective_slots = ProtectiveSlots()
+    h.positions = []
+    h._checkpoint.open(directory)
+    with h._checkpoint.event():
+        h._checkpoint.restore_numbering()
+        h._checkpoint.after_recovery()
+
+
+def test_a_reset_keeps_a_quarantine_that_could_not_be_written(tmp_path) -> None:
+    h, directory, reasons = _opened(tmp_path)
+    _enter(h, "1", held="1")
+    accept(h, stops(h)[0])
+    _failing_writes(h)
+    _half_way(h)
+    assert _section(directory).state == "open", "the file does not know"
+    h.log.reset_mock()
+    h._checkpoint.reset()
+    assert reasons.active() == frozenset({(BlockReason.QUARANTINED, _KEY)})
+    assert any(_KEY in call.args[0] for call in h.log.error.call_args_list)
+    CheckpointLock.acquire(directory).release()  # the directory is let go all the same
+
+    _working_writes(h)
+    _start_again(h, directory)
+    section = _section(directory)
+    assert section.state == "quarantined"
+    assert section.quarantine_reason == "an event failed after changing its slot state"
+    assert reasons.active() == frozenset({(BlockReason.QUARANTINED, _KEY)})
+    # Written now, it is the file that carries it: the next reset keeps nothing back.
+    h._checkpoint.reset()
+    assert not reasons
+    _start_again(h, directory)
+    assert reasons.active() == frozenset({(BlockReason.QUARANTINED, _KEY)})
+
+
+def test_a_reset_writes_a_quarantine_once_more_and_then_lets_go_of_it(tmp_path) -> None:
+    """The write goes by what was committed: the engine's cache may be empty by now, and
+    an instrument that has nothing to do with it is left as it was."""
+    h = slot_harness()
+    reasons = _with_reasons(h)
+    other = _second_instrument(h)
+    h.positions = []
+    directory = _directory(tmp_path)
+    h._checkpoint.open(directory)
+    with h._checkpoint.event():
+        h._checkpoint.after_recovery()
+    with h._checkpoint.event():
+        other.protective_slots.attach_order(POSITION_SLOT, ClientOrderId("PS-other"), Decimal("1"))
+        h.order(
+            OrderType.STOP_MARKET,
+            client_order_id=ClientOrderId("PS-other"),
+            quantity=h.instrument.make_qty(Decimal("1")),
+            order_side=OrderSide.SELL,
+            trigger_price=Price.from_str("90.00"),
+        )
+    untouched = _section(directory, "ETH-USDT.OKX")
+    assert [o.order_id for o in untouched.orders] == ["PS-other"]
+    _failing_writes(h)
+    _half_way(h)
+    _working_writes(h)
+    h.orders.clear()
+    h.log.reset_mock()
+    h._checkpoint.reset()
+    assert _section(directory).state == "quarantined"
+    assert _section(directory, "ETH-USDT.OKX") == untouched
+    assert not reasons
+    assert not h.log.error.called
+    _start_again(h, directory)
+    assert reasons.active() == frozenset({(BlockReason.QUARANTINED, _KEY)})
+
+
+def test_a_quarantine_kept_over_a_reset_keeps_the_stop_sent_unwritten(tmp_path) -> None:
+    h, directory, _ = _opened(tmp_path)
+    _failing_writes(h)
+    _enter(h, "1", held="1")
+    (stop,) = stops(h)
+    accept(h, stop)
+    _half_way(h)
+    h._checkpoint.reset()
+    _working_writes(h)
+    _start_again(h, directory)
+    section = _section(directory)
+    assert [i.order_id for i in section.intents] == [str(stop.client_order_id)]
+
+
+def test_a_start_that_takes_no_stop_back_leaves_a_kept_quarantine_as_it_was(tmp_path) -> None:
+    """Quarantining it afresh would start from the file, which never knew the stop."""
+    h, directory, _ = _opened(tmp_path)
+    _failing_writes(h)
+    _enter(h, "1", held="1")
+    (stop,) = stops(h)
+    _half_way(h)
+    h._checkpoint.reset()
+    _working_writes(h)
+    h.ctx.protective_slots = ProtectiveSlots()
+    h.ctx.protective_slots.unreclaimed = True
+    h._checkpoint.open(directory)
+    with h._checkpoint.event():
+        h._checkpoint.after_recovery()
+    section = _section(directory)
+    assert section.quarantine_reason == "an event failed after changing its slot state"
+    assert [i.order_id for i in section.intents] == [str(stop.client_order_id)]
+
+
+def test_a_quarantine_in_place_but_not_synced_is_kept_over_a_reset(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The file reads as quarantined and a crash could bring the old version back."""
+    h, directory, reasons = _opened(tmp_path)
+    real_fsync = os.fsync
+
+    def directory_sync_fails(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(5, "Input/output error")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", directory_sync_fails)
+    _half_way(h)
+    assert _section(directory).state == "quarantined"
+    h._checkpoint.reset()
+    assert reasons.active() == frozenset({(BlockReason.QUARANTINED, _KEY)})
+
+
+def test_a_kept_quarantine_outlasts_a_start_that_fails_and_a_file_that_cannot_be_read(
+    tmp_path,
+) -> None:
+    h, directory, reasons = _opened(tmp_path)
+    _failing_writes(h)
+    _half_way(h)
+    h._checkpoint.reset()
+    _working_writes(h)
+    good = (directory / CHECKPOINT_NAME).read_bytes()
+    (directory / CHECKPOINT_NAME).write_bytes(b"{")
+    _start_again(h, directory)
+    assert (BlockReason.QUARANTINED, _KEY) in reasons.active(), "held although it is flat"
+    h._checkpoint.close()  # what a start that fails later does
+    (directory / CHECKPOINT_NAME).write_bytes(good)
+    _start_again(h, directory)
+    assert _section(directory).state == "quarantined"
+    assert reasons.active() == frozenset({(BlockReason.QUARANTINED, _KEY)})
+
+
+def test_numbering_after_a_reset_is_above_what_a_kept_quarantine_saw(tmp_path) -> None:
+    from custos_toolkit_nautilus.adapter.coordinators import ProtectiveStopCoordinator
+
+    h, directory, _ = _opened(tmp_path)
+    _failing_writes(h)
+    _enter(h, "1", held="1")
+    sent = parse_slot_order_id(str(stops(h)[0].client_order_id))
+    assert sent is not None
+    _half_way(h)
+    h._checkpoint.reset()
+    _working_writes(h)
+    h._protective_stops = ProtectiveStopCoordinator(h)
+    _start_again(h, directory)
+    cycle, _ = h.ctx.protective_slots.take_sequence(0, floor=h._protective_stops.cycle_floor)
+    assert cycle > sent.cycle
+
+
+def test_a_start_after_one_that_failed_keeps_nothing_of_it(tmp_path) -> None:
+    """The failed start quarantined on file, wrote a stop ahead it could not commit, and
+    let the directory go. With the file moved away the next start is a new one."""
+    h, directory, reasons = _opened(tmp_path)
+    before = len(os.listdir("/dev/fd"))
+    _half_way(h)
+    other = _second_instrument(h)
+    _failing_writes(h)
+    with h._checkpoint.event():
+        h._checkpoint.note_send(
+            other,
+            ClientOrderId("PS-left"),
+            slot=POSITION_SLOT,
+            side="SELL",
+            order_type="MARKET",
+            trigger_price=None,
+            quantity=Decimal("1"),
+            replacement=None,
+        )
+    h._checkpoint.close()
+    (directory / CHECKPOINT_NAME).unlink()
+    _working_writes(h)
+    _start_again(h, directory)
+    assert not reasons
+    disk = _disk(directory)
+    assert [s.state for s in disk.sections] == ["flat", "flat"]
+    # A write ahead carries what this start decided and nothing of the last one.
+    seen: list[Checkpoint] = []
+    _on_send(h, lambda _order: seen.append(_disk(directory)))
+    _enter(h, "1", held="1")
+    (at_send,) = seen
+    eth = at_send.section("ETH-USDT.OKX")
+    assert eth is not None and eth.intents == ()
+    assert len(os.listdir("/dev/fd")) == before, "one directory and one lock held, as before"
 
 
 def test_a_restart_writes_its_checkpoint_even_when_nothing_changed(tmp_path) -> None:

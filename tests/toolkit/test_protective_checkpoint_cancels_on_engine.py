@@ -604,6 +604,35 @@ def test_a_reset_run_starts_with_the_checkpoint_of_its_own_events(tmp_path) -> N
     assert (directory / CHECKPOINT_NAME).exists()
 
 
+def test_a_quarantine_not_written_before_a_reset_holds_the_next_run(tmp_path) -> None:
+    """Through the engine's own reset: the second run takes on nothing, and its start
+    writes what the first one could not."""
+    directory = _private(tmp_path.resolve() / "checkpoint")
+
+    def fail_half_way(s: _Scripted, ctx, _bar) -> None:
+        _writes_fail(s)
+        ctx.protective_slots.take_sequence(0)
+        raise RuntimeError("half way")
+
+    strategy = _declared(tmp_path, directory, {0: _enter("600"), 1: fail_half_way})
+    engine = _engine(strategy)
+    held = frozenset({(BlockReason.QUARANTINED, str(_INSTRUMENT.id))})
+    try:
+        engine.run()
+        assert _read(directory, strategy).sections[0].state != "quarantined"
+        engine.reset()
+        assert strategy.block_reasons == held
+        strategy._checkpoint.writer = write_checkpoint_file
+        strategy._bar_index = -2
+        strategy._script = {0: _enter("600")}
+        engine.run()
+        assert strategy.block_reasons == held
+        assert list(strategy.cache.orders()) == []
+        assert _read(directory, strategy).sections[0].state == "quarantined"
+    finally:
+        engine.dispose()
+
+
 def test_the_orders_asked_about_here_are_stops(tmp_path) -> None:
     """A guard on the file's own helpers: what they call a slot stop is one."""
     directory = _private(tmp_path.resolve() / "checkpoint")

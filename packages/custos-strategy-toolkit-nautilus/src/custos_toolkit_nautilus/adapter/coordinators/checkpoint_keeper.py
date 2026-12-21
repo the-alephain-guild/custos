@@ -53,6 +53,11 @@ numbering, its cancel and abandonment marks, and the orders and replacements sen
 are kept as ``intents`` and ``replacements``. New risk is paused for it. An instrument
 the event did not change is committed as usual. A slot order that neither the cache nor
 what was written knows about is not made up: its instrument is quarantined.
+
+A strategy reset and started again starts from the file, as a new one would. A
+quarantine the file does not know yet is the exception: the reset tries once more to
+write it, and failing that it is kept, its instrument stays paused, and the next start
+writes it.
 """
 
 from __future__ import annotations
@@ -164,6 +169,9 @@ class CheckpointKeeper:
         self._loaded: Checkpoint | None = None
         self._baseline: Checkpoint | None = None
         self._on_disk: Checkpoint | None = None
+        # The last version this run wrote that is known to outlast a crash (not one whose
+        # directory could not be synced).
+        self._durable: Checkpoint | None = None
         self._frozen: dict[str, SectionRecord] = {}
         self._facts: dict[str, OrderRecord] = {}
         self._cancelled: set[str] = set()
@@ -198,10 +206,9 @@ class CheckpointKeeper:
         a file that cannot be read pauses new risk, is left as found, and nothing is
         written this run.
 
-        A keeper still holding the directory from an earlier start of the same
-        strategy (one reset without its base reset running) starts over first."""
-        if self.active:
-            self.reset()
+        Whatever an earlier start of the same strategy left (one that failed, one reset
+        without its base reset running) is dropped first, as ``reset`` drops it."""
+        self.reset()
         directory = CheckpointDirectory.open(path)
         try:
             self._lock = CheckpointLock.acquire(directory)
@@ -256,13 +263,39 @@ class CheckpointKeeper:
     def reset(self) -> None:
         """Back to how a new strategy finds it: the directory let go, nothing kept of
         the run, and the pauses this keeper set lifted. A start afterwards reads them
-        back from the file, as a new strategy would."""
+        back from the file, as a new strategy would.
+
+        A quarantine not yet safely in the file is tried once more. Only what was last
+        committed and written ahead goes with it: by now the engine may have dropped the
+        orders and instruments the slots would be read against. If it still cannot be
+        written it is kept with its pause, for the next start to write."""
         s = self._strategy
+        kept = self._unsaved_quarantines()
+        if kept and self._write_ahead():
+            kept = {}
         self.close()
         s.lift_block(BlockReason.PERSISTENCE_UNAVAILABLE)
         for ctx in s._contexts.values():
-            s.lift_block(BlockReason.QUARANTINED, ctx.instrument_id)
+            if str(ctx.instrument_id) not in kept:
+                s.lift_block(BlockReason.QUARANTINED, ctx.instrument_id)
         self._clear()
+        self._frozen = kept
+        for key, section in kept.items():
+            s.log.error(
+                f"[{key}] Its slot stops stay quarantined over the reset "
+                f"({section.quarantine_reason}): the checkpoint could not be written, so "
+                "the file does not say so; new risk stays paused for it",
+                color=LogColor.RED,
+            )
+
+    def _unsaved_quarantines(self) -> dict[str, SectionRecord]:
+        """The quarantined sections the file is not known to hold as they are now."""
+        unsaved: dict[str, SectionRecord] = {}
+        for key in list(self._frozen):
+            section = self._frozen_section(key)
+            if self._durable is None or self._durable.section(key) != section:
+                unsaved[key] = section
+        return unsaved
 
     @contextmanager
     def cancels_exempt(
@@ -314,14 +347,16 @@ class CheckpointKeeper:
     # ---- the start ------------------------------------------------------------------
 
     def restore_numbering(self) -> None:
-        """Number every slot order above what the checkpoint read at start has seen,
-        so an id used before the restart, open or finished, never comes back."""
+        """Number every slot order above what the checkpoint read at start (and a
+        quarantine kept over a reset) has seen, so an id used before the restart, open
+        or finished, never comes back."""
         loaded = self._loaded
-        if loaded is None:
+        sections = (*(loaded.sections if loaded is not None else ()), *self._frozen.values())
+        if not sections:
             return
         coordinator = self._strategy._protective_stops
-        floor = loaded.cycle_floor
-        for section in loaded.sections:
+        floor = loaded.cycle_floor if loaded is not None else -1
+        for section in sections:
             floor = max(floor, section.last_cycle)
             if section.cycle is not None:
                 floor = max(floor, section.cycle)
@@ -330,9 +365,10 @@ class CheckpointKeeper:
                 if parsed is not None:
                     floor = max(floor, parsed.cycle)
         coordinator.raise_cycle_floor(floor)
-        for ctx in self._strategy._contexts.values():
-            found = loaded.section(str(ctx.instrument_id))
-            if found is None:
+        contexts = {str(ctx.instrument_id): ctx for ctx in self._strategy._contexts.values()}
+        for found in sections:
+            ctx = contexts.get(found.instrument_id)
+            if ctx is None:
                 continue
             sequence = found.next_sequence
             for record in (*found.orders, *found.intents, *found.guards):
@@ -348,32 +384,33 @@ class CheckpointKeeper:
             )
 
     def after_recovery(self) -> None:
-        """Hold what the checkpoint read at start had quarantined, quarantine every
-        instrument the start could not take back, and write the start's checkpoint
-        when this boundary closes."""
+        """Hold what the checkpoint read at start had quarantined and what a reset kept
+        quarantined, quarantine every instrument the start could not take back, and
+        write the start's checkpoint when this boundary closes."""
         if not self.active:
             return
         s = self._strategy
         for ctx in s._contexts.values():
             key = str(ctx.instrument_id)
-            if not self._writable:
+            found = self._loaded.section(key) if self._loaded is not None else None
+            if key not in self._frozen and found is not None and found.state == "quarantined":
+                self._frozen[key] = found
+            held = self._frozen.get(key)
+            if held is not None:
+                s.pause(BlockReason.QUARANTINED, ctx.instrument_id, held.quarantine_reason or "")
+                s.log.error(
+                    f"[{ctx.pair}] Its slot stops were quarantined before the restart "
+                    f"({held.quarantine_reason}); new risk stays paused until the "
+                    "position is handled by hand",
+                    color=LogColor.RED,
+                )
+            elif not self._writable:
                 if self._holds_anything(ctx):
                     s.pause(
                         BlockReason.QUARANTINED,
                         ctx.instrument_id,
                         "the slot checkpoint found at start cannot be used",
                     )
-                continue
-            found = self._loaded.section(key) if self._loaded is not None else None
-            if found is not None and found.state == "quarantined":
-                self._frozen[key] = found
-                s.pause(BlockReason.QUARANTINED, ctx.instrument_id, found.quarantine_reason or "")
-                s.log.error(
-                    f"[{ctx.pair}] Its slot stops were quarantined before the restart "
-                    f"({found.quarantine_reason}); new risk stays paused until the "
-                    "position is handled by hand",
-                    color=LogColor.RED,
-                )
             elif ctx.protective_slots.unreclaimed:
                 self.quarantine(ctx, "the slot stops found at start could not be taken back")
         self._force_commit = True
@@ -774,6 +811,7 @@ class CheckpointKeeper:
             return _Written.FAILED
         self._write_sequence += 1
         self._on_disk = stamped
+        self._durable = stamped
         return _Written.DURABLE
 
     def _note_write_failure(self, why: str) -> None:
