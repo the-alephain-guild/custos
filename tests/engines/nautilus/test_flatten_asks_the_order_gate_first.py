@@ -148,12 +148,17 @@ async def test_what_could_add_risk_is_withdrawn_all_the_same(runs) -> None:
     assert runs.held == [6.0]
 
 
-async def test_with_nothing_held_a_shut_gate_does_not_keep_the_stop_from_ending(runs) -> None:
-    """Orders alone protect nothing, and cancels pass."""
+@pytest.mark.parametrize("adds_risk", [True, False], ids=["entries", "what only reduces"])
+async def test_with_nothing_held_a_shut_gate_does_not_keep_the_stop_from_ending(
+    runs, adds_risk
+) -> None:
+    """Orders alone protect nothing, whatever they would do, and cancels pass."""
     await runs.deploy(policy=_FLATTEN)
     _limit(runs, OrderSide.BUY, "50")
     _limit(runs, OrderSide.BUY, "49")
     _gated(runs, "awaiting release")
+    if not adds_risk:
+        runs.host._risk_increasing_orders = lambda *_args: []
     boundary = await asyncio.wait_for(runs.host.stop_at_boundary(runs.instance), timeout=5)
     assert boundary.stopped_gracefully and _open(runs) == set()
     assert not runs.host.attached(runs.instance)

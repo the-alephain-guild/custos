@@ -479,6 +479,34 @@ async def test_a_leased_account_is_held_until_its_node_is_disposed_of(runs) -> N
     watched.assert_released()
 
 
+async def test_a_papertrade_exit_that_is_not_proved_keeps_its_account(runs) -> None:
+    """The platform's Papertrade stops by its own path. Its lease is kept for the next stop,
+    also when the run is over: nothing shows that the account holds nothing."""
+
+    class _NotFlat:
+        execution_released = True
+
+        def require_flat_stop(self, *, cache) -> None:
+            raise RuntimeError("a nonflat node requires its signed stop")
+
+        def close(self) -> None:
+            closed.append(True)
+
+    closed: list = []
+    await _entered(runs)
+    watched = _Watched(runs, leased=True)
+    runs.host._papertrade_runtimes[runs.instance] = _NotFlat()
+    await _while_signing(watched, "over")
+    with pytest.raises(RuntimeError, match="requires its signed stop"):
+        await watched.stop()
+    assert (closed, watched.node.disposals, watched.lease.closed) == ([], 0, 0)
+    assert runs.instance in runs.host._active_nodes
+    assert runs.instance not in runs.host._stopping
+    del runs.host._papertrade_runtimes[runs.instance]
+    await watched.stop()
+    watched.assert_released()
+
+
 async def test_an_instance_is_not_deployed_again_while_its_stop_has_the_node(runs) -> None:
     """The run is over and dropped by then, and what the stop releases is the instance's."""
     await _entered(runs, policy=_policy("preserve"))
