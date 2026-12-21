@@ -475,6 +475,16 @@ async def test_a_state_root_that_is_not_there_is_a_failure_that_may_pass(root) -
     assert not root.exists()
 
 
+async def test_a_state_root_behind_a_link_to_nothing_is_refused_for_good(root) -> None:
+    """It is not there either, and waiting for it does not make the link a directory."""
+    link = root / "volume"
+    link.symlink_to(root / "gone", target_is_directory=True)
+    spec = _of("testnet")
+    with pytest.raises(EngineDeploymentRefused, match="a parent is not a directory") as refused:
+        await _deploy(_host(link / "state"), spec, _Toolkit(spec))
+    assert refused.value.reason_code == "protective_checkpoint_directory_unsafe"
+
+
 # ---- the reconciliation --------------------------------------------------------------------
 
 

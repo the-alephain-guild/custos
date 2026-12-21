@@ -574,6 +574,53 @@ def test_the_files_and_the_directory_opened_are_told_apart_the_same_way(
         assert isinstance(refused.value, CheckpointDirectoryUnreadable) is unreadable
 
 
+def _a_link_to_nothing(directory: Path) -> Path:
+    link = directory / "volume"
+    link.symlink_to(directory / "gone", target_is_directory=True)
+    return link
+
+
+def _open_to_others(directory: Path) -> Path:
+    level = _private(directory / "shared")
+    level.chmod(0o777)
+    return level
+
+
+@pytest.mark.parametrize("missing", ["state", "state/instance"])
+@pytest.mark.parametrize(
+    ("spoil", "said"),
+    [(_a_link_to_nothing, "not a directory"), (_open_to_others, "writable by group or others")],
+)
+@pytest.mark.parametrize("ask", [check_directory, checkpoint_module.CheckpointDirectory.open])
+def test_an_unfit_parent_is_what_is_said_of_a_directory_that_is_not_there(
+    directory: Path, spoil, said, missing, ask
+) -> None:
+    """Nothing that is mounted or made later puts it right."""
+    unfit = spoil(directory)
+    with pytest.raises(CheckpointDirectoryError, match=f"a parent is {said}") as refused:
+        ask(unfit / missing)
+    assert type(refused.value) is CheckpointDirectoryError
+    assert refused.value.path == str(unfit)
+
+
+def test_an_unfit_parent_above_one_that_was_not_shown_is_said(
+    directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    level = _private(_open_to_others(directory) / "level")
+    child = _private(level / "child")
+    _lstat_fails(monkeypatch, level, errno.EIO)
+    with pytest.raises(CheckpointDirectoryError, match="a parent is writable") as refused:
+        check_directory(child)
+    assert type(refused.value) is CheckpointDirectoryError
+
+
+@pytest.mark.parametrize("ask", [check_directory, checkpoint_module.CheckpointDirectory.open])
+def test_a_directory_not_there_under_parents_that_are_fit_may_come(directory: Path, ask) -> None:
+    with pytest.raises(CheckpointDirectoryUnreadable, match="No such file") as refused:
+        ask(directory / "volume" / "state")
+    assert refused.value.path == str(directory / "volume" / "state")
+
+
 def test_a_directory_that_breaks_a_rule_is_not_called_unreadable(directory: Path) -> None:
     directory.chmod(0o770)
     with pytest.raises(CheckpointDirectoryError) as refused:

@@ -567,31 +567,32 @@ def check_directory(path: str | os.PathLike[str], *, uid: int | None = None) -> 
     its subclass ``CheckpointDirectoryUnreadable`` where that could not be found out.
 
     ``uid`` is the user the files must belong to; this process's by default.
+
+    Every level that can be looked at is judged, also above one that cannot: a path below a
+    link to nothing is not there, and will not be while the link is.
     """
     owner = os.geteuid() if uid is None else uid
     directory = _absolute(path)
-    try:
-        value = directory.lstat()
-    except OSError as exc:
-        raise _not_shown(directory, "read", exc) from None
-    if not stat.S_ISDIR(value.st_mode):
-        raise CheckpointDirectoryError(directory, "not a directory")
-    if not _owner_ok(value.st_uid, owner):
-        raise CheckpointDirectoryError(directory, "owned by another user")
-    if value.st_mode & 0o022:
-        raise CheckpointDirectoryError(directory, "writable by group or others")
-    for parent in directory.parents:
+    not_shown: CheckpointDirectoryError | None = None
+    for level in (directory, *directory.parents):
         try:
-            value = parent.lstat()
+            value = level.lstat()
         except OSError as exc:
-            raise _not_shown(parent, "read", exc) from None
+            error = _not_shown(level, "read", exc)
+            if not isinstance(error, CheckpointDirectoryUnreadable):
+                raise error from None
+            not_shown = not_shown or error
+            continue
+        whose = "" if level is directory else "a parent is "
         if not stat.S_ISDIR(value.st_mode):
-            raise CheckpointDirectoryError(parent, "a parent is not a directory")
+            raise CheckpointDirectoryError(level, f"{whose}not a directory")
         if not _owner_ok(value.st_uid, owner):
-            raise CheckpointDirectoryError(parent, "a parent is owned by another user")
+            raise CheckpointDirectoryError(level, f"{whose}owned by another user")
         sticky_root = value.st_uid == 0 and value.st_mode & stat.S_ISVTX
-        if value.st_mode & 0o022 and not sticky_root:
-            raise CheckpointDirectoryError(parent, "a parent is writable by group or others")
+        if value.st_mode & 0o022 and (level is directory or not sticky_root):
+            raise CheckpointDirectoryError(level, f"{whose}writable by group or others")
+    if not_shown is not None:
+        raise not_shown
     for name in (CHECKPOINT_NAME, LOCK_NAME):
         existing = directory / name
         try:
@@ -638,6 +639,7 @@ class CheckpointDirectory:
         try:
             fd = os.open(directory, _DIRECTORY_FLAGS)
         except OSError as exc:
+            check_directory(directory, uid=owner)
             raise _not_shown(directory, "opened", exc) from None
         try:
             check_directory(directory, uid=owner)
