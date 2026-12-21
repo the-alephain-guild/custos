@@ -28,7 +28,7 @@ since without it quantity would rest unprotected. No cancel of a slot order is s
 not even one sent before and asked again: those orders only reduce, and they stay until
 a write succeeds. Three closes of positions are the exception, and their cancels go out
 regardless: the runner's flatten before a stop (it declared ``prepare_shutdown`` with
-``flatten``, which holds until the strategy is reset), an operator's
+``flatten``, which holds until it gives that up or the strategy is reset), an operator's
 ``emergency_close``, and the cleanup after the venue reports the position closed. Each
 ends with the position flat, where a stop protects nothing. The last two are leave for
 the instrument being closed only (the cleanup: for the orders it cancels), so what the
@@ -66,8 +66,9 @@ orders pass, each known by its id however late whoever stands between the strate
 venue sends it on: a guard, and a close the strategy itself built for the whole position,
 in whichever of its ways of closing one (``close_built``), as long as it can only close.
 
-The flatten's leave ends with the shutdown: a strategy reset or started again does not
-have it. While it holds, no slot of any instrument places anything. Whenever an instrument is quarantined, what its
+The flatten's leave ends with the shutdown: when the runner gives it up
+(``shutdown_incomplete``), and with a strategy reset or started again. While it holds, no
+slot of any instrument places anything. Whenever an instrument is quarantined, what its
 position lacks is covered before the event that did it is committed.
 
 At a start nothing is committed before the recovery has judged what the file says
@@ -375,7 +376,8 @@ class CheckpointKeeper:
     def flattening(self) -> bool:
         """Whether the runner is closing every position before a stop. It cancels by id,
         each order on its own, and closes once none rests; what it declared with
-        ``prepare_shutdown`` is what tells its calls apart. A reset or a new start ends it."""
+        ``prepare_shutdown`` is what tells its calls apart. Its giving up
+        (``shutdown_incomplete``), a reset or a new start ends it."""
         return self._strategy._shutdown_position_policy == "flatten"
 
     def _cancels_exempt(self, ctx: PairContext, order_ids: set[str]) -> bool:

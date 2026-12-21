@@ -28,17 +28,39 @@ def test_prepare_shutdown_freezes_bar_hygiene_and_new_decisions() -> None:
         _shutdown_position_policy=None,
         _block_reasons=BlockReasons(),
         _on_bar_risk_hygiene=MagicMock(),
+        _on_bar_in_shutdown=MagicMock(),
         on_core_bar=MagicMock(),
         _log_error=MagicMock(),
     )
+    bar = object()
 
     NautilusStrategyCore.prepare_shutdown(strategy, "flatten")
-    NautilusStrategyCore.on_bar(strategy, object())
+    NautilusStrategyCore.on_bar(strategy, bar)
+
+    strategy._on_bar_in_shutdown.assert_called_once_with(bar)
+    strategy._log_error.assert_not_called()
 
     assert strategy._shutdown_position_policy == "flatten"
     assert strategy._block_reasons.active() == frozenset({(BlockReason.MANUAL, None)})
     strategy._on_bar_risk_hygiene.assert_not_called()
     strategy.on_core_bar.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("declared", "then"), [("flatten", "preserve"), ("preserve", "preserve"), (None, None)]
+)
+def test_a_flatten_given_up_goes_on_as_a_preserving_shutdown(declared, then) -> None:
+    strategy = SimpleNamespace(
+        _shutdown_position_policy=declared,
+        _block_reasons=BlockReasons(),
+        prepare_shutdown=lambda policy: NautilusStrategyCore.prepare_shutdown(strategy, policy),
+    )
+
+    NautilusStrategyCore.shutdown_incomplete(strategy)
+
+    assert strategy._shutdown_position_policy == then
+    # Lifted by an operator meanwhile or not, the pause is there after a flatten.
+    assert bool(strategy._block_reasons) is (declared == "flatten")
 
 
 def _stop_stub(tmp_path, position_policy: str):

@@ -530,6 +530,16 @@ class NautilusStrategyCore(Strategy, ABC):
         self._shutdown_position_policy = position_policy
         self._block_reasons.add(BlockReason.MANUAL)
 
+    def shutdown_incomplete(self) -> None:
+        """The owner gave up on the ``flatten`` it had declared: time ran out, or it failed.
+
+        The strategy goes on as one told to preserve its positions: it decides nothing and
+        takes on no new risk, and what protects a position is no longer in a close's way.
+        Another ``prepare_shutdown`` may follow. Without a flatten under way this changes
+        nothing."""
+        if self._shutdown_position_policy == "flatten":
+            self.prepare_shutdown("preserve")
+
     def is_ready(self) -> bool:
         return self._ready
 
@@ -560,6 +570,7 @@ class NautilusStrategyCore(Strategy, ABC):
     def on_bar(self, bar: Bar) -> None:
         try:
             if self._shutdown_position_policy is not None:
+                self._on_bar_in_shutdown(bar)
                 return
             self._on_bar_risk_hygiene(bar)
             if self._block_reasons:
@@ -597,6 +608,9 @@ class NautilusStrategyCore(Strategy, ABC):
     def on_core_quote_tick(self, tick: QuoteTick) -> None: ...
 
     def _on_bar_risk_hygiene(self, bar: Bar) -> None: ...
+
+    def _on_bar_in_shutdown(self, bar: Bar) -> None:
+        """A bar after ``prepare_shutdown``: no decision is taken on it."""
 
     # ---- Framework state persistence (native on_save/on_load) ----
 

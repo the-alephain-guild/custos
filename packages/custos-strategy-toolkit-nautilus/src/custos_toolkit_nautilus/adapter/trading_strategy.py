@@ -1028,6 +1028,37 @@ class NautilusTradingStrategy(NautilusStrategyCore):
             if self._mode.uses_strategy_stops:
                 self._protective_stops.maintain(ctx)
 
+    def _on_bar_in_shutdown(self, bar: Bar) -> None:
+        """Keep the slot stops up while the shutdown lasts, as on any bar: a position that is
+        preserved, or left by a flatten that did not finish, is protected by nothing else.
+        During a flatten the position is being closed and nothing is placed."""
+        ctx = self._get_context_from_instrument(bar.bar_type.instrument_id)
+        if ctx is None or not self._mode.uses_strategy_stops or self._checkpoint.flattening:
+            return
+        with self._checkpoint.event():
+            self._protective_stops.maintain(ctx)
+
+    def shutdown_incomplete(self) -> None:
+        """The runner gave up on its flatten (see the base class). In ``sl_tp_mode:
+        strategy`` every position still open is covered again before this returns, by what
+        it holds now; a close still on its way may fill beside the stop, which only reduces.
+        The next ``prepare_shutdown("flatten")`` cancels and closes anew."""
+        flattening = self._checkpoint.flattening
+        super().shutdown_incomplete()
+        if not flattening or not self._mode.uses_strategy_stops:
+            return
+        with self._checkpoint.event():
+            for ctx in list(self._contexts.values()):
+                try:
+                    with self._checkpoint.judged("covering the position after a flatten"):
+                        self._protective_stops.cover_after_flatten(ctx)
+                except Exception as exc:  # noqa: BLE001 — the others must be covered too
+                    self.log.error(
+                        f"[{ctx.pair}] The position could not be covered after the flatten "
+                        f"({type(exc).__name__}: {exc}); the next bar tries again",
+                        color=LogColor.RED,
+                    )
+
     def _sample_drawdown_baseline(self) -> None:
         """Raise the high-water mark to what the account is worth on this bar.
 

@@ -10,7 +10,8 @@ when the quarantine begins, with every fill and on every bar: the position less 
 quantity of the stops that count (``coverage``), so a guard on its way counts too. A
 guard the venue refuses is tried again after a cooldown; one refused for triggering at
 once leaves at the market instead. While the runner flattens before a stop nothing is
-guarded: the position is being closed, and a stop would be in the way.
+guarded: the position is being closed, and a stop would be in the way. If the runner gives
+that up, what is still held is guarded again at once.
 
 The quarantine ends when the venue reports the position closed. What still rests of the
 strategy's slot orders is cancelled, and once the last one is done new risk is allowed

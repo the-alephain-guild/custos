@@ -88,6 +88,7 @@ _RETAINED_SYMBOLS = (
     "pause",
     "resume",
     "prepare_shutdown",
+    "shutdown_incomplete",
     "is_paused",
 )
 

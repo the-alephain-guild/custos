@@ -25,6 +25,7 @@ from custos_toolkit_nautilus.adapter.protective_slots import POSITION_SLOT
 from nautilus_trader.model import ClientOrderId, InstrumentId, OrderSide, OrderType, StrategyId
 
 from tests.toolkit._protective_harness import (
+    REGISTERED_RUN,
     accept,
     cancel_confirmed,
     close,
@@ -443,6 +444,37 @@ def test_a_state_that_cannot_be_put_together_keeps_no_other_position_unguarded(t
         h.position.quantity = D("3")
         h._checkpoint.quarantine(h.ctx, "a test")
     assert [o.quantity.as_decimal() for o in h.sent[1:]] == [D("1")]
+
+
+# ---- a replacement a flatten caught half way --------------------------------------------------------
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_a_replacement_caught_half_way_covers_nothing_after_the_flatten(tmp_path, accepted) -> None:
+    """The runner cancels what rests. The old stop is going either way; the new one is going
+    with it, or has no answer yet and may never have reached the venue."""
+    h, _directory, old = _long_of_two(tmp_path, run=REGISTERED_RUN)
+    h._protective_stops.protect(h.ctx, D("95"))
+    new = h.sent[-1]
+    if accepted:
+        accept(h, new)
+    h._shutdown_position_policy = "flatten"
+    for order in (old, new):
+        if order.is_open:
+            h.cancel_order(order)
+    h._shutdown_position_policy = "preserve"
+    sent = len(h.sent)
+    h._protective_stops.cover_after_flatten(h.ctx)
+    assert _placed(h)[sent:] == [(D("2"), D("95.00") if accepted else D("90.00"))]
+    assert new.is_pending_cancel and old.is_pending_cancel
+    assert h.ctx.protective_slots.replacements() == {}
+    # The cancels are answered, and the bars go on: one stop is what is left.
+    accept(h, h.sent[-1])
+    cancel_confirmed(h, old)
+    cancel_confirmed(h, new)
+    h.clock.advance(60 * _SECOND)
+    _bar(h)
+    assert len(h.sent) == sent + 1
 
 
 # ---- what may go out --------------------------------------------------------------------------------

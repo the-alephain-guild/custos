@@ -629,6 +629,27 @@ class ProtectiveStopCoordinator:
             self._cover(ctx, slot.name)
 
     @_in_event
+    def cover_after_flatten(self, ctx: PairContext) -> None:
+        """The runner's flatten ended with the position perhaps still there: go on from what
+        rests now. The runner has cancelled the slots' orders, so one with a cancel under way
+        covers nothing, a replacement caught half way is over, and what was refused earlier
+        holds nothing back."""
+        s = self._strategy
+        slots = ctx.protective_slots
+        slots.repair_deadlines.clear()
+        if not self._quarantined(ctx):
+            for name, replacement in slots.replacements().items():
+                slots.end_replacement(name)
+                if not replacement.accepted:
+                    slots.retire_order(replacement.incoming)
+                    self._cancel(ctx, replacement.incoming, abandoning=True)
+            for order_id in slots.order_ids():
+                order = s.cache.order(order_id)
+                if order is not None and order.is_pending_cancel:
+                    slots.retire_order(order_id)
+        self.maintain(ctx)
+
+    @_in_event
     def reclaim(self, ctx: PairContext, position: Position) -> None:
         """A position survived a restart: take its slot stops back from their ids.
 
