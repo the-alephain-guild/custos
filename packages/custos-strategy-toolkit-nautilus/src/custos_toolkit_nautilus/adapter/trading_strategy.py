@@ -492,7 +492,10 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         its position lacks and the closing order the strategy itself builds
         (``close_all_positions_with_fallback``, ``emergency_close``) go out; any other is
         refused, and False is returned as for an order refused locally. While a runner
-        flattens before a stop, no slot order goes out. In ``sl_tp_mode: strategy`` nothing
+        flattens before a stop, no slot order goes out. A runner's order gate may take an
+        order and send it on here later: in ``sl_tp_mode: strategy`` a slot order its slot
+        has forgotten by then is refused, and so is a closing order of the strategy's that is
+        not reduce-only and would do more than close what is held now. In that mode nothing
         goes out before the start has judged the stops it found, ``on_strategy_start``
         included, except in a backtest or sandbox, where nothing is judged."""
         if self._checkpoint.refuses_order(order.instrument_id, order):
@@ -508,11 +511,15 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         client_id: Any = None,
         params: Any = None,
     ) -> Any:
-        """Submit a list of orders, or none of them if one is for a quarantined
-        instrument (see ``submit_order``). NautilusTrader takes a plain sequence of orders
-        or an object that holds one as ``orders``."""
+        """Submit a list of orders, or none of them if one is refused (see
+        ``submit_order``). For a quarantined instrument that is any order but a guard: a
+        closing order goes out by itself only. NautilusTrader takes a plain sequence of
+        orders or an object that holds one as ``orders``."""
         orders = getattr(order_list, "orders", order_list)
-        if any(self._checkpoint.refuses_order(order.instrument_id, order) for order in orders):
+        if any(
+            self._checkpoint.refuses_order(order.instrument_id, order, listed=True)
+            for order in orders
+        ):
             for order in orders:
                 self._take_back(order)
             return False
@@ -1074,6 +1081,12 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         """The runner gave up on its flatten (see the base class). In ``sl_tp_mode:
         strategy`` every position still open is covered again before this returns, by what
         it holds now; a close still on its way may fill beside the stop, which only reduces.
+
+        One case is beyond this. A close in its plain form, not reduce-only, that already
+        reached the venue cannot be held back from here: if the stop closes the position
+        first, that close opens the other side. One a runner's order gate still has is
+        measured when it is sent on, and refused if it would.
+
         The next ``prepare_shutdown("flatten")`` cancels and closes anew."""
         flattening = self._checkpoint.flattening
         super().shutdown_incomplete()

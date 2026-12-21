@@ -66,6 +66,12 @@ orders pass, each known by its id however late whoever stands between the strate
 venue sends it on: a guard, and a close the strategy itself built for the whole position,
 in whichever of its ways of closing one (``close_built``), as long as it can only close.
 
+Being sent on late matters with nothing quarantined too. A close in its plain form, one
+that is not reduce-only, is measured against the position whenever it arrives: the
+position may be gone by then, and the close would open the other side. A slot order that
+is not one of its slots' any more is refused: another is in its place, or the position is
+gone.
+
 The flatten's leave ends with the shutdown: when the runner gives it up
 (``shutdown_incomplete``), and with a strategy reset or started again. While it holds, no
 slot of any instrument places anything. Whenever an instrument is quarantined, what its
@@ -237,7 +243,7 @@ class CheckpointKeeper:
         # Cancels written ahead and about to pass through cancel_order (cancel_written).
         self._written_cancels: set[str] = set()
         # The closing orders the strategy built itself (close_built), each with the
-        # instrument whose position it closes.
+        # instrument whose position it closes; none ("") once it was refused.
         self._closes: dict[str, str] = {}
         # Whether a start has not judged what it finds yet, and whether it failed before it
         # had and never will.
@@ -1000,7 +1006,8 @@ class CheckpointKeeper:
         """``order``, about to be submitted, was built by the strategy to close the position
         of its instrument. It may go out for a quarantined one, whenever it arrives: whoever
         stands between the strategy and the venue may send it on later. The leave is this
-        order's alone (``_closes_position``), and gone once it was refused. After a start
+        order's alone (``_closes_position``), and gone once it was refused. In its plain form
+        it may only close with nothing quarantined either (``_plain_close``). After a start
         that failed before it judged anything, only a flatten and an emergency close get it."""
         if self._start_failed and not self._being_closed(order.instrument_id):
             return
@@ -1013,7 +1020,8 @@ class CheckpointKeeper:
 
     def _closes_position(self, instrument_id: InstrumentId, order: Order) -> bool:
         """Whether ``order`` is a close the strategy built and can only close: against the
-        position as it is now, and with every such close still working no larger than it."""
+        position as it is now, and with every other such close still working no larger than
+        it."""
         cache, own = self._strategy.cache, str(order.client_order_id)
         key = str(instrument_id)
         if self._closes.get(own) != key:
@@ -1023,18 +1031,34 @@ class CheckpointKeeper:
             return False
         working = Decimal("0")
         for other, closes in self._closes.items():
-            sent = cache.order(ClientOrderId(other)) if closes == key else None
+            counts = closes == key and other != own
+            sent = cache.order(ClientOrderId(other)) if counts else None
             if sent is not None and not sent.is_closed:
                 working += _decimal(sent.leaves_qty)
         return working + _decimal(order.quantity) <= _decimal(held[0].quantity)
 
-    def refuses_order(self, instrument_id: InstrumentId, order: Order) -> bool:
-        """Whether ``order`` is refused, and said to be: the start has not judged what it
-        found and it is no slot's, or the instrument is quarantined and it is neither a guard
-        nor a close the strategy built (``close_built``). Both are known by their ids for as
-        long as they are one: whoever stands between the slots and the venue may send them on
-        later. During the runner's flatten a slot order sent on so late is refused, a guard or
-        not, quarantined or not."""
+    def _plain_close(self, order: Order) -> bool:
+        """Whether ``order`` is a close the strategy built that a venue would not keep from
+        opening the other side: it is not reduce-only. Only where slots protect the position,
+        whose stop may have closed it before the close arrives."""
+        return (
+            self._strategy._mode.uses_strategy_stops
+            and str(order.client_order_id) in self._closes
+            and not order.is_reduce_only
+        )
+
+    def refuses_order(
+        self, instrument_id: InstrumentId, order: Order, *, listed: bool = False
+    ) -> bool:
+        """Whether ``order`` is refused, and said to be. ``listed``: it came in a list.
+
+        So it is if the start has not judged what it found and it is no slot's; if the
+        instrument is quarantined and it is neither a guard nor a close the strategy built
+        (``close_built``) and submitted by itself; and, quarantined or not, if it is such a
+        close in its plain form and would do more than close. All are known by their ids for
+        as long as they are one: whoever stands between the strategy and the venue may send
+        them on later. A slot order that no slot and no guard is known by any more is refused
+        when it is sent on so late, and during the runner's flatten every slot order is."""
         key = str(instrument_id)
         order_id = order.client_order_id
         ctx = self._strategy._contexts.get(instrument_id)
@@ -1042,25 +1066,42 @@ class CheckpointKeeper:
         if (
             self._unjudged
             and not tracked
-            and not (self._start_failed and self._closes_position(instrument_id, order))
+            and not (
+                self._start_failed and not listed and self._closes_position(instrument_id, order)
+            )
         ):
             return self._refused_in_start(f"[{key}] Order {order_id}")
-        if self.flattening and ctx is not None and self.is_slot_order(ctx, order_id):
+        if (self.flattening or not tracked) and (
+            ctx is not None and self.is_slot_order(ctx, order_id)
+        ):
+            why = (
+                "the runner is closing the position before a stop"
+                if self.flattening
+                else "no slot knows it any more: another is in its place, or the position is gone"
+            )
             self._strategy.log.warning(
-                f"[{key}] Slot order {order_id} is not sent: the runner is closing the "
-                "position before a stop",
-                color=LogColor.YELLOW,
+                f"[{key}] Slot order {order_id} is not sent: {why}", color=LogColor.YELLOW
             )
             return True
-        if key not in self._frozen:
+        quarantined = key in self._frozen
+        if quarantined:
+            if ctx is not None and ctx.protective_slots.is_guard(order_id):
+                return False
+        elif not self._plain_close(order):
             return False
-        if ctx is not None and ctx.protective_slots.is_guard(order_id):
+        if not (quarantined and listed) and self._closes_position(instrument_id, order):
             return False
-        if self._closes_position(instrument_id, order):
-            return False
-        self._closes.pop(str(order_id), None)
+        if str(order_id) in self._closes:
+            # Whoever asked for it is told that it did not go, and may ask for another.
+            self._closes[str(order_id)] = ""
         self._strategy.log.error(
-            f"[{key}] Order {order_id} is not sent: the instrument is quarantined",
+            f"[{key}] Order {order_id} is not sent: "
+            + (
+                "the instrument is quarantined"
+                if quarantined
+                else "it was built to close a position and would do more than close what is "
+                "held now"
+            ),
             color=LogColor.RED,
         )
         return True

@@ -17,6 +17,7 @@ import pytest
 pytest.importorskip("nautilus_trader")
 
 from custos_toolkit_nautilus.adapter.protective_slots import StopAction  # noqa: E402
+from custos_toolkit_nautilus.adapter.sltp_mode import SLTPMode  # noqa: E402
 from custos_toolkit_nautilus.adapter.strategy_core import BlockReason  # noqa: E402
 from nautilus_trader.model import OrderSide, TimeInForce  # noqa: E402
 
@@ -52,6 +53,8 @@ from tests.toolkit.test_protective_slots_on_engine import (  # noqa: E402
 D = Decimal
 _MANUAL = (BlockReason.MANUAL, None)
 _THE_CLOSE = [("MARKET", "SELL", "FILLED")]
+_SCRIPTS = {"quarantined": _ENTER_AND_FAIL, "not quarantined": {0: _enter("600")}}
+_scripts = pytest.mark.parametrize("script", _SCRIPTS.values(), ids=_SCRIPTS)
 
 
 def _holding(s: _Watched) -> list:
@@ -175,7 +178,10 @@ def test_a_close_under_way_gives_no_leave_to_the_strategys_own_orders(
     assert seen == {"answer": False, "held": [D("6")]}
 
 
-def test_a_close_sent_on_when_less_is_held_is_refused_and_not_taken_for_sent(tmp_path) -> None:
+@_scripts
+def test_a_close_sent_on_when_less_is_held_is_refused_and_not_taken_for_sent(
+    tmp_path, script
+) -> None:
     """It would turn the position over. The next one is for what is there, in the plain form
     again: the one attempt was not spent."""
     directory = _private(tmp_path.resolve() / "checkpoint")
@@ -203,7 +209,7 @@ def test_a_close_sent_on_when_less_is_held_is_refused_and_not_taken_for_sent(tmp
         _contain(s)
         _later(s, 1, "look", lambda: seen.update(sent=_sent_since(s, seen), left=_held(s)))
 
-    strategy = _Reduces(_config(tmp_path), _ENTER_AND_FAIL, _PRICES, {2: ask})
+    strategy = _Reduces(_config(tmp_path), script, _PRICES, {2: ask})
     strategy.declare_run_environment("testnet")
     strategy.declare_checkpoint_directory(directory)
     _run(_engine(strategy, _bars(5)))
@@ -275,7 +281,106 @@ def test_a_close_sent_on_after_the_position_is_gone_opens_nothing(tmp_path) -> N
     assert seen == {"held": [], "answers": [False], "after": []}
 
 
-def test_an_entry_refused_only_when_it_is_sent_on_is_taken_back(tmp_path) -> None:
+# The price falls through the stop at 90.
+_THROUGH_THE_STOP = ("100", "100", "85", "85")
+
+
+@_scripts
+def test_a_close_sent_on_after_the_stop_closed_the_position_opens_nothing(tmp_path, script) -> None:
+    """The stop fills while a runner's gate still has the close. That ends a quarantine by
+    itself, and an instrument that never was quarantined is no different: the close is an
+    order like any other by then, and would sell what nobody holds."""
+    directory = _private(tmp_path.resolve() / "checkpoint")
+    seen: dict = {}
+
+    def ask(s: _Watched, ctx) -> None:
+        (seen["stop"],) = _slot_stops(s, ctx)
+        ctx.order_tracker.record_reduce_only_refusal()
+        seen["asked"] = _holding(s)
+        _contain(s)
+
+    def late(s: _Watched, _ctx) -> None:
+        seen["the stop"] = s.cache.order(seen["stop"]).status.name
+        seen["held"], seen["reasons"] = _held(s), s.block_reasons
+        seen["answers"] = _send_on(s, seen["asked"])
+
+    strategy = _watched(tmp_path, directory, script, {2: ask, 4: late})
+    # The bar of index 3 takes the price through the stop.
+    engine = _engine(strategy, [*_bars(4), _THROUGH_THE_STOP, *[("85",) * 4] * 2])
+    try:
+        engine.run()
+        after = [p.signed_qty for p in strategy.cache.positions_open()]
+    finally:
+        engine.dispose()
+    assert (seen["the stop"], seen["held"], seen["reasons"]) == ("FILLED", [], frozenset())
+    assert (seen["answers"], after) == ([False], [])
+
+
+def test_a_close_sent_on_after_a_flatten_given_up_already_left_opens_nothing(tmp_path) -> None:
+    """The price is through the stop when the runner gives up, so the position leaves at the
+    market in that call, and the close the runner had asked for comes after it."""
+    directory = _private(tmp_path.resolve() / "checkpoint")
+    seen: dict = {}
+
+    def shut_down(s: _Watched, ctx) -> None:
+        ctx.order_tracker.record_reduce_only_refusal()
+        _flatten_and_cancel(s)
+        _later(s, 1000, "close", lambda: close(s, ctx))
+
+    def close(s: _Watched, ctx) -> None:
+        held = _holding(s)
+        s.close_all_positions_with_fallback(_INSTRUMENT.id)
+        del s.submit_order
+        ctx.protective_slots.see_price(D("85"), s.clock.timestamp_ns())
+        s.shutdown_incomplete()
+        _later(s, 1000, "lands", lambda: lands(s, held))
+
+    def lands(s: _Watched, held: list) -> None:
+        seen["held"], seen["answer"] = _held(s), s.submit_order(held[0])
+
+    strategy = _watched(tmp_path, directory, {0: _enter("600")}, {2: shut_down})
+    engine = _engine(strategy, _bars(6))
+    try:
+        engine.run()
+        after = [p.signed_qty for p in strategy.cache.positions_open()]
+    finally:
+        engine.dispose()
+    assert seen == {"held": [], "answer": False} and after == []
+
+
+def test_a_close_in_a_list_gets_no_leave_for_a_quarantined_instrument(tmp_path) -> None:
+    """Several in one list would each be measured against the whole position."""
+    directory = _private(tmp_path.resolve() / "checkpoint")
+    seen: dict = {}
+
+    def ask(s: _Watched, ctx) -> None:
+        ctx.order_tracker.record_reduce_only_refusal()
+        held = _holding(s)
+        _contain(s)
+        del s.submit_order
+        seen["answer"] = s.submit_order_list(held)
+        seen["after"] = (
+            ctx.order_tracker.plain_close_submitted,
+            ctx.order_tracker.close_order_ids,
+        )
+        _later(s, 1, "look", lambda: seen.update(held=_held(s)))
+
+    strategy = _watched(tmp_path, directory, _ENTER_AND_FAIL, {2: ask})
+    _run(_engine(strategy, _bars(4)))
+    assert seen == {"answer": False, "after": (False, []), "held": [D("6")]}
+
+
+def _reservation(ctx) -> tuple[bool, bool, bool]:
+    """What an entry on its way holds: its order, its signal and its capital."""
+    return (
+        ctx.order_tracker.entry_order_id is not None,
+        ctx.position_tracker.pending_signal is not None,
+        ctx.allocated_capital > 0,
+    )
+
+
+@pytest.mark.parametrize("call", ["one by one", "as a list"])
+def test_an_entry_refused_only_when_it_is_sent_on_is_taken_back(tmp_path, call) -> None:
     """The strategy was told that it went: what it reserved is returned, and no fill of it is
     waited for."""
     directory = _private(tmp_path.resolve() / "checkpoint")
@@ -284,18 +389,15 @@ def test_an_entry_refused_only_when_it_is_sent_on_is_taken_back(tmp_path) -> Non
     def hold(s: _Watched, _ctx) -> None:
         seen["held"] = _holding(s)
 
-    def look(ctx) -> tuple:
-        return (
-            ctx.order_tracker.entry_order_id is not None,
-            ctx.position_tracker.pending_signal is not None,
-            ctx.allocated_capital > 0,
-        )
-
     def sent_on(s: _Watched, ctx) -> None:
-        seen["while held"] = look(ctx)
+        seen["while held"] = _reservation(ctx)
         _quarantine_now(s, ctx)
-        seen["answers"] = _send_on(s, seen["held"])
-        seen["after"] = look(ctx)
+        if call == "as a list":
+            del s.submit_order
+            seen["answers"] = [s.submit_order_list(seen["held"])]
+        else:
+            seen["answers"] = _send_on(s, seen["held"])
+        seen["after"] = _reservation(ctx)
 
     strategy = _watched(tmp_path, directory, {0: _enter("600")}, {-1: hold, 1: sent_on})
     _run(_engine(strategy, _bars(4)))
@@ -338,10 +440,6 @@ def _resting(s: _Watched, ctx) -> list[tuple[Decimal, Decimal]]:
     """What rests of the strategy's slot orders, guards among them."""
     stops = [s.cache.order(order_id) for order_id in _slot_stops(s, ctx)]
     return [(o.quantity.as_decimal(), o.trigger_price.as_decimal()) for o in stops]
-
-
-_SCRIPTS = {"quarantined": _ENTER_AND_FAIL, "not quarantined": {0: _enter("600")}}
-_scripts = pytest.mark.parametrize("script", _SCRIPTS.values(), ids=_SCRIPTS)
 
 
 def _guarded_at(script) -> Decimal:
@@ -683,3 +781,138 @@ def test_the_directory_is_optional_for_all_of_it(tmp_path) -> None:
     strategy = _Watched(_config(tmp_path), {0: _enter("600")}, _PRICES, {2: shut_down})
     _run(_engine(strategy, _bars(5)))
     assert seen["rests"] == [(D("6"), D("90.0"))]
+
+
+# ---- a slot order sent on after its slot forgot it ---------------------------------------------
+
+
+@_scripts
+@pytest.mark.parametrize("how", ["a bar", "a flatten given up"])
+def test_a_slot_order_its_slot_forgot_does_not_go_out_beside_the_one_in_its_place(
+    tmp_path, script, how
+) -> None:
+    """A runner's gate still has the first one when the slot looks again: nothing of it is
+    at the venue, so another is asked for. Both arrive, and one stop is what rests."""
+    directory = _private(tmp_path.resolve() / "checkpoint")
+    seen: dict = {}
+
+    def lose_the_stop(s: _Watched, ctx) -> None:
+        for order_id in _slot_stops(s, ctx):
+            s._venue_cancel_order(order_id, None, None)
+        _later(s, 1, "ask", lambda: ask(s, ctx))
+
+    def ask(s: _Watched, ctx) -> None:
+        held = _holding(s)
+        s._protective_stops.maintain(ctx)
+        if how == "a bar":
+            s.clock.set_time_alert_ns(
+                "a-minute-later",
+                s.clock.timestamp_ns() + 60_000_000_000,
+                callback=lambda _event: again(s, ctx, held),
+            )
+        else:
+            s.prepare_shutdown("flatten")
+            s.shutdown_incomplete()
+            send(s, ctx, held)
+
+    def again(s: _Watched, ctx, held: list) -> None:
+        s._protective_stops.maintain(ctx)
+        send(s, ctx, held)
+
+    def send(s: _Watched, ctx, held: list) -> None:
+        seen["asked for"] = len(held)
+        seen["answers"] = _send_on(s, held)
+        seen["known"] = [str(o) for o in ctx.protective_slots.tracked_order_ids()]
+        seen["second"] = str(held[-1].client_order_id)
+        _later(s, 1, "look", lambda: seen.update(rests=[q for q, _ in _resting(s, ctx)]))
+
+    strategy = _watched(tmp_path, directory, script, {2: lose_the_stop})
+    _run(_engine(strategy, _bars(4)))
+    assert (seen["asked for"], seen["answers"]) == (2, [False, None])
+    assert seen["known"] == [seen["second"]], "the refusal takes nothing from the other"
+    assert seen["rests"] == [D("6")]
+
+
+# ---- what a flatten and its end leave alone ------------------------------------------------------
+
+
+def test_neither_a_fill_nor_a_timer_places_a_stop_during_a_flatten(tmp_path) -> None:
+    """An entry on its way when the shutdown is declared fills into a position whose stop is
+    being cancelled, and the check of the coverage an earlier fill had armed comes due. No
+    stop is even asked for: a runner's order gate would reserve for it."""
+    directory = _private(tmp_path.resolve() / "checkpoint")
+    seen: dict = {}
+
+    def add(s: _Watched, ctx) -> None:
+        s.submit_order(_market(s, OrderSide.BUY, "2"))
+        _later(s, 900, "shutdown", lambda: shut_down(s, ctx))
+
+    def shut_down(s: _Watched, ctx) -> None:
+        s.submit_order(_market(s, OrderSide.BUY, "1"))
+        ctx.protective_slots.repair_deadlines.clear()
+        cover, start = s._protective_stops._cover, s.clock.timestamp_ns()
+        seen["looked at"] = []
+
+        def looked(of, name: str) -> None:
+            seen["looked at"].append((s.clock.timestamp_ns() - start) // 1_000_000)
+            cover(of, name)
+
+        s._protective_stops._cover = looked
+        submit, seen["asked for"] = s.submit_order, []
+
+        def asked(order):
+            seen["asked for"].append(order.order_type.name)
+            return submit(order)
+
+        s.submit_order = asked
+        _shut_down_flat(s, seen, every_ms=500)
+
+    strategy = _watched(tmp_path, directory, {0: _enter("600")}, {2: add})
+    engine = _engine(strategy, _bars(5))
+    try:
+        engine.run()
+        sent, held = _sent_since(strategy, seen), _held(strategy)
+        reasons = strategy.block_reasons
+    finally:
+        engine.dispose()
+    assert 100 in seen["looked at"], "the timer came due before the close"
+    assert seen["asked for"] == []
+    assert (sent, held) == (_THE_CLOSE, []) and _QUARANTINED not in reasons
+    assert seen["calls"][-2:] == ["close", "flat"]
+
+
+@pytest.mark.parametrize("resumed", [False, True])
+def test_new_risk_stays_paused_once_a_flatten_was_given_up(tmp_path, resumed) -> None:
+    """Also where somebody had resumed the strategy during the flatten."""
+    directory = _private(tmp_path.resolve() / "checkpoint")
+    seen: dict = {}
+
+    def shut_down(s: _Watched, _ctx) -> None:
+        _flatten_and_cancel(s)
+        if resumed:
+            s.resume()
+        seen["before"] = s.block_reasons
+        s.shutdown_incomplete()
+        seen["after"], seen["policy"] = s.block_reasons, s._shutdown_position_policy
+
+    strategy = _watched(tmp_path, directory, {0: _enter("600")}, {2: shut_down})
+    _run(_engine(strategy, _bars(4)))
+    assert seen["before"] == (frozenset() if resumed else frozenset({_MANUAL}))
+    assert (seen["after"], seen["policy"]) == (frozenset({_MANUAL}), "preserve")
+
+
+def test_in_another_mode_a_flatten_given_up_places_no_slot_stop(tmp_path) -> None:
+    """There the slots protect nothing, whatever they may hold."""
+    seen: dict = {}
+
+    def shut_down(s: _Watched, _ctx) -> None:
+        _flatten_and_cancel(s)
+        _known_before(s, seen)
+        mode, s._mode = s._mode, SLTPMode.EXCHANGE
+        s.shutdown_incomplete()
+        s._mode = mode
+        seen["sent"], seen["policy"] = _sent_since(s, seen), s._shutdown_position_policy
+
+    strategy = _Watched(_config(tmp_path), {0: _enter("600")}, _PRICES, {2: shut_down})
+    _run(_engine(strategy, _bars(4)))
+    assert (seen["sent"], seen["policy"]) == ([], "preserve")

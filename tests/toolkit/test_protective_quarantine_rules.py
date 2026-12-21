@@ -14,14 +14,19 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 
 import pytest
+from custos_toolkit_nautilus.adapter.coordinators import OrderReconciler
 from custos_toolkit_nautilus.adapter.protective_checkpoint import (
     CHECKPOINT_NAME,
     decode_checkpoint,
     encode_checkpoint,
 )
 from custos_toolkit_nautilus.adapter.protective_judgement import Finding
-from custos_toolkit_nautilus.adapter.protective_order_ids import owner_token
+from custos_toolkit_nautilus.adapter.protective_order_ids import (
+    owner_token,
+    parse_slot_order_id,
+)
 from custos_toolkit_nautilus.adapter.protective_slots import POSITION_SLOT
+from custos_toolkit_nautilus.adapter.sltp_mode import SLTPMode
 from nautilus_trader.model import ClientOrderId, InstrumentId, OrderSide, OrderType, StrategyId
 
 from tests.toolkit._protective_harness import (
@@ -545,6 +550,151 @@ def test_closes_still_working_count_against_what_is_held(tmp_path) -> None:
     h._checkpoint.close_built(fourth)
     close(first)  # cancelled with one unfilled
     assert not refuses(h.instrument.id, fourth), "nothing is working"
+
+
+@pytest.mark.parametrize("quarantined", [True, False])
+def test_a_close_the_cache_has_already_is_not_counted_twice(tmp_path, quarantined) -> None:
+    """Whoever stands between may have put it there before it is submitted."""
+    h = _quarantined(tmp_path)[0] if quarantined else _long_of_two(tmp_path)[0]
+    held = h.position.quantity
+    whole = _order(h, OrderSide.SELL, str(held))
+    h.orders[whole.client_order_id] = whole
+    h._checkpoint.close_built(whole)
+    assert not h._checkpoint.refuses_order(h.instrument.id, whole)
+    more = _order(h, OrderSide.SELL, "1")
+    h._checkpoint.close_built(more)
+    assert h._checkpoint.refuses_order(h.instrument.id, more), "the first one is working"
+
+
+def test_a_close_in_a_list_has_no_leave_and_loses_none(tmp_path) -> None:
+    h, _directory, _stop, _ = _quarantined(tmp_path)
+    refuses = h._checkpoint.refuses_order
+    one, other = _order(h, OrderSide.SELL, "2"), _order(h, OrderSide.SELL, "2")
+    for order in (one, other):
+        h._checkpoint.close_built(order)
+    assert refuses(h.instrument.id, one, listed=True)
+    assert not refuses(h.instrument.id, other)
+
+
+@pytest.mark.parametrize(
+    ("side", "quantity", "goes"),
+    [
+        (OrderSide.SELL, "2", True),
+        (OrderSide.SELL, "1", True),
+        (OrderSide.SELL, "2.001", False),
+        (OrderSide.BUY, "1", False),
+    ],
+)
+@pytest.mark.parametrize("listed", [False, True])
+def test_a_plain_close_is_measured_with_nothing_quarantined_too(
+    tmp_path, side, quantity, goes, listed
+) -> None:
+    h, _directory, _stop = _long_of_two(tmp_path)
+    refuses = h._checkpoint.refuses_order
+    order = _order(h, side, quantity)
+    assert not refuses(h.instrument.id, order, listed=listed), "an order like any other"
+    h._checkpoint.close_built(order)
+    assert refuses(h.instrument.id, order, listed=listed) is not goes
+    # What was refused once was given up: a position opened since is not its to close.
+    h.position.quantity, h.position.is_long = D("5"), side is OrderSide.SELL
+    assert refuses(h.instrument.id, order) is not goes
+
+
+def test_a_plain_close_of_another_instrument_or_of_nothing_is_refused(tmp_path) -> None:
+    h, _directory, _stop = _long_of_two(tmp_path)
+    _second_instrument(h)
+    refuses = h._checkpoint.refuses_order
+    order = _order(h, OrderSide.SELL, "1")
+    h._checkpoint.close_built(order)
+    h.positions.append(NS(**{**vars(h.position), "instrument_id": _ETH}))
+    assert refuses(_ETH, order)
+    order = _order(h, OrderSide.SELL, "1")
+    h._checkpoint.close_built(order)
+    _gone(h)
+    assert refuses(h.instrument.id, order)
+
+
+def test_a_reduce_only_close_is_the_venues_to_measure(tmp_path) -> None:
+    """It cannot open anything, and what the cache says of the position may lag."""
+    h, _directory, _stop = _long_of_two(tmp_path)
+    order = _order(h, OrderSide.SELL, "3")
+    order.is_reduce_only = True
+    h._checkpoint.close_built(order)
+    assert not h._checkpoint.refuses_order(h.instrument.id, order)
+
+
+@pytest.mark.parametrize("mode", [m for m in SLTPMode if not m.uses_strategy_stops])
+def test_in_another_mode_a_close_goes_out_as_before(tmp_path, mode) -> None:
+    h, _directory, _stop = _long_of_two(tmp_path)
+    h._mode = mode
+    order = _order(h, OrderSide.SELL, "9")
+    h._checkpoint.close_built(order)
+    assert not h._checkpoint.refuses_order(h.instrument.id, order)
+
+
+def test_a_slot_order_nobody_tracks_is_refused_and_a_tracked_one_is_not(tmp_path) -> None:
+    h, _directory, stop = _long_of_two(tmp_path)
+    slots, refuses = h.ctx.protective_slots, h._checkpoint.refuses_order
+    assert not refuses(h.instrument.id, stop)
+    slots.retire_order(stop.client_order_id)
+    assert not refuses(h.instrument.id, stop), "still one of its own, on its way out"
+    slots.detach_order(stop.client_order_id)
+    assert refuses(h.instrument.id, stop)
+    theirs = _order(h, OrderSide.SELL, "1")
+    theirs.client_order_id = ClientOrderId(
+        replace(
+            parse_slot_order_id(str(stop.client_order_id)), owner=owner_token("Other-001")
+        ).encode()
+    )
+    assert not refuses(h.instrument.id, theirs), "nothing says it is a slot's here"
+
+
+# ---- what a refused order takes back ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("reduce_only", [False, True])
+def test_only_a_plain_close_gives_the_one_plain_attempt_back(tmp_path, reduce_only) -> None:
+    """After the plain one was spent an exit goes out reduce-only again. That one being
+    refused here says nothing about the plain one, which did reach the venue."""
+    h, _directory, _stop = _long_of_two(tmp_path)
+    tracker = h.ctx.order_tracker
+    tracker.record_reduce_only_refusal()
+    tracker.mark_plain_close_submitted()
+    order = _order(h, OrderSide.SELL, "2")
+    order.is_reduce_only = reduce_only
+    tracker.add_close_order(order.client_order_id)
+    OrderReconciler(h).settle_withheld(h.ctx, order)
+    assert tracker.plain_close_submitted is reduce_only
+    assert tracker.close_order_ids == [] and tracker.reduce_only_refused
+
+
+def test_an_order_that_is_no_close_gives_no_attempt_back(tmp_path) -> None:
+    h, _directory, _stop = _long_of_two(tmp_path)
+    h.ctx.order_tracker.mark_plain_close_submitted()
+    OrderReconciler(h).settle_withheld(h.ctx, _order(h, OrderSide.SELL, "2"))
+    assert h.ctx.order_tracker.plain_close_submitted
+
+
+@pytest.mark.parametrize("tracked", [True, False])
+def test_an_entry_taken_back_is_no_reversal_any_more(tmp_path, tracked) -> None:
+    """The next close of the position would otherwise be taken for the entry's first half.
+    An order that is not the entry leaves the entry's flag alone."""
+    h, _directory, _stop = _long_of_two(tmp_path)
+    order = _order(h, OrderSide.SELL, "4")
+    entry = order if tracked else _order(h, OrderSide.SELL, "4")
+    h.ctx.order_tracker.set_entry_order(entry.client_order_id, -1)
+    h.ctx.pending_entry_is_reversal = True
+    OrderReconciler(h).settle_withheld(h.ctx, order)
+    assert h.ctx.pending_entry_is_reversal is not tracked
+    assert (h.ctx.order_tracker.entry_order_id is None) is tracked
+
+
+def test_an_order_taken_back_leaves_no_signal_behind(tmp_path) -> None:
+    h, _directory, stop = _long_of_two(tmp_path)
+    order = _order(h, OrderSide.SELL, "2")
+    h._order_signal_map = {str(order.client_order_id): "s-1", str(stop.client_order_id): "s-2"}
+    OrderReconciler(h).settle_withheld(h.ctx, order)
+    assert h._order_signal_map == {str(stop.client_order_id): "s-2"}
 
 
 def test_closes_of_another_instrument_do_not_count_against_this_one(tmp_path) -> None:
