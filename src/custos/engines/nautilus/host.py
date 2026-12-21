@@ -2545,6 +2545,10 @@ class NtTradingNodeHost:
                     )
         except BaseException:
             self._stopping.discard(deployment_instance_id)
+            if deployment_instance_id not in self._active_nodes and task.done():
+                # The run ended while the policy ran. Its done-callback left the node to
+                # this stop, which will not come to releasing it.
+                self._dispose_node(deployment_instance_id, runtime.node)
             raise
         stopped_gracefully = True
         run_task_failed = False
@@ -4169,6 +4173,11 @@ class NtTradingNodeHost:
                         error_type=type(error).__name__,
                     )
         elif runtime is not None and runtime.task is task:
+            if deployment_instance_id not in self._stopping:
+                # Nobody stops a node that is gone, so it is disposed of here: until then
+                # its strategy holds on to what the instance's next run needs, the lock of
+                # its checkpoint directory. A stop under way reads the account first.
+                self._dispose_node(deployment_instance_id, runtime.node)
             self._retire_opening_observation(deployment_instance_id)
             self._active_nodes.pop(deployment_instance_id, None)
             self._containment_confirmed.discard(deployment_instance_id)
