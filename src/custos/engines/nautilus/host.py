@@ -2828,12 +2828,18 @@ class NtTradingNodeHost:
                     pause()
 
         if policy.position_policy == "flatten":
-            await self._flatten_and_confirm_shutdown(
-                deployment_instance_id,
-                runtime,
-                strategies,
-                timeout_secs=policy.confirmation_timeout_secs,
-            )
+            try:
+                await self._flatten_and_confirm_shutdown(
+                    deployment_instance_id,
+                    runtime,
+                    strategies,
+                    timeout_secs=policy.confirmation_timeout_secs,
+                )
+            except BaseException:
+                # Timed out, failed or cancelled: the node runs on, and the position may
+                # still be there with its stops already withdrawn.
+                self._give_up_flatten(deployment_instance_id, strategies)
+                raise
         else:
             await self._preserve_and_confirm_shutdown(
                 deployment_instance_id,
@@ -2841,6 +2847,31 @@ class NtTradingNodeHost:
                 strategies,
                 timeout_secs=policy.confirmation_timeout_secs,
             )
+
+    @staticmethod
+    def _give_up_flatten(deployment_instance_id: str, strategies: tuple) -> None:
+        """Tell the strategies that the flatten they were told of is over and unfinished, so
+        that they protect again what is still held. Never raises: whoever asked for the stop
+        has to hear why it ended."""
+        for strategy in strategies:
+            incomplete = getattr(strategy, "shutdown_incomplete", None)
+            if not callable(incomplete):
+                continue
+            try:
+                incomplete()
+            except Exception as exc:  # noqa: BLE001 - the stop's own failure outranks this
+                _log.error(
+                    "nt_shutdown_flatten_give_up_failed",
+                    deployment_instance_id=deployment_instance_id,
+                    strategy=type(strategy).__name__,
+                    error_type=type(exc).__name__,
+                )
+            else:
+                _log.warning(
+                    "nt_shutdown_flatten_given_up",
+                    deployment_instance_id=deployment_instance_id,
+                    strategy=type(strategy).__name__,
+                )
 
     @staticmethod
     def _open_venue_state(runtime: _NodeRuntime) -> tuple[list, list]:
