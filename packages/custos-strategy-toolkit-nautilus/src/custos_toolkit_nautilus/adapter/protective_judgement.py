@@ -360,6 +360,11 @@ def recorded_stop(section: SectionRecord, held: HeldPosition) -> Decimal | None:
 
     A section whose position the venue has closed since has no position any more. One on the
     same side opened later is another position, and what the slots say is not about it.
+
+    That is known only of a close the strategy saw. If its stop closed the position while
+    nothing ran, and somebody opened one on the same side by hand, the section still has the
+    first one, and its stop price is taken for the second. Where the market is past that
+    price by then, the stop placed there closes the second position at once.
     """
     then = section.position
     if then is None or (then.side == "LONG") != held.is_long:

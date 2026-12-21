@@ -7,6 +7,7 @@ or the single-writer lock.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import stat
@@ -21,6 +22,7 @@ from custos_toolkit_nautilus.adapter.protective_checkpoint import (
     LOCK_NAME,
     Checkpoint,
     CheckpointDirectoryError,
+    CheckpointDirectoryUnreadable,
     CheckpointLock,
     CheckpointLocked,
     CheckpointUnreadable,
@@ -496,6 +498,87 @@ def test_an_existing_lock_file_writable_by_its_group_refuses_the_directory(
     path.chmod(0o660)
     with pytest.raises(CheckpointDirectoryError, match="writable by group"):
         check_directory(directory)
+
+
+# ---- what could not be looked at, apart from what is unfit ---------------------------
+
+
+# A path the system would not show. Asked again, or once somebody saw to it, it may.
+_NOT_SHOWN = [errno.EIO, errno.ESTALE, errno.ENOENT, errno.EACCES, errno.EPERM, errno.EMFILE]
+# Answers that say what the path is: a link where none may be, or a file for a directory.
+_SHOWN = [errno.ELOOP, errno.ENOTDIR, errno.ENAMETOOLONG]
+
+
+def _lstat_fails(monkeypatch: pytest.MonkeyPatch, at: Path, code: int) -> None:
+    real = Path.lstat
+
+    def lstat(self: Path) -> os.stat_result:
+        if self == at:
+            raise OSError(code, os.strerror(code))
+        return real(self)
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+
+
+def _open_fails(monkeypatch: pytest.MonkeyPatch, name: str, code: int) -> None:
+    real = os.open
+
+    def opened(path, *args, **kwargs):
+        if Path(path).name == name:
+            raise OSError(code, os.strerror(code))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(checkpoint_module.os, "open", opened)
+
+
+_LOOKS = {
+    "the directory": lambda patch, d, code: _lstat_fails(patch, d, code),
+    "a parent": lambda patch, d, code: _lstat_fails(patch, d.parent, code),
+    "the lock file": lambda patch, d, code: _open_fails(patch, LOCK_NAME, code),
+    "the checkpoint": lambda patch, d, code: _open_fails(patch, CHECKPOINT_NAME, code),
+}
+
+
+@pytest.mark.parametrize("fails", _LOOKS.values(), ids=_LOOKS)
+@pytest.mark.parametrize("code", [*_NOT_SHOWN, *_SHOWN], ids=errno.errorcode.get)
+def test_a_path_that_was_not_shown_is_told_from_one_that_is_unfit(
+    directory: Path, monkeypatch: pytest.MonkeyPatch, fails, code
+) -> None:
+    (directory / CHECKPOINT_NAME).touch(mode=0o600)
+    (directory / LOCK_NAME).touch(mode=0o600)
+    absent = code == errno.ENOENT and fails in (_LOOKS["the lock file"], _LOOKS["the checkpoint"])
+    fails(monkeypatch, directory, code)
+    if absent:  # neither has to be there
+        assert check_directory(directory) == directory
+        return
+    with pytest.raises(CheckpointDirectoryError) as refused:
+        check_directory(directory)
+    assert isinstance(refused.value, CheckpointDirectoryUnreadable) is (code in _NOT_SHOWN)
+    assert os.strerror(code) in refused.value.reason
+
+
+@pytest.mark.parametrize(("code", "unreadable"), [(errno.EIO, True), (errno.ELOOP, False)])
+def test_the_files_and_the_directory_opened_are_told_apart_the_same_way(
+    directory: Path, monkeypatch: pytest.MonkeyPatch, code, unreadable
+) -> None:
+    opens = {
+        directory.name: lambda: checkpoint_module.CheckpointDirectory.open(directory),
+        LOCK_NAME: lambda: CheckpointLock.acquire(directory),
+        CHECKPOINT_NAME: lambda: read_checkpoint_file(directory),
+    }
+    for name, attempt in opens.items():
+        with monkeypatch.context() as patch:
+            _open_fails(patch, name, code)
+            with pytest.raises(CheckpointDirectoryError) as refused:
+                attempt()
+        assert isinstance(refused.value, CheckpointDirectoryUnreadable) is unreadable
+
+
+def test_a_directory_that_breaks_a_rule_is_not_called_unreadable(directory: Path) -> None:
+    directory.chmod(0o770)
+    with pytest.raises(CheckpointDirectoryError) as refused:
+        check_directory(directory)
+    assert type(refused.value) is CheckpointDirectoryError
 
 
 # ---- the lock ------------------------------------------------------------------------

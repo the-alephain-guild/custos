@@ -72,7 +72,9 @@ Being sent on late matters with nothing quarantined too. A close in its plain fo
 that is not reduce-only, is measured against the position whenever it arrives: the
 position may be gone by then, and the close would open the other side. So is the close of an
 exit signal, of all of the position or a part of it (``exit_built``): it goes as long as it
-only closes. A quarantine gives it no leave, for it is what the strategy decided. A slot
+only closes. A quarantine gives it no leave, for it is what the strategy decided. In a list
+no plain close goes: every order of it would be measured before any of them counts as
+working, and together they could sell more than is held. A slot
 order that is not one of its slots' any more is refused: another is in its place, or the
 position is gone.
 
@@ -1100,7 +1102,8 @@ class CheckpointKeeper:
         So it is if the start has not judged what it found and it is no slot's; if the
         instrument is quarantined and it is neither a guard nor a close the strategy built
         (``close_built``) and submitted by itself; and, quarantined or not, if it is such a
-        close, or an exit's (``exit_built``), in its plain form and would do more than close.
+        close, or an exit's (``exit_built``), in its plain form and came in a list or would do
+        more than close.
         All are known by their ids for as long as they are one: whoever stands between the
         strategy and the venue may send them on later. A slot order that no slot and no guard
         is known by any more is refused when it is sent on so late, and during the runner's
@@ -1135,7 +1138,7 @@ class CheckpointKeeper:
                 return False
         elif not self._plain_close(order):
             return False
-        no_leave = quarantined and (listed or str(order_id) in self._exits)
+        no_leave = listed or (quarantined and str(order_id) in self._exits)
         if not no_leave and self._closes_position(instrument_id, order):
             return False
         if str(order_id) in self._closes:
@@ -1146,6 +1149,8 @@ class CheckpointKeeper:
             + (
                 "the instrument is quarantined"
                 if quarantined
+                else "it was built to close a position, is not reduce-only and came in a list"
+                if listed
                 else "it was built to close a position and would do more than close what is "
                 "held now"
             ),

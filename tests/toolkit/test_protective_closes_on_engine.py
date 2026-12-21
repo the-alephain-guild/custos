@@ -370,6 +370,35 @@ def test_a_close_in_a_list_gets_no_leave_for_a_quarantined_instrument(tmp_path) 
     assert seen == {"answer": False, "after": (False, []), "held": [D("6")]}
 
 
+@pytest.mark.parametrize("built", ["_close_order_built", "_exit_order_built"])
+def test_plain_closes_in_one_list_never_open_the_other_side(tmp_path, built) -> None:
+    """With nothing quarantined. Each is less than what is held, both together are more, and
+    neither is working yet when the other is looked at. One by one they are measured."""
+    directory = _private(tmp_path.resolve() / "checkpoint")
+    seen: dict = {}
+
+    def ask(s: _Watched, _ctx) -> None:
+        def closes() -> list:
+            orders = [_market(s, OrderSide.SELL, "4") for _ in range(2)]
+            for order in orders:
+                getattr(s, built)(order)
+            return orders
+
+        seen["a list"] = s.submit_order_list(closes())
+        seen["held"] = _held(s)
+        seen["one by one"] = [s.submit_order(order) for order in closes()]
+
+    strategy = _watched(tmp_path, directory, {0: _enter("600")}, {2: ask})
+    engine = _engine(strategy, _bars(4))
+    try:
+        engine.run()
+        left = [p.signed_qty for p in strategy.cache.positions_open()]
+    finally:
+        engine.dispose()
+    assert seen == {"a list": False, "held": [D("6")], "one by one": [None, False]}
+    assert left == [2.0]
+
+
 def _reservation(ctx) -> tuple[bool, bool, bool]:
     """What an entry on its way holds: its order, its signal and its capital."""
     return (

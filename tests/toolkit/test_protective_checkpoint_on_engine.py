@@ -503,9 +503,13 @@ def test_resume_of_a_stopped_strategy_resumes_the_engine_too(
     assert strategy.block_reasons == frozenset({(BlockReason.QUARANTINED, str(_INSTRUMENT.id))})
 
 
-def test_stopping_writes_the_cancel_of_every_slot_stop(tmp_path) -> None:
+def test_stopping_to_flatten_writes_the_cancel_of_every_slot_stop(tmp_path) -> None:
     directory = _private(tmp_path.resolve() / "checkpoint")
-    strategy = _declared(tmp_path, directory, {0: _enter("600")})
+
+    def shut_down(s: _Scripted, _ctx, _bar) -> None:
+        s.prepare_shutdown("flatten")
+
+    strategy = _declared(tmp_path, directory, {0: _enter("600"), 1: shut_down})
     engine = _engine(strategy)
     try:
         engine.run()

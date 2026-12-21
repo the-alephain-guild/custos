@@ -259,6 +259,7 @@ def test_a_reset_ends_a_flattening_shutdowns_leave_to_cancel(tmp_path, forgets_t
 
     def first(s: _Scripted, _ctx, _bar) -> None:
         s.prepare_shutdown("flatten")
+        s.close_all_positions_with_fallback(_INSTRUMENT.id)
 
     def second(s: _Scripted, ctx, _bar) -> None:
         ids = _slot_stops(s, ctx)
@@ -599,8 +600,10 @@ def test_a_reset_run_starts_with_the_checkpoint_of_its_own_events(tmp_path) -> N
         keeper.writer = write_checkpoint_file
         strategy._script = {}
         engine.run()
+        # The simulated venue lost the position with the reset, which nothing confirms.
         (section,) = _read(directory, strategy).sections
-        assert section.state == "flat" and section.intents == () and section.orders == ()
+        assert section.state == "quarantined" and section.intents == ()
+        assert [(o.order_id, o.cancel_requested) for o in section.orders] == [(seen[0], False)]
     finally:
         engine.dispose()
     assert (directory / CHECKPOINT_NAME).exists()

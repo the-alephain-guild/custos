@@ -78,6 +78,26 @@ class CheckpointDirectoryError(CheckpointError):
         self.reason = reason
 
 
+class CheckpointDirectoryUnreadable(CheckpointDirectoryError):
+    """The directory, one above it or a file in it could not be looked at: the system gave an
+    error, access was denied, or the path is not there. No rule is known to be broken, and
+    the same question may be answered later: once the disk answers, the volume is mounted
+    or somebody put the permissions right. Nothing may be kept there until it is."""
+
+
+# Errors that say what a path is, and so that it is unfit: a link where none may be, a file
+# where a directory has to be, a name no directory has.
+_UNFIT_ERRNOS = frozenset({errno.ELOOP, errno.ENOTDIR, errno.ENAMETOOLONG})
+
+
+def _not_shown(path: Path, attempt: str, error: OSError) -> CheckpointDirectoryError:
+    """What to raise for a path that could not be ``attempt``-ed."""
+    kind = (
+        CheckpointDirectoryError if error.errno in _UNFIT_ERRNOS else CheckpointDirectoryUnreadable
+    )
+    return kind(path, f"cannot be {attempt} ({error.strerror})")
+
+
 class CheckpointLocked(CheckpointError):
     """Another writer holds the directory's lock."""
 
@@ -543,7 +563,8 @@ def _absolute(path: str | os.PathLike[str]) -> Path:
 
 
 def check_directory(path: str | os.PathLike[str], *, uid: int | None = None) -> Path:
-    """Return ``path`` if it may hold the checkpoint, else raise ``CheckpointDirectoryError``.
+    """Return ``path`` if it may hold the checkpoint, else raise ``CheckpointDirectoryError``:
+    its subclass ``CheckpointDirectoryUnreadable`` where that could not be found out.
 
     ``uid`` is the user the files must belong to; this process's by default.
     """
@@ -552,7 +573,7 @@ def check_directory(path: str | os.PathLike[str], *, uid: int | None = None) -> 
     try:
         value = directory.lstat()
     except OSError as exc:
-        raise CheckpointDirectoryError(directory, f"cannot be read ({exc.strerror})") from None
+        raise _not_shown(directory, "read", exc) from None
     if not stat.S_ISDIR(value.st_mode):
         raise CheckpointDirectoryError(directory, "not a directory")
     if not _owner_ok(value.st_uid, owner):
@@ -563,7 +584,7 @@ def check_directory(path: str | os.PathLike[str], *, uid: int | None = None) -> 
         try:
             value = parent.lstat()
         except OSError as exc:
-            raise CheckpointDirectoryError(parent, f"cannot be read ({exc.strerror})") from None
+            raise _not_shown(parent, "read", exc) from None
         if not stat.S_ISDIR(value.st_mode):
             raise CheckpointDirectoryError(parent, "a parent is not a directory")
         if not _owner_ok(value.st_uid, owner):
@@ -578,7 +599,7 @@ def check_directory(path: str | os.PathLike[str], *, uid: int | None = None) -> 
         except FileNotFoundError:
             continue
         except OSError as exc:
-            raise CheckpointDirectoryError(existing, f"cannot be opened ({exc.strerror})") from None
+            raise _not_shown(existing, "opened", exc) from None
         try:
             _check_open_file(fd, existing, owner)
         finally:
@@ -617,16 +638,14 @@ class CheckpointDirectory:
         try:
             fd = os.open(directory, _DIRECTORY_FLAGS)
         except OSError as exc:
-            raise CheckpointDirectoryError(directory, f"cannot be opened ({exc.strerror})") from None
+            raise _not_shown(directory, "opened", exc) from None
         try:
             check_directory(directory, uid=owner)
             opened = os.fstat(fd)
             try:
                 named = os.lstat(directory)
             except OSError as exc:
-                raise CheckpointDirectoryError(
-                    directory, f"cannot be read ({exc.strerror})"
-                ) from None
+                raise _not_shown(directory, "read", exc) from None
             # The directory checked is the one held open.
             if (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino):
                 raise CheckpointDirectoryError(directory, "replaced while it was opened")
@@ -681,7 +700,7 @@ def read_checkpoint_file(
         except FileNotFoundError:
             return None
         except OSError as exc:
-            raise CheckpointDirectoryError(path, f"cannot be opened ({exc.strerror})") from None
+            raise _not_shown(path, "opened", exc) from None
     try:
         _check_open_file(fd, path, owner)
         chunks: list[bytes] = []
@@ -759,9 +778,7 @@ class CheckpointLock:
                     LOCK_NAME, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=directory_fd
                 )
             except OSError as exc:
-                raise CheckpointDirectoryError(
-                    path, f"cannot be opened ({exc.strerror})"
-                ) from None
+                raise _not_shown(path, "opened", exc) from None
         try:
             _check_open_file(fd, path, owner)
             try:

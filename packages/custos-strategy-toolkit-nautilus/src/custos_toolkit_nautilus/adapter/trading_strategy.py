@@ -445,7 +445,8 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         Only venues whose adapter fails the node's start when the start-up
         reconciliation query fails may be declared (``RECONCILIATION_CONFIRMING_VENUES``):
         for others a started node does not show that the query succeeded. Called
-        before the strategy starts; the same venue may be declared again.
+        before the strategy starts; the same venue may be declared again. It is about that
+        one start: the same strategy started again goes without.
         """
         self._refuse_after_start("declare_reconciliation_confirmed")
         if venue not in RECONCILIATION_CONFIRMING_VENUES:
@@ -513,9 +514,10 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         params: Any = None,
     ) -> Any:
         """Submit a list of orders, or none of them if one is refused (see
-        ``submit_order``). For a quarantined instrument that is any order but a guard: a
-        closing order goes out by itself only. NautilusTrader takes a plain sequence of
-        orders or an object that holds one as ``orders``."""
+        ``submit_order``). For a quarantined instrument that is any order but a guard. In
+        ``sl_tp_mode: strategy`` it is, for any instrument, a closing order of the strategy's
+        that is not reduce-only: such a close goes out by itself only. NautilusTrader takes a
+        plain sequence of orders or an object that holds one as ``orders``."""
         orders = getattr(order_list, "orders", order_list)
         if any(
             self._checkpoint.refuses_order(order.instrument_id, order, listed=True)
@@ -880,12 +882,12 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         """
         if self._started:
             # Only a reset leads to a second start, and a subclass's own on_reset may
-            # not have ended the last run's shutdown.
+            # not have ended the last run's shutdown. What was confirmed of the venue then
+            # says nothing of what it holds now.
             self._shutdown_position_policy = None
+            self._reconciliation_confirmed = None
         self._started = True
-        judges = (
-            self._mode.uses_strategy_stops and not self._protective_stops.recovery.goes_by_ids
-        )
+        judges = self._judges_its_start()
         judged = False
         try:
             self._open_checkpoint()
@@ -971,6 +973,11 @@ class NautilusTradingStrategy(NautilusStrategyCore):
                 self._shutdown_position_policy = "preserve"
             raise
 
+    def _judges_its_start(self) -> bool:
+        """Whether a start judges the slot stops it finds. It does wherever a position is
+        there after the run that opened it: not in a backtest or sandbox."""
+        return self._mode.uses_strategy_stops and not self._protective_stops.recovery.goes_by_ids
+
     def _open_checkpoint(self) -> None:
         """Open the declared checkpoint directory, if this mode uses one."""
         if self._checkpoint_directory is None:
@@ -993,14 +1000,24 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         at the end of the method so the sidecar ``/health`` no longer reports
         ``ready=True`` after the strategy stops. What the cleanup does to slot orders is
         one checkpoint event.
+
+        A run can end without its runner having asked for it: it failed, was cancelled, or
+        something in it asked the engine to shut down. Then nothing was declared with
+        ``prepare_shutdown``. In ``sl_tp_mode: strategy``, except in a backtest or sandbox,
+        what protects a position is kept as under ``preserve``: it outlives the run, and
+        nothing runs that would protect it otherwise. Only a declared ``flatten`` cancels
+        every order there.
         """
+        policy = self._shutdown_position_policy
+        if policy is None and self._judges_its_start():
+            policy = "preserve"
         with self._checkpoint.event():
             # snapshot-on-stop has been removed -- state is persisted by the framework via
             # on_save at trader.save() (stop/dispose) time (when save_state is enabled).
 
             # Clean up each pair
             for _, ctx in self._contexts.items():
-                if self._shutdown_position_policy == "preserve":
+                if policy == "preserve":
                     # A stopped live process must not leave future entry intent resting,
                     # but canceling protection would turn a deliberately preserved position
                     # into an unprotected one. Protection is told apart by what the venue
@@ -1039,7 +1056,11 @@ class NautilusTradingStrategy(NautilusStrategyCore):
             self.log.info(f"Strategy stopped: {len(self._contexts)} pairs", color=LogColor.YELLOW)
 
     def on_dispose(self) -> None:
-        """The strategy is done with: let go of the checkpoint directory's lock."""
+        """The strategy is done with: let go of the checkpoint directory's lock.
+
+        A subclass that overrides this must call ``super().on_dispose()``. The lock is let go
+        nowhere else once the run is over, so without it no later run in the same process can
+        take the directory, and each fails at its start until the process ends."""
         self._checkpoint.close()
 
     def _on_bar_risk_hygiene(self, bar: Bar) -> None:

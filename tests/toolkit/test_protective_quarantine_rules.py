@@ -590,15 +590,26 @@ def test_a_close_in_a_list_has_no_leave_and_loses_none(tmp_path) -> None:
 def test_a_plain_close_is_measured_with_nothing_quarantined_too(
     tmp_path, side, quantity, goes, listed
 ) -> None:
+    """By itself. In a list none goes, whatever it would do."""
     h, _directory, _stop = _long_of_two(tmp_path)
     refuses = h._checkpoint.refuses_order
     order = _order(h, side, quantity)
     assert not refuses(h.instrument.id, order, listed=listed), "an order like any other"
     h._checkpoint.close_built(order)
+    goes = goes and not listed
     assert refuses(h.instrument.id, order, listed=listed) is not goes
     # What was refused once was given up: a position opened since is not its to close.
     h.position.quantity, h.position.is_long = D("5"), side is OrderSide.SELL
     assert refuses(h.instrument.id, order) is not goes
+
+
+def test_a_reduce_only_close_may_come_in_a_list_with_nothing_quarantined(tmp_path) -> None:
+    """The venue keeps that one from opening the other side."""
+    h, _directory, _stop = _long_of_two(tmp_path)
+    order = _order(h, OrderSide.SELL, "2")
+    order.is_reduce_only = True
+    h._checkpoint.close_built(order)
+    assert not h._checkpoint.refuses_order(h.instrument.id, order, listed=True)
 
 
 def test_a_plain_close_of_another_instrument_or_of_nothing_is_refused(tmp_path) -> None:
