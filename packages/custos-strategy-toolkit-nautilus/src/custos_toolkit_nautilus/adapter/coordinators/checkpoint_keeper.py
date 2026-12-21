@@ -75,9 +75,12 @@ At a start nothing is committed before the recovery has judged what the file say
 (``after_recovery``): the file is what the judgement goes by, and until then the slots in
 memory are empty. Nor does anything of the strategy's own change what is at the venue
 before that, with or without a directory (``hold_until_judged``): its start hook runs
-first, and which instruments are quarantined is not known yet. An instrument judged by a
-run without a directory, or with a file that cannot be read, is quarantined in memory
-only.
+first, and which instruments are quarantined is not known yet. A start that fails before
+that leaves it so until a reset or the next start (``start_failed``): only the runner's
+flatten and an operator's ``emergency_close`` take anything down then. What
+NautilusTrader's own calls for closing a position send does not come by here at all; it
+only reduces. An instrument judged by a run without a directory, or with a file that
+cannot be read, is quarantined in memory only.
 
 A strategy reset and started again starts from the file, as a new one would. A
 quarantine the file does not know yet is the exception: the reset tries once more to
@@ -236,8 +239,10 @@ class CheckpointKeeper:
         # The closing orders the strategy built itself (close_built), each with the
         # instrument whose position it closes.
         self._closes: dict[str, str] = {}
-        # Whether a start is under way that has not judged what it finds yet.
+        # Whether a start has not judged what it finds yet, and whether it failed before it
+        # had and never will.
         self._unjudged = False
+        self._start_failed = False
 
     # ---- lifecycle ------------------------------------------------------------------
 
@@ -414,16 +419,29 @@ class CheckpointKeeper:
         asks for: which instrument is quarantined is not known yet. Only the slots' own
         orders and cancels, which the recovery decides, go out."""
         self._unjudged = True
+        self._start_failed = False
 
     def start_judged(self) -> None:
-        """The start's recovery is over, or the start failed: the strategy's calls are
-        judged by what is quarantined from here on."""
+        """The start's recovery is over: the strategy's calls are judged by what is
+        quarantined from here on."""
         self._unjudged = False
 
+    def start_failed(self) -> None:
+        """The start failed. If it had not judged what it found, it never will: what is held
+        back stays held back until a reset or the next start. Whoever closes the position
+        meanwhile still can: the cancels of the runner's flatten and of an operator's
+        ``emergency_close``, and the closes built for them, go out."""
+        self._start_failed = self._unjudged
+
+    def _start_keeps(self, instrument_id: InstrumentId) -> bool:
+        """Whether what rests for ``instrument_id`` stays because no start has judged it."""
+        return self._unjudged and not (self._start_failed and self._being_closed(instrument_id))
+
     def _refused_in_start(self, what: str) -> bool:
+        why = "its start failed" if self._start_failed else "the strategy is starting"
         self._strategy.log.error(
-            f"{what} is not sent: the strategy is starting, and nothing is changed at the "
-            "venue before the slot stops found are judged",
+            f"{what} is not sent: {why}, and nothing is changed at the venue before the slot "
+            "stops found are judged",
             color=LogColor.RED,
         )
         return True
@@ -902,7 +920,7 @@ class CheckpointKeeper:
         """Whether a cancel of all of ``instrument_id``'s orders may go out as one: the
         start has judged what it found, and it is not quarantined or its position is being
         closed."""
-        return not self._unjudged and (
+        return not self._start_keeps(instrument_id) and (
             str(instrument_id) not in self._frozen or self._being_closed(instrument_id)
         )
 
@@ -910,7 +928,7 @@ class CheckpointKeeper:
         """Whether cancels of ``order_ids`` are refused at the strategy's own calls, and said
         to be: one of them only reduces, and either the start has not judged what it found
         and the slots did not decide the cancel, or a quarantine keeps it."""
-        if self._unjudged and not order_ids <= self._written_cancels:
+        if self._start_keeps(instrument_id) and not order_ids <= self._written_cancels:
             kept = sorted(i for i in order_ids if self._only_reduces(instrument_id, i))
             if kept:
                 return self._refused_in_start(f"[{instrument_id}] A cancel of {', '.join(kept)}")
@@ -982,7 +1000,10 @@ class CheckpointKeeper:
         """``order``, about to be submitted, was built by the strategy to close the position
         of its instrument. It may go out for a quarantined one, whenever it arrives: whoever
         stands between the strategy and the venue may send it on later. The leave is this
-        order's alone (``_closes_position``), and gone once it was refused."""
+        order's alone (``_closes_position``), and gone once it was refused. After a start
+        that failed before it judged anything, only a flatten and an emergency close get it."""
+        if self._start_failed and not self._being_closed(order.instrument_id):
+            return
         cache = self._strategy.cache
         for key in list(self._closes):
             sent = cache.order(ClientOrderId(key))
@@ -1017,8 +1038,11 @@ class CheckpointKeeper:
         key = str(instrument_id)
         order_id = order.client_order_id
         ctx = self._strategy._contexts.get(instrument_id)
-        if self._unjudged and not (
-            ctx is not None and order_id in ctx.protective_slots.tracked_order_ids()
+        tracked = ctx is not None and order_id in ctx.protective_slots.tracked_order_ids()
+        if (
+            self._unjudged
+            and not tracked
+            and not (self._start_failed and self._closes_position(instrument_id, order))
         ):
             return self._refused_in_start(f"[{key}] Order {order_id}")
         if self.flattening and ctx is not None and self.is_slot_order(ctx, order_id):

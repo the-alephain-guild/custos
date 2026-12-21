@@ -322,7 +322,13 @@ class NautilusTradingStrategy(NautilusStrategyCore):
 
     @abstractmethod
     def on_strategy_start(self) -> None:
-        """Initialize strategy-specific indicators and state."""
+        """Initialize strategy-specific indicators and state.
+
+        In ``sl_tp_mode: strategy`` this runs before the slot stops found at the venue are
+        judged, and what it asks of the venue is refused (see ``on_start``). NautilusTrader's
+        own ``close_position``, ``close_all_positions`` and ``market_exit`` are the exception:
+        they are compiled code no check here sees, and what they send only reduces.
+        """
         ...
 
     @abstractmethod
@@ -848,29 +854,33 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         In ``sl_tp_mode: strategy`` what ``on_strategy_start`` does to the venue waits for
         step 8 to judge the slot stops it finds: until then no order is sent or changed and
         nothing that only reduces is cancelled, for any instrument (``submit_order`` returns
-        False). An entry left resting may be cancelled. A backtest or sandbox keeps no
-        position across a restart and is not held to this.
+        False). An entry left resting may be cancelled. One exception: NautilusTrader's own
+        calls that close a position (``close_position``, ``close_all_positions``,
+        ``market_exit``) are compiled code that does not come by ``submit_order``, and
+        ``close_all_positions_with_fallback`` and ``emergency_close`` use them for their
+        reduce-only form. What those send goes out at once, and only reduces. A backtest or
+        sandbox keeps no position across a restart and is not held to this.
+
+        A start that fails in this mode leaves the strategy as one told to preserve its
+        positions, unless a shutdown was declared by then: the engine stops it next, and
+        ``on_stop`` keeps what protects a position. If it failed before step 8 was over, the
+        above goes on until a reset or the next start; only a declared ``flatten`` and
+        ``emergency_close`` cancel and close all the same.
         """
         if self._started:
             # Only a reset leads to a second start, and a subclass's own on_reset may
             # not have ended the last run's shutdown.
             self._shutdown_position_policy = None
         self._started = True
-        if self._checkpoint_directory is not None:
-            if self._mode.uses_strategy_stops:
-                self._checkpoint.open(self._checkpoint_directory)
-            else:
-                self.log.info(
-                    f"Checkpoint directory {self._checkpoint_directory} is not used: "
-                    f"sl_tp_mode is {self._mode.value}, not strategy"
-                )
-        else:
-            # A second start judges what is there anew: a subclass's own on_reset may not
-            # have dropped what the first one held.
-            self._checkpoint.reset()
-        if self._mode.uses_strategy_stops and not self._protective_stops.recovery.goes_by_ids:
-            self._checkpoint.hold_until_judged()
+        judges = (
+            self._mode.uses_strategy_stops and not self._protective_stops.recovery.goes_by_ids
+        )
+        judged = False
         try:
+            self._open_checkpoint()
+            if judges:
+                self._checkpoint.hold_until_judged()
+
             # Step 1: log expected configuration before initialization
             self._log_config_summary()
 
@@ -914,6 +924,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
                 self._reconciler.recover_from_existing_positions()
                 self._checkpoint.after_recovery()
             self._checkpoint.start_judged()
+            judged = True
 
             self.log.info(
                 f"Strategy started: {len(self._contexts)} pairs, sl_tp_mode={self._mode.value}",
@@ -938,9 +949,30 @@ class NautilusTradingStrategy(NautilusStrategyCore):
             # Step 2: log the actually-active configuration after initialization
             self._log_active_config()
         except BaseException:
-            self._checkpoint.start_judged()
+            if judges and not judged:
+                # Opening the checkpoint may be what failed, before anything was held back.
+                self._checkpoint.hold_until_judged()
+            self._checkpoint.start_failed()
             self._checkpoint.close()
+            if self._mode.uses_strategy_stops and self._shutdown_position_policy is None:
+                # The engine stops a strategy whose start failed. Nobody has said what
+                # becomes of its position, and its stops are what protects it.
+                self._shutdown_position_policy = "preserve"
             raise
+
+    def _open_checkpoint(self) -> None:
+        """Open the declared checkpoint directory, if this mode uses one."""
+        if self._checkpoint_directory is None:
+            # A second start judges what is there anew: a subclass's own on_reset may not
+            # have dropped what the first one held.
+            self._checkpoint.reset()
+        elif self._mode.uses_strategy_stops:
+            self._checkpoint.open(self._checkpoint_directory)
+        else:
+            self.log.info(
+                f"Checkpoint directory {self._checkpoint_directory} is not used: "
+                f"sl_tp_mode is {self._mode.value}, not strategy"
+            )
 
     def on_stop(self) -> None:
         """Clean up all pair contexts.

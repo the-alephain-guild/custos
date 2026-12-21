@@ -314,8 +314,9 @@ def test_after_a_start_that_took_everything_back_orders_go_out_again(tmp_path) -
 
 
 @pytest.mark.parametrize("where", ["the hook", "the recovery"])
-def test_a_start_that_fails_lifts_the_gate(tmp_path, where) -> None:
-    """Whoever takes the position out of the failed strategy's hands can."""
+def test_a_start_that_fails_before_it_judged_keeps_the_gate(tmp_path, where) -> None:
+    """Nothing says what the stop is, and the first to act after the failure is the
+    strategy's own ``on_stop``."""
     directory = _private(tmp_path.resolve() / "checkpoint")
     seen: dict = {}
 
@@ -335,9 +336,9 @@ def test_a_start_that_fails_lifts_the_gate(tmp_path, where) -> None:
 
     strategy = _strategy(tmp_path, {0: _enter("600")}, {1: start_again}, directory=directory)
     _run(_engine(strategy, _bars(3)))
-    assert not any("before the slot stops found are judged" in line for line in seen["said"])
-    # A recovery that failed half way has quarantined the instrument, which keeps its stop.
-    assert seen["status"] == ("PENDING_CANCEL" if where == "the hook" else "ACCEPTED")
+    assert seen["status"] == "ACCEPTED"
+    (line,) = seen["said"]
+    assert "its start failed" in line and "before the slot stops found are judged" in line
 
 
 @pytest.mark.parametrize("run", ["backtest", "sandbox"])
