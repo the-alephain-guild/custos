@@ -12,7 +12,8 @@ from __future__ import annotations
 import os
 import stat
 from collections.abc import Callable
-from decimal import Decimal
+from contextlib import suppress
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -27,7 +28,10 @@ from custos_toolkit_nautilus.adapter.protective_checkpoint import (
     decode_checkpoint,
     encode_checkpoint,
 )
-from custos_toolkit_nautilus.adapter.protective_order_ids import owner_token
+from custos_toolkit_nautilus.adapter.protective_order_ids import (
+    owner_token,
+    parse_slot_order_id,
+)
 from custos_toolkit_nautilus.adapter.protective_slots import POSITION_SLOT, ProtectiveSlots
 from custos_toolkit_nautilus.adapter.strategy_core import BlockReason, BlockReasons
 from custos_toolkit_nautilus.adapter.trading_strategy import NautilusTradingStrategy
@@ -1106,6 +1110,7 @@ def test_a_bar_whose_decision_moved_a_stop_and_then_failed_quarantines(tmp_path)
     section = _section(directory)
     assert section.state == "quarantined"
     assert [i.trigger_price for i in section.intents] == [Decimal("95.00")]
+    assert [r.incoming for r in section.replacements] == [section.intents[0].order_id]
     assert (BlockReason.QUARANTINED, _KEY) in reasons.active()
 
 
@@ -1326,6 +1331,292 @@ def test_a_trade_result_hook_that_changed_a_slot_and_then_failed_quarantines_it(
     assert _section(directory, "ETH-USDT.OKX").state == "quarantined"
     assert _section(directory).state == "flat", "the close the cleanup settled is committed"
     assert reasons.active() == frozenset({(BlockReason.QUARANTINED, "ETH-USDT.OKX")})
+
+
+def _a_closed_position_beside_a_held_one(
+    tmp_path: Path, hook: Callable[[Harness, NS], None]
+) -> tuple[Harness, NS, Path, BlockReasons]:
+    """BTC's position closes at the venue and its trade result reaches ``hook``, while
+    ETH holds a position of its own."""
+    h = slot_harness()
+    reasons = _with_reasons(h)
+    other = _second_instrument(h)
+    h.positions = []
+    directory = _directory(tmp_path)
+    h._checkpoint.open(directory)
+    with h._checkpoint.event():
+        h._checkpoint.after_recovery()
+    _strategy_dispatch(h)
+    NautilusTradingStrategy.on_order_filled(h, _entry_event(h, "1", "100", held="1"))
+    with h._checkpoint.event():
+        other.protective_slots.position.quantity = Decimal("1")
+        other.protective_slots.position.stop_price = Decimal("90")
+    h.on_trade_closed = lambda _ctx, _pnl: hook(h, other)  # type: ignore[method-assign]
+    h._sltp_coordinator.cancel_sl_tp_orders = lambda *_a, **_k: 0
+    h.positions = []
+    NautilusTradingStrategy.on_position_closed(
+        h, NS(instrument_id=h.instrument.id, realized_pnl=None, ts_event=h.now_ns)
+    )
+    return h, other, directory, reasons
+
+
+def _asks_for_no_price(h: Harness, other: NS) -> None:
+    h._protective_stops.protect(other, "not a price")
+
+
+def _asks_for_no_price_and_goes_on(h: Harness, other: NS) -> None:
+    with pytest.raises(InvalidOperation):
+        _asks_for_no_price(h, other)
+
+
+@pytest.mark.parametrize("hook", [_asks_for_no_price, _asks_for_no_price_and_goes_on])
+def test_a_request_that_fails_inside_a_trade_result_hook_leaves_the_close_settled(
+    tmp_path, hook: Callable[[Harness, NS], None]
+) -> None:
+    """The request is an event of its own and fails before it changes anything: neither
+    the instrument it was for nor the one just closed is quarantined for it."""
+    _h, _other, directory, reasons = _a_closed_position_beside_a_held_one(tmp_path, hook)
+    assert _section(directory).state == "flat"
+    assert _section(directory, "ETH-USDT.OKX").state == "flat"
+    assert not reasons
+
+
+@pytest.mark.parametrize("goes_on", [False, True])
+def test_an_event_that_fails_half_way_inside_a_hook_quarantines_what_it_changed(
+    tmp_path, goes_on: bool
+) -> None:
+    def hook(h: Harness, other: NS) -> None:
+        try:
+            with h._checkpoint.event():
+                other.protective_slots.take_sequence(h.now_ns // 1_000_000)
+                raise RuntimeError("half way")
+        except RuntimeError:
+            if not goes_on:
+                raise
+
+    _h, _other, directory, reasons = _a_closed_position_beside_a_held_one(tmp_path, hook)
+    assert _section(directory).state == "flat"
+    assert _section(directory, "ETH-USDT.OKX").state == "quarantined"
+    assert reasons.active() == frozenset({(BlockReason.QUARANTINED, "ETH-USDT.OKX")})
+
+
+@pytest.mark.parametrize("hook_fails", [False, True])
+def test_a_failure_before_strategy_code_is_judged_whatever_that_code_does(
+    tmp_path, hook_fails: bool
+) -> None:
+    h, directory, reasons = _opened(tmp_path)
+    with h._checkpoint.event():
+        with suppress(RuntimeError), h._checkpoint.event():
+            h.ctx.protective_slots.take_sequence(h.now_ns // 1_000_000)
+            raise RuntimeError("half way, before the hook")
+        with suppress(RuntimeError), h._checkpoint.judged("the hook"):
+            if hook_fails:
+                raise RuntimeError("the hook")
+    assert _section(directory).state == "quarantined"
+    assert (BlockReason.QUARANTINED, _KEY) in reasons.active()
+
+
+def _half_way(h: Harness) -> None:
+    """An event that changes BTC's slot state and then fails."""
+    with pytest.raises(RuntimeError), h._checkpoint.event():
+        h.ctx.protective_slots.take_sequence(h.now_ns // 1_000_000)
+        raise RuntimeError("half way")
+
+
+def test_a_stop_sent_while_writes_failed_is_kept_by_a_quarantine(tmp_path) -> None:
+    """The first stop goes out although it cannot be written; a later event fails half
+    way. Once writes succeed the file must know the stop that rests at the venue."""
+    h, directory, _ = _opened(tmp_path)
+    _failing_writes(h)
+    _enter(h, "1", held="1")
+    (stop,) = stops(h)
+    accept(h, stop)
+    _half_way(h)
+    _working_writes(h)
+    for _ in range(2):
+        with h._checkpoint.event():
+            pass
+        section = _section(directory)
+        assert section.state == "quarantined"
+        assert [(i.order_id, i.trigger_price) for i in section.intents] == [
+            (str(stop.client_order_id), Decimal("90.00"))
+        ]
+
+
+def test_a_cancel_a_close_sent_while_writes_failed_is_kept_by_a_quarantine(tmp_path) -> None:
+    h, directory, _ = _opened(tmp_path)
+    _enter(h, "1", held="1")
+    (stop,) = stops(h)
+    accept(h, stop)
+    stop.instrument_id = h.instrument.id
+    _failing_writes(h)
+    with h._checkpoint.cancels_exempt(h.instrument.id):
+        assert NautilusTradingStrategy._cancel_allowed(h, stop.client_order_id)
+    _half_way(h)
+    _working_writes(h)
+    with h._checkpoint.event():
+        pass
+    assert {o.order_id: o.cancel_requested for o in _section(directory).orders} == {
+        str(stop.client_order_id): True
+    }
+
+
+@pytest.mark.parametrize("written", [True, False])
+def test_a_stop_sent_after_a_quarantine_stays_with_the_section(tmp_path, written: bool) -> None:
+    h, directory, _ = _opened(tmp_path)
+    _enter(h, "1", held="1")
+    (first,) = stops(h)
+    accept(h, first)
+    _half_way(h)
+    frozen = _section(directory)
+    assert frozen.intents == ()
+    if not written:
+        _failing_writes(h)
+    _enter(h, "1", held="2")
+    h.clock.fire("protective-cover-")
+    (_, delta) = stops(h)
+    accept(h, delta)
+    _working_writes(h)
+    for _ in range(2):
+        with h._checkpoint.event():
+            pass
+        section = _section(directory)
+        assert [i.order_id for i in section.intents] == [str(delta.client_order_id)]
+        assert (section.position, section.orders) == (frozen.position, frozen.orders)
+
+
+def test_a_replacement_begun_after_a_quarantine_stays_with_the_section(tmp_path) -> None:
+    h, directory, _ = _opened(tmp_path, run=REGISTERED_RUN)
+    _enter(h, "1", held="1")
+    (old,) = stops(h)
+    accept(h, old)
+    _half_way(h)
+    with h._checkpoint.event():
+        h._protective_stops.protect(h.ctx, Decimal("95"))
+    new = stops(h)[-1]
+    assert new is not old
+    section = _section(directory)
+    assert [i.order_id for i in section.intents] == [str(new.client_order_id)]
+    (replacement,) = section.replacements
+    assert replacement.incoming == str(new.client_order_id) and not replacement.abandoned
+    h.clock.advance(31 * _SECOND)
+    section = _section(directory)
+    (replacement,) = section.replacements
+    assert replacement.abandoned
+    assert [(i.order_id, i.cancel_requested) for i in section.intents] == [
+        (str(new.client_order_id), True)
+    ]
+
+
+def test_an_order_quarantined_as_unknown_keeps_what_was_sent_unwritten(tmp_path) -> None:
+    """The other way into a quarantine: found while the state is put together."""
+    h, directory, _ = _opened(tmp_path)
+    _failing_writes(h)
+    _enter(h, "1", held="1")
+    (stop,) = stops(h)
+    _working_writes(h)
+    with h._checkpoint.event():
+        h.ctx.protective_slots.attach_order(POSITION_SLOT, ClientOrderId("UNKNOWN-1"), Decimal("1"))
+    section = _section(directory)
+    assert section.state == "quarantined"
+    assert [i.order_id for i in section.intents] == [str(stop.client_order_id)]
+
+
+def _state_unreadable_once(h: Harness) -> None:
+    build = h._checkpoint._build
+    left = [ValueError("a section that cannot be built")]
+
+    def broken(ctx: PairContext) -> SectionRecord:
+        if left:
+            raise left.pop()
+        return build(ctx)
+
+    h._checkpoint._build = broken  # type: ignore[method-assign]
+
+
+def test_an_event_whose_opening_state_cannot_be_read_is_handled_all_the_same(tmp_path) -> None:
+    h, directory, reasons = _opened(tmp_path)
+    _state_unreadable_once(h)
+    ran: list[bool] = []
+    with suppress(ValueError):
+        with h._checkpoint.event():
+            ran.append(True)
+            _enter(h, "1", held="1")
+    assert ran == [True]
+    assert len(stops(h)) == 1, "the entry's stop is placed"
+    assert _section(directory).state == "open"
+    assert not reasons
+    (logged,) = h.log.error.call_args_list
+    assert "BTC-USDT" in logged.args[0] and "a section that cannot be built" in logged.args[0]
+
+
+def test_an_event_whose_opening_state_could_not_be_read_and_that_fails_quarantines(
+    tmp_path,
+) -> None:
+    """What it changed cannot be told, so it is taken as having changed the slots."""
+    h, directory, reasons = _opened(tmp_path)
+    _state_unreadable_once(h)
+    with pytest.raises((RuntimeError, ValueError)) as caught, h._checkpoint.event():
+        raise RuntimeError("the handler failed")
+    assert str(caught.value) == "the handler failed", "the event ran"
+    assert _section(directory).state == "quarantined"
+    assert (BlockReason.QUARANTINED, _KEY) in reasons.active()
+
+
+def test_an_order_refused_before_any_commit_is_dropped_by_the_first_one(tmp_path) -> None:
+    """Sent unwritten and refused while nothing could be committed: writes ahead go on
+    naming it, the first whole commit ends that, and no later write brings it back."""
+    h, directory, _ = _opened(tmp_path)
+    _failing_writes(h)
+    _enter(h, "1", held="1")
+    (refused,) = stops(h)
+    reject(h, refused)
+    _working_writes(h)
+    seen: list[SectionRecord] = []
+    _on_send(h, lambda _order: seen.append(_section(directory)))
+    for _ in range(2):
+        h.now_ns += 31 * _SECOND
+        with h._checkpoint.event():
+            h._protective_stops.maintain(h.ctx)
+        reject(h, stops(h)[-1])
+    assert len(seen) == 2, "the slot is covered again each time"
+    named = [str(refused.client_order_id) in {i.order_id for i in at.intents} for at in seen]
+    assert named == [True, False]
+    assert _section(directory).orders == ()
+
+
+def test_a_replacing_stop_held_back_by_an_unsynced_write_is_not_written_again(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """That write is in place and names the stop; the next ones do not, and the number
+    it took is not given out again."""
+    h, directory, _ = _opened(tmp_path, run=REGISTERED_RUN)
+    _enter(h, "1", held="1")
+    accept(h, stops(h)[0])
+    real_fsync = os.fsync
+
+    def directory_sync_fails(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(5, "Input/output error")
+        real_fsync(fd)
+
+    with h._checkpoint.event():
+        with monkeypatch.context() as patched:
+            patched.setattr(os, "fsync", directory_sync_fails)
+            h._protective_stops.protect(h.ctx, Decimal("95"))
+        (held,) = _section(directory).intents
+        assert len(stops(h)) == 1
+        h._protective_stops.protect(h.ctx, Decimal("96"))
+        sent = stops(h)[-1]
+        section = _section(directory)
+        assert [i.order_id for i in section.intents] == [str(sent.client_order_id)]
+        assert [r.incoming for r in section.replacements] == [str(sent.client_order_id)]
+    held_id, sent_id = (
+        parse_slot_order_id(held.order_id),
+        parse_slot_order_id(str(sent.client_order_id)),
+    )
+    assert held_id is not None and sent_id is not None
+    assert sent_id.sequence > held_id.sequence
 
 
 # ---- two instruments in one file ------------------------------------------------------

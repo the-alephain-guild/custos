@@ -45,11 +45,14 @@ An event that fails with an exception after changing an instrument's slot state
 quarantines that instrument: its section is written as it was last on disk, with the
 numbering advanced, marked quarantined; memory changed half way is not written. What
 the event changed is judged against the instruments' state when it began, not against
-the last commit: a change a failed commit left unwritten is not this event's. The
-section stays as written from then on (only its numbering and cancel marks move), and
-new risk is paused for it. An instrument the event did not change is committed as
-usual. A slot order that neither the cache nor what was written knows about is not
-made up: its instrument is quarantined.
+the last commit: a change a failed commit left unwritten is not this event's. If the
+state at the beginning cannot be read, the event is handled all the same and, should it
+fail, taken as having changed it. The section stays as written from then on, except for
+what went to the venue and was or could not be written ahead, before or since: its
+numbering, its cancel and abandonment marks, and the orders and replacements sent, which
+are kept as ``intents`` and ``replacements``. New risk is paused for it. An instrument
+the event did not change is committed as usual. A slot order that neither the cache nor
+what was written knows about is not made up: its instrument is quarantined.
 """
 
 from __future__ import annotations
@@ -414,13 +417,20 @@ class CheckpointKeeper:
     def judged(self, what: str) -> Iterator[None]:
         """Strategy code run inside an event, whose failure the caller logs and goes on
         from: if it raises after changing an instrument's slot state, that instrument
-        is quarantined as if the event had failed."""
+        is quarantined as if the event had failed. So it is if an event inside failed
+        and the code went on. That failure is judged here, against what the code found,
+        and is not the surrounding event's; one from before the code ran still is."""
         before = self._state_now()
+        failed_before, self._failed = self._failed, False
         try:
             yield
         except BaseException:
-            self._quarantine_changed(before, f"{what} failed after changing its slot state")
+            self._failed = True
             raise
+        finally:
+            failed, self._failed = self._failed, failed_before
+            if failed:
+                self._quarantine_changed(before, f"{what} failed after changing its slot state")
 
     def _close_event(self, failed: bool, entered: dict[str, SectionRecord | None]) -> None:
         if not self.active:
@@ -435,7 +445,8 @@ class CheckpointKeeper:
 
     def _state_now(self) -> dict[str, SectionRecord | None]:
         """Each instrument's slot state as it would be written now, without what is read
-        from the cache when written; None where it cannot be built."""
+        from the cache when written; None where it cannot be built, which compares as
+        changed. Never raises: an event is handled whether or not its state is known."""
         if not self.active or not self._writable:
             return {}
         found: dict[str, SectionRecord | None] = {}
@@ -446,6 +457,14 @@ class CheckpointKeeper:
             try:
                 found[key] = self._build(ctx).without_snapshots()
             except _UnknownOrder:
+                found[key] = None
+            except Exception as exc:  # noqa: BLE001 — the event must be handled regardless
+                self._strategy.log.error(
+                    f"[{ctx.pair}] The slot state could not be read for the checkpoint "
+                    f"({type(exc).__name__}: {exc}); an event that fails is taken as having "
+                    "changed it",
+                    color=LogColor.RED,
+                )
                 found[key] = None
         return found
 
@@ -550,9 +569,6 @@ class CheckpointKeeper:
                 color=LogColor.YELLOW,
             )
         self._cancelled |= ids
-        key = str(ctx.instrument_id)
-        if key in self._frozen:
-            self._frozen[key] = self._apply(self._frozen[key], pending, frozen=True)
         return True
 
     def is_slot_order(self, ctx: PairContext, order_id: ClientOrderId) -> bool:
@@ -591,6 +607,16 @@ class CheckpointKeeper:
 
     @staticmethod
     def _apply(section: SectionRecord, pending: _Pending, *, frozen: bool) -> SectionRecord:
+        """``section`` with what was written ahead on top. An order or replacement it has
+        already is not added again: a quarantined section keeps what it was given."""
+        orders = {r.order_id for r in (*section.orders, *section.guards, *section.intents)}
+        incoming = {r.incoming for r in section.replacements}
+        intents = (*section.intents, *(r for r in pending.intents if r.order_id not in orders))
+        replacements = (
+            *section.replacements,
+            *(r for r in pending.replacements if r.incoming not in incoming),
+        )
+
         def marked(records: Iterable[OrderRecord]) -> tuple[OrderRecord, ...]:
             return tuple(
                 replace(r, cancel_requested=True) if r.order_id in pending.cancels else r
@@ -604,22 +630,15 @@ class CheckpointKeeper:
             )
 
         moved = pending.cycle if pending.cycle is not None and not frozen else section.cycle
-        numbered = replace(
+        return replace(
             section,
             cycle=moved,
             next_sequence=max(section.next_sequence, pending.next_sequence),
             last_cycle=max(section.last_cycle, pending.last_cycle),
             orders=marked(section.orders),
             guards=marked(section.guards),
-            intents=marked(section.intents),
-            replacements=abandoned(section.replacements),
-        )
-        if frozen:
-            return numbered
-        return replace(
-            numbered,
-            intents=(*numbered.intents, *marked(pending.intents)),
-            replacements=(*numbered.replacements, *abandoned(pending.replacements)),
+            intents=marked(intents),
+            replacements=abandoned(replacements),
         )
 
     # ---- quarantine -----------------------------------------------------------------
@@ -651,6 +670,14 @@ class CheckpointKeeper:
 
     def is_quarantined(self, ctx: PairContext) -> bool:
         return str(ctx.instrument_id) in self._frozen
+
+    def _frozen_section(self, key: str) -> SectionRecord:
+        """The quarantined section, having taken in what was written ahead for it: once
+        committed, only the section still says so."""
+        pending = self._pending.get(key)
+        if pending is not None:
+            self._frozen[key] = self._apply(self._frozen[key], pending, frozen=True)
+        return self._frozen[key]
 
     # ---- the commit -----------------------------------------------------------------
 
@@ -688,23 +715,23 @@ class CheckpointKeeper:
         for ctx in s._contexts.values():
             key = str(ctx.instrument_id)
             configured.add(key)
-            frozen = self._frozen.get(key)
-            if frozen is not None:
-                slots = ctx.protective_slots
-                frozen = replace(
-                    frozen,
-                    next_sequence=max(frozen.next_sequence, slots.next_sequence),
-                    last_cycle=max(frozen.last_cycle, slots.last_cycle),
-                )
-                self._frozen[key] = frozen
-                sections.append(frozen)
-                continue
-            try:
-                sections.append(self._build(ctx))
-            except _UnknownOrder as exc:
-                s.log.error(f"[{ctx.pair}] {exc}; nothing is made up for it", color=LogColor.RED)
-                self.quarantine(ctx, str(exc))
-                sections.append(self._frozen[key])
+            if key not in self._frozen:
+                try:
+                    sections.append(self._build(ctx))
+                    continue
+                except _UnknownOrder as exc:
+                    s.log.error(
+                        f"[{ctx.pair}] {exc}; nothing is made up for it", color=LogColor.RED
+                    )
+                    self.quarantine(ctx, str(exc))
+            slots = ctx.protective_slots
+            frozen = self._frozen_section(key)
+            self._frozen[key] = replace(
+                frozen,
+                next_sequence=max(frozen.next_sequence, slots.next_sequence),
+                last_cycle=max(frozen.last_cycle, slots.last_cycle),
+            )
+            sections.append(self._frozen[key])
         if self._loaded is not None:
             # An instrument the checkpoint knows and the configuration does not is kept
             # as it was found.
