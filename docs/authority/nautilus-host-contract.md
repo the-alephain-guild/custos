@@ -94,6 +94,58 @@ The default live enable gate is false. It becomes true only in the composition
 root that consumes the final exact-image receipt; it is not a compatibility or
 operator bypass flag.
 
+## Strategy run declarations
+
+A strategy cannot see which run it is in. Before the node has it, the host tells a
+toolkit strategy three things, by method name
+(`src/custos/engines/nautilus/strategy_run_declaration.py`). A strategy without
+`declare_run_environment` is of another kind: it is asked nothing, nothing is made
+or logged for it, and it gets none of what follows.
+
+| Told | When | To whom |
+|------|------|---------|
+| the run environment, equal to the trading mode | before anything is built | every mode |
+| the directory of its protective checkpoint | the same moment | testnet and live, with a state root |
+| that the start-up reconciliation saw the venue | as `on_start` begins | reconciliation on, and a venue the toolkit registers as failing the start on a failed query |
+
+- **The checkpoint directory** is
+  `<state root>/state/protective-checkpoints/<deployment instance id>/`. The state root
+  is the daemon's `--production-state-root`. The id must be written as a canonical UUID.
+  Every level is checked by the toolkit's own rules: a real directory, owned by this
+  user or root, writable by nobody else, under parents that are the same (a root-owned
+  sticky parent excepted). A missing one is made with mode `0700` and synced into its
+  parent; one that is there and unfit is refused under
+  `protective_checkpoint_directory_unsafe`, not put right. The sandbox keeps no position
+  over a restart and gets none. It is separate from the runner's state database: the
+  toolkit writes its file from inside the strategy's callbacks and under its own lock,
+  and that database admits its registered tables only.
+- **Without a state root** testnet and live declare the environment only and log
+  `protective_checkpoint_directory_not_declared`. The toolkit then takes whatever it
+  finds at a start strictly: an instrument with a position or with stops of its own is
+  quarantined for that run and covered, and takes no new risk.
+- **The reconciliation** is confirmed from inside the call of `on_start`, because
+  NautilusTrader starts the trader only after its start-up reconciliation returned
+  without an error, and ends the run otherwise. Nothing earlier shows that it was over.
+  An adapter that answers a failed query with an empty report would pass that step, so
+  only registered venues are confirmed; today that is `binance_perpetual`. An instrument
+  found flat at any other venue stays quarantined if the checkpoint had a position.
+  Ending that by an operator's word is a method of the strategy
+  (`confirm_instrument_flat`); no command of the runner reaches a running node with it.
+- **An unreleased toolkit build** that takes a run environment and no checkpoint
+  directory prices stops it could not tell after a restart. Testnet and live refuse it
+  under `strategy_toolkit_without_checkpoints`, before an account, a node or a
+  directory is taken.
+
+The checkpoint belongs to its deployment instance. It does not move with a handoff; a
+new instance starts from the flat boundary that contract requires. The platform's
+Papertrade opening and the local host declare the environment only, a local run as
+`live`, and refuse the unreleased build alike.
+
+One process writes a checkpoint directory. The toolkit locks it when the strategy
+starts and lets go when the strategy is disposed of, so the host disposes of every node
+whose run is over, also one that ended or failed without a stop. The instance's next
+run in the same process then finds the directory free.
+
 ## Signed opening preparation
 
 Every newer verified desired command atomically records an instance opening gate
@@ -184,6 +236,17 @@ watchdog remain engine-neutral modules. They consume `ExecutionEngineProtocol`
 Tier-2 methods and must be composed around the new command runtime coordinator;
 they never restore the removed DeploymentReconciler path.
 
+### An order the strategy turns down itself
+
+The order gate sits in front of the strategy's own `submit_order` and
+`submit_order_list`. A toolkit strategy answers `False` there for an order it will not
+send, and the gate passes that on: the caller is told, the reservations taken for it are
+released and the room a close claimed on the position is free again. For an order sent on
+only after its reservation was committed, the caller was answered before; there the
+reservation alone is returned. A durable claim of a local run stays unknown until the
+venue journal settles it. This is logged as `runner_order_declined_by_strategy`. It is no
+refusal of the runner's and produces no signed record of one.
+
 ## 成交归属与独立场所账本（K-09）
 
 签名通道分别记录实例的执行事实和账户的场所证据。二者可能包含不同的成交。
@@ -195,6 +258,14 @@ they never restore the removed DeploymentReconciler path.
 本机复验见 `tests/test_unowned_venue_fill_reconciliation.py`。两种合成场所响应均包含订单 8001、成交 9001。实例回调只留下警告。采集后从临时 SQLite 读回并逐批验签，清单、分块、估值检查点与周期关闭使用同一快照编号。分块保留成交及手续费，`cash_flows_complete` 仍为 false。未连接场所，未证明真实账户历史完整、消息送达或停机成功。停机时的终止估值另按下一节核实。
 
 ## Stop boundary
+
+A `flatten` policy withdraws every resting order, protective ones included, before it
+closes. If it times out, fails or is cancelled, the node runs on: the host then calls
+the strategy's `shutdown_incomplete()`, if it has one, which covers again what is still
+held, and raises the failure unchanged. The stop placed there passes the order gate like
+any order that only reduces, a frozen breaker included, and only while the gate would let
+any order out: with the signed opening gate not released, cancels pass and neither the
+close nor that stop does. A later stop flattens anew.
 
 A signed stop runs the shutdown policy, asks the node to stop and waits for its
 run to end. The account is read once after the run has ended and before the node
