@@ -511,8 +511,12 @@ class NautilusStrategyCore(Strategy, ABC):
 
     def resume(self) -> None:
         """Lift an operator's pause and the pauses after refused orders. A quarantined
-        instrument and a checkpoint that cannot be written stay paused."""
-        super().resume()
+        instrument and a checkpoint that cannot be written stay paused.
+
+        These pauses leave the engine running, and it refuses to resume a strategy that
+        runs, so its own transition is asked for only where there is one to make."""
+        if self.is_stopped() or self.is_degraded():
+            super().resume()
         self._lift_on_resume()
 
     def _lift_on_resume(self) -> None:

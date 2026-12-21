@@ -64,9 +64,7 @@ def test_what_resume_lifts_and_what_it_keeps() -> None:
 
 
 def test_resume_keeps_a_quarantine_and_an_unwritable_checkpoint() -> None:
-    """What ``resume()`` does once the engine has resumed the strategy. (The engine's
-    own resume cannot be driven from a backtest: it refuses the transition while a
-    run is going and after it.)"""
+    """What ``resume()`` lifts, whatever the engine's own transition was."""
     core = NS(_block_reasons=BlockReasons())
     for reason, instrument in [
         (BlockReason.MANUAL, None),

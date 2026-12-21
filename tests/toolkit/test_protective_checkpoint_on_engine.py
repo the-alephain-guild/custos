@@ -449,19 +449,53 @@ def test_a_strategy_whose_own_reset_forgets_the_base_still_starts_again(tmp_path
     CheckpointLock.acquire(directory).release()
 
 
-def test_resume_lifts_an_operators_pause_and_keeps_a_quarantine(
-    tmp_path, monkeypatch: pytest.MonkeyPatch
+def test_resume_while_running_lifts_the_pauses_it_may_and_the_strategy_decides_again(
+    tmp_path,
 ) -> None:
-    """The strategy's own ``resume()``, with the engine's transition taken as done: a
-    backtest refuses that transition both during a run and after it."""
+    """A pause of the toolkit's leaves the engine running, and NautilusTrader refuses to
+    resume a strategy that runs: the operator's ``resume()`` must work all the same."""
+    from custos_toolkit_nautilus.adapter.strategy_core import BlockReason
+
+    seen: list = []
+    key = str(_INSTRUMENT.id)
+
+    def paused_and_resumed(s: _Scripted, ctx, _bar) -> None:
+        s.pause()
+        s.pause(BlockReason.REJECTIONS, ctx.instrument_id)
+        s.pause(BlockReason.QUARANTINED, ctx.instrument_id, "held")
+        s.pause(BlockReason.PERSISTENCE_UNAVAILABLE)
+        s.resume()
+        seen.append((s.is_running(), s.block_reasons))
+        s.lift_block(BlockReason.QUARANTINED, ctx.instrument_id)
+        s.lift_block(BlockReason.PERSISTENCE_UNAVAILABLE)
+
+    strategy = _strategy(
+        tmp_path, {0: paused_and_resumed, 1: lambda *_a: seen.append("decided again")}
+    )
+    engine = _engine(strategy)
+    try:
+        engine.run()
+    finally:
+        engine.dispose()
+    left = frozenset({(BlockReason.QUARANTINED, key), (BlockReason.PERSISTENCE_UNAVAILABLE, None)})
+    assert seen == [(True, left), "decided again"]
+
+
+@pytest.mark.parametrize("state", ["is_stopped", "is_degraded"])
+def test_resume_of_a_stopped_strategy_resumes_the_engine_too(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
     from custos_toolkit_nautilus.adapter.strategy_core import BlockReason
     from nautilus_trader.trading import Strategy
 
-    monkeypatch.setattr(Strategy, "resume", lambda _self: None)
+    calls: list[frozenset] = []
     strategy = _strategy(tmp_path)
     strategy.pause()
     strategy.pause(BlockReason.QUARANTINED, _INSTRUMENT.id, "held")
+    monkeypatch.setattr(Strategy, state, lambda _self: True)
+    monkeypatch.setattr(Strategy, "resume", lambda s: calls.append(s.block_reasons))
     strategy.resume()
+    assert len(calls) == 1, "the engine's own transition is asked for"
     assert strategy.block_reasons == frozenset({(BlockReason.QUARANTINED, str(_INSTRUMENT.id))})
 
 
