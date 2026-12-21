@@ -174,6 +174,28 @@ def test_a_stop_of_its_own_the_file_does_not_know_counts(tmp_path) -> None:
     assert seen == {"rests": [(D("6"), _RECORDED)]}
 
 
+def test_a_stop_the_file_says_was_being_cancelled_covers_nothing(tmp_path) -> None:
+    """It rests still, and the cancel may yet reach it."""
+    directory = _private(tmp_path.resolve() / "checkpoint")
+    seen: dict = {}
+
+    def being_cancelled(document):
+        (section,) = document.sections
+        orders = tuple(replace(order, cancel_requested=True) for order in section.orders)
+        return replace(document, sections=(replace(section, orders=orders),))
+
+    def start_again(s: _Logged, ctx) -> None:
+        _rewrite(directory, s, being_cancelled)
+        _fail_to_start(s, _IN_THE_HOOK)
+        s.prepare_shutdown("flatten")
+        s.shutdown_incomplete()
+        _later(s, 1000, "look", lambda: seen.update(rests=_resting(s, _ctx(s))))
+
+    strategy = _strategy(tmp_path, _ENTER, {1: start_again}, directory=directory)
+    _run(_engine(strategy, _bars(4)))
+    assert seen == {"rests": [(D("6"), _RECORDED)] * 2}
+
+
 def test_a_position_the_file_has_no_order_of_is_numbered_above_every_other(tmp_path) -> None:
     """The file has the instrument flat and a cycle of another one ahead of the clock."""
     directory = _private(tmp_path.resolve() / "checkpoint")
