@@ -18,6 +18,10 @@ declared the reconciliation of this venue confirmed, or an operator confirms the
 instrument by hand (``confirm_flat``), which only ends a quarantine with nothing there.
 An instrument the checkpoint has as flat too, with nothing resting, needs neither.
 
+A start that fails before it judged anything leaves the slots empty. If a runner then
+flattens and gives up, what is still open is quarantined for the rest of the run, by what
+the file says of it if it was read, so that what it lacks is covered (``hold_unjudged``).
+
 An instrument the checkpoint knows and the strategy does not trade is reported and its
 section kept; so is one the strategy left slot orders on and does not trade any more.
 """
@@ -252,6 +256,32 @@ class SlotRecovery:
                 color=LogColor.RED,
             )
 
+    # ---- a start that never judged -------------------------------------------------------
+
+    def hold_unjudged(self) -> None:
+        """Quarantine every position open after a start that failed before it judged them, in
+        memory only: the next start judges by the file as it is. What rests of the
+        strategy's own stops counts as cover. One instrument's failure keeps no other from
+        it."""
+        s = self._strategy
+        contexts = s._pair_context_coordinator.contexts_to_protect()
+        s._checkpoint.restore_numbering()
+        for ctx in contexts:
+            try:
+                if s._checkpoint.is_quarantined(ctx):
+                    continue
+                section = s._checkpoint.section_at_start(ctx)
+                held, orders = self._venue_state(ctx, section)
+                if held is not None:
+                    judgement = Judgement(Outcome.QUARANTINE, Finding.NEVER_JUDGED)
+                    self._quarantine(_Seen(ctx, section, held, orders, judgement))
+            except Exception as exc:  # noqa: BLE001 — the others must be covered too
+                s.log.error(
+                    f"[{ctx.pair}] What is held after the failed start could not be read "
+                    f"({type(exc).__name__}: {exc}); its position may lack a stop",
+                    color=LogColor.RED,
+                )
+
     # ---- fail closed -------------------------------------------------------------------
 
     def _quarantine(self, seen: _Seen) -> None:
@@ -263,7 +293,12 @@ class SlotRecovery:
             s._checkpoint.hold(ctx, seen.section)
         else:
             s._checkpoint.quarantine(
-                ctx, seen.judgement.reason, found=own_slot_orders(seen.orders, self._owner)
+                ctx,
+                seen.judgement.reason,
+                found=own_slot_orders(seen.orders, self._owner),
+                unjudged=(
+                    seen.section if seen.judgement.finding is Finding.NEVER_JUDGED else None
+                ),
             )
         if self._recorded_is_gone(seen):
             s._checkpoint.position_ended(ctx)

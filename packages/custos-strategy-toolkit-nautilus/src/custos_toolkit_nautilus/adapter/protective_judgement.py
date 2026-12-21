@@ -83,6 +83,7 @@ class Finding(Enum):
     UNREADABLE = "the slot checkpoint found at start cannot be used"
     NO_RECORD = "the slot checkpoint says nothing about it"
     NO_CHECKPOINT = "this run keeps no slot checkpoint to judge it by"
+    NEVER_JUDGED = "the start failed before it was judged"
     STILL_QUARANTINED = "it was quarantined before the restart"
     FLAT_UNCONFIRMED = "the venue reports no position and nothing confirms the report"
     STRANGER = "a protective order rests that the checkpoint does not know"

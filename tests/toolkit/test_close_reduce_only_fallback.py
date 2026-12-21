@@ -38,6 +38,7 @@ def _make_strategy(now_ns: int) -> SimpleNamespace:
         submitted=submitted,
         _position=position,
         _order_signal_map={},
+        _checkpoint=SimpleNamespace(exit_built=lambda _order: None),
     )
     strat.cache = SimpleNamespace(
         positions_open=lambda instrument_id=None: [] if position.is_closed else [position]

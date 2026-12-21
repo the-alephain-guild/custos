@@ -494,10 +494,11 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         refused, and False is returned as for an order refused locally. While a runner
         flattens before a stop, no slot order goes out. A runner's order gate may take an
         order and send it on here later: in ``sl_tp_mode: strategy`` a slot order its slot
-        has forgotten by then is refused, and so is a closing order of the strategy's that is
-        not reduce-only and would do more than close what is held now. In that mode nothing
-        goes out before the start has judged the stops it found, ``on_strategy_start``
-        included, except in a backtest or sandbox, where nothing is judged."""
+        has forgotten by then is refused, and so is a closing order of the strategy's, an exit
+        signal's included, that is not reduce-only and would do more than close what is held
+        now. In that mode nothing goes out before the start has judged the stops it found,
+        ``on_strategy_start`` included, except in a backtest or sandbox, where nothing is
+        judged."""
         if self._checkpoint.refuses_order(order.instrument_id, order):
             self._take_back(order)
             return False
@@ -1082,6 +1083,11 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         strategy`` every position still open is covered again before this returns, by what
         it holds now; a close still on its way may fill beside the stop, which only reduces.
 
+        After a start that failed before it judged what it found, the slots say nothing of
+        what is held. Every position still open is then quarantined for the rest of the run
+        and guarded: at the stop price the checkpoint has for it or one from its average,
+        whichever is tighter, and only for what the strategy's stops at the venue leave open.
+
         One case is beyond this. A close in its plain form, not reduce-only, that already
         reached the venue cannot be held back from here: if the stop closes the position
         first, that close opens the other side. One a runner's order gate still has is
@@ -1093,6 +1099,8 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         if not flattening or not self._mode.uses_strategy_stops:
             return
         with self._checkpoint.event():
+            if self._checkpoint.never_judged:
+                self._protective_stops.recovery.hold_unjudged()
             for ctx in list(self._contexts.values()):
                 try:
                     with self._checkpoint.judged("covering the position after a flatten"):

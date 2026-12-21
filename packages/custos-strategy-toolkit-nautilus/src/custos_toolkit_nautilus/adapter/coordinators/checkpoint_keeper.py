@@ -70,13 +70,16 @@ in whichever of its ways of closing one (``close_built``), as long as it can onl
 
 Being sent on late matters with nothing quarantined too. A close in its plain form, one
 that is not reduce-only, is measured against the position whenever it arrives: the
-position may be gone by then, and the close would open the other side. A slot order that
-is not one of its slots' any more is refused: another is in its place, or the position is
-gone.
+position may be gone by then, and the close would open the other side. So is the close of an
+exit signal, of all of the position or a part of it (``exit_built``): it goes as long as it
+only closes. A quarantine gives it no leave, for it is what the strategy decided. A slot
+order that is not one of its slots' any more is refused: another is in its place, or the
+position is gone.
 
 The flatten's leave ends with the shutdown: when the runner gives it up
 (``shutdown_incomplete``), and with a strategy reset or started again. While it holds, no
-slot of any instrument places anything. Whenever an instrument is quarantined, what its
+slot of any instrument places anything. Given up after a start that never judged what it
+found, it leaves every position still open quarantined for the rest of the run. Whenever an instrument is quarantined, what its
 position lacks is covered before the event that did it is committed.
 
 At a start nothing is committed before the recovery has judged what the file says
@@ -250,6 +253,8 @@ class CheckpointKeeper:
         # The closing orders the strategy built itself (close_built), each with the
         # instrument whose position it closes; none ("") once it was refused.
         self._closes: dict[str, str] = {}
+        # Of those, the ones an exit signal asked for (exit_built).
+        self._exits: set[str] = set()
         # Whether a start has not judged what it finds yet, and whether it failed before it
         # had and never will.
         self._unjudged = False
@@ -442,6 +447,12 @@ class CheckpointKeeper:
         meanwhile still can: the cancels of the runner's flatten and of an operator's
         ``emergency_close``, and the closes built for them, go out."""
         self._start_failed = self._unjudged
+
+    @property
+    def never_judged(self) -> bool:
+        """Whether the start failed before it had judged what it found: the slots say nothing
+        of the positions there."""
+        return self._start_failed
 
     def _start_keeps(self, instrument_id: InstrumentId) -> bool:
         """Whether what rests for ``instrument_id`` stays because no start has judged it."""
@@ -825,17 +836,25 @@ class CheckpointKeeper:
         reason: str,
         *,
         found: tuple[OrderRecord, ...] = (),
+        unjudged: SectionRecord | None = None,
     ) -> None:
         """Fail ``ctx``'s instrument closed in the checkpoint: its section as last on
         disk, numbering advanced, quarantined; new risk paused for it. Where there is no
         section to go by, ``found`` is recorded as its orders: the strategy's own that
         rest at the venue. Without a directory, or with a file that cannot be read, only
-        this run knows of it."""
+        this run knows of it. So it is with what the file has of an instrument whose start
+        failed before it was judged (``unjudged``): ``found`` is added to it."""
         s = self._strategy
         key = str(ctx.instrument_id)
         memory_only = not self.active or not self._writable
         source = self._on_disk if self._on_disk is not None else self._baseline
         section = source.section(key) if source is not None and not memory_only else None
+        if section is None and unjudged is not None:
+            known = {
+                r.order_id for r in (*unjudged.orders, *unjudged.intents, *unjudged.guards)
+            }
+            more = tuple(r for r in found if r.order_id not in known)
+            section = replace(unjudged, orders=(*unjudged.orders, *more))
         if section is None:
             section = SectionRecord(instrument_id=key, state="flat", orders=found)
         if key in self._ended:
@@ -1037,12 +1056,21 @@ class CheckpointKeeper:
             sent = cache.order(ClientOrderId(key))
             if sent is not None and sent.is_closed:
                 del self._closes[key]
+                self._exits.discard(key)
         self._closes[str(order.client_order_id)] = str(order.instrument_id)
 
+    def exit_built(self, order: Order) -> None:
+        """``order``, about to be submitted, was built to do what an exit signal of the
+        strategy's asks: close the position, or a part of it. It counts among the closes under
+        way and, in its plain form, is measured like them whenever it arrives, by its own
+        size. For a quarantined instrument it gets no leave."""
+        self.close_built(order)
+        self._exits.add(str(order.client_order_id))
+
     def _closes_position(self, instrument_id: InstrumentId, order: Order) -> bool:
-        """Whether ``order`` is a close the strategy built and can only close: against the
-        position as it is now, and with every other such close still working no larger than
-        it."""
+        """Whether ``order`` is a close the strategy built, of all of the position or a part,
+        and can only close: against the position as it is now, and with every other such close
+        still working no larger than it."""
         cache, own = self._strategy.cache, str(order.client_order_id)
         key = str(instrument_id)
         if self._closes.get(own) != key:
@@ -1076,10 +1104,11 @@ class CheckpointKeeper:
         So it is if the start has not judged what it found and it is no slot's; if the
         instrument is quarantined and it is neither a guard nor a close the strategy built
         (``close_built``) and submitted by itself; and, quarantined or not, if it is such a
-        close in its plain form and would do more than close. All are known by their ids for
-        as long as they are one: whoever stands between the strategy and the venue may send
-        them on later. A slot order that no slot and no guard is known by any more is refused
-        when it is sent on so late, and during the runner's flatten every slot order is."""
+        close, or an exit's (``exit_built``), in its plain form and would do more than close.
+        All are known by their ids for as long as they are one: whoever stands between the
+        strategy and the venue may send them on later. A slot order that no slot and no guard
+        is known by any more is refused when it is sent on so late, and during the runner's
+        flatten every slot order is."""
         key = str(instrument_id)
         order_id = order.client_order_id
         ctx = self._strategy._contexts.get(instrument_id)
@@ -1110,7 +1139,8 @@ class CheckpointKeeper:
                 return False
         elif not self._plain_close(order):
             return False
-        if not (quarantined and listed) and self._closes_position(instrument_id, order):
+        no_leave = quarantined and (listed or str(order_id) in self._exits)
+        if not no_leave and self._closes_position(instrument_id, order):
             return False
         if str(order_id) in self._closes:
             # Whoever asked for it is told that it did not go, and may ask for another.

@@ -500,8 +500,10 @@ class SignalExecutionCoordinator:
             _sig_id = cast(
                 str | None, signal.metadata.get("_signal_id") if signal.metadata else None
             )
-            # Registered before dispatch so a report that races back finds its owner.
+            # Registered before dispatch so a report that races back finds its owner. A
+            # runner's order gate may send the order on only once less is held.
             ctx.order_tracker.add_close_order(order.client_order_id)
+            s._checkpoint.exit_built(order)
             dispatched = cast(bool | None, s.submit_order(order))
             if dispatched is False:
                 ctx.order_tracker.remove_order(order.client_order_id)
