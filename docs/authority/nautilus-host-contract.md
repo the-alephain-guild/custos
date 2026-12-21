@@ -231,8 +231,9 @@ each listed pairing must actually build. A venue module refuses the modes it doe
 not deliver on its own, so widening the allow-list alone cannot open an execution
 path.
 
-Currently wired: Binance (spot and USDT-perpetual) in all three modes; SoDEX
-(spot and perpetuals) in sandbox and testnet only.
+Currently declared: Binance, OKX and SoDEX, spot and perpetuals, in all three modes. A
+declaration builds the clients of a mode; whether live is enabled is decided by the gates
+above.
 
 The same connector answers three further questions, each from one place: the venue
 named in signed RunnerFacts (and therefore scoping every fill event id), the

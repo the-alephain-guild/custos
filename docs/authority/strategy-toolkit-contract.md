@@ -123,6 +123,207 @@ name from different sources therefore load one after the other in one process.
 Within one artifact, one name registered from two sources is still refused, and
 that load failure quarantines the activation as an artifact defect.
 
+## Strategy-priced stops
+
+`risk.trade.sl_tp_mode: strategy` is the mode for a strategy that computes its own stop
+prices and wants them resting at the venue. In the other modes the toolkit derives the
+stop from the configuration. The mode places stops only: there is no take profit, no
+trailing, no break-even and no exit on ticks.
+
+### Configuration
+
+| Setting | In this mode |
+|---|---|
+| `trading.connector` | A perpetual connector that can hold a stop order. Spot, `sodex_perpetual` and `papertrade` are refused when the strategy is built |
+| `risk.trade.stop_loss.trailing.enabled`, `risk.trade.stop_loss.break_even.enabled` | Must be `false`; `true` is refused when the configuration is read |
+| `risk.tick_monitoring.enabled` | Has no effect. The base configuration has it on, so it is not refused |
+| `risk.trade.max_loss_pct` | How far from the average entry a stop may be, as a ratio above 0 and at most 1 |
+| `risk.trade.take_profit` | Not used |
+| the rest of `risk.trade.stop_loss` | Not used for a stop. `size_type: fixed_risk` still sizes an entry from it, and not from the price the strategy gives its stop |
+
+One order never reverses a position in this mode. An entry on the other side is refused
+while a position is open; the strategy exits first.
+
+### Slots
+
+A stop belongs to a slot. The position-wide slot, `position`, covers the whole position and
+grows and shrinks with it. A strategy may add part slots: an entry signal whose metadata
+has `protective_slot` set to a name (1 to 8 lowercase ASCII letters or digits) opens or
+enlarges the part of that name. A part covers what its own entries filled, at a price of
+its own, which is meant to be tighter than the position-wide one so that it triggers
+first. A part is covered twice, by its own stop and by the position-wide one, so a part
+whose stop is missing still has the position-wide stop behind it. All of them only reduce.
+
+- The first price of a slot is what `protective_stop_price(ctx, slot, average_entry)`
+  returns when the slot's first entry fills. `None`, the default, takes the outer bound.
+- Later moves go through `protect(ctx, stop_price, slot=..., loosen_reason=...)`. It
+  returns a `StopDecision` that says what came of it: `place`, `replace`, `queued`,
+  `unchanged` or `refused`, with the price and the reason.
+- What the position gains is covered by one more stop at the slot's price; the one that
+  rests is not replaced for it. What an exit of the strategy's takes comes off the
+  position-wide slot, and off a part only when the parts together would cover more than
+  is left. The toolkit does not make a resting stop smaller.
+- A stop the venue refuses is placed again on a later bar, at least 30 seconds after.
+  Three refusals in a row for one slot pause new risk.
+
+### Price rules
+
+- **The outer bound.** No stop is looser than the slot's average entry times
+  `1 - max_loss_pct` for a long, `1 + max_loss_pct` for a short. The average is that of
+  the slot's own entries. The bound is rounded to the tick on its tighter side. A looser
+  price is placed at the bound, and the decision says `held_to_bound`.
+- **Tighten only.** Once a stop rests, a request may tighten it. Loosening needs
+  `loosen_reason`, is logged with it and still ends at the bound.
+- **After an add.** If an add moves the bound inside the resting stop, the added quantity
+  is covered at the bound, and where the venue is registered for replacement the whole slot
+  is moved there.
+- **Already passed.** A stop price the market has passed cannot rest. The quantity it was
+  to cover leaves at the market at once. So it does when the venue refuses the stop for
+  that reason. The market is judged by the newest fill or bar close the strategy has seen.
+
+### Moving a stop
+
+A stop is moved by placing the new one first and cancelling the old one once the venue has
+accepted the new one. That is only safe where the venue takes a second reduce-only stop
+beside the first and lets neither open the other side. Venues where this was shown are
+registered in the toolkit, by connector, account kind, position mode and run environment.
+
+**Only the backtest of `binance_perpetual` with reduce-only enforced is registered today.**
+Everywhere else, testnet and live included, a request that would move a resting stop is
+refused with `replacing a resting stop is not available on this venue`, and the stop stays
+at the price it was placed at. A strategy must read the returned decision and must not
+take a request for a stop that moved. First stops, the cover of an add and exits do not
+depend on this.
+
+Where a move goes ahead, a new stop not accepted within 30 seconds is given up and the old
+one stays. While a move is under way the latest further request waits for it.
+
+### What is kept over a restart
+
+After a restart the engine learns from the venue only what is still open. On testnet and
+live the runner therefore names a directory, and the toolkit keeps one file in it,
+`protective-slots.json`, with a section for every traded instrument: the position with its
+average entry as counted from the fills, each slot with its quantity, average, bound and
+stop price, every stop that may still be at the venue, a move under way, and the numbering
+of the order ids. Prices and quantities are decimal strings. It holds no credential.
+
+- The file is written after every event that changed something: an order or position event,
+  a bar, a timer, a call of `protect`. Before a stop is sent or cancelled, that is written
+  first. Each write replaces the file as a whole and is synced to disk.
+- **If it cannot be written**, new risk is paused for the whole strategy until a write
+  succeeds, which every later event tries. Meanwhile a stop that nothing else covers is
+  sent all the same. A move is not started and no stop is cancelled, except to close a
+  position: a declared `flatten`, `emergency_close`, and the clean-up after the venue
+  reported the position closed.
+- **If it cannot be read** at a start, it is left as it was found, nothing is written in
+  that run, new risk is paused and every instrument with a position or a protective order
+  is quarantined.
+- One process writes a directory. A second is refused at its start.
+
+In a backtest and in the sandbox no file is kept.
+
+### Judging a restart
+
+At a start every instrument is compared with its section before anything is sent.
+
+- Everything as recorded: the slots are taken back with their prices and averages, and a
+  move that was under way is finished.
+- The position is gone, and the start-up reconciliation is known to have seen the venue:
+  the position closed meanwhile, and the stops left over are cancelled.
+- Anything else quarantines the instrument. A difference in the position's side, quantity
+  or average is one; so is a stop that is gone, has filled in part or was changed, a
+  protective order the file does not know, a position with no record, and a position
+  reported gone where nothing confirms the report.
+
+That includes ordinary events: a part stop that filled while the runner was down
+quarantines the instrument. An order that ended meanwhile leaves no trace at the start, so
+the toolkit cannot tell why it is gone. Whether a real Binance account returns a
+conditional stop's client order id unchanged after a restart has not been verified. If it
+does not, positions are quarantined and not misjudged.
+
+The strategy's own `on_strategy_start` runs before this comparison. Whatever it asks of the
+venue is refused until the comparison is done, except the cancel of an order that could add
+risk. NautilusTrader's own `close_position`, `close_all_positions` and `market_exit` do not
+pass this check; what they send only reduces.
+
+### A quarantined instrument
+
+- No stop of the instrument is moved or cancelled, and none of its orders is changed. An
+  order that could add risk may be cancelled.
+- What of the position no stop covers gets one more stop, looked at on every bar and every
+  fill. Its price is that of the tightest position-wide stop that rests. With none, it is
+  the outer bound of the position's average made one tick tighter, or the position-wide
+  stop price on record for that position if that is tighter. If the market has passed the
+  price, that quantity leaves at the market.
+- The strategy takes no decision on any instrument while the quarantine lasts, neither an
+  entry nor an exit. Stops are still looked after on every bar.
+- `close_all_positions_with_fallback`, which containment uses, `emergency_close` and a
+  declared `flatten` still close it.
+
+A quarantine survives a restart. It ends only with the position: when the venue reports the
+position closed while the strategy runs, or at a start that finds no position, no
+protective order and a confirmed reconciliation. The strategy's own leftover stops are then
+cancelled. Any other order that only reduces, one the strategy placed itself outside its
+slots included, keeps the quarantine until somebody removes it. There is no way to end it
+and keep the position, and `resume()` does not end it.
+
+Only `binance_perpetual` counts as a confirmed reconciliation. At another venue
+`confirm_instrument_flat(instrument_id)` ends the quarantine of a flat instrument, and no
+command of the runner calls it.
+
+Without a directory, a position or a stop found at a testnet or live start is quarantined
+for that run, and the next start judges anew.
+
+A stop price on record is taken for the position it was recorded for, or for a later one on
+the same side if nothing says that the first one closed: a position closed by its stop and
+reopened by hand on the same side, both while the runner was down, is guarded at the old
+price. If the market has passed that price, the position is closed at once.
+
+### When a run ends
+
+| How it ends | The stops |
+|---|---|
+| Stop under `preserve` | Stay. Orders that could add risk are cancelled |
+| Stop under `flatten` | Cancelled, then the position is closed. If the flatten is given up while the node runs, `shutdown_incomplete()` covers what is still held |
+| The strategy's start failed | Stay, unless `flatten` was declared |
+| The node ended by itself, or was cancelled | Stay on testnet and live. In a backtest and the sandbox every order is cancelled |
+
+From `prepare_shutdown` on, the strategy takes no decision, also after a stop that failed.
+What the host does around it, and what a shut order gate means for the stops, is in the
+[Nautilus host contract](nautilus-host-contract.md#stop-boundary).
+
+### What a strategy owes this
+
+- Put start and stop logic into `on_strategy_start` and `on_strategy_stop`. A subclass that
+  overrides `on_start` or `on_stop` must call the base method, which judges and keeps the
+  stops.
+- `on_dispose`: must call `super().on_dispose()`. It alone lets go of the directory once
+  the run is over; without it the instance cannot start again in that process.
+- `on_reset`: need not call the base; a start drops what the last run left.
+- `prepare_shutdown`, `shutdown_incomplete` and the `on_order_*` and `on_position_*`
+  callbacks: call the base method.
+- `submit_order`, `submit_order_list`, `modify_order`, `modify_orders` and every `cancel_*`:
+  the checks above are made there. Call the base method and pass on what it returns.
+  `False` from a submit means that nothing was sent.
+- An exception raised after a stop was changed in the same event quarantines the
+  instrument.
+- Stops placed with `submit_order` are not the slots' own and keep a quarantine from
+  ending. Use slots.
+
+### Where runs differ
+
+| | Backtest | Sandbox | Testnet and live |
+|---|---|---|---|
+| Declared by | whoever runs it: `declare_run_environment("backtest", use_reduce_only=...)` before the start | the runner | the runner |
+| Moving a stop | `binance_perpetual`, margin account, one-way mode, reduce-only enforced | refused | refused |
+| File kept | no | no | yes, with a state root |
+| Stops found at a start | taken back by their order ids | taken back by their order ids | judged by the file |
+
+A backtest that declares nothing moves no stop, so its results are those of stops that stay
+where they were first placed. The simulated venue also resizes resting reduce-only orders
+to the remaining position after a fill, so a part's stop may close more than its part
+there; the strategy logs it.
+
 ## Python and inventory
 
 The `custos-strategy-toolkit` base/contracts distribution supports Python
