@@ -253,7 +253,10 @@ they never restore the removed DeploymentReconciler path.
 
 The order gate sits in front of the strategy's own `submit_order` and
 `submit_order_list`. A toolkit strategy answers `False` there for an order it will not
-send, and the gate passes that on: the caller is told, the reservations taken for it are
+send. For a list, `False` says that none of its orders went out; a strategy of any kind
+that sent some of them must not answer `False`, because the gate takes back the
+reservations of the whole list, also of the ones at the venue. The gate passes the answer
+on: the caller is told, the reservations taken for it are
 released and the room a close claimed on the position is free again. For an order sent on
 only after its reservation was committed, the caller was answered before; there the
 reservation alone is returned. A durable claim of a local run stays unknown until the
@@ -273,12 +276,39 @@ refusal of the runner's and produces no signed record of one.
 ## Stop boundary
 
 A `flatten` policy withdraws every resting order, protective ones included, before it
-closes. If it times out, fails or is cancelled, the node runs on: the host then calls
+closes. If it times out, fails or is cancelled while the node runs, the host calls
 the strategy's `shutdown_incomplete()`, if it has one, which covers again what is still
 held, and raises the failure unchanged. The stop placed there passes the order gate like
 any order that only reduces, a frozen breaker included, and only while the gate would let
 any order out: with the signed opening gate not released, cancels pass and neither the
 close nor that stop does. A later stop flattens anew.
+
+If the node's run ends before the flatten is confirmed, nothing can be sent any more: not
+the close, and not the stops that were withdrawn for it. **The position may then rest at
+the venue without protection.** The host stops waiting at once, does not call
+`shutdown_incomplete()`, logs `nt_shutdown_flatten_cut_short` and raises
+`EngineFlattenUnfinished`. A run that ended with no position, no open order and none in
+flight counts as flat. What guards the position is the instance's next run: a toolkit
+strategy in `sl_tp_mode: strategy` covers it at its start. Until a later run is ready or
+has been stopped in its turn:
+
+- a stop finds no node to stop and reports `stopped_gracefully` false;
+- a signed stop, pause or archive is not applied, however often it is tried. It fails with
+  `engine_stop_incomplete` and reason `flatten_unfinished`, and once its attempts run out
+  it is refused as exhausted. A command that runs the instance is not held back.
+
+This is kept in memory. After a restart of the runner a stop of the instance is applied
+again as one whose process ended before it was confirmed, which does not say that the
+position was closed. Somebody who closed it at the venue by hand gets the instance stopped
+that way, or by running it once more.
+
+From the moment a stop takes the node until it has released it or given it back, the node
+is that stop's alone. A run that ends meanwhile, by itself, by a failure or cancelled,
+is disposed of once, by the stop, with the platform lease and the account; the instance
+cannot be deployed before that. A run that ends with no stop under way is disposed of by
+the host, and nothing was declared to its strategy: a toolkit strategy in `sl_tp_mode:
+strategy` on testnet or live keeps its protective stops at the venue then, and withdraws
+them only for a declared `flatten`. The other stop modes still withdraw theirs.
 
 A signed stop runs the shutdown policy, asks the node to stop and waits for its
 run to end. The account is read once after the run has ended and before the node

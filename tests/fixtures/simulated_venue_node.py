@@ -81,6 +81,8 @@ class SimulatedVenue:
         self.quiet = False
         # Why the next start is not made at all: a reconciliation that failed.
         self.reconciliation_error: Exception | None = None
+        # What ends the run that is on, by itself, at its next step.
+        self.run_error: Exception | None = None
         self.builders: list[_Builder] = []
         self._now = _HOUR_NS
         self._ticks = 0
@@ -172,14 +174,19 @@ class _Handle:
 
 
 class _Node:
-    """One run of one strategy at the venue."""
+    """One run of one strategy at the venue. However it ends, stopped, failed or cancelled,
+    the strategy is stopped with it, as NautilusTrader stops its trader."""
 
     def __init__(self, venue: SimulatedVenue) -> None:
         self._venue = venue
         self._handle = _Handle()
         self._strategy = None
         self.cache, self.portfolio = venue.cache, venue.engine.portfolio
-        self.disposed = False
+        self.disposals = 0
+
+    @property
+    def disposed(self) -> bool:
+        return self.disposals > 0
 
     def handle(self) -> _Handle:
         return self._handle
@@ -200,16 +207,21 @@ class _Node:
                 venue.controller.stop_strategy(strategy_id)
                 raise
             self._handle.state = NodeState.RUNNING
-            while not self._handle.stopping.is_set():
-                if not venue.quiet:
-                    venue.tick()
-                await asyncio.sleep(0)
-            venue.controller.stop_strategy(strategy_id)
-            venue.tick()
+            try:
+                while not self._handle.stopping.is_set():
+                    if venue.run_error is not None:
+                        error, venue.run_error = venue.run_error, None
+                        raise error
+                    if not venue.quiet:
+                        venue.tick()
+                    await asyncio.sleep(0)
+            finally:
+                venue.controller.stop_strategy(strategy_id)
+                venue.tick()
         finally:
             self._handle.state = NodeState.STOPPED
 
     def dispose(self) -> None:
         if self._strategy is not None and not self.disposed:
             self._venue.controller.remove_strategy(self._strategy.strategy_id)
-        self.disposed = True
+        self.disposals += 1

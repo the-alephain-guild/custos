@@ -33,6 +33,7 @@ from custos.core.engine_protocol import (
     ConnectivityState,
     EngineDependencyUnavailable,
     EngineDeploymentRefused,
+    EngineFlattenUnfinished,
     EngineLifecycleAuthority,
     EngineNodeHolder,
     EngineReadinessChecks,
@@ -728,8 +729,11 @@ class NtTradingNodeHost:
         self._settlement_currencies: dict[str, str] = {}
         self._shutdown_policies: dict[str, _ShutdownPolicy] = {}
         # Instances whose node is being stopped. Such a node still holds the
-        # runner, but only until its stop completes.
+        # runner, but only until its stop completes. The stop releases the node, however
+        # its run ends; no stop leaves the instance here once it is over.
         self._stopping: set[str] = set()
+        # Instances whose run ended before the flatten of its stop was confirmed.
+        self._unfinished_flattens: set[str] = set()
         self._stop_timeout_secs = _STOP_TIMEOUT_SECS
         self._reap_timeout_secs = _REAP_TIMEOUT_SECS
         # deployment_instance_id -> the background reap of a run that outlived its
@@ -1645,6 +1649,12 @@ class NtTradingNodeHost:
             raise RuntimeError(
                 f"deployment instance {deployment_instance_id!r} already deployed; call stop first"
             )
+        if deployment_instance_id in self._stopping:
+            # The run may be over and dropped from the registry already. Its stop still has
+            # the node, and would release what a new run of the instance registers.
+            raise RuntimeError(
+                f"deployment instance {deployment_instance_id!r} is still being stopped"
+            )
 
         if not artifact.activation_id.strip():
             raise RuntimeError("verified artifact activation identity is required")
@@ -2491,39 +2501,60 @@ class NtTradingNodeHost:
                 reap=pending,
             )
         runtime = self._active_nodes.get(deployment_instance_id)
+        if (
+            runtime is not None
+            and runtime.task.done()
+            and deployment_instance_id not in self._papertrade_runtimes
+        ):
+            # The run was over before this stop. Its done-callback has not come to it yet,
+            # or could not dispose of it.
+            self._release_ended_node(deployment_instance_id, runtime)
+            runtime = None
         if runtime is None:
             if deployment_instance_id in self._platform_process_leases:
                 raise RuntimeError("platform account ownership remains held after startup cleanup")
             if verified_stop is not None:
                 runtime = await self._recover_papertrade_stop_node(verified_stop)
         if runtime is None:
-            # Idempotent: stopping an unknown / already-stopped spec is a no-op.
-            _log.info(
-                "nt_stop_noop_unknown_instance",
-                deployment_instance_id=deployment_instance_id,
-            )
+            unfinished = self.flatten_unfinished(deployment_instance_id)
+            if unfinished:
+                # Nothing runs that could close it, so this stop is no better than the one
+                # that was cut short.
+                _log.error(
+                    "nt_stop_flatten_still_unfinished",
+                    deployment_instance_id=deployment_instance_id,
+                )
+            else:
+                # Idempotent: stopping an unknown / already-stopped spec is a no-op.
+                _log.info(
+                    "nt_stop_noop_unknown_instance",
+                    deployment_instance_id=deployment_instance_id,
+                )
             return EngineStopBoundary(
                 stop_requested_at=requested_at,
                 node_was_running=False,
-                stopped_gracefully=True,
+                stopped_gracefully=not unfinished,
                 run_task_failed=False,
                 reaped=True,
                 stop_effective_at=requested_at,
             )
 
-        task = runtime.task
-        # A toolkit difference still unsigned is signed once more now, while the
-        # node and its fact context still exist; the node's end drops the context.
-        await self._sign_toolkit_difference_within_stop(deployment_instance_id)
-        self._dust_at_stop.pop(deployment_instance_id, None)
+        # From here the node is this stop's, until it is released or given back. A run that
+        # ends meanwhile is left to it by the done-callback, for the account is read after
+        # the run and before the node is disposed of. So this comes before anything is
+        # awaited, and so does reading what the end of the run would drop.
+        self._stopping.add(deployment_instance_id)
         policy = self._shutdown_policies.get(
             deployment_instance_id,
             _ShutdownPolicy(position_policy="preserve", confirmation_timeout_secs=30.0),
         )
         currency = self._settlement_currencies.get(deployment_instance_id)
         held_papertrade = self._papertrade_runtimes.get(deployment_instance_id)
-        self._stopping.add(deployment_instance_id)
         try:
+            # A toolkit difference still unsigned is signed once more now, while the
+            # node and its fact context still exist; the node's end drops the context.
+            await self._sign_toolkit_difference_within_stop(deployment_instance_id)
+            self._dust_at_stop.pop(deployment_instance_id, None)
             # Before the node is asked to stop, while the strategy is still Running
             # and therefore still receiving the events these bridges depend on.
             if held_papertrade is None:
@@ -2544,12 +2575,56 @@ class NtTradingNodeHost:
                         fact_bridge=runtime.recovered_opening_fact_bridge,
                     )
         except BaseException:
-            self._stopping.discard(deployment_instance_id)
-            if deployment_instance_id not in self._active_nodes and task.done():
-                # The run ended while the policy ran. Its done-callback left the node to
-                # this stop, which will not come to releasing it.
-                self._dispose_node(deployment_instance_id, runtime.node)
+            if held_papertrade is None:
+                self._give_node_back(deployment_instance_id, runtime)
+            else:
+                # An exit that was not proved lets go of no Papertrade account: the node
+                # stays with its lease, its run over or not, for the next stop to drain.
+                self._stopping.discard(deployment_instance_id)
             raise
+        try:
+            return await self._end_run_at_boundary(
+                deployment_instance_id, runtime, requested_at, currency, held_papertrade
+            )
+        except BaseException:
+            # Not where the node was released, or left to a reap, on the way here.
+            if (
+                deployment_instance_id in self._stopping
+                and deployment_instance_id not in self._pending_reaps
+            ):
+                if runtime.task.done():
+                    self._give_node_back(deployment_instance_id, runtime)
+                else:
+                    self._reap_later(deployment_instance_id, runtime)
+            raise
+
+    def _give_node_back(self, deployment_instance_id: str, runtime: _NodeRuntime) -> None:
+        """A stop that failed is done with the node. While its run goes on, the node stays
+        for a later stop. A run that ended meanwhile is released here, once: its
+        done-callback left that to the stop, and does not come again."""
+        self._stopping.discard(deployment_instance_id)
+        if not runtime.task.done():
+            return
+        try:
+            self._release_stopped_node(deployment_instance_id, runtime)
+        except Exception as error:  # noqa: BLE001 - the stop's own failure outranks this
+            # The account is held until the node is disposed of; the next stop tries again.
+            _log.error(
+                "nt_platform_process_reap_failed",
+                deployment_instance_id=deployment_instance_id,
+                error_type=type(error).__name__,
+            )
+
+    async def _end_run_at_boundary(
+        self,
+        deployment_instance_id: str,
+        runtime: _NodeRuntime,
+        requested_at: datetime,
+        currency: str | None,
+        held_papertrade: PapertradeClosedOpening | None,
+    ) -> EngineStopBoundary:
+        """The shutdown policy is carried out: end the run, value it and release the node."""
+        task = runtime.task
         stopped_gracefully = True
         run_task_failed = False
         try:
@@ -2558,7 +2633,7 @@ class NtTradingNodeHost:
             # what waits for the shutdown sequence to finish.
             if held_papertrade is not None:
                 held_papertrade.request_stop()
-            else:
+            elif not task.done():
                 runtime.handle.stop()
             await asyncio.wait_for(asyncio.shield(task), timeout=self._stop_timeout_secs)
         except asyncio.CancelledError:
@@ -2602,10 +2677,7 @@ class NtTradingNodeHost:
                     deployment_instance_id=deployment_instance_id,
                     timeout_secs=self._reap_timeout_secs,
                 )
-                reap = asyncio.ensure_future(
-                    self._reap_in_background(deployment_instance_id, runtime)
-                )
-                self._pending_reaps[deployment_instance_id] = reap
+                reap = self._reap_later(deployment_instance_id, runtime)
                 return EngineStopBoundary(
                     stop_requested_at=requested_at,
                     node_was_running=True,
@@ -2624,8 +2696,10 @@ class NtTradingNodeHost:
             self._dust_at_stop[deployment_instance_id] = self._position_dust_rows(
                 deployment_instance_id, runtime
             )
-        await self._settle_toolkit_difference_at_stop(deployment_instance_id)
+        # Asked once before the node was stopped already; its release drops the log.
+        await self._sign_toolkit_difference_within_stop(deployment_instance_id)
         self._release_stopped_node(deployment_instance_id, runtime)
+        _log.info("nt_stop_completed", deployment_instance_id=deployment_instance_id)
         return EngineStopBoundary(
             stop_requested_at=requested_at,
             node_was_running=True,
@@ -2642,14 +2716,15 @@ class NtTradingNodeHost:
     async def _reap_after_caller_cancelled(
         self, deployment_instance_id: str, runtime: _NodeRuntime
     ) -> None:
-        """Whoever awaited the stop was cancelled, not the run: still end the run."""
+        """Whoever awaited the stop was cancelled, not the run: still end the run. One that
+        outlasts this too is left to the caller, as one that is not released."""
         runtime.task.cancel()
         try:
             await asyncio.wait_for(asyncio.shield(runtime.task), timeout=self._reap_timeout_secs)
         except (asyncio.CancelledError, Exception):  # noqa: BLE001 — reaping the run task
             pass
         if runtime.task.done():
-            await self._settle_toolkit_difference_at_stop(deployment_instance_id)
+            await self._sign_toolkit_difference_within_stop(deployment_instance_id)
             self._release_stopped_node(deployment_instance_id, runtime)
 
     def _value_stop_boundary(
@@ -2697,6 +2772,15 @@ class NtTradingNodeHost:
             None,
         )
 
+    def _reap_later(
+        self, deployment_instance_id: str, runtime: _NodeRuntime
+    ) -> asyncio.Future[datetime]:
+        """Leave a run that outlived its cancellation, and its node, to the background. Every
+        stop until it is over reports this reap."""
+        reap = asyncio.ensure_future(self._reap_in_background(deployment_instance_id, runtime))
+        self._pending_reaps[deployment_instance_id] = reap
+        return reap
+
     async def _reap_in_background(self, deployment_instance_id: str, runtime: _NodeRuntime):
         """Wait for a run that outlived its cancellation, then release it."""
         try:
@@ -2706,7 +2790,7 @@ class NtTradingNodeHost:
                 if not runtime.task.done():
                     raise
             reaped_at = datetime.now(UTC)
-            await self._settle_toolkit_difference_at_stop(deployment_instance_id)
+            await self._sign_toolkit_difference_within_stop(deployment_instance_id)
             self._release_stopped_node(deployment_instance_id, runtime)
             _log.info("nt_stop_reaped", deployment_instance_id=deployment_instance_id)
             return reaped_at
@@ -2716,8 +2800,8 @@ class NtTradingNodeHost:
     async def _sign_toolkit_difference_within_stop(self, deployment_instance_id: str) -> None:
         """Sign once more, but give up after ``_stop_sign_timeout_secs``.
 
-        Giving up is a failed attempt: the log stays pending, and the check before
-        the node is released records it as lost. The stop goes on either way.
+        Giving up is a failed attempt: the log stays pending, and the node's release
+        records it as lost. The stop goes on either way.
         """
         try:
             await asyncio.wait_for(
@@ -2731,16 +2815,14 @@ class NtTradingNodeHost:
                 error_type="TimeoutError",
             )
 
-    async def _settle_toolkit_difference_at_stop(self, deployment_instance_id: str) -> None:
-        """Before the node is released, sign what is still pending or say it is lost.
+    def _drop_unsigned_toolkit_difference(self, deployment_instance_id: str) -> None:
+        """Forget what is pending for a node that is released, and say that it is lost.
 
-        The stop has already asked once, before the node was stopped. Releasing the
-        node forgets what is pending for it, so if it is still unsigned here (that
-        attempt failed, or the context ended with the node) a local ERROR records
-        what the log would have said and under which attempt: the loss is not silent.
+        If it is still unsigned here (every attempt failed, or the context ended with the
+        node) a local ERROR records what the log would have said and under which attempt:
+        the loss is not silent.
         """
-        await self._sign_toolkit_difference_within_stop(deployment_instance_id)
-        pending = self._unsigned_toolkit_differences.get(deployment_instance_id)
+        pending = self._unsigned_toolkit_differences.pop(deployment_instance_id, None)
         if pending is None:
             return
         toolkit, attempt = pending
@@ -2766,7 +2848,7 @@ class NtTradingNodeHost:
         self._runner_safety_boundaries.pop(deployment_instance_id, None)
         self._cancel_disciplines.pop(deployment_instance_id, None)
         self._signed_unpriced_dust.pop(deployment_instance_id, None)
-        self._unsigned_toolkit_differences.pop(deployment_instance_id, None)
+        self._drop_unsigned_toolkit_difference(deployment_instance_id)
         self._event_forwarding_failures.pop(deployment_instance_id, None)
         if self._active_nodes.get(deployment_instance_id) is runtime:
             self._active_nodes.pop(deployment_instance_id, None)
@@ -2774,7 +2856,38 @@ class NtTradingNodeHost:
         self._lifecycle_authorities.pop(deployment_instance_id, None)
         self._shutdown_policies.pop(deployment_instance_id, None)
         self._stopping.discard(deployment_instance_id)
-        _log.info("nt_stop_completed", deployment_instance_id=deployment_instance_id)
+
+    def _release_ended_node(self, deployment_instance_id: str, runtime: _NodeRuntime) -> None:
+        """Release a node whose run ended with no stop under way. Nobody stops a node that is
+        gone, so it is disposed of here: until then its strategy holds on to what the
+        instance's next run needs, the lock of its checkpoint directory."""
+        if deployment_instance_id not in self._platform_process_leases:
+            self._dispose_node(deployment_instance_id, runtime.node)
+            self._forget_ended_node(deployment_instance_id)
+            return
+        try:
+            self._release_stopped_node(deployment_instance_id, runtime)
+        except Exception as error:  # noqa: BLE001 - a failed reap retains ownership
+            _log.error(
+                "nt_platform_process_reap_failed",
+                deployment_instance_id=deployment_instance_id,
+                error_type=type(error).__name__,
+            )
+
+    def _forget_ended_node(self, deployment_instance_id: str) -> None:
+        """Drop what a run that is over was registered for, its account included."""
+        self._retire_opening_observation(deployment_instance_id)
+        self._active_nodes.pop(deployment_instance_id, None)
+        self._containment_confirmed.discard(deployment_instance_id)
+        self._runner_fact_contexts.pop(deployment_instance_id, None)
+        self._opening_inventory_providers.pop(deployment_instance_id, None)
+        read_entry = self._opening_fact_reads.get(deployment_instance_id)
+        if read_entry is not None and read_entry[1].done():
+            self._opening_fact_reads.pop(deployment_instance_id, None)
+        self._runner_safety_boundaries.pop(deployment_instance_id, None)
+        self._event_forwarding_failures.pop(deployment_instance_id, None)
+        self._release_execution_account_partition(deployment_instance_id)
+        self._shutdown_policies.pop(deployment_instance_id, None)
 
     def _dispose_and_release_node(self, deployment_instance_id: str, node: object) -> None:
         opening = self._papertrade_runtimes.get(deployment_instance_id)
@@ -2835,11 +2948,23 @@ class NtTradingNodeHost:
                     strategies,
                     timeout_secs=policy.confirmation_timeout_secs,
                 )
-            except BaseException:
-                # Timed out, failed or cancelled: the node runs on, and the position may
-                # still be there with its stops already withdrawn.
-                self._give_up_flatten(deployment_instance_id, strategies)
-                raise
+            except BaseException as error:
+                if not runtime.task.done():
+                    # Timed out, failed or cancelled: the node runs on, and the position may
+                    # still be there with its stops already withdrawn.
+                    self._give_up_flatten(deployment_instance_id, strategies)
+                    raise
+                # Nothing runs that could send a stop, so the strategies are not asked for one.
+                self._unfinished_flattens.add(deployment_instance_id)
+                _log.error(
+                    "nt_shutdown_flatten_cut_short",
+                    deployment_instance_id=deployment_instance_id,
+                    error_type=type(error).__name__,
+                    position_may_be_open_and_unprotected=True,
+                )
+                if isinstance(error, EngineFlattenUnfinished) or not isinstance(error, Exception):
+                    raise
+                raise EngineFlattenUnfinished from error
         else:
             await self._preserve_and_confirm_shutdown(
                 deployment_instance_id,
@@ -2847,6 +2972,18 @@ class NtTradingNodeHost:
                 strategies,
                 timeout_secs=policy.confirmation_timeout_secs,
             )
+        # The run this stop found had taken over whatever an earlier one left.
+        self._unfinished_flattens.discard(deployment_instance_id)
+
+    def flatten_unfinished(self, deployment_instance_id: str) -> bool:
+        """Whether a run of this instance ended before the flatten its stop had declared was
+        confirmed, and no later run has come up since.
+
+        Its position may be open at the venue with its stops withdrawn, and nothing here can
+        reach it: only a new run guards or closes it. Known for as long as this process
+        lives.
+        """
+        return deployment_instance_id in self._unfinished_flattens
 
     @staticmethod
     def _give_up_flatten(deployment_instance_id: str, strategies: tuple) -> None:
@@ -2881,6 +3018,12 @@ class NtTradingNodeHost:
         except Exception as exc:  # noqa: BLE001 - an unreadable venue cache is not confirmation
             raise RuntimeError("shutdown venue state could not be confirmed") from exc
         return positions, orders
+
+    @staticmethod
+    def _orders_in_flight(runtime: _NodeRuntime) -> bool:
+        """Whether an order was sent that the venue had not answered yet, which is not open."""
+        in_flight = getattr(runtime.cache, "orders_inflight", None)
+        return callable(in_flight) and bool(in_flight())
 
     @staticmethod
     def _risk_increasing_orders(
@@ -2936,7 +3079,9 @@ class NtTradingNodeHost:
         *,
         timeout_secs: float,
     ) -> None:
-        """Preserve positions/protection while removing risk-increasing orders."""
+        """Preserve positions/protection while removing risk-increasing orders.
+
+        A run that ends meanwhile withdraws nothing any more: what is left then is left."""
 
         deadline = asyncio.get_running_loop().time() + timeout_secs
         while asyncio.get_running_loop().time() < deadline:
@@ -2949,6 +3094,8 @@ class NtTradingNodeHost:
                     protective_order_count=len(orders),
                 )
                 return
+            elif runtime.task.done():
+                break
             else:
                 canceler = next(
                     (
@@ -2977,6 +3124,10 @@ class NtTradingNodeHost:
             ),
             timeout_secs=timeout_secs,
         )
+        if runtime.task.done():
+            raise RuntimeError(
+                "the node's run ended with risk-increasing orders still open at the venue"
+            )
         raise RuntimeError("shutdown preserve confirmation timed out")
 
     async def _flatten_and_confirm_shutdown(
@@ -2987,17 +3138,23 @@ class NtTradingNodeHost:
         *,
         timeout_secs: float,
     ) -> None:
-        """Cancel, flatten and require a stable zero venue cache before disposal."""
+        """Cancel, flatten and require a stable zero venue cache before disposal.
+
+        Once the run is over nothing is cancelled or closed any more, and nothing changes
+        in the cache: it is flat already, or the flatten will not be finished."""
 
         deadline = asyncio.get_running_loop().time() + timeout_secs
         stable_polls = 0
         last_close_request: float | None = None
         while asyncio.get_running_loop().time() < deadline:
             now = asyncio.get_running_loop().time()
+            over = runtime.task.done()
             positions, orders = self._open_venue_state(runtime)
             positions = self._without_dust(deployment_instance_id, runtime, positions)
+            if over and (positions or orders or self._orders_in_flight(runtime)):
+                raise EngineFlattenUnfinished
             if not positions and not orders:
-                stable_polls += 1
+                stable_polls = self._shutdown_stable_polls if over else stable_polls + 1
                 if stable_polls >= self._shutdown_stable_polls:
                     _log.info(
                         "nt_shutdown_flatten_confirmed",
@@ -3159,6 +3316,8 @@ class NtTradingNodeHost:
                 raise RuntimeError("engine task exited before readiness")
             checks = await self._readiness_checks(authority, runtime)
             if checks.ready:
+                # Its start took over what an earlier run's flatten may have left open.
+                self._unfinished_flattens.discard(instance_id)
                 return EngineReadyReceipt.from_authority(
                     authority,
                     checks=checks,
@@ -3961,7 +4120,8 @@ class NtTradingNodeHost:
                 )
                 return
             now = loop.time()
-            if now >= deadline:
+            if now >= deadline or runtime.task.done():
+                # A run that is over answers nothing any more: what is open stays open.
                 break
             if now - last_request >= self._containment_retry_secs:
                 self._retry_containment(deployment_instance_id, runtime, positions, risk_increasing)
@@ -4189,38 +4349,12 @@ class NtTradingNodeHost:
         # guard on task identity so a re-deployed spec_id (new task) isn't cleared
         # by a stale callback.
         runtime = self._active_nodes.get(deployment_instance_id)
-        if (
-            runtime is not None
-            and runtime.task is task
-            and deployment_instance_id in self._platform_process_leases
-        ):
+        if runtime is not None and runtime.task is task:
             if deployment_instance_id not in self._stopping:
-                try:
-                    self._release_stopped_node(deployment_instance_id, runtime)
-                except Exception as error:  # noqa: BLE001 - a failed reap retains ownership
-                    _log.error(
-                        "nt_platform_process_reap_failed",
-                        deployment_instance_id=deployment_instance_id,
-                        error_type=type(error).__name__,
-                    )
-        elif runtime is not None and runtime.task is task:
-            if deployment_instance_id not in self._stopping:
-                # Nobody stops a node that is gone, so it is disposed of here: until then
-                # its strategy holds on to what the instance's next run needs, the lock of
-                # its checkpoint directory. A stop under way reads the account first.
-                self._dispose_node(deployment_instance_id, runtime.node)
-            self._retire_opening_observation(deployment_instance_id)
-            self._active_nodes.pop(deployment_instance_id, None)
-            self._containment_confirmed.discard(deployment_instance_id)
-            self._runner_fact_contexts.pop(deployment_instance_id, None)
-            self._opening_inventory_providers.pop(deployment_instance_id, None)
-            read_entry = self._opening_fact_reads.get(deployment_instance_id)
-            if read_entry is not None and read_entry[1].done():
-                self._opening_fact_reads.pop(deployment_instance_id, None)
-            self._runner_safety_boundaries.pop(deployment_instance_id, None)
-            self._event_forwarding_failures.pop(deployment_instance_id, None)
-            self._release_execution_account_partition(deployment_instance_id)
-            self._shutdown_policies.pop(deployment_instance_id, None)
+                self._release_ended_node(deployment_instance_id, runtime)
+            elif deployment_instance_id not in self._platform_process_leases:
+                # The node itself is the stop's to dispose of: it reads the account first.
+                self._forget_ended_node(deployment_instance_id)
         if task.cancelled():
             return
         exc = task.exception()

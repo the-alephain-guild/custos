@@ -47,6 +47,22 @@ class EngineDeploymentRefused(RuntimeError):
         self.reason_code = reason_code
 
 
+class EngineFlattenUnfinished(RuntimeError):
+    """A stop that was to close every position lost its node before that was confirmed.
+
+    The protective orders were withdrawn for the close, or may have been, and no node is
+    left that could send either again. Another stop finds nothing running and closes
+    nothing: what guards or closes the position is the instance's next run, or somebody at
+    the venue.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            "the node's run ended before the flatten of its stop was confirmed: a position "
+            "may be open at the venue without a protective stop until the instance runs again"
+        )
+
+
 # Runtime invariant: every Decimal-declared money field on the snapshot
 # dataclasses must be a real ``Decimal`` — a float slipping through breaks
 # money math (red line 0.4). Non-money fields (identifier strings, phase

@@ -29,6 +29,7 @@ from custos.core.engine_lifecycle import (
 )
 from custos.core.engine_protocol import (
     EngineDependencyUnavailable,
+    EngineFlattenUnfinished,
     EngineNodeHolder,
     EngineStopBoundary,
 )
@@ -1716,6 +1717,79 @@ async def test_a_new_generation_failing_after_the_old_one_stopped_is_not_watched
     assert unsupervised["log_level"] == "error"
     assert unsupervised["supervised_generation"] == 1
     # close() asserts that no supervision failed, which would end the runner.
+    await scenario.close()
+
+
+# --- a node that is gone before its stop had closed the position ----------------------
+
+
+class _CutShortEngine(_GenerationEngine):
+    """Its node's run ends while the first stop is closing the position. As
+    NtTradingNodeHost, it remembers that until a later run is ready, and the stops after
+    that one find no node and return."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.unfinished = False
+
+    async def stop(self, instance):
+        if self.running and self.generation == 1:
+            self.events.append("stop")
+            self.running, self.unfinished = False, True
+            raise EngineFlattenUnfinished
+        await super().stop(instance)
+
+    async def wait_ready(self, authority, *, timeout_secs):
+        receipt = await super().wait_ready(authority, timeout_secs=timeout_secs)
+        self.unfinished = False
+        return receipt
+
+    def flatten_unfinished(self, instance) -> bool:
+        return self.unfinished and instance == self.instance
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lifecycle_state", ["stopped", "paused", "archived"])
+async def test_a_command_that_closed_nothing_is_never_applied(tmp_path, lifecycle_state) -> None:
+    """The stop after the one that failed succeeds, for there is nothing left to stop. It is
+    no reason to record the instance as stopped the way its policy asks."""
+    scenario = await _non_running_scenario(tmp_path, lifecycle_state, engine=_CutShortEngine())
+
+    with capture_logs() as logs:
+        for attempt in range(1, POLICY.max_deliver):
+            result, _ = await scenario.deliver_once(attempt)
+            assert result.status is RunnerCommandRuntimeStatus.RETRY_SCHEDULED
+            assert scenario.second_generation_facts() == []
+        result, _ = await scenario.deliver_once(POLICY.max_deliver)
+
+    assert result.status is RunnerCommandRuntimeStatus.TERMINAL_REJECTED
+    assert result.reason_code == (
+        "retry_exhausted:runtime_dependency_unavailable:flatten_unfinished"
+    )
+    # Not applied, and nothing of the instance runs, which is what the refusal says.
+    assert scenario.second_generation_facts() == [("retry_exhausted", "stopped")]
+    assert scenario.running_at_signing == [False]
+    incomplete = _events(logs, "engine_stop_incomplete")
+    assert {event["reason_code"] for event in incomplete} == {"flatten_unfinished"}
+    assert len(incomplete) == POLICY.max_deliver
+    await scenario.close()
+
+
+@pytest.mark.asyncio
+async def test_a_replacement_still_starts_after_a_flatten_that_was_not_finished(tmp_path) -> None:
+    """Its start is what guards the position the earlier generation left."""
+    scenario = _PendingScenario(tmp_path, engine=_CutShortEngine())
+    await scenario.start_first_generation()
+    scenario.read_answers(None)
+
+    first, _ = await scenario.deliver_once(1)
+    second, _ = await scenario.deliver_once(2)
+
+    assert first.status is RunnerCommandRuntimeStatus.RETRY_SCHEDULED
+    assert first.reason_code == "runtime_dependency_unavailable:flatten_unfinished"
+    assert second.status is RunnerCommandRuntimeStatus.APPLIED_ACKED
+    assert scenario.engine.running and scenario.engine.generation == 2
+    assert scenario.second_generation_facts() == [("applied", "running")]
     await scenario.close()
 
 
