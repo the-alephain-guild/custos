@@ -66,12 +66,16 @@ def test_a_flatten_given_up_goes_on_as_a_preserving_shutdown(declared, then) -> 
 def _stop_stub(tmp_path, position_policy: str):
     instrument_id = "BTCUSDT-PERP.BINANCE"
     context = SimpleNamespace(instrument_id=instrument_id, bar_type="bar-type")
-    entry = SimpleNamespace(is_reduce_only=False)
-    protection = SimpleNamespace(is_reduce_only=True)
+    entry = SimpleNamespace(client_order_id="entry", is_reduce_only=False)
+    protection = SimpleNamespace(client_order_id="protection", is_reduce_only=True)
     strategy = SimpleNamespace(
         _shutdown_position_policy=position_policy,
         _contexts={"BTC-USDT": context},
-        cache=SimpleNamespace(orders_open=MagicMock(return_value=[entry, protection])),
+        cache=SimpleNamespace(
+            orders_open=MagicMock(return_value=[entry, protection]),
+            orders_inflight=MagicMock(return_value=[]),
+            orders_emulated=MagicMock(return_value=[]),
+        ),
         cancel_order=MagicMock(),
         cancel_all_orders=MagicMock(),
         unsubscribe_bars=MagicMock(),

@@ -16,6 +16,8 @@ import pytest
 pytest.importorskip("nautilus_trader")
 
 from custos_toolkit_nautilus.adapter.sltp_mode import SLTPMode  # noqa: E402
+from nautilus_trader.execution import StaticLatencyModel  # noqa: E402
+from nautilus_trader.model import OrderSide  # noqa: E402
 
 from tests.toolkit.test_protective_checkpoint_cancels_on_engine import (  # noqa: E402
     _resting_entry,
@@ -25,6 +27,7 @@ from tests.toolkit.test_protective_checkpoint_on_engine import (  # noqa: E402
     _engine,
     _private,
     _slot_stops,
+    _venue_cancels,
 )
 from tests.toolkit.test_protective_closes_on_engine import (  # noqa: E402
     _flatten_and_cancel,
@@ -32,6 +35,7 @@ from tests.toolkit.test_protective_closes_on_engine import (  # noqa: E402
 )
 from tests.toolkit.test_protective_quarantine_on_engine import _bars, _later  # noqa: E402
 from tests.toolkit.test_protective_slots_on_engine import (  # noqa: E402
+    _INSTRUMENT,
     _PRICES,
     _config,
     _enter,
@@ -78,6 +82,70 @@ def test_a_stop_nobody_declared_anything_for_keeps_the_protection(tmp_path, run,
     directory = _private(tmp_path.resolve() / "checkpoint") if files else None
     left = _after_the_end(tmp_path, _nothing, run=run, directory=directory)
     assert left == ("ACCEPTED", "CANCELED", [D("6")])
+
+
+@pytest.mark.parametrize("declared", [None, "preserve"])
+def test_an_entry_the_venue_has_not_answered_yet_is_cancelled_too(tmp_path, declared) -> None:
+    """It could be accepted and fill once nothing runs that would guard it. What only
+    reduces is left on its way, answered or not. The venue takes a second to answer."""
+    on_the_way: dict = {}
+    seen: dict = {}
+
+    def sends(s: _Logged, _ctx) -> None:
+        on_the_way[_resting_entry(s)] = "entry"
+        target = s.order_factory.limit(
+            instrument_id=_INSTRUMENT.id,
+            order_side=OrderSide.SELL,
+            quantity=_INSTRUMENT.make_qty(1),
+            price=_INSTRUMENT.make_price(D("150")),
+            reduce_only=True,
+        )
+        s.submit_order(target)
+        on_the_way[target.client_order_id] = "target"
+        if declared is not None:
+            s.prepare_shutdown(declared)
+
+    strategy = _strategy(tmp_path, _ENTER, {2: sends})  # on the last bar there is
+    engine = _engine(strategy, _bars(3), latency=StaticLatencyModel(base_latency_nanos=10**9))
+    cleaned_up = strategy.on_stop
+
+    def stops() -> None:
+        seen["statuses"] = {_status(strategy, order_id) for order_id in on_the_way}
+        reached = _venue_cancels(strategy)
+        cleaned_up()
+        seen["cancelled"] = [on_the_way.get(order_id, order_id) for order_id in reached]
+
+    strategy.on_stop = stops
+    try:
+        engine.run()
+        assert _held(strategy) == [D("6")]
+    finally:
+        engine.dispose()
+    assert seen == {"statuses": {"SUBMITTED"}, "cancelled": ["entry"]}
+
+
+def test_what_an_order_is_cancelled_for_is_asked_once(tmp_path) -> None:
+    """A change of a resting entry that the venue has not answered leaves it both open and on
+    its way."""
+    strategy = _strategy(tmp_path, _ENTER, {1: lambda s, _ctx: _resting_entry(s)})
+    engine = _engine(strategy, _bars(3), latency=StaticLatencyModel(base_latency_nanos=10**9))
+    seen: dict = {}
+    cleaned_up = strategy.on_stop
+
+    def changes_and_stops() -> None:
+        (entry,) = [o for o in strategy.cache.orders_open() if not o.is_reduce_only]
+        strategy.modify_order(entry.client_order_id, price=_INSTRUMENT.make_price(D("51")))
+        assert _status(strategy, entry.client_order_id) == "PENDING_UPDATE"
+        reached = _venue_cancels(strategy)
+        cleaned_up()
+        seen["reached"] = [order_id == entry.client_order_id for order_id in reached]
+
+    strategy.on_stop = changes_and_stops
+    try:
+        engine.run()
+    finally:
+        engine.dispose()
+    assert seen["reached"] == [True]
 
 
 def test_a_declared_flatten_still_cancels_every_order(tmp_path) -> None:

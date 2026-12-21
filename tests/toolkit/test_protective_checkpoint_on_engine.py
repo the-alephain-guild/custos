@@ -52,7 +52,7 @@ def _strategy(tmp_path: Path, script: Script | None = None) -> _Scripted:
     return _Scripted(_config(tmp_path), script or {}, _PRICES)
 
 
-def _engine(strategy: _Scripted, bars=_BARS) -> BacktestEngine:
+def _engine(strategy: _Scripted, bars=_BARS, *, latency=None) -> BacktestEngine:
     engine = BacktestEngine(
         BacktestEngineConfig(logging=LoggerConfig(bypass_logging=True), run_analysis=False)
     )
@@ -62,6 +62,7 @@ def _engine(strategy: _Scripted, bars=_BARS) -> BacktestEngine:
         AccountType.MARGIN,
         base_currency=_USDT,
         starting_balances=[Money(1_000_000, _USDT)],
+        latency_model=latency,
     )
     engine.add_instrument(_INSTRUMENT)
     engine.add_strategy(strategy)

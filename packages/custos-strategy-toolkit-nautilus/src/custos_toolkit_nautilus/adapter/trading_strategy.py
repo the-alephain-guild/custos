@@ -1023,11 +1023,15 @@ class NautilusTradingStrategy(NautilusStrategyCore):
                     # into an unprotected one. Protection is told apart by what the venue
                     # records, because this also runs after a restart, when the tracker
                     # holds nothing: reduce-only, or on a cash account this strategy's sell.
+                    # An order the venue has not answered yet, or one the emulator holds, is
+                    # judged alike: it may rest and fill once nothing runs here.
                     cash_account = read_cash_account(
                         self.cache, ctx.instrument_id, self.log.warning
                     )
                     strategy_id = self.strategy_id if cash_account else None
-                    for order in self.cache.orders_open(instrument_id=ctx.instrument_id):
+                    for order in _reached_by_cancel_of_all(
+                        self.cache, ctx.instrument_id, None, None
+                    ).values():
                         if not order_only_reduces(
                             order, cash_account=cash_account, strategy_id=strategy_id
                         ):
