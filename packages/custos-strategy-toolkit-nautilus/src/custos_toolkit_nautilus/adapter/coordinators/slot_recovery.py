@@ -16,6 +16,7 @@ they were recorded are taken back.
 A venue's report of no position is taken as real only where that is known: the runner
 declared the reconciliation of this venue confirmed, or an operator confirms the
 instrument by hand (``confirm_flat``), which only ends a quarantine with nothing there.
+An instrument the checkpoint has as flat too, with nothing resting, needs neither.
 
 An instrument the checkpoint knows and the strategy does not trade is reported and its
 section kept; so is one the strategy left slot orders on and does not trade any more.

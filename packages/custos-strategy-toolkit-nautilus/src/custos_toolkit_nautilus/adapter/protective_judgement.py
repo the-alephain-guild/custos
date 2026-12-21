@@ -5,7 +5,8 @@ checkpoint says what they were when it was last written. An order that ended whi
 process was down left no trace, so the two are only compared: everything as recorded
 is taken back, and any difference fails closed (``judge``). One case ends differently:
 a position that is gone, when the start-up reconciliation is known to have seen the
-venue's real state, is a position that closed.
+venue's real state, is a position that closed. An instrument that was flat, is flat and
+has nothing resting shows no difference, and nothing has to confirm that.
 
 An instrument that failed closed keeps what rests at the venue. What of its position
 no stop covers is given one more stop, a guard (``coverage``, ``guard_for``).
@@ -166,6 +167,10 @@ def judge(
             return Judgement(Outcome.RELEASE)
         return _fail(Finding.STILL_QUARANTINED, section.quarantine_reason or "")
     if held is None:
+        # A stop written ahead was for a position that had just opened, whatever the
+        # section last committed says.
+        if nothing_there and section.state == "flat" and not section.intents:
+            return Judgement(Outcome.FLAT)
         return Judgement(Outcome.CLOSED) if confirmed else _fail(Finding.FLAT_UNCONFIRMED)
     difference = _orders_differ(section, resting) or _position_differs(section, held)
     return difference or Judgement(Outcome.RESTORE)

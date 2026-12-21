@@ -55,13 +55,17 @@ are kept as ``intents`` and ``replacements``, and the guards placed for it since
 instrument the event did not change is committed as usual. A slot order that neither the
 cache nor what was written knows about is not made up: its instrument is quarantined.
 
-A quarantined instrument's orders are left alone. ``refuses_order`` and
+A quarantined instrument's stops are left alone. ``refuses_order`` and
 ``refuses_cancel`` are asked at the strategy's own calls to the venue, whoever makes
-them, before anything is written ahead, and three things pass: a guard, the cancels of
-what is left once the venue reports the position closed, and an operator's
-``emergency_close`` (both ``cancels_exempt``). Whenever an
-instrument is quarantined, what its position lacks is covered before the event that did
-it is committed.
+them, before anything is written ahead. A cancel is refused for an order that only
+reduces; one that could add risk may always be cancelled, for it could fill once nothing
+runs that would guard it. Four things pass: a guard, the cancels of what is left once the
+venue reports the position closed, an operator's ``emergency_close`` (both
+``cancels_exempt``), and the runner's flatten before a stop, its cancels and its close
+(``flattening``). That last leave ends with the shutdown: a strategy reset or started
+again does not have it. While it holds, no slot of any instrument places anything.
+Whenever an instrument is quarantined, what its position lacks is covered before the
+event that did it is committed.
 
 At a start nothing is committed before the recovery has judged what the file says
 (``after_recovery``): the file is what the judgement goes by, and until then the slots in
@@ -113,7 +117,11 @@ from custos_toolkit_nautilus.adapter.protective_slots import (
     Replacement,
     stop_side,
 )
-from custos_toolkit_nautilus.adapter.strategy_core import BlockReason
+from custos_toolkit_nautilus.adapter.strategy_core import (
+    BlockReason,
+    order_only_reduces,
+    read_cash_account,
+)
 
 if TYPE_CHECKING:
     from custos_toolkit_nautilus.adapter.pair_context import PairContext
@@ -352,11 +360,15 @@ class CheckpointKeeper:
         finally:
             self._exempt.pop()
 
+    @property
+    def flattening(self) -> bool:
+        """Whether the runner is closing every position before a stop. It cancels by id,
+        each order on its own, and closes once none rests; what it declared with
+        ``prepare_shutdown`` is what tells its calls apart. A reset or a new start ends it."""
+        return self._strategy._shutdown_position_policy == "flatten"
+
     def _cancels_exempt(self, ctx: PairContext, order_ids: set[str]) -> bool:
-        # The runner's flatten before a stop closes every position and cancels by id,
-        # each on its own; what it declared with prepare_shutdown is what tells those
-        # cancels apart.
-        if self._strategy._shutdown_position_policy == "flatten":
+        if self.flattening:
             return True
         key = str(ctx.instrument_id)
         return any(exemption.covers(key, order_ids) for exemption in self._exempt)
@@ -620,8 +632,8 @@ class CheckpointKeeper:
         A cancel asked again is written again too: it goes out only while writes
         succeed, whatever an earlier write already said about it. Inside a close of
         positions (``cancels_exempt``) a cancel goes out even when it cannot be
-        written. A cancel of a quarantined instrument's order is refused before anything
-        is written, unless it is part of such a close."""
+        written. A cancel of a quarantined instrument's slot order is refused before
+        anything is written, unless it is part of such a close."""
         ids = {str(order_id) for order_id in order_ids}
         if self.refuses_cancel(ctx.instrument_id, ids):
             return False
@@ -825,40 +837,76 @@ class CheckpointKeeper:
     def releasing(self, ctx: PairContext) -> bool:
         return str(ctx.instrument_id) in self._closing
 
-    def refuses_cancel(self, instrument_id: InstrumentId, order_ids: set[str] | None) -> bool:
-        """Whether cancels of ``order_ids`` (None: of everything the instrument has) are
-        refused, and said to be: the instrument is quarantined and no close of it is under
-        way that they are part of."""
+    def _being_closed(self, instrument_id: InstrumentId) -> bool:
+        """Whether a close of ``instrument_id``'s whole position is under way: the runner's
+        flatten before a stop, or an emergency close."""
         key = str(instrument_id)
-        if key not in self._frozen or any(
-            exemption.instrument == key
-            and (
-                exemption.orders is None
-                or (order_ids is not None and order_ids <= exemption.orders)
-            )
-            for exemption in self._exempt
+        return self.flattening or any(
+            e.instrument == key and e.orders is None for e in self._exempt
+        )
+
+    def cancels_everything(self, instrument_id: InstrumentId) -> bool:
+        """Whether a cancel of all of ``instrument_id``'s orders may go out as one: it is
+        not quarantined, or its position is being closed."""
+        return str(instrument_id) not in self._frozen or self._being_closed(instrument_id)
+
+    def refuses_cancel(self, instrument_id: InstrumentId, order_ids: set[str]) -> bool:
+        """Whether cancels of ``order_ids`` are refused, and said to be: the instrument is
+        quarantined, one of them only reduces, and no close of it is under way that they are
+        part of."""
+        key = str(instrument_id)
+        if self.cancels_everything(instrument_id) or any(
+            exemption.covers(key, order_ids) for exemption in self._exempt
         ):
             return False
-        what = "of everything" if order_ids is None else f"of {', '.join(sorted(order_ids))}"
+        kept = sorted(i for i in order_ids if self._only_reduces(instrument_id, i))
+        if not kept:
+            return False
         self._strategy.log.warning(
-            f"[{key}] A cancel {what} is not sent: the instrument is quarantined",
+            f"[{key}] A cancel of {', '.join(kept)} is not sent: the instrument is quarantined "
+            "and what only reduces its position stays",
             color=LogColor.YELLOW,
         )
         return True
 
+    def _only_reduces(self, instrument_id: InstrumentId, order_id: str) -> bool:
+        """Whether an order can only take exposure away (``order_only_reduces``). A slot
+        order does by what it is for, also where the account that would show it cannot be
+        read; one the cache does not have is not known to add anything."""
+        s = self._strategy
+        order = s.cache.order(ClientOrderId(order_id))
+        if order is None:
+            return True
+        ctx = s._contexts.get(instrument_id)
+        if ctx is not None and self.is_slot_order(ctx, order.client_order_id):
+            return True
+        return order_only_reduces(
+            order,
+            cash_account=read_cash_account(s.cache, instrument_id, s.log.warning),
+            strategy_id=s.strategy_id,
+        )
+
     def refuses_order(self, instrument_id: InstrumentId, order: Order) -> bool:
         """Whether ``order`` is refused, and said to be: the instrument is quarantined and
-        it is neither a guard nor the closing order of an emergency close. A guard is known
-        by its id for as long as it is one: whoever stands between the slots and the venue
-        may send it on later."""
+        it is neither a guard nor the closing order of an emergency close or of the runner's
+        flatten before a stop. A guard is known by its id for as long as it is one: whoever
+        stands between the slots and the venue may send it on later. During that flatten a
+        slot order sent on so late is refused, a guard or not, quarantined or not."""
         key = str(instrument_id)
         order_id = order.client_order_id
+        ctx = self._strategy._contexts.get(instrument_id)
+        if self.flattening and ctx is not None and self.is_slot_order(ctx, order_id):
+            self._strategy.log.warning(
+                f"[{key}] Slot order {order_id} is not sent: the runner is closing the "
+                "position before a stop",
+                color=LogColor.YELLOW,
+            )
+            return True
         if key not in self._frozen:
             return False
-        ctx = self._strategy._contexts.get(instrument_id)
         if ctx is not None and ctx.protective_slots.is_guard(order_id):
             return False
-        if any(e.instrument == key and e.orders is None for e in self._exempt):
+        if self._being_closed(instrument_id):
             held = self._strategy.cache.positions_open(instrument_id=instrument_id)
             if held and order.side == stop_side(held[0].is_long):
                 return False

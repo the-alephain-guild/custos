@@ -1550,16 +1550,41 @@ def test_a_close_lets_out_a_quarantined_instruments_cancels_only_as_far_as_it_go
     _half_way(h)
     keeper, own = h._checkpoint, {str(stop.client_order_id)}
     elsewhere = InstrumentId.from_str("ETH-USDT.OKX")
+    assert not keeper.cancels_everything(h.instrument.id)
+    assert keeper.cancels_everything(elsewhere)
     with keeper.cancels_exempt(elsewhere):
         assert keeper.refuses_cancel(h.instrument.id, own)
     with keeper.cancels_exempt(h.instrument.id, [ClientOrderId("PS-other")]):
         assert keeper.refuses_cancel(h.instrument.id, own)
-        assert keeper.refuses_cancel(h.instrument.id, None)
+        assert not keeper.cancels_everything(h.instrument.id)
     with keeper.cancels_exempt(h.instrument.id, [stop.client_order_id]):
         assert not keeper.refuses_cancel(h.instrument.id, own)
     with keeper.cancels_exempt(h.instrument.id):
-        assert not keeper.refuses_cancel(h.instrument.id, None)
+        assert keeper.cancels_everything(h.instrument.id)
     assert keeper.refuses_cancel(h.instrument.id, own)
+
+
+def test_a_slot_order_stays_though_nothing_shows_that_it_only_reduces(tmp_path) -> None:
+    """On a cash account a stop carries no reduce-only flag, and with the account
+    unreadable a sell of the strategy's says nothing either: its id still does."""
+    h, _directory, _ = _opened(tmp_path)
+    _enter(h, "1", held="1")
+    (stop,) = stops(h)
+    accept(h, stop)
+    _half_way(h)
+    entry = h.order(
+        OrderType.LIMIT,
+        client_order_id=ClientOrderId("ENTRY-1"),
+        order_side=OrderSide.SELL,
+        quantity=stop.quantity,
+    )
+    stop.is_reduce_only = False
+    h.cache.account_for_venue = lambda _venue: None
+    keeper = h._checkpoint
+    assert keeper.refuses_cancel(h.instrument.id, {str(stop.client_order_id)})
+    assert not keeper.refuses_cancel(h.instrument.id, {str(entry.client_order_id)})
+    # One the cache has lost is not known to add anything.
+    assert keeper.refuses_cancel(h.instrument.id, {"LOST-1"})
 
 
 def test_only_a_guard_is_an_order_a_quarantine_lets_out(tmp_path) -> None:

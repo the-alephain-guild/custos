@@ -549,16 +549,55 @@ def test_a_position_confirmed_gone_has_its_stops_cancelled_each_written_ahead(tm
     assert taken is not None and old is not None and taken.cycle > old.cycle
 
 
-@pytest.mark.parametrize("was_open", [True, False])
-def test_a_report_of_no_position_nothing_confirms_fails_closed(tmp_path, was_open) -> None:
+def test_a_report_of_no_position_nothing_confirms_fails_closed(tmp_path) -> None:
     """An adapter whose query failed reports the same."""
-    if was_open:
-        h, directory, _ = _long_of_two(tmp_path)
-        _gone(h)
-    else:
-        h, directory, _ = _opened(tmp_path)
+    h, directory, _ = _long_of_two(tmp_path)
+    _gone(h)
     reasons = _restart(h, directory)
     _assert_held_closed(h, directory, reasons, Finding.FLAT_UNCONFIRMED, [])
+
+
+def test_an_instrument_flat_before_and_now_starts_unconfirmed_time_after_time(
+    tmp_path,
+) -> None:
+    h, directory, _ = _opened(tmp_path)
+    for _ in range(3):
+        assert not _restart(h, directory)
+        assert _section(directory).state == "flat"
+    assert h.sent == [] and h.cancelled == []
+    _enter(h, "1", held="1")
+    assert _placed(h) == [(D("1"), D("90.00"))]
+
+
+def test_flat_before_with_a_stop_still_there_fails_closed_unconfirmed(tmp_path) -> None:
+    h, directory, stop = _long_of_two(tmp_path)
+    _was_flat(h, directory, stop)
+    stop.is_open, stop.is_closed = True, False
+    _gone(h)
+    reasons = _restart(h, directory)
+    _assert_held_closed(h, directory, reasons, Finding.FLAT_UNCONFIRMED, [])
+    assert stop.is_open
+
+
+def test_a_position_that_had_just_opened_is_not_taken_for_none(tmp_path) -> None:
+    """Its first stop was written ahead and its event never committed: the file says
+    flat, and that there was something to protect."""
+    h, directory, _ = _opened(tmp_path)
+
+    def enter(take: Callable[[], None]) -> None:
+        _at_send(h, take)
+        _enter(h, "2", held="2")
+
+    at_crash = _file_at(directory, enter)
+    (stop,) = stops(h)
+    close(stop)
+    _gone(h)
+    h._checkpoint.close()
+    _crashed_with(directory, at_crash)
+    assert _section(directory).state == "flat"
+    reasons = _restart(h, directory)
+    _assert_held_closed(h, directory, reasons, Finding.FLAT_UNCONFIRMED, [])
+    assert not _restart(h, directory, confirmed=True)
 
 
 def test_a_confirmation_for_another_venue_confirms_nothing(tmp_path) -> None:

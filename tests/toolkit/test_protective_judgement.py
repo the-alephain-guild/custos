@@ -98,7 +98,14 @@ _DIFFERENCES = [
     ("no record, a stop left", None, None, _ORDERS, Finding.NO_RECORD),
     ("quarantined already", _HELD_BACK, _HELD, _ORDERS, Finding.STILL_QUARANTINED),
     ("gone, unconfirmed", _SECTION, None, (), Finding.FLAT_UNCONFIRMED),
-    ("flat before and now, unconfirmed", _FLAT, None, (), Finding.FLAT_UNCONFIRMED),
+    ("flat before, a stop rests", _FLAT, None, _ORDERS, Finding.FLAT_UNCONFIRMED),
+    (
+        "flat before, a stop written ahead",
+        replace(_FLAT, intents=(_record(_MAIN),)),
+        None,
+        (),
+        Finding.FLAT_UNCONFIRMED,
+    ),
     (
         "another protective order",
         _SECTION,
@@ -245,6 +252,23 @@ def test_the_first_difference_is_the_one_named() -> None:
 
 
 # ---- a position that is gone ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+@pytest.mark.parametrize("orders", [(), (_record(_MAIN, state="retired"),)])
+def test_flat_before_and_now_with_nothing_resting_needs_no_confirmation(orders, confirmed) -> None:
+    """A stop of an earlier position that was being cancelled may have gone meanwhile."""
+    entry = _resting("entry-1", side="BUY", reduces=False)
+    judged = judge(replace(_FLAT, orders=orders), None, (entry,), confirmed=confirmed)
+    assert (judged.outcome, judged.finding) == (Outcome.FLAT, None)
+
+
+@pytest.mark.parametrize("section", [_FLAT, replace(_FLAT, intents=(_record(_MAIN),))])
+def test_flat_before_with_a_stop_left_or_written_ahead_is_closed_once_confirmed(
+    section,
+) -> None:
+    orders = () if section.intents else _ORDERS
+    assert judge(section, None, orders, confirmed=True).outcome is Outcome.CLOSED
 
 
 @pytest.mark.parametrize("orders", [(), _ORDERS])

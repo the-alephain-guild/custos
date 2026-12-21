@@ -1344,9 +1344,19 @@ class ProtectiveStopCoordinator:
         without it quantity would rest unprotected.
 
         For a quarantined instrument only a ``guard`` goes out, and no slot owns it.
+
+        Nothing goes out while the runner flattens before a stop, whoever asks (a timer,
+        a fill, a refusal): it closes the position once no order rests.
         """
         s = self._strategy
         slots = ctx.protective_slots
+        if s._checkpoint.flattening:
+            s.log.warning(
+                f"[{ctx.pair}] Slot {name}: no order is placed for {quantity}, the runner is "
+                "closing the position before a stop",
+                color=LogColor.YELLOW,
+            )
+            return None
         if self._quarantined(ctx) and not guard:
             s.log.error(
                 f"[{ctx.pair}] Slot {name}: no stop is placed for {quantity}, the instrument "

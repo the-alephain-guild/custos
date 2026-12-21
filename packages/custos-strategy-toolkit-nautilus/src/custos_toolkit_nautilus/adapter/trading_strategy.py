@@ -111,6 +111,24 @@ from custos_toolkit_nautilus.adapter.utils import (
 from custos_toolkit_nautilus.adapter.warmup_manager import WarmupManager
 
 
+def _reached_by_cancel_of_all(
+    cache: Any, instrument_id: InstrumentId, order_side: OrderSide | None, strategy_id: Any
+) -> dict[Any, Any]:
+    """The orders NautilusTrader's own cancel of all reaches, by id: those of
+    ``strategy_id``, or everybody's when it is None."""
+    side = OrderSide.NO_ORDER_SIDE if order_side is None else order_side
+    reached: dict[Any, Any] = {}
+    for found in (
+        cache.orders_open(instrument_id=instrument_id, strategy_id=strategy_id),
+        cache.orders_inflight(instrument_id=instrument_id, strategy_id=strategy_id),
+        cache.orders_emulated(instrument_id=instrument_id, strategy_id=strategy_id),
+    ):
+        for order in found:
+            if side == OrderSide.NO_ORDER_SIDE or order.side == side:
+                reached.setdefault(order.client_order_id, order)
+    return reached
+
+
 class NautilusTradingStrategy(NautilusStrategyCore):
     """
     Abstract base strategy with common trading, risk, and position logic.
@@ -463,8 +481,9 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         params: Any = None,
     ) -> Any:
         """Submit one order. For a quarantined instrument only the stop that covers what
-        its position lacks and the closing order of ``emergency_close`` go out; any other
-        is refused, and False is returned as for an order refused locally."""
+        its position lacks and the closing order of ``emergency_close`` or of a runner
+        flattening before a stop go out; any other is refused, and False is returned as for
+        an order refused locally. While that runner flattens, no slot order goes out."""
         if self._checkpoint.refuses_order(order.instrument_id, order):
             return False
         super().submit_order(order, position_id, client_id, params)
@@ -494,8 +513,9 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         exception: its cancels go out regardless. A cancel the slots have just written
         themselves goes out on that write.
 
-        No order of a quarantined instrument is cancelled, a slot order or not, unless as
-        part of ``emergency_close`` or of the cleanup after its position closed."""
+        No order that only reduces is cancelled for a quarantined instrument, a slot order
+        or not, unless as part of ``emergency_close``, of that runner's flatten or of the
+        cleanup after its position closed. One that could add risk is."""
         if not self._cancel_allowed(getattr(order, "client_order_id", order)):
             return
         super().cancel_order(order, client_id, params)
@@ -512,10 +532,15 @@ class NautilusTradingStrategy(NautilusStrategyCore):
 
         The orders are the ones NautilusTrader cancels here: open, on their way to the
         venue, and held by the emulator. If the slot orders' cancels cannot be written,
-        they stay and every other order is cancelled one by one. For a quarantined
-        instrument nothing is cancelled (see ``cancel_order``).
+        they stay and every other order is cancelled one by one. So it is for a
+        quarantined instrument, whose orders that only reduce stay (see ``cancel_order``).
         """
-        if self._checkpoint.refuses_cancel(instrument_id, None):
+        if not self._checkpoint.cancels_everything(instrument_id):
+            strategy_id = self.strategy_id if strategy_only else None
+            for order in _reached_by_cancel_of_all(
+                self.cache, instrument_id, order_side, strategy_id
+            ).values():
+                self.cancel_order(order, client_id, params)
             return
         if self._slot_cancels_written(instrument_id, order_side, client_id, strategy_only, params):
             super().cancel_all_orders(instrument_id, order_side, client_id, strategy_only, params)
@@ -536,18 +561,12 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         ctx = self._contexts.get(instrument_id)
         if ctx is None or not self._checkpoint.active:
             return True
-        side = OrderSide.NO_ORDER_SIDE if order_side is None else order_side
-        strategy_id = self.strategy_id if strategy_only else None
-        cache = self.cache
-        reached: dict[Any, Any] = {}
-        for found in (
-            cache.orders_open(instrument_id=instrument_id, strategy_id=strategy_id),
-            cache.orders_inflight(instrument_id=instrument_id, strategy_id=strategy_id),
-            cache.orders_emulated(instrument_id=instrument_id, strategy_id=strategy_id),
-        ):
-            for order in found:
-                if side == OrderSide.NO_ORDER_SIDE or order.side == side:
-                    reached.setdefault(order.client_order_id, order)
+        reached = _reached_by_cancel_of_all(
+            self.cache,
+            instrument_id,
+            order_side,
+            self.strategy_id if strategy_only else None,
+        )
         slot_ids = {
             order_id for order_id in reached if self._checkpoint.is_slot_order(ctx, order_id)
         }
@@ -569,8 +588,9 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         client_id: ClientId | None = None,
         params: dict[Any, Any] | None = None,
     ) -> None:
-        """Cancel several orders. A slot order's cancel is written to the checkpoint
-        first, and not sent if that cannot be written, as for ``cancel_order``."""
+        """Cancel several orders, each judged on its own as for ``cancel_order``: a slot
+        order's cancel is written to the checkpoint first, and not sent if that cannot be
+        written, and what only reduces a quarantined instrument's position stays."""
         allowed = [order_id for order_id in client_order_ids if self._cancel_allowed(order_id)]
         if allowed:
             super().cancel_orders(allowed, client_id, params)
@@ -584,10 +604,10 @@ class NautilusTradingStrategy(NautilusStrategyCore):
             super()._emergency_close_position(position)
 
     def _cancel_allowed(self, order_id: Any) -> bool:
-        """Whether a cancel of ``order_id`` may go out: anything but an order of a
-        quarantined instrument and a slot order whose cancel could not be written to the
-        checkpoint. The quarantine is asked first, so that nothing is written for a cancel
-        that is not sent."""
+        """Whether a cancel of ``order_id`` may go out: anything but an order that only
+        reduces a quarantined instrument's position and a slot order whose cancel could not
+        be written to the checkpoint. The quarantine is asked first, so that nothing is
+        written for a cancel that is not sent."""
         order = self.cache.order(order_id)
         if order is not None and self._checkpoint.refuses_cancel(
             order.instrument_id, {str(order_id)}
