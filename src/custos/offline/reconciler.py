@@ -414,9 +414,20 @@ class OfflineReconciler:
     ) -> str:
         deployment_instance_id = str(identity.deployment_instance_id)
         if spec.lifecycle_state in _NON_RUNNING_STATES:
-            await self._engine.stop(deployment_instance_id)
+            try:
+                await self._engine.stop(deployment_instance_id)
+            finally:
+                unfinished = self._flatten_unfinished(deployment_instance_id)
+                if unfinished and self._guard is not None:
+                    # No run is left whose exposure could be read.
+                    self._guard.release(spec.spec_id)
             if self._engine.attached(deployment_instance_id):
                 raise RuntimeError("offline runtime did not reach the requested non-running state")
+            if unfinished:
+                raise RuntimeError(
+                    "an earlier stop lost its node before the position was closed: it may be "
+                    "open at the venue without a stop until the deployment runs again"
+                )
             return ""
         if trading is None:
             raise RuntimeError("a running offline deployment reached the engine without its config")
@@ -480,9 +491,12 @@ class OfflineReconciler:
                     deployment_instance_id=deployment_instance_id,
                     error=str(exc),
                 )
-            stopped = not self._engine.attached(deployment_instance_id)
+            unfinished = self._flatten_unfinished(deployment_instance_id)
+            stopped = not self._engine.attached(deployment_instance_id) and not unfinished
             if stopped:
                 outcome = "stopped"
+            elif unfinished:
+                outcome = "flatten_unfinished"
             elif outcome == "stopped":
                 outcome = "still_held"
             all_stopped = all_stopped and stopped
@@ -511,6 +525,17 @@ class OfflineReconciler:
                 "offline_shutdown_summary", clean=all_stopped, deployments=summary
             )
         return all_stopped
+
+    def _flatten_unfinished(self, deployment_instance_id: str) -> bool:
+        """Whether the node is gone and the flatten its stop had declared was not confirmed
+        before that. Another stop finds nothing running then, and closes nothing."""
+
+        probe = getattr(self._engine, "flatten_unfinished", None)
+        return (
+            callable(probe)
+            and not self._engine.attached(deployment_instance_id)
+            and bool(probe(deployment_instance_id))
+        )
 
     def _stop_residue(self, deployment_instance_id: str) -> dict[str, int] | None:
         """What the engine says is still open after the stop, by why; None if it cannot say."""

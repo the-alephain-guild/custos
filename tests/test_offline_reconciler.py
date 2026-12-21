@@ -16,7 +16,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from custos.contracts import TradingMode
-from custos.core.engine_protocol import EngineStatus
+from custos.core.engine_protocol import EngineFlattenUnfinished, EngineStatus
 from custos.offline.mode_guard import OfflineModeRefused
 from custos.offline.reconciler import (
     OfflineReconciler,
@@ -794,6 +794,46 @@ async def test_a_stopped_deployment_is_released_from_the_guard() -> None:
     await reconciler.apply(_spec(generation=2, lifecycle_state="stopped"))
 
     assert await guard.evaluate_once() == []
+
+
+class _CutShortEngine(_FakeEngine):
+    """Its node ends before the flatten of the stop is confirmed, once, as the host has it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.unfinished = False
+
+    async def deploy(self, spec: dict, credential: dict, artifact: Any) -> str:
+        self.unfinished = False  # the run came up, and guards what was left
+        return await super().deploy(spec, credential, artifact)
+
+    async def stop(self, deployment_instance_id: str) -> None:
+        cut_short = self.attached(deployment_instance_id)
+        await super().stop(deployment_instance_id)
+        if cut_short:
+            self.unfinished = True
+            raise EngineFlattenUnfinished
+
+    def flatten_unfinished(self, _deployment_instance_id: str) -> bool:
+        return self.unfinished
+
+
+async def test_a_stop_after_a_flatten_cut_short_does_not_report_the_position_stopped() -> None:
+    """The second one finds nothing running and closes nothing. Running again is what helps,
+    and nothing keeps it from that."""
+    engine, publisher = _CutShortEngine(), _RecordingPublisher()
+    guard = OfflineExposureGuard(engine=engine, interval=0.001)
+    reconciler = _reconciler(engine, publisher, guard=guard)
+    await reconciler.apply(_spec())
+    stopped = _spec(generation=2, lifecycle_state="stopped")
+
+    for _ in range(3):
+        assert await reconciler.apply(stopped) is Settlement.RETRYABLE
+        assert publisher.published[-1][1]["payload"]["health"] == "unhealthy"
+    assert await guard.evaluate_once() == [], "there is nothing left to guard"
+
+    assert await reconciler.apply(_spec(generation=3)) is Settlement.APPLIED
+    assert engine.attached(str(runtime_identity(_spec(), TRADING).deployment_instance_id))
 
 
 async def test_the_loop_survives_a_message_it_cannot_read() -> None:

@@ -16,8 +16,10 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import pytest
 from structlog.testing import capture_logs
 
+from custos.core.engine_protocol import EngineFlattenUnfinished
 from custos.offline.daemon import run_offline_lane
 from custos.offline.safety import OfflineExposureGuard
 from custos.offline.spec import OfflineDeploymentMessage
@@ -174,6 +176,39 @@ async def test_a_stop_that_does_not_finish_in_time_fails_the_exit_code(tmp_path:
         "health": "unhealthy",
         "stop_summary": {"outcome": "stop_timed_out", "residual_orders": None, "dust": None},
     }
+
+
+class _CutShortEngine(_Engine):
+    """Its node ends before the flatten of the stop is confirmed."""
+
+    unfinished = False
+
+    async def stop(self, deployment_instance_id: str) -> None:
+        cut_short = self.attached(deployment_instance_id)
+        await super().stop(deployment_instance_id)
+        if cut_short:
+            self.unfinished = True
+            raise EngineFlattenUnfinished
+
+    def flatten_unfinished(self, _deployment_instance_id: str) -> bool:
+        return self.unfinished
+
+
+@pytest.mark.parametrize("asked_before", [False, True])
+async def test_a_flatten_cut_short_is_no_clean_shutdown(tmp_path: Path, asked_before: bool) -> None:
+    """The node is gone, and the position may be open without a stop. Also where a spec asked
+    for that stop before the lane was told to end."""
+    messages = [_message()]
+    if asked_before:
+        messages.append(_message(generation=2, lifecycle_state="stopped"))
+    lane, stop, engine, jetstream, _ = await _start(tmp_path, messages, engine_type=_CutShortEngine)
+    await _until(lambda: engine.stops if asked_before else engine.deployed)
+    with capture_logs() as logs:
+        stop.set()
+        assert await asyncio.wait_for(lane, timeout=2) == 1
+    assert _summaries(logs)[0]["deployments"][0]["outcome"] == "flatten_unfinished"
+    last = _statuses(jetstream)[-1]
+    assert (last["health"], last["stop_summary"]["outcome"]) == ("unhealthy", "flatten_unfinished")
 
 
 async def test_a_failing_stop_does_not_skip_the_other_deployments(tmp_path: Path) -> None:
