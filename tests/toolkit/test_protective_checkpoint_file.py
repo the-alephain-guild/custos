@@ -218,9 +218,9 @@ def test_a_write_syncs_the_file_before_the_rename_and_the_directory_after(
         steps.append("fsync-directory" if stat.S_ISDIR(os.fstat(fd).st_mode) else "fsync-file")
         real_fsync(fd)
 
-    def replace(src, dst) -> None:
+    def replace(src, dst, **kwargs) -> None:
         steps.append("rename")
-        real_replace(src, dst)
+        real_replace(src, dst, **kwargs)
 
     monkeypatch.setattr(checkpoint_module.os, "fsync", fsync)
     monkeypatch.setattr(checkpoint_module.os, "replace", replace)
@@ -234,11 +234,11 @@ def test_every_write_takes_a_temporary_name_of_its_own(
     names: list[str] = []
     real_open = os.open
 
-    def recording_open(path, flags, *args):
+    def recording_open(path, flags, *args, **kwargs):
         if str(path).endswith(".tmp"):
             names.append(Path(path).name)
             assert flags & os.O_EXCL and flags & os.O_CREAT
-        return real_open(path, flags, *args)
+        return real_open(path, flags, *args, **kwargs)
 
     monkeypatch.setattr(checkpoint_module.os, "open", recording_open)
     write_checkpoint_file(directory, b"a")
@@ -259,6 +259,62 @@ def test_a_failed_write_leaves_the_old_file_and_no_temporary(
         write_checkpoint_file(directory, b"new")
     assert sorted(p.name for p in directory.iterdir()) == [CHECKPOINT_NAME]
     assert (directory / CHECKPOINT_NAME).read_bytes() == b"old"
+
+
+def _directory_sync_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Syncing a directory fails; syncing a file still works."""
+    real_fsync = os.fsync
+
+    def fsync(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(5, "Input/output error")
+        real_fsync(fd)
+
+    monkeypatch.setattr(checkpoint_module.os, "fsync", fsync)
+
+
+def test_a_replace_whose_directory_sync_fails_says_the_new_file_is_in_place(
+    directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_checkpoint_file(directory, b"old")
+    _directory_sync_fails(monkeypatch)
+    with pytest.raises(checkpoint_module.CheckpointNotDurable):
+        write_checkpoint_file(directory, b"new")
+    assert sorted(p.name for p in directory.iterdir()) == [CHECKPOINT_NAME]
+    assert (directory / CHECKPOINT_NAME).read_bytes() == b"new"
+
+
+def test_a_write_reaches_the_directory_opened_even_once_its_path_names_another(
+    directory: Path,
+) -> None:
+    opened = checkpoint_module.CheckpointDirectory.open(directory)
+    try:
+        moved = directory.parent / "moved"
+        os.rename(directory, moved)
+        _private(directory)
+        write_checkpoint_file(opened, b"content")
+        assert read_checkpoint_file(opened) == b"content"
+    finally:
+        opened.close()
+    assert (moved / CHECKPOINT_NAME).read_bytes() == b"content"
+    assert not (directory / CHECKPOINT_NAME).exists()
+
+
+def test_a_directory_whose_path_names_another_once_opened_is_refused(
+    directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_open = os.open
+
+    def open_then_move(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        if flags & os.O_DIRECTORY and Path(path) == directory:
+            os.rename(directory, directory.parent / "moved")
+            _private(directory)
+        return fd
+
+    monkeypatch.setattr(checkpoint_module.os, "open", open_then_move)
+    with pytest.raises(CheckpointDirectoryError, match="replaced"):
+        checkpoint_module.CheckpointDirectory.open(directory)
 
 
 # ---- reading the file ----------------------------------------------------------------
@@ -296,6 +352,29 @@ def test_a_checkpoint_of_another_user_is_refused(directory: Path) -> None:
 def test_a_checkpoint_that_is_not_a_regular_file_is_refused(directory: Path) -> None:
     (directory / CHECKPOINT_NAME).mkdir(mode=0o700)
     with pytest.raises(CheckpointDirectoryError, match="not a regular file"):
+        read_checkpoint_file(directory)
+
+
+def test_a_checkpoint_is_judged_by_what_was_opened_not_by_its_path(
+    directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = directory / CHECKPOINT_NAME
+    path.write_bytes(b"{}")
+    path.chmod(0o620)
+    private = directory / "private.json"
+    private.write_bytes(b"{}")
+    private.chmod(0o600)
+    real_open = os.open
+
+    def open_then_swap(name, flags, *args, **kwargs):
+        fd = real_open(name, flags, *args, **kwargs)
+        if Path(name).name == CHECKPOINT_NAME:
+            # Once opened, the path names a file that would pass.
+            os.replace(private, path)
+        return fd
+
+    monkeypatch.setattr(checkpoint_module.os, "open", open_then_swap)
+    with pytest.raises(CheckpointDirectoryError, match="writable by group"):
         read_checkpoint_file(directory)
 
 

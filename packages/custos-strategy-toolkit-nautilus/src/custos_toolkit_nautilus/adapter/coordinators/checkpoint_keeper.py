@@ -18,7 +18,9 @@ A write that fails pauses new risk for the whole strategy until a later commit w
 the whole state; meanwhile each order is judged on its own. A replacing stop is not
 sent (the slot's resting stops still protect it); every other stop and exit is sent,
 since without it quantity would rest unprotected. No cancel of a slot order is sent:
-those orders only reduce, and they stay until a write succeeds.
+those orders only reduce, and they stay until a write succeeds. A write renamed into
+place whose directory could not be synced is a failed write for all of this, yet the
+file reads as the new version, so what is written next builds on it.
 
 An event that fails with an exception after changing an instrument's slot state
 quarantines that instrument: its section is written as it was last on disk, with the
@@ -35,6 +37,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -44,8 +47,10 @@ from nautilus_trader.model import ClientOrderId, OrderType
 from custos_toolkit_nautilus.adapter.protective_checkpoint import (
     Checkpoint,
     OrderState,
+    CheckpointDirectory,
     CheckpointDirectoryError,
     CheckpointLock,
+    CheckpointNotDurable,
     CheckpointUnreadable,
     OrderRecord,
     PositionRecord,
@@ -65,6 +70,16 @@ from custos_toolkit_nautilus.adapter.strategy_core import BlockReason
 if TYPE_CHECKING:
     from custos_toolkit_nautilus.adapter.pair_context import PairContext
     from custos_toolkit_nautilus.adapter.trading_strategy import NautilusTradingStrategy
+
+
+class _Written(Enum):
+    """How far a write got."""
+
+    DURABLE = "durable"
+    # Renamed into place, the directory not synced: it reads as the new version, and
+    # a crash may still bring back the old one.
+    IN_PLACE = "in place"
+    FAILED = "failed"
 
 
 @dataclass
@@ -96,7 +111,7 @@ class CheckpointKeeper:
 
     def __init__(self, strategy: NautilusTradingStrategy) -> None:
         self._strategy = strategy
-        self._directory: Path | None = None
+        self._directory: CheckpointDirectory | None = None
         self._lock: CheckpointLock | None = None
         # False while the file found at start could not be read: nothing is written
         # this run, and the file stays as it was found.
@@ -126,11 +141,17 @@ class CheckpointKeeper:
         """The checkpoint read at start, if there was a readable one."""
         return self._loaded
 
-    def open(self, directory: Path) -> None:
-        """Take the directory's lock and read what it holds. Raises if the lock is held
-        elsewhere or the directory fails its checks; a file that cannot be read pauses
-        new risk, is left as found, and nothing is written this run."""
-        self._lock = CheckpointLock.acquire(directory)
+    def open(self, path: Path) -> None:
+        """Check the directory again, hold it open, take its lock and read what it
+        holds. Raises if the lock is held elsewhere or the directory fails its checks;
+        a file that cannot be read pauses new risk, is left as found, and nothing is
+        written this run."""
+        directory = CheckpointDirectory.open(path)
+        try:
+            self._lock = CheckpointLock.acquire(directory)
+        except BaseException:
+            directory.close()
+            raise
         self._directory = directory
         try:
             self._read(directory)
@@ -138,7 +159,7 @@ class CheckpointKeeper:
             self.close()
             raise
 
-    def _read(self, directory: Path) -> None:
+    def _read(self, directory: CheckpointDirectory) -> None:
         s = self._strategy
         strategy_id = str(s.strategy_id)
         try:
@@ -154,7 +175,7 @@ class CheckpointKeeper:
             self._writable = False
             s.pause(BlockReason.PERSISTENCE_UNAVAILABLE, None, str(exc))
             s.log.error(
-                f"The slot checkpoint in {directory} cannot be used ({exc}); it is left as "
+                f"The slot checkpoint in {directory.path} cannot be used ({exc}); it is left as "
                 "it is, nothing is written this run and new risk is paused. Move the file "
                 "away and restart to start again from the venue's state",
                 color=LogColor.RED,
@@ -168,10 +189,13 @@ class CheckpointKeeper:
             self._write_sequence = loaded.write_sequence
 
     def close(self) -> None:
-        """Release the directory's lock."""
+        """Release the directory's lock and let go of the directory."""
         if self._lock is not None:
             self._lock.release()
             self._lock = None
+        if self._directory is not None:
+            self._directory.close()
+            self._directory = None
 
     # ---- the start ------------------------------------------------------------------
 
@@ -382,7 +406,7 @@ class CheckpointKeeper:
             cycle_floor=max(base.cycle_floor, self._strategy._protective_stops.cycle_floor),
             sections=tuple(sections[key] for key in sorted(sections)),
         )
-        return self._write(document)
+        return self._write(document) is _Written.DURABLE
 
     @staticmethod
     def _apply(section: SectionRecord, pending: _Pending, *, frozen: bool) -> SectionRecord:
@@ -455,11 +479,13 @@ class CheckpointKeeper:
             if self._write_failed:
                 self._lift_write_failure()
             return
-        if self._write(document):
-            self._force_commit = False
-            self._baseline = self._on_disk
-            if self._write_failed:
-                self._lift_write_failure()
+        written = self._write(document)
+        if written is _Written.FAILED:
+            return
+        self._force_commit = False
+        self._baseline = self._on_disk
+        if written is _Written.DURABLE and self._write_failed:
+            self._lift_write_failure()
 
     def _compose(self) -> Checkpoint:
         s = self._strategy
@@ -505,11 +531,11 @@ class CheckpointKeeper:
         strategy_id = str(self._strategy.strategy_id)
         return Checkpoint(strategy_id=strategy_id, owner=owner_token(strategy_id))
 
-    def _write(self, document: Checkpoint) -> bool:
+    def _write(self, document: Checkpoint) -> _Written:
         s = self._strategy
         directory = self._directory
         if directory is None or not self._writable:
-            return False
+            return _Written.FAILED
         stamped = replace(
             document,
             write_sequence=self._write_sequence + 1,
@@ -517,12 +543,18 @@ class CheckpointKeeper:
         )
         try:
             self.writer(directory, encode_checkpoint(stamped))
+        except CheckpointNotDurable as exc:
+            # The file reads as the new version already: what comes next builds on it.
+            self._write_sequence += 1
+            self._on_disk = stamped
+            self._note_write_failure(f"{type(exc).__name__}: {exc}")
+            return _Written.IN_PLACE
         except OSError as exc:
             self._note_write_failure(f"{type(exc).__name__}: {exc}")
-            return False
+            return _Written.FAILED
         self._write_sequence += 1
         self._on_disk = stamped
-        return True
+        return _Written.DURABLE
 
     def _note_write_failure(self, why: str) -> None:
         s = self._strategy

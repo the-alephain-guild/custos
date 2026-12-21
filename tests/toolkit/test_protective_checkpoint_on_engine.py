@@ -233,6 +233,20 @@ def test_the_same_instance_built_again_takes_the_directory_after_the_first(tmp_p
     assert _read(directory, second).write_sequence > written
 
 
+def test_the_directory_is_checked_again_when_the_strategy_starts(tmp_path) -> None:
+    directory = _private(tmp_path.resolve() / "checkpoint")
+    strategy = _declared(tmp_path, directory)
+    directory.chmod(0o777)  # opened to others after it was declared
+    engine = _engine(strategy)
+    try:
+        with pytest.raises(RuntimeError, match="writable by group or others"):
+            engine.run()
+    finally:
+        engine.dispose()
+        directory.chmod(0o700)
+    assert not (directory / CHECKPOINT_NAME).exists()
+
+
 def test_a_start_that_fails_lets_go_of_the_directory(tmp_path) -> None:
     directory = _private(tmp_path.resolve() / "checkpoint")
 

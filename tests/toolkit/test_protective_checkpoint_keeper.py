@@ -10,6 +10,7 @@ that point: nothing after it is written.
 from __future__ import annotations
 
 import os
+import stat
 from collections.abc import Callable
 from decimal import Decimal
 from pathlib import Path
@@ -506,6 +507,47 @@ def test_with_writes_failing_no_slot_order_is_cancelled(tmp_path) -> None:
     assert {o.order_id: o.cancel_requested for o in _section(directory).orders} == {
         str(stop.client_order_id): True
     }
+
+
+def test_a_commit_in_place_but_not_synced_is_what_the_next_write_builds_on(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rename went through and the directory sync did not: the file holds the new
+    version, so the next write starts from it and not from the one before."""
+    h, directory, reasons = _opened(tmp_path)
+    real_fsync = os.fsync
+
+    def directory_sync_fails(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(5, "Input/output error")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", directory_sync_fails)
+    _enter(h, "1", held="1")
+    (first,) = stops(h)
+    assert (BlockReason.PERSISTENCE_UNAVAILABLE, None) in reasons.active()
+    accept(h, first)
+    seen: list[SectionRecord] = []
+    _on_send(h, lambda _order: seen.append(_section(directory)))
+    _enter(h, "1", held="2")
+    h.clock.fire("protective-cover-")
+    (at_send,) = seen
+    # The fill's own event put the larger position in place before the timer sent.
+    assert at_send.position is not None and at_send.position.quantity == Decimal("2")
+    assert str(first.client_order_id) in {o.order_id for o in at_send.orders}
+    assert (BlockReason.PERSISTENCE_UNAVAILABLE, None) in reasons.active()
+
+
+def test_writes_reach_the_directory_opened_not_whatever_its_path_names_later(
+    tmp_path,
+) -> None:
+    h, directory, _ = _opened(tmp_path)
+    moved = directory.parent / "moved"
+    os.rename(directory, moved)
+    _directory(tmp_path)  # another directory where the first one was
+    _enter(h, "1", held="1")
+    assert not (directory / CHECKPOINT_NAME).exists()
+    assert _section(moved).position is not None
 
 
 def test_a_commit_that_succeeds_again_lifts_only_its_own_pause(tmp_path) -> None:

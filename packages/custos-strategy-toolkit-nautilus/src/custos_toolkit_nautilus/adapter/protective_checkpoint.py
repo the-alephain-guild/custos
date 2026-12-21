@@ -21,6 +21,10 @@ a descriptor opened without following links, and only if that descriptor is a re
 file owned by this process's user and writable by nobody else; the directory and every
 directory above it must be real directories owned by this user or root and writable by
 nobody else, except a parent owned by root with the sticky bit set.
+
+The writer holds the directory open (``CheckpointDirectory``) and reaches its files
+only through that descriptor: the lock, every read and every write land in the
+directory that was checked and locked, even if its path is later made to name another.
 """
 
 from __future__ import annotations
@@ -31,7 +35,8 @@ import json
 import os
 import secrets
 import stat
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -75,6 +80,12 @@ class CheckpointDirectoryError(CheckpointError):
 
 class CheckpointLocked(CheckpointError):
     """Another writer holds the directory's lock."""
+
+
+class CheckpointNotDurable(OSError):
+    """The new file is in place, but the directory could not be synced after the
+    rename: the file reads as the new version, and a crash may still bring back the
+    old one."""
 
 
 class CheckpointUnreadable(CheckpointError):
@@ -524,15 +535,20 @@ def _owner_ok(st_uid: int, uid: int) -> bool:
     return st_uid in (0, uid)
 
 
+def _absolute(path: str | os.PathLike[str]) -> Path:
+    directory = Path(path)
+    if not directory.is_absolute() or ".." in directory.parts:
+        raise CheckpointDirectoryError(directory, "not an absolute path")
+    return directory
+
+
 def check_directory(path: str | os.PathLike[str], *, uid: int | None = None) -> Path:
     """Return ``path`` if it may hold the checkpoint, else raise ``CheckpointDirectoryError``.
 
     ``uid`` is the user the files must belong to; this process's by default.
     """
     owner = os.geteuid() if uid is None else uid
-    directory = Path(path)
-    if not directory.is_absolute() or ".." in directory.parts:
-        raise CheckpointDirectoryError(directory, "not an absolute path")
+    directory = _absolute(path)
     try:
         value = directory.lstat()
     except OSError as exc:
@@ -580,17 +596,92 @@ def _check_open_file(fd: int, path: Path, uid: int) -> None:
         raise CheckpointDirectoryError(path, "writable by group or others")
 
 
-def read_checkpoint_file(directory: Path, *, uid: int | None = None) -> bytes | None:
+_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+class CheckpointDirectory:
+    """The checkpoint directory, held open. Its lock and files are reached through
+    this descriptor only, so they stay in the directory that was checked when it was
+    opened, whatever its path names afterwards."""
+
+    def __init__(self, fd: int, path: Path) -> None:
+        self._fd: int | None = fd
+        self.path = path
+
+    @classmethod
+    def open(cls, path: str | os.PathLike[str], *, uid: int | None = None) -> CheckpointDirectory:
+        """Open ``path`` and check it as ``check_directory`` does. Refused, too, if
+        once opened the path no longer names the directory that was opened."""
+        owner = os.geteuid() if uid is None else uid
+        directory = _absolute(path)
+        try:
+            fd = os.open(directory, _DIRECTORY_FLAGS)
+        except OSError as exc:
+            raise CheckpointDirectoryError(directory, f"cannot be opened ({exc.strerror})") from None
+        try:
+            check_directory(directory, uid=owner)
+            opened = os.fstat(fd)
+            try:
+                named = os.lstat(directory)
+            except OSError as exc:
+                raise CheckpointDirectoryError(
+                    directory, f"cannot be read ({exc.strerror})"
+                ) from None
+            # The directory checked is the one held open.
+            if (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino):
+                raise CheckpointDirectoryError(directory, "replaced while it was opened")
+        except BaseException:
+            os.close(fd)
+            raise
+        return cls(fd, directory)
+
+    @property
+    def fd(self) -> int:
+        if self._fd is None:
+            raise CheckpointError(f"the checkpoint directory {self.path} is closed")
+        return self._fd
+
+    def close(self) -> None:
+        if self._fd is None:
+            return
+        fd, self._fd = self._fd, None
+        os.close(fd)
+
+
+@contextmanager
+def _descriptor(directory: CheckpointDirectory | Path) -> Iterator[int]:
+    """The descriptor ``directory`` is reached through: its own when it is held open,
+    else one opened for this call (without checking the directory)."""
+    if isinstance(directory, CheckpointDirectory):
+        yield directory.fd
+        return
+    fd = os.open(directory, _DIRECTORY_FLAGS)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _path_of(directory: CheckpointDirectory | Path) -> Path:
+    return directory.path if isinstance(directory, CheckpointDirectory) else directory
+
+
+def read_checkpoint_file(
+    directory: CheckpointDirectory | Path, *, uid: int | None = None
+) -> bytes | None:
     """The checkpoint's bytes, None when there is no file. Raises
     ``CheckpointDirectoryError`` for a file that fails the checks."""
     owner = os.geteuid() if uid is None else uid
-    path = directory / CHECKPOINT_NAME
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        raise CheckpointDirectoryError(path, f"cannot be opened ({exc.strerror})") from None
+    path = _path_of(directory) / CHECKPOINT_NAME
+    with _descriptor(directory) as directory_fd:
+        try:
+            fd = os.open(
+                CHECKPOINT_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd
+            )
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise CheckpointDirectoryError(path, f"cannot be opened ({exc.strerror})") from None
     try:
         _check_open_file(fd, path, owner)
         chunks: list[bytes] = []
@@ -604,35 +695,48 @@ def read_checkpoint_file(directory: Path, *, uid: int | None = None) -> bytes | 
         os.close(fd)
 
 
-def write_checkpoint_file(directory: Path, data: bytes) -> None:
-    """Replace the checkpoint with ``data`` atomically. Raises ``OSError`` on failure;
-    the old file is then untouched."""
-    temporary = directory / f"{_TEMPORARY_PREFIX}{secrets.token_hex(8)}{_TEMPORARY_SUFFIX}"
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    try:
+def write_checkpoint_file(directory: CheckpointDirectory | Path, data: bytes) -> None:
+    """Replace the checkpoint with ``data`` atomically.
+
+    Raises ``OSError`` on failure. Up to the rename, the old file is untouched. If
+    the rename went through and the directory could not be synced afterwards,
+    ``CheckpointNotDurable`` is raised: the file already reads as ``data``.
+    """
+    with _descriptor(directory) as directory_fd:
+        temporary = f"{_TEMPORARY_PREFIX}{secrets.token_hex(8)}{_TEMPORARY_SUFFIX}"
+        fd = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=directory_fd,
+        )
         try:
-            view = memoryview(data)
-            while view:
-                written = os.write(fd, view)
-                view = view[written:]
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(temporary, directory / CHECKPOINT_NAME)
-    except BaseException:
+            try:
+                view = memoryview(data)
+                while view:
+                    written = os.write(fd, view)
+                    view = view[written:]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(
+                temporary, CHECKPOINT_NAME, src_dir_fd=directory_fd, dst_dir_fd=directory_fd
+            )
+        except BaseException:
+            try:
+                os.unlink(temporary, dir_fd=directory_fd)
+            except OSError:
+                pass
+            raise
         try:
-            os.unlink(temporary)
-        except OSError:
-            pass
-        raise
-    directory_fd = os.open(directory, os.O_RDONLY)
-    try:
-        os.fsync(directory_fd)
-    finally:
-        os.close(directory_fd)
+            os.fsync(directory_fd)
+        except OSError as exc:
+            raise CheckpointNotDurable(
+                exc.errno, f"the directory could not be synced: {exc.strerror}"
+            ) from exc
 
 
-Writer = Callable[[Path, bytes], None]
+Writer = Callable[[CheckpointDirectory, bytes], None]
 
 
 class CheckpointLock:
@@ -644,13 +748,20 @@ class CheckpointLock:
         self.path = path
 
     @classmethod
-    def acquire(cls, directory: Path, *, uid: int | None = None) -> CheckpointLock:
+    def acquire(
+        cls, directory: CheckpointDirectory | Path, *, uid: int | None = None
+    ) -> CheckpointLock:
         owner = os.geteuid() if uid is None else uid
-        path = directory / LOCK_NAME
-        try:
-            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        except OSError as exc:
-            raise CheckpointDirectoryError(path, f"cannot be opened ({exc.strerror})") from None
+        path = _path_of(directory) / LOCK_NAME
+        with _descriptor(directory) as directory_fd:
+            try:
+                fd = os.open(
+                    LOCK_NAME, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=directory_fd
+                )
+            except OSError as exc:
+                raise CheckpointDirectoryError(
+                    path, f"cannot be opened ({exc.strerror})"
+                ) from None
         try:
             _check_open_file(fd, path, owner)
             try:
@@ -658,7 +769,7 @@ class CheckpointLock:
             except OSError as exc:
                 if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
                     raise CheckpointLocked(
-                        f"the checkpoint directory {directory} is held by another writer"
+                        f"the checkpoint directory {path.parent} is held by another writer"
                     ) from None
                 raise
         except BaseException:
