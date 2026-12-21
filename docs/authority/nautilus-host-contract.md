@@ -283,6 +283,43 @@ any order that only reduces, a frozen breaker included, and only while the gate 
 any order out: with the signed opening gate not released, cancels pass and neither the
 close nor that stop does. A later stop flattens anew.
 
+**On the signed lane the close has to be admitted before protection is withdrawn.** A shut
+opening gate lets cancels pass and no order. So while anything is held, the host asks
+before every protective order it withdraws, and before the close, whether the gate would let
+a close out at that moment: the gate released, and the instance's signed command still
+the one the node was started for. Asking reads only; it neither opens the gate nor
+reserves anything. If the answer is no:
+
+- no further protective order is withdrawn, and the stop fails at once with
+  `EngineFlattenNotAdmitted`, logged as `nt_shutdown_flatten_not_admitted`. The node runs
+  on, frozen by the shutdown it was told of. A signed command that waits for the stop
+  reports `engine_stop_incomplete` with reason `flatten_not_admitted`;
+- the position stays open. It is closed by a stop asked for once the gate admits it, or by
+  hand at the venue;
+- orders that could add risk are withdrawn all the same, and with nothing held but resting
+  orders the stop goes on as before.
+
+**A signed stop, pause, archive or replacement is itself a newer command, and it shuts the
+gate of the running node.** The node's orders and its cancels are both refused then, so
+such a command cannot close a position under a `flatten` policy: it fails in this way for as long
+as something is held. Closing it by hand, and cancelling the instance's orders at the venue,
+is what lets the command pass.
+
+If the gate shuts after some protective orders were withdrawn, the strategy is asked to
+cover the position again and the gate refuses that too. **The position is then without the
+withdrawn stops until the gate opens**; the strategy asks again on every bar.
+`protection_withdrawn` in the log says which of the two it was.
+
+A strategy told of a flatten that was given up goes on as one that preserves its positions,
+in every stop mode: if its node ends after that, as when the runner's process does, its
+`on_stop` leaves the protective orders at the venue. One without `shutdown_incomplete()` is
+told `prepare_shutdown("preserve")`. A strategy that has neither decides for itself what its
+`on_stop` cancels. The platform's Papertrade stops by a path of its own and is not asked.
+
+A gate that is not released refuses the protective orders of a running strategy as well.
+After a restart, until the release, a quarantined position that lacks a stop stays without
+it, and the strategy asks again on every bar.
+
 If the node's run ends before the flatten is confirmed, nothing can be sent any more: not
 the close, and not the stops that were withdrawn for it. **The position may then rest at
 the venue without protection.** The host stops waiting at once, does not call

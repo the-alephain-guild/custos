@@ -15,6 +15,7 @@ from custos.core.engine_protocol import (
     ActivatedEngineArtifactV1,
     EngineDependencyUnavailable,
     EngineDeploymentRefused,
+    EngineFlattenNotAdmitted,
     EngineFlattenUnfinished,
     EngineLifecycleAuthority,
     EngineNodeCapacity,
@@ -149,7 +150,8 @@ class EngineStopIncomplete(EngineLifecycleBlocked):
     ``cleanup_stop_failed`` means the host raised during cleanup, so the node's
     final state is unknown. ``flatten_unfinished`` means the node is gone and the
     flatten its stop declared was not confirmed before that: a position may be open
-    at the venue. ``cleanup`` marks the stop
+    at the venue. ``flatten_not_admitted`` means the node runs on: the order gate
+    would have let no close out. ``cleanup`` marks the stop
     of a start that failed, as opposed to the stop a command asked for.
     """
 
@@ -161,6 +163,7 @@ class EngineStopIncomplete(EngineLifecycleBlocked):
             "node_still_held",
             "cleanup_stop_failed",
             "flatten_unfinished",
+            "flatten_not_admitted",
         ],
         *,
         cleanup: bool = False,
@@ -1275,6 +1278,8 @@ class EngineLifecycleSupervisor:
             raise EngineStopIncomplete("stop_timeout") from error
         except EngineFlattenUnfinished as error:
             raise EngineStopIncomplete("flatten_unfinished") from error
+        except EngineFlattenNotAdmitted as error:
+            raise EngineStopIncomplete("flatten_not_admitted") from error
 
     def _require_no_unfinished_flatten(self, instance_id: str) -> None:
         """Before a stop, pause or archive is applied: no run of the instance lost its node

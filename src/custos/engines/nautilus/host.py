@@ -33,6 +33,7 @@ from custos.core.engine_protocol import (
     ConnectivityState,
     EngineDependencyUnavailable,
     EngineDeploymentRefused,
+    EngineFlattenNotAdmitted,
     EngineFlattenUnfinished,
     EngineLifecycleAuthority,
     EngineNodeHolder,
@@ -2989,11 +2990,18 @@ class NtTradingNodeHost:
     def _give_up_flatten(deployment_instance_id: str, strategies: tuple) -> None:
         """Tell the strategies that the flatten they were told of is over and unfinished, so
         that they protect again what is still held. Never raises: whoever asked for the stop
-        has to hear why it ended."""
+        has to hear why it ended.
+
+        The node may end later without another word, and a strategy stopped as one that is
+        flattened cancels every order it has. So one that was told of the flatten and has no
+        way to hear that it is over is told to preserve its positions instead."""
         for strategy in strategies:
             incomplete = getattr(strategy, "shutdown_incomplete", None)
             if not callable(incomplete):
-                continue
+                prepare = getattr(strategy, "prepare_shutdown", None)
+                if not callable(prepare):
+                    continue
+                incomplete = functools.partial(prepare, "preserve")
             try:
                 incomplete()
             except Exception as exc:  # noqa: BLE001 - the stop's own failure outranks this
@@ -3141,9 +3149,14 @@ class NtTradingNodeHost:
         """Cancel, flatten and require a stable zero venue cache before disposal.
 
         Once the run is over nothing is cancelled or closed any more, and nothing changes
-        in the cache: it is flat already, or the flatten will not be finished."""
+        in the cache: it is flat already, or the flatten will not be finished.
+
+        While something is held, no order that protects it is withdrawn, and no close asked
+        for, unless the order gate would let a close out at that moment. The gate may shut in
+        between, with a newer signed command for one, so it is asked before each of them."""
 
         deadline = asyncio.get_running_loop().time() + timeout_secs
+        protection_withdrawn = False
         stable_polls = 0
         last_close_request: float | None = None
         while asyncio.get_running_loop().time() < deadline:
@@ -3183,9 +3196,20 @@ class NtTradingNodeHost:
                 # One by one rather than cancel_all_orders, which would carry every
                 # order past what the venue last said about it.
                 discipline = self._cancel_discipline(deployment_instance_id)
+                protective: list = []
+                if positions and self._close_gate(deployment_instance_id) is not None:
+                    # What could add risk goes first, and whatever the gate says of a close.
+                    adding = self._risk_increasing_orders(deployment_instance_id, runtime, orders)
+                    protective = [o for o in orders if all(o is not other for other in adding)]
+                    orders = adding
                 for order in orders:
                     discipline.cancel(canceler, order)
+                for order in protective:
+                    self._require_close_admitted(deployment_instance_id, protection_withdrawn)
+                    if discipline.cancel(canceler, order):
+                        protection_withdrawn = True
             elif not orders and positions and not close_ack_pending:
+                self._require_close_admitted(deployment_instance_id, protection_withdrawn)
                 await self.flatten_positions(deployment_instance_id, "shutdown_policy")
                 last_close_request = now
             await asyncio.sleep(self._shutdown_poll_secs)
@@ -3200,6 +3224,29 @@ class NtTradingNodeHost:
             timeout_secs=timeout_secs,
         )
         raise RuntimeError("shutdown flatten confirmation timed out")
+
+    def _close_gate(self, deployment_instance_id: str) -> RunnerReservationBoundary | None:
+        """The boundary of an instance whose orders wait for a signed release, if it has one.
+        A lane without that gate has nothing to ask, and its stop goes as it always did."""
+        boundary = self._runner_safety_boundaries.get(deployment_instance_id)
+        gated = getattr(boundary, "platform_opening_gate", None) is not None
+        return boundary if gated and callable(getattr(boundary, "close_refusal", None)) else None
+
+    def _require_close_admitted(
+        self, deployment_instance_id: str, protection_withdrawn: bool
+    ) -> None:
+        """Raise unless the order gate would let a close out now."""
+        boundary = self._close_gate(deployment_instance_id)
+        reason_code = boundary.close_refusal() if boundary is not None else None
+        if reason_code is None:
+            return
+        _log.error(
+            "nt_shutdown_flatten_not_admitted",
+            deployment_instance_id=deployment_instance_id,
+            reason_code=reason_code,
+            protection_withdrawn=protection_withdrawn,
+        )
+        raise EngineFlattenNotAdmitted(reason_code, protection_withdrawn=protection_withdrawn)
 
     def stop_residue(self, deployment_instance_id: str) -> dict[str, int] | None:
         """What a stop has yet to see withdrawn, counted by why each order is still open.

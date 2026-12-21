@@ -10,7 +10,7 @@ from decimal import Decimal
 from typing import Any, Literal, Protocol
 from uuid import UUID
 
-from custos.core.execution_reservation_store import PlatformOpeningGate
+from custos.core.execution_reservation_store import PlatformOpeningGate, RunnerOpeningGateClosed
 from custos.core.fallback_breaker import FallbackBreaker
 from custos.core.local_runtime_state import RuntimeLease
 from custos.core.log import get_logger
@@ -268,6 +268,27 @@ class RunnerReservationBoundary:
                         "current execution control is unavailable"
                     ) from error
             yield
+
+    def close_refusal(self) -> str | None:
+        """Why the order gate would let no close out now; None where nothing here keeps it.
+
+        Asked before protective orders are withdrawn to make room for a close: while the
+        signed opening gate is shut cancels pass and orders do not, and the position would be
+        left with neither. The gate asks the same of every order, and nothing is changed by
+        asking: no reservation is made, and no permission granted or taken back. The answer
+        is about this moment only. Anything that cannot be told is a reason."""
+        if self.platform_opening_gate is None:
+            return None
+        try:
+            with self.dispatch_control():
+                self.assert_opening_released()
+        except RunnerOpeningGateClosed as error:
+            return error.reason_code
+        except ExecutionControlUnavailable:
+            return "execution_control_unavailable"
+        except Exception:  # noqa: BLE001 - an unknown failure is never permission
+            return "opening_gate_unavailable"
+        return None
 
     def bootstrap(self, forwarder: Any) -> None:
         """Register with the host's event forwarder.

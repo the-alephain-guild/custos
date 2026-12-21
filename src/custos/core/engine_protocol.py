@@ -63,6 +63,30 @@ class EngineFlattenUnfinished(RuntimeError):
         )
 
 
+class EngineFlattenNotAdmitted(RuntimeError):
+    """A stop that was to close every position was given up, for the order gate would have
+    let no close out. The node runs on.
+
+    ``protection_withdrawn`` is false when the gate was shut from the start: then every
+    order that protects the position is where it was. It is true when the gate shut after
+    some of them had been withdrawn; the strategy is asked to protect the position again,
+    and the gate may refuse that too.
+    """
+
+    def __init__(self, reason_code: str, *, protection_withdrawn: bool) -> None:
+        super().__init__(
+            f"the order gate lets no close out ({reason_code}): "
+            + (
+                "protective orders were withdrawn before it shut, and none can replace them "
+                "until it opens"
+                if protection_withdrawn
+                else "the position stays open and no order that protects it was withdrawn"
+            )
+        )
+        self.reason_code = reason_code
+        self.protection_withdrawn = protection_withdrawn
+
+
 # Runtime invariant: every Decimal-declared money field on the snapshot
 # dataclasses must be a real ``Decimal`` — a float slipping through breaks
 # money math (red line 0.4). Non-money fields (identifier strings, phase

@@ -815,6 +815,29 @@ async def test_an_engine_without_a_boundary_report_is_valued_as_unavailable() ->
     assert commit["boundary"].reaped is True and commit["boundary"].valuation is None
 
 
+@pytest.mark.parametrize("lifecycle_state", ["stopped", "paused", "archived"])
+@pytest.mark.parametrize("withdrawn", [False, True])
+async def test_a_stop_the_order_gate_kept_from_closing_is_tried_again(
+    lifecycle_state, withdrawn
+) -> None:
+    from custos.core.engine_lifecycle import EngineStopIncomplete
+    from custos.core.engine_protocol import EngineFlattenNotAdmitted
+
+    class _Shut(_StopBoundaryEngine):
+        async def stop_at_boundary(self, deployment_instance_id: str):
+            raise EngineFlattenNotAdmitted(
+                "awaiting_opening_release", protection_withdrawn=withdrawn
+            )
+
+    store = _StopBoundaryStore()
+    with pytest.raises(EngineStopIncomplete) as incomplete:
+        await _supervisor(store, _Shut(None)).apply_non_running(
+            delivery_id="stop", verified=_verified(generation=2, lifecycle_state=lifecycle_state)
+        )
+    assert incomplete.value.reason_code == "flatten_not_admitted"
+    assert store.events == ["load_state", "lease"] and store.stop_commits == []
+
+
 async def test_pause_and_archive_keep_the_plain_applied_commit() -> None:
     store = _StopBoundaryStore()
     engine = _Engine([])

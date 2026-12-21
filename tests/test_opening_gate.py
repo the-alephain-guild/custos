@@ -814,6 +814,48 @@ async def test_nested_store_sharing_the_outbox_rechecks_its_different_authority(
     assert len(await runtime.outbox.pending()) == 1
 
 
+def _dump(database) -> list[str]:
+    with sqlite3.connect(database) as connection:
+        return list(connection.iterdump())
+
+
+async def test_whether_a_close_would_go_out_is_asked_without_changing_anything(runtime):
+    before = _dump(runtime.database)
+    assert runtime.boundary.close_refusal() == "awaiting_opening_release"
+    with runtime.boundary.dispatch_control():
+        assert runtime.boundary.close_refusal() == "awaiting_opening_release"
+    assert _dump(runtime.database) == before
+    assert runtime.refusals == [] and not await runtime.outbox.pending()
+
+
+@pytest.mark.parametrize("lifecycle", ["paused", "stopped", "archived"])
+async def test_no_close_goes_out_once_a_newer_signed_command_is_there(runtime, lifecycle):
+    """The stop that is to close a position is such a command itself."""
+
+    def change(event):
+        event["aggregate_version"] = 2
+        event["payload"]["generation"] = 2
+        event["payload"]["lifecycle_state"] = lifecycle
+
+    _, _, next_command = _verified_command(mutate_event=change)
+    await runtime.store.record_desired_command(
+        command=next_command.command,
+        command_fingerprint=next_command.command_fingerprint,
+        verification_receipt=next_command.verification_receipt,
+    )
+    assert runtime.boundary.close_refusal() == "execution_control_unavailable"
+
+
+async def test_a_gate_that_cannot_be_read_lets_no_close_out(runtime, monkeypatch):
+    def broken():
+        raise OSError("disk I/O error")
+
+    monkeypatch.setattr(runtime.boundary, "assert_opening_released", broken)
+    assert runtime.boundary.close_refusal() == "opening_gate_unavailable"
+    monkeypatch.setattr(runtime.boundary, "platform_opening_gate", None)
+    assert runtime.boundary.close_refusal() is None, "a lane without a signed gate"
+
+
 async def test_another_thread_waits_for_the_outer_control_connection(runtime):
     import gc
 
