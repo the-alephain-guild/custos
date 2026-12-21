@@ -715,8 +715,7 @@ class RunnerSafetyOrderGate:
             self._refuse((order,), self._reservation_refusal_reason(exc), exc=exc)
             return False
         try:
-            submit(order, *intent.dispatch_args, **intent.dispatch_kwargs)
-            return True
+            answer = submit(order, *intent.dispatch_args, **intent.dispatch_kwargs)
         except Exception:
             self._compensate(
                 lambda: self._boundary.dispatch_failed(
@@ -724,6 +723,28 @@ class RunnerSafetyOrderGate:
                 )
             )
             raise
+        return self._went(answer, (order,), reservations, intent)
+
+    def _went(self, answer: Any, orders: tuple, reservations: tuple, intent: Any) -> bool:
+        """Whether orders let out here were sent, by what the strategy's own submit said.
+
+        NautilusTrader's submit returns None. A strategy that turns an order down itself says
+        so with ``False``, and nothing was sent then: the caller must hear it, or it notes as
+        sent an order nobody has, and what was reserved is returned. It is no refusal of the
+        runner's, so it is logged and not recorded as one."""
+        if answer is not False:
+            return True
+        self._compensate(
+            lambda: self._boundary.orders_declined(
+                orders, reservations, command_id=runner_command_id(intent)
+            )
+        )
+        _log.warning(
+            "runner_order_declined_by_strategy",
+            order_count=len(orders),
+            client_order_ids=[str(order.client_order_id) for order in orders],
+        )
+        return False
 
     def _submit_committed_platform_order(self, submit, intent, reservations) -> None:
         try:
@@ -737,7 +758,7 @@ class RunnerSafetyOrderGate:
             with self._boundary.dispatch_control():
                 self._boundary.arm_committed_platform_order(intent.order, reservations)
                 entered_submit = True
-                submit(intent.order, *intent.dispatch_args, **intent.dispatch_kwargs)
+                answer = submit(intent.order, *intent.dispatch_args, **intent.dispatch_kwargs)
         except Exception as exc:  # noqa: BLE001 - dispatch may have left the process
             if entered_submit:
                 self._boundary.freeze_uncertain_platform_dispatch()
@@ -749,6 +770,9 @@ class RunnerSafetyOrderGate:
                 )
             )
             self._refuse((intent.order,), self._reservation_refusal_reason(exc), exc=exc)
+            return
+        # The caller was told long ago that the order went; the strategy settles that itself.
+        self._went(answer, (intent.order,), reservations, intent)
 
     @_serialized_dispatch
     def submit_order_list(
@@ -777,8 +801,7 @@ class RunnerSafetyOrderGate:
             self._refuse(orders, self._reservation_refusal_reason(exc), exc=exc)
             return False
         try:
-            submit(order_list, *args, **kwargs)
-            return True
+            answer = submit(order_list, *args, **kwargs)
         except Exception:
             self._compensate(
                 lambda: self._boundary.rollback_submit(
@@ -786,6 +809,7 @@ class RunnerSafetyOrderGate:
                 )
             )
             raise
+        return self._went(answer, orders, reservations, intent)
 
     @_serialized_dispatch
     def modify_order(

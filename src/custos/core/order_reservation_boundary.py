@@ -385,6 +385,28 @@ class RunnerReservationBoundary:
         for item in reservations:
             self._durable_reductions.dispatch_failed(item.client_order_id)
 
+    def orders_declined(
+        self,
+        orders: tuple[Any, ...],
+        reservations: tuple[_Reservation, ...],
+        *,
+        command_id: Any,
+    ) -> None:
+        """The strategy's own submit turned down ``orders``, which this boundary had let out:
+        none of them was sent. The reservations taken for them are released, and the room
+        that closes among them claimed on a position is free again.
+
+        A durable claim is not taken back on the strategy's word: only the venue journal shows
+        what was never sent, so it is left as unknown, as after a failed dispatch."""
+        if self._durable_reductions is not None:
+            self.dispatch_failed(reservations, command_id=command_id)
+            return
+        for order in orders:
+            client_order_id = str(order.client_order_id)
+            self._risk_reducing_order_ids.discard(client_order_id)
+            self._unsettled_reductions.pop(client_order_id, None)
+        self.rollback_submit(reservations, command_id=command_id)
+
     def before_submit_order_list(self, command: Any) -> tuple[_Reservation, ...]:
         if self._durable_reductions is not None:
             raise RuntimeAuthorityError("local execution does not admit order lists")
