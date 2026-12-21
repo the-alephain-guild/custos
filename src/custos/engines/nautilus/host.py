@@ -294,6 +294,16 @@ _CREDENTIAL_HINTS = (
 )
 
 
+@dataclass(slots=True)
+class _SeenOfRun:
+    """What the host saw of a run that its state no longer says once it is over."""
+
+    # It was Running.
+    up: bool = False
+    # It satisfied every readiness check once, without which no order gate is released.
+    ready: bool = False
+
+
 @dataclass(frozen=True, slots=True)
 class _NodeRuntime:
     """What the host keeps of one running node.
@@ -316,7 +326,7 @@ class _NodeRuntime:
     strategies: tuple
     reconciliation_enabled: bool
     recovered_opening_fact_bridge: RunnerFactEventBridge | None = None
-    seen: _SeenOfRun = field(default_factory=lambda: _SeenOfRun())
+    seen: _SeenOfRun = field(default_factory=_SeenOfRun)
 
     @property
     def is_running(self) -> bool:
@@ -339,16 +349,6 @@ class _NodeRuntime:
         does not enter it once a stop was asked for. The states after it do not say
         whether it was passed, so a run nobody saw there counts as one that never was."""
         return self.is_running or self.seen.up
-
-
-@dataclass(slots=True)
-class _SeenOfRun:
-    """What the host saw of a run that its state no longer says once it is over."""
-
-    # It was Running.
-    up: bool = False
-    # It satisfied every readiness check once, without which no order gate is released.
-    ready: bool = False
 
 
 @dataclass(frozen=True, slots=True)
