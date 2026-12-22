@@ -1,0 +1,305 @@
+{
+  "schema_version": 1,
+  "batch_id": "80b7b26f-974d-43de-afac-b2944479a402",
+  "batch_kind": "regular",
+  "tenant_id": "acme",
+  "trading_mode": "sandbox",
+  "test_marker": true,
+  "evidence_source": "recorded",
+  "account_id": "80000000-0000-4000-8000-000000000001",
+  "venue": "binance",
+  "payout_sub_account": "reserve.acme@example.invalid",
+  "payout_master_account": "master.acme@example.invalid",
+  "observer_id": "80000000-0000-4000-8000-000000000002",
+  "key_id": "ed25519-c945cbf2a5602002141e2fb9d17054d6",
+  "reserve_read_key_fp": "670ef12d51bdcb7df8a79c294437e4f7756ed4bd9ef3aa1e2a3ce55ae7a05494",
+  "master_read_key_fp": "050027e24ec3a813bda3539a0062f0978864daa89d4c550d398d1a982c2ee080",
+  "emitted_at": "2026-12-22T03:00:05Z",
+  "source_seq_start": 1,
+  "source_seq_end": 2,
+  "payload_digest": "b4308e15103e3ce0f4bae2a665c7c427167c25011457ff0d9375182f9b979dec",
+  "facts": [
+    {
+      "kind": "payout_account_ledger_window",
+      "fact_id": "621df84c-f67f-4301-9b5c-c47bad378573",
+      "coverage_from": "2026-12-22T00:00:00Z",
+      "observed_through": "2026-12-22T00:30:00Z",
+      "reserve": {
+        "cash_flows_complete": true,
+        "incomplete_reasons": [],
+        "flows_count": 2,
+        "watermark": "2026-12-22T02:30:00Z",
+        "content_digest": "94c6b6a125e01c63816d794e9fbc52daee14a8d71a041002cb4145fdd8fdaa72",
+        "opening_balances": [
+          {
+            "currency": "USDT",
+            "amount": "3100"
+          }
+        ],
+        "closing_balances": [
+          {
+            "currency": "USDT",
+            "amount": "3049.2"
+          }
+        ],
+        "other_wallets_zero": true
+      },
+      "master": {
+        "cash_flows_complete": true,
+        "incomplete_reasons": [],
+        "flows_count": 2,
+        "watermark": "2026-12-22T02:30:00Z",
+        "content_digest": "aea6b2951c5af8fcc311450df4ac85ef718d2b5f4541d2eb10c8e38bb41b751e",
+        "balance_check": {
+          "status": "evaluated",
+          "pass_through_cutoff": "2026-12-21T22:30:00Z",
+          "balance_not_below_pass_through": true,
+          "balance_within_idle_cap": null,
+          "idle_cap": null
+        }
+      },
+      "key_checks": [
+        {
+          "role": "reserve_read",
+          "key_fp": "670ef12d51bdcb7df8a79c294437e4f7756ed4bd9ef3aa1e2a3ce55ae7a05494",
+          "checked_at": "2026-12-22T00:00:00Z",
+          "outcome": "conforming",
+          "restrictions": {
+            "createTime": 1766361600000,
+            "enableFixApiTrade": false,
+            "enableFixReadOnly": false,
+            "enableFutures": false,
+            "enableInternalTransfer": false,
+            "enableMargin": false,
+            "enablePortfolioMarginTrading": false,
+            "enableReading": true,
+            "enableSpotAndMarginTrading": false,
+            "enableVanillaOptions": false,
+            "enableWithdrawals": false,
+            "ipRestrict": true,
+            "permitsUniversalTransfer": false
+          }
+        },
+        {
+          "role": "master_read",
+          "key_fp": "050027e24ec3a813bda3539a0062f0978864daa89d4c550d398d1a982c2ee080",
+          "checked_at": "2026-12-22T00:00:00Z",
+          "outcome": "conforming",
+          "restrictions": {
+            "createTime": 1766361600000,
+            "enableFixApiTrade": false,
+            "enableFixReadOnly": false,
+            "enableFutures": false,
+            "enableInternalTransfer": false,
+            "enableMargin": false,
+            "enablePortfolioMarginTrading": false,
+            "enableReading": true,
+            "enableSpotAndMarginTrading": false,
+            "enableVanillaOptions": false,
+            "enableWithdrawals": false,
+            "ipRestrict": true,
+            "permitsUniversalTransfer": false
+          }
+        }
+      ],
+      "flows": [
+        {
+          "side": "reserve",
+          "kind": "funding_out",
+          "cash_flow_id": "binance:sub_transfer:900000001",
+          "amount": "100.8",
+          "currency": "USDT",
+          "fee": "0",
+          "fee_currency": "USDT",
+          "balance_effective_at": "2026-12-22T00:05:00Z",
+          "venue_status": "succeeded",
+          "late": false
+        },
+        {
+          "side": "reserve",
+          "kind": "sub_account_transfer_in",
+          "cash_flow_id": "binance:sub_transfer:900000002",
+          "amount": "50",
+          "currency": "USDT",
+          "fee": "0",
+          "fee_currency": "USDT",
+          "balance_effective_at": "2026-12-22T00:10:00Z",
+          "venue_status": "succeeded",
+          "late": false
+        },
+        {
+          "side": "master",
+          "kind": "funding_in",
+          "cash_flow_id": "binance:sub_transfer:900000001",
+          "amount": "100.8",
+          "currency": "USDT",
+          "fee": "0",
+          "fee_currency": "USDT",
+          "balance_effective_at": "2026-12-22T00:05:00Z",
+          "venue_status": "succeeded",
+          "late": false,
+          "evidence_side": "master"
+        },
+        {
+          "side": "master",
+          "kind": "payout_withdrawal",
+          "cash_flow_id": "binance:withdraw:00000000000000000000000000000001",
+          "amount": "100",
+          "currency": "USDT",
+          "fee": "0.8",
+          "fee_currency": "USDT",
+          "balance_effective_at": "2026-12-22T00:06:00Z",
+          "venue_status": "pending",
+          "late": false,
+          "external_reference": null,
+          "network": "TRX",
+          "memo_present": false,
+          "payout_tag": "pt000000000000000000000000000001"
+        }
+      ],
+      "seq": 1
+    },
+    {
+      "kind": "payout_account_ledger_window",
+      "fact_id": "6b7113ac-0d8a-48ac-94e1-8cf22a387300",
+      "coverage_from": "2026-12-22T00:30:00Z",
+      "observed_through": "2026-12-22T01:00:00Z",
+      "reserve": {
+        "cash_flows_complete": true,
+        "incomplete_reasons": [],
+        "flows_count": 1,
+        "watermark": "2026-12-22T03:00:00Z",
+        "content_digest": "cacb0d7e44f4a5eef34f77d720f04524697fe13aaa2cc2c88f2024380b93a521",
+        "opening_balances": [
+          {
+            "currency": "USDT",
+            "amount": "3049.2"
+          }
+        ],
+        "closing_balances": [
+          {
+            "currency": "USDT",
+            "amount": "3024.2"
+          }
+        ],
+        "other_wallets_zero": true
+      },
+      "master": {
+        "cash_flows_complete": true,
+        "incomplete_reasons": [],
+        "flows_count": 3,
+        "watermark": "2026-12-22T03:00:00Z",
+        "content_digest": "eb27ed47b4531163b2e0d94397859a670ad4e251caba8ca0e5fc2d448acf6659",
+        "balance_check": {
+          "status": "evaluated",
+          "pass_through_cutoff": "2026-12-21T23:00:00Z",
+          "balance_not_below_pass_through": true,
+          "balance_within_idle_cap": null,
+          "idle_cap": null
+        }
+      },
+      "key_checks": [
+        {
+          "role": "reserve_read",
+          "key_fp": "670ef12d51bdcb7df8a79c294437e4f7756ed4bd9ef3aa1e2a3ce55ae7a05494",
+          "checked_at": "2026-12-22T00:30:00Z",
+          "outcome": "conforming",
+          "restrictions": {
+            "createTime": 1766361600000,
+            "enableFixApiTrade": false,
+            "enableFixReadOnly": false,
+            "enableFutures": false,
+            "enableInternalTransfer": false,
+            "enableMargin": false,
+            "enablePortfolioMarginTrading": false,
+            "enableReading": true,
+            "enableSpotAndMarginTrading": false,
+            "enableVanillaOptions": false,
+            "enableWithdrawals": false,
+            "ipRestrict": true,
+            "permitsUniversalTransfer": false
+          }
+        },
+        {
+          "role": "master_read",
+          "key_fp": "050027e24ec3a813bda3539a0062f0978864daa89d4c550d398d1a982c2ee080",
+          "checked_at": "2026-12-22T00:30:00Z",
+          "outcome": "conforming",
+          "restrictions": {
+            "createTime": 1766361600000,
+            "enableFixApiTrade": false,
+            "enableFixReadOnly": false,
+            "enableFutures": false,
+            "enableInternalTransfer": false,
+            "enableMargin": false,
+            "enablePortfolioMarginTrading": false,
+            "enableReading": true,
+            "enableSpotAndMarginTrading": false,
+            "enableVanillaOptions": false,
+            "enableWithdrawals": false,
+            "ipRestrict": true,
+            "permitsUniversalTransfer": false
+          }
+        }
+      ],
+      "flows": [
+        {
+          "side": "reserve",
+          "kind": "funding_out",
+          "cash_flow_id": "binance:sub_transfer:900000003",
+          "amount": "25",
+          "currency": "USDT",
+          "fee": "0",
+          "fee_currency": "USDT",
+          "balance_effective_at": "2026-12-22T00:40:00Z",
+          "venue_status": "succeeded",
+          "late": false
+        },
+        {
+          "side": "master",
+          "kind": "payout_withdrawal",
+          "cash_flow_id": "binance:withdraw:00000000000000000000000000000001",
+          "amount": "100",
+          "currency": "USDT",
+          "fee": "0.8",
+          "fee_currency": "USDT",
+          "balance_effective_at": "2026-12-22T00:06:00Z",
+          "venue_status": "succeeded",
+          "late": true,
+          "external_reference": "9999999999999999999999999999999999999999999999999999999999999999",
+          "network": "TRX",
+          "memo_present": false,
+          "payout_tag": "pt000000000000000000000000000001"
+        },
+        {
+          "side": "master",
+          "kind": "funding_in",
+          "cash_flow_id": "binance:sub_transfer:900000003",
+          "amount": "25",
+          "currency": "USDT",
+          "fee": "0",
+          "fee_currency": "USDT",
+          "balance_effective_at": "2026-12-22T00:40:00Z",
+          "venue_status": "succeeded",
+          "late": false,
+          "evidence_side": "master"
+        },
+        {
+          "side": "master",
+          "kind": "payout_uid_transfer",
+          "cash_flow_id": "binance:pay:M_P_715051042677882881",
+          "amount": "25",
+          "currency": "USDT",
+          "fee": "0",
+          "fee_currency": "USDT",
+          "balance_effective_at": "2026-12-22T00:45:00Z",
+          "venue_status": "succeeded",
+          "late": false,
+          "funding_cash_flow_id": "binance:sub_transfer:900000003"
+        }
+      ],
+      "seq": 2
+    }
+  ],
+  "signature": "32wGQfrkFEXPygpDBNGR8LZFKe8f2fdDhIReJAcucj6Hv2gW8KiWnJfA3SMp6KMIYNvbhS906DdinXn3V439Aw"
+}

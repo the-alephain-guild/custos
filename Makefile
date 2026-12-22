@@ -247,6 +247,7 @@ check-toolkit-extraction:
 # canonical copy of the script is the sibling copy named below.
 check-contract-revisions:
 	uv run python scripts/generate_contract_conformance.py --check
+	uv run python scripts/generate_payout_account_fact_contract.py --check
 	uv run python scripts/generate_contract_revisions.py --check
 	@/usr/bin/python3 -B scripts/tests/test_contract_vendor.py
 	@/usr/bin/python3 -B scripts/contract_vendor.py check \

@@ -53,6 +53,8 @@ STANDING_EXTRAS = (
     Path("scripts/generate_contract_conformance.py"),
     Path("scripts/generate_contract_revisions.py"),
     Path("scripts/generate_strategy_signal_contract.py"),
+    Path("src/custos/core/payout_account_fact.py"),
+    Path("scripts/generate_payout_account_fact_contract.py"),
 )
 TERMS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("internal projection name", re.compile(r"\bexecution_lineage\b")),

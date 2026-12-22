@@ -39,6 +39,9 @@ INTERNAL_SCHEMAS = frozenset(
         "strategy_local_context_support_v1.schema.json",
         "strategy_capital_view_v1.schema.json",
         "strategy_capital_contract_support_v1.schema.json",
+        # A revisable first revision whose fields wait on venue verification; it
+        # joins the public reference once a consumer accepts it.
+        "payout_account_fact_batch_v1.schema.json",
     }
 )
 

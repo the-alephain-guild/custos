@@ -1,0 +1,207 @@
+{
+  "asset_index_schema_version": 1,
+  "authority_coordinate": "custos.payout-account-fact.v1",
+  "status": "CANONICAL_V1_REVISABLE_PENDING_VENUE_VERIFICATION",
+  "contract_id": "alephain.custos.payout_account_fact_batch.v1",
+  "contract_revision": 1,
+  "consumer_ready": false,
+  "producer_ready": false,
+  "live_ready": false,
+  "runtime_evidence": false,
+  "open_blockers": [
+    "venue_verification_of_pending_fields",
+    "collector_not_built",
+    "consumer_acceptance"
+  ],
+  "canonicalization": "utf8-json-sort-keys-compact-v1",
+  "signature": "ed25519 verify_strict over DOMAIN || canonical_json(header)",
+  "signing_domain_base64": "Q1JVQ0lCTEUtUEFZT1VULUFDQ09VTlQtRkFDVC1CQVRDSC1WMQA=",
+  "signing_header_fields": [
+    "schema_version",
+    "batch_id",
+    "batch_kind",
+    "tenant_id",
+    "trading_mode",
+    "test_marker",
+    "evidence_source",
+    "account_id",
+    "venue",
+    "payout_sub_account",
+    "payout_master_account",
+    "observer_id",
+    "key_id",
+    "reserve_read_key_fp",
+    "master_read_key_fp",
+    "emitted_at",
+    "source_seq_start",
+    "source_seq_end",
+    "payload_digest"
+  ],
+  "signing_header_excluded_batch_fields": [
+    "facts",
+    "signature"
+  ],
+  "signing_preimage_formula": "DOMAIN || canonical_json(header)",
+  "subject_template": "crucible.payout_account.fact.v1.{tenant_id}.{trading_mode}",
+  "golden_subject": "crucible.payout_account.fact.v1.acme.sandbox",
+  "stream_key_fields": [
+    "tenant_id",
+    "trading_mode",
+    "account_id",
+    "key_id"
+  ],
+  "flow_kinds": {
+    "reserve": [
+      "funding_out",
+      "return_in",
+      "sub_account_transfer_out",
+      "sub_account_transfer_in",
+      "withdrawal",
+      "uid_transfer_out",
+      "uid_transfer_in",
+      "deposit",
+      "withdrawal_refund",
+      "other_in",
+      "other_out"
+    ],
+    "master": [
+      "funding_in",
+      "return_out",
+      "payout_withdrawal",
+      "payout_uid_transfer",
+      "withdrawal_refund",
+      "reversal_refund_in"
+    ]
+  },
+  "rules": [
+    "a reattest or rebaseline batch carries exactly one window; a regular batch one to 16",
+    "within a batch, each window's coverage_from equals the previous window's observed_through; coverage_from precedes observed_through, or equals it in a rebaseline",
+    "emitted_at is not earlier than any window's observed_through",
+    "reserve_read_key_fp and master_read_key_fp differ, and key_checks[0] and key_checks[1] carry them with roles reserve_read and master_read",
+    "a key check is conforming exactly when every required restriction member is a boolean, enableReading and ipRestrict are true and every other boolean member is false; unavailable carries no answer; a nonconforming or unavailable check puts key_nonconforming or key_check_unavailable on its side, and only then",
+    "a side's cash_flows_complete holds exactly when incomplete_reasons is empty; a complete side has a watermark not earlier than observed_through; a complete reserve has both balance lists and other_wallets_zero",
+    "flows_count and content_digest of each side match that side's rows",
+    "rows are ordered reserve first, then by balance_effective_at, then by cash_flow_id; a cash_flow_id appears once per side and window",
+    "balance_effective_at is not later than observed_through; late holds exactly when it precedes coverage_from",
+    "a withdrawal_refund whose withdrawal is in the same window refunds a failed, canceled or rejected withdrawal in the same currency",
+    "a master funding_in or return_out with evidence_side reserve copies the amount, currency, fee, time and status of the reserve funding_out or return_in of the same id in the same window",
+    "an other_in or other_out row's venue_type is its cash_flow_id's record type",
+    "balance lists are ordered by currency without repeats",
+    "a rebaseline window has no reserve rows, a complete reserve side and equal opening and closing balances",
+    "a balance_check reports results only when evaluated; evaluated carries the cutoff, which is not later than observed_through, and the lower-bound result; the upper-bound result and idle_cap come together or not at all"
+  ],
+  "pending_verification": [
+    {
+      "field": "flows[].cash_flow_id (binance:sub_transfer:)",
+      "waits_on": "T2",
+      "question": "whether the transfer call's txnId equals the tranId both transfer histories show, and whether the master history lists a transfer the sub-account started; the same id on both sides is assumed"
+    },
+    {
+      "field": "flows[].evidence_side",
+      "waits_on": "T2",
+      "question": "whether the master transfer history lists reserve transfers at all; if not, master rows are substituted from the reserve row"
+    },
+    {
+      "field": "flows[].cash_flow_id (binance:withdraw:)",
+      "waits_on": "T3",
+      "question": "whether the withdrawal id stays the same through status changes"
+    },
+    {
+      "field": "flows[].payout_tag",
+      "waits_on": "T3",
+      "question": "the length and character set the venue accepts for withdrawOrderId, and whether it can be queried by it"
+    },
+    {
+      "field": "flows[].balance_effective_at",
+      "waits_on": "T3",
+      "question": "for a withdrawal, applyTime or completeTime, depending on whether the balance total includes amounts being withdrawn; for a transfer, whether the balance moves while it is pending (T2)"
+    },
+    {
+      "field": "flows[].amount and fee of withdrawal_refund",
+      "waits_on": "T4",
+      "question": "whether a failed or canceled withdrawal refunds its fee, whether the venue writes a refund record, and which status a chain failure has"
+    },
+    {
+      "field": "flows[].cash_flow_id (binance:pay:) and venue_status of Pay rows",
+      "waits_on": "T5",
+      "question": "whether transactionId is stable, whether the history lists only completed transfers, and whether a C2C transfer has a fee"
+    },
+    {
+      "field": "flows[].refund_source",
+      "waits_on": "T5, T6",
+      "question": "whether a Pay refund's payer equals the payout's receiver (T5), and whether a deposit's sourceAddress can decide a chain refund's source (T6); until then a deposit refund is reported as unknown"
+    },
+    {
+      "field": "flows[].cash_flow_id (binance:deposit:)",
+      "waits_on": "T6",
+      "question": "the deposit id a refund by deposit carries"
+    },
+    {
+      "field": "payout_sub_account, payout_master_account",
+      "waits_on": "T6",
+      "question": "whether the venue identifies the accounts by email or by UID, and which form the existing account registrations use"
+    },
+    {
+      "field": "reserve.opening_balances, reserve.closing_balances",
+      "waits_on": "T2, T8",
+      "question": "the reserve keeps one wallet, assumed to be spot because the transfer to the master leaves from it; T8 confirms the read-only key reads it"
+    },
+    {
+      "field": "key_checks[].restrictions",
+      "waits_on": "T8",
+      "question": "the members the key-restriction answer actually returns"
+    },
+    {
+      "field": "master.balance_check.balance_within_idle_cap, idle_cap",
+      "waits_on": "decision",
+      "question": "the upper-bound check on the master's idle balance is proposed and not yet decided; until it is, an observer reports null"
+    },
+    {
+      "field": "flows[] of kind payout_uid_transfer",
+      "waits_on": "decision, T5",
+      "question": "UID payouts paid by hand are proposed and not yet decided; T5 must pass before such a payout is paid"
+    },
+    {
+      "field": "flows[].network",
+      "waits_on": "alignment",
+      "question": "the network and currency code table shared with the payout service"
+    },
+    {
+      "field": "flows[].venue_status of deposit rows",
+      "waits_on": "documentation",
+      "question": "how the venue's deposit statuses map to the five venue_status values; the mapping is not fixed yet"
+    }
+  ],
+  "assets": [
+    {
+      "role": "payout_account_fact_batch_schema",
+      "path": "docs/gateway-contract/v1/payout_account_fact_batch_v1.schema.json",
+      "sha256": "d16d8cc8b0bf1b983f90671219eed38bac50ac9e8cb3081d379637b2c951ff14",
+      "size_bytes": 66038
+    },
+    {
+      "role": "payout_account_fact_batch_golden",
+      "path": "docs/authority/payout-account-fact-golden-v1.json",
+      "sha256": "b685e3abb89d5fcba97d47deffeaaefe644ebf31dc513a7cac641ceb3a76e7c5",
+      "size_bytes": 10497
+    },
+    {
+      "role": "payout_account_fact_signing_preimage_golden",
+      "path": "docs/authority/payout-account-fact-signing-preimage-golden-v1.json",
+      "sha256": "212325802fb7cb19b9a6ccea9c741428fe08355951c275e98fb156c8ab91a67a",
+      "size_bytes": 5078
+    },
+    {
+      "role": "payout_account_fact_conformance_vectors",
+      "path": "docs/authority/conformance/payout-account-fact-batch-v1.vectors.json",
+      "sha256": "fe16efc60f184501db111a8097cf5647fc06c3f1acc8acaa4ef194b240ccde8c",
+      "size_bytes": 399086
+    },
+    {
+      "role": "payout_account_fact_conformance_sequences",
+      "path": "docs/authority/conformance/payout-account-fact-batch-v1.sequences.json",
+      "sha256": "befceae30bc168d5f892179c94361a4104942206f31aa7fcc87f45974ca23cb4",
+      "size_bytes": 112982
+    }
+  ]
+}

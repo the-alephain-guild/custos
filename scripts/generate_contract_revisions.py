@@ -59,6 +59,11 @@ RUNNER_FACT_SEQUENCES = "docs/authority/conformance/runner-fact-batch-v1.sequenc
 STRATEGY_VECTORS = "docs/authority/conformance/strategy-canonical-json-v1.vectors.json"
 STRATEGY_SIGNAL_SCHEMA = "docs/gateway-contract/v1/strategy_signal_fact_v1.schema.json"
 STRATEGY_SIGNAL_VECTORS = "docs/authority/conformance/strategy-signal-fact-v1.vectors.json"
+PAYOUT_ACCOUNT_FACT_SCHEMA = "docs/gateway-contract/v1/payout_account_fact_batch_v1.schema.json"
+PAYOUT_ACCOUNT_FACT_VECTORS = "docs/authority/conformance/payout-account-fact-batch-v1.vectors.json"
+PAYOUT_ACCOUNT_FACT_SEQUENCES = (
+    "docs/authority/conformance/payout-account-fact-batch-v1.sequences.json"
+)
 
 CONTRACTS = (
     Contract(
@@ -157,6 +162,22 @@ CONTRACTS = (
             "docs/authority/strategy-signal-golden-v1.json",
             STRATEGY_SIGNAL_VECTORS,
             STRATEGY_SIGNAL_VECTORS + ".sha256",
+        ),
+    ),
+    Contract(
+        contract_id="alephain.custos.payout_account_fact_batch.v1",
+        schema_path=PAYOUT_ACCOUNT_FACT_SCHEMA,
+        vectors_path=PAYOUT_ACCOUNT_FACT_VECTORS,
+        sequences_path=PAYOUT_ACCOUNT_FACT_SEQUENCES,
+        assets=(
+            PAYOUT_ACCOUNT_FACT_SCHEMA,
+            "docs/authority/payout-account-fact-golden-v1.json",
+            "docs/authority/payout-account-fact-signing-preimage-golden-v1.json",
+            "docs/authority/payout-account-fact-contract-assets-v1.json",
+            PAYOUT_ACCOUNT_FACT_VECTORS,
+            PAYOUT_ACCOUNT_FACT_VECTORS + ".sha256",
+            PAYOUT_ACCOUNT_FACT_SEQUENCES,
+            PAYOUT_ACCOUNT_FACT_SEQUENCES + ".sha256",
         ),
     ),
     Contract(

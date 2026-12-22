@@ -1,0 +1,1911 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "custos://gateway-contract/v1/payout_account_fact_batch_v1.schema.json",
+  "x-contract-id": "alephain.custos.payout_account_fact_batch.v1",
+  "x-contract-revision": 1,
+  "title": "Custos PayoutAccountFactBatchV1",
+  "description": "One observer's signed report of a payout reserve sub-account and the payout flows of its master account, one window fact per observation window. Revision 1 is revisable: fields marked pending wait on venue verifications or decisions; see the asset index's pending_verification list.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "batch_id",
+    "batch_kind",
+    "tenant_id",
+    "trading_mode",
+    "test_marker",
+    "evidence_source",
+    "account_id",
+    "venue",
+    "payout_sub_account",
+    "payout_master_account",
+    "observer_id",
+    "key_id",
+    "reserve_read_key_fp",
+    "master_read_key_fp",
+    "emitted_at",
+    "source_seq_start",
+    "source_seq_end",
+    "payload_digest",
+    "facts",
+    "signature"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "batch_id": {
+      "$ref": "#/$defs/uuid"
+    },
+    "batch_kind": {
+      "enum": [
+        "regular",
+        "reattest",
+        "rebaseline"
+      ]
+    },
+    "tenant_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9_-]+$"
+    },
+    "trading_mode": {
+      "enum": [
+        "live",
+        "sandbox",
+        "testnet"
+      ]
+    },
+    "test_marker": {
+      "type": "boolean"
+    },
+    "evidence_source": {
+      "enum": [
+        "venue_api",
+        "recorded"
+      ]
+    },
+    "account_id": {
+      "description": "The registered payout account.",
+      "$ref": "#/$defs/uuid"
+    },
+    "venue": {
+      "const": "binance"
+    },
+    "payout_sub_account": {
+      "description": "The reserve sub-account, as registered. Revisable: waits on venue verification T6.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]{0,126}[^\\s\\x00-\\x1f\\x7f])?$"
+    },
+    "payout_master_account": {
+      "description": "The master account the reserve belongs to, as registered. Revisable: waits on venue verification T6.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]{0,126}[^\\s\\x00-\\x1f\\x7f])?$"
+    },
+    "observer_id": {
+      "$ref": "#/$defs/uuid"
+    },
+    "key_id": {
+      "type": "string",
+      "pattern": "^ed25519-[0-9a-f]{32}$"
+    },
+    "reserve_read_key_fp": {
+      "$ref": "#/$defs/digest"
+    },
+    "master_read_key_fp": {
+      "$ref": "#/$defs/digest"
+    },
+    "emitted_at": {
+      "$ref": "#/$defs/timestamp"
+    },
+    "source_seq_start": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "source_seq_end": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "payload_digest": {
+      "$ref": "#/$defs/digest"
+    },
+    "facts": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 16,
+      "items": {
+        "$ref": "#/$defs/fact_payout_account_ledger_window"
+      }
+    },
+    "signature": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{86}$"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "trading_mode": {
+            "const": "live"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "test_marker": {
+            "const": false
+          },
+          "evidence_source": {
+            "const": "venue_api"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "test_marker": {
+            "const": true
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "uuid": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "timestamp": {
+      "description": "UTC, at most microsecond precision, written with the shortest of no, three or six fractional digits.",
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.(?!000)[0-9]{3}|\\.[0-9]{3}(?!000)[0-9]{3})?Z$"
+    },
+    "currency": {
+      "type": "string",
+      "pattern": "^[A-Z0-9]{2,16}$"
+    },
+    "positive_decimal": {
+      "type": "string",
+      "pattern": "^(?![^.]*\\.[0-9]{29})(?=(?:0\\.0*)?(?:[0-9]\\.?){1,29}$)(?:[1-9][0-9]*(?:\\.[0-9]*[1-9])?|0\\.[0-9]*[1-9])$"
+    },
+    "unsigned_decimal": {
+      "type": "string",
+      "pattern": "^(?![^.]*\\.[0-9]{29})(?=(?:0\\.0*)?(?:[0-9]\\.?){1,29}$)(?:0|[1-9][0-9]*)(?:\\.[0-9]*[1-9])?$"
+    },
+    "fact_payout_account_ledger_window": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "seq",
+        "fact_id",
+        "coverage_from",
+        "observed_through",
+        "reserve",
+        "master",
+        "key_checks",
+        "flows"
+      ],
+      "properties": {
+        "kind": {
+          "const": "payout_account_ledger_window"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "fact_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "coverage_from": {
+          "description": "Equals the observed_through of the account's previous valid window; both sides share it.",
+          "$ref": "#/$defs/timestamp"
+        },
+        "observed_through": {
+          "description": "The instant the reserve balances were read.",
+          "$ref": "#/$defs/timestamp"
+        },
+        "reserve": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "cash_flows_complete",
+            "incomplete_reasons",
+            "flows_count",
+            "watermark",
+            "content_digest",
+            "opening_balances",
+            "closing_balances",
+            "other_wallets_zero"
+          ],
+          "properties": {
+            "cash_flows_complete": {
+              "description": "The observer's claim that every flow of this side in the window was read; the consumer's own reconciliation decides.",
+              "type": "boolean"
+            },
+            "incomplete_reasons": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "enum": [
+                  "history_out_of_range",
+                  "key_check_unavailable",
+                  "key_nonconforming",
+                  "venue_read_failed"
+                ]
+              }
+            },
+            "flows_count": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2000
+            },
+            "watermark": {
+              "description": "The instant through which every history read for this side returned complete; null when none did.",
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "content_digest": {
+              "description": "sha256(canonical_json(rows of this side, in fact order)).",
+              "$ref": "#/$defs/digest"
+            },
+            "opening_balances": {
+              "description": "Per currency, the reserve's one balance wallet at coverage_from; null when the reserve was not read. Revisable: waits on venue verification T2, T8.",
+              "oneOf": [
+                {
+                  "type": "array",
+                  "maxItems": 64,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "currency",
+                      "amount"
+                    ],
+                    "properties": {
+                      "currency": {
+                        "$ref": "#/$defs/currency"
+                      },
+                      "amount": {
+                        "$ref": "#/$defs/unsigned_decimal"
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "closing_balances": {
+              "description": "Per currency, the reserve's one balance wallet at observed_through; null when the reserve was not read. Revisable: waits on venue verification T2, T8.",
+              "oneOf": [
+                {
+                  "type": "array",
+                  "maxItems": 64,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "currency",
+                      "amount"
+                    ],
+                    "properties": {
+                      "currency": {
+                        "$ref": "#/$defs/currency"
+                      },
+                      "amount": {
+                        "$ref": "#/$defs/unsigned_decimal"
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "other_wallets_zero": {
+              "description": "Whether the valuation of every other wallet of the reserve was zero; null when not read.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          }
+        },
+        "master": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "cash_flows_complete",
+            "incomplete_reasons",
+            "flows_count",
+            "watermark",
+            "content_digest",
+            "balance_check"
+          ],
+          "properties": {
+            "cash_flows_complete": {
+              "description": "The observer's claim that every flow of this side in the window was read; the consumer's own reconciliation decides.",
+              "type": "boolean"
+            },
+            "incomplete_reasons": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "enum": [
+                  "history_out_of_range",
+                  "key_check_unavailable",
+                  "key_nonconforming",
+                  "venue_read_failed"
+                ]
+              }
+            },
+            "flows_count": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2000
+            },
+            "watermark": {
+              "description": "The instant through which every history read for this side returned complete; null when none did.",
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "content_digest": {
+              "description": "sha256(canonical_json(rows of this side, in fact order)).",
+              "$ref": "#/$defs/digest"
+            },
+            "balance_check": {
+              "description": "The observer's in-process comparison of the master's payout wallet read at observed_through with the pass-through amount at the same instant; neither amount is reported.",
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "status",
+                "pass_through_cutoff",
+                "balance_not_below_pass_through",
+                "balance_within_idle_cap",
+                "idle_cap"
+              ],
+              "properties": {
+                "status": {
+                  "description": "unknown when the observer lost its reading before it could compare.",
+                  "enum": [
+                    "evaluated",
+                    "unknown",
+                    "not_configured"
+                  ]
+                },
+                "pass_through_cutoff": {
+                  "description": "The cutoff of the pass-through amount the consumer supplied, from which the observer carried it forward to observed_through.",
+                  "oneOf": [
+                    {
+                      "$ref": "#/$defs/timestamp"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "balance_not_below_pass_through": {
+                  "description": "The master's balance is at least the pass-through amount; false is a master shortfall.",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "balance_within_idle_cap": {
+                  "description": "The master's balance is at most the pass-through amount plus idle_cap, USDT and USDC counted one to one; false is an idle-balance excess. Revisable: waits on a pending decision.",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "idle_cap": {
+                  "description": "The cap the upper bound used. Revisable: waits on a pending decision.",
+                  "oneOf": [
+                    {
+                      "$ref": "#/$defs/unsigned_decimal"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "key_checks": {
+          "description": "The reserve key's then the master key's restriction check, made before the balances were read.",
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "role",
+              "key_fp",
+              "checked_at",
+              "outcome",
+              "restrictions"
+            ],
+            "properties": {
+              "role": {
+                "enum": [
+                  "reserve_read",
+                  "master_read"
+                ]
+              },
+              "key_fp": {
+                "$ref": "#/$defs/digest"
+              },
+              "checked_at": {
+                "$ref": "#/$defs/timestamp"
+              },
+              "outcome": {
+                "enum": [
+                  "conforming",
+                  "nonconforming",
+                  "unavailable"
+                ]
+              },
+              "restrictions": {
+                "description": "The venue's key-restriction answer as returned, without the key; null when the call failed. Revisable: waits on venue verification T8.",
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "maxProperties": 64,
+                    "propertyNames": {
+                      "pattern": "^[A-Za-z][A-Za-z0-9]{0,63}$"
+                    },
+                    "required": [
+                      "enableFutures",
+                      "enableInternalTransfer",
+                      "enableReading",
+                      "enableSpotAndMarginTrading",
+                      "enableWithdrawals",
+                      "ipRestrict",
+                      "permitsUniversalTransfer"
+                    ],
+                    "properties": {
+                      "enableFutures": {
+                        "type": "boolean"
+                      },
+                      "enableInternalTransfer": {
+                        "type": "boolean"
+                      },
+                      "enableReading": {
+                        "type": "boolean"
+                      },
+                      "enableSpotAndMarginTrading": {
+                        "type": "boolean"
+                      },
+                      "enableWithdrawals": {
+                        "type": "boolean"
+                      },
+                      "ipRestrict": {
+                        "type": "boolean"
+                      },
+                      "permitsUniversalTransfer": {
+                        "type": "boolean"
+                      }
+                    },
+                    "additionalProperties": {
+                      "type": [
+                        "boolean",
+                        "integer"
+                      ]
+                    }
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "flows": {
+          "type": "array",
+          "maxItems": 2000,
+          "items": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/flow_reserve_funding_out"
+              },
+              {
+                "$ref": "#/$defs/flow_reserve_return_in"
+              },
+              {
+                "$ref": "#/$defs/flow_reserve_sub_account_transfer_out"
+              },
+              {
+                "$ref": "#/$defs/flow_reserve_sub_account_transfer_in"
+              },
+              {
+                "$ref": "#/$defs/flow_reserve_withdrawal"
+              },
+              {
+                "$ref": "#/$defs/flow_reserve_uid_transfer_out"
+              },
+              {
+                "$ref": "#/$defs/flow_reserve_uid_transfer_in"
+              },
+              {
+                "$ref": "#/$defs/flow_reserve_deposit"
+              },
+              {
+                "$ref": "#/$defs/flow_reserve_withdrawal_refund"
+              },
+              {
+                "$ref": "#/$defs/flow_reserve_other_in"
+              },
+              {
+                "$ref": "#/$defs/flow_reserve_other_out"
+              },
+              {
+                "$ref": "#/$defs/flow_master_funding_in"
+              },
+              {
+                "$ref": "#/$defs/flow_master_return_out"
+              },
+              {
+                "$ref": "#/$defs/flow_master_payout_withdrawal"
+              },
+              {
+                "$ref": "#/$defs/flow_master_payout_uid_transfer"
+              },
+              {
+                "$ref": "#/$defs/flow_master_withdrawal_refund"
+              },
+              {
+                "$ref": "#/$defs/flow_master_reversal_refund_in_deposit"
+              },
+              {
+                "$ref": "#/$defs/flow_master_reversal_refund_in_pay"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "flow_reserve_funding_out": {
+      "description": "a transfer from the reserve sub-account to its own master account.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "side",
+        "kind",
+        "cash_flow_id",
+        "amount",
+        "currency",
+        "fee",
+        "fee_currency",
+        "balance_effective_at",
+        "venue_status",
+        "late"
+      ],
+      "properties": {
+        "side": {
+          "const": "reserve"
+        },
+        "kind": {
+          "const": "funding_out"
+        },
+        "cash_flow_id": {
+          "description": "binance:sub_transfer:{tranId}; one transfer carries the same id on both sides. Revisable: waits on venue verification T2.",
+          "type": "string",
+          "pattern": "^binance:sub_transfer:[A-Za-z0-9_-]{1,64}$"
+        },
+        "amount": {
+          "$ref": "#/$defs/positive_decimal"
+        },
+        "currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "fee": {
+          "$ref": "#/$defs/unsigned_decimal"
+        },
+        "fee_currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "balance_effective_at": {
+          "description": "The venue instant the flow changes the balance, by type: a transfer's time, a deposit's credit time, a withdrawal's apply or completion time, a refund's terminal time (the first observation of the terminal state when the venue has no field). Revisable: waits on venue verification T2, T3, T4.",
+          "$ref": "#/$defs/timestamp"
+        },
+        "venue_status": {
+          "description": "Withdrawals 0, 2, 4 and 7 are pending, 6 succeeded, 1 canceled, 3 rejected; transfers PROCESS, SUCCESS and FAILURE are pending, succeeded and failed.",
+          "enum": [
+            "pending",
+            "succeeded",
+            "failed"
+          ]
+        },
+        "late": {
+          "description": "balance_effective_at precedes this window's coverage_from.",
+          "type": "boolean"
+        }
+      }
+    },
+    "flow_reserve_return_in": {
+      "description": "a transfer from the own master account into the reserve sub-account.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "side",
+        "kind",
+        "cash_flow_id",
+        "amount",
+        "currency",
+        "fee",
+        "fee_currency",
+        "balance_effective_at",
+        "venue_status",
+        "late"
+      ],
+      "properties": {
+        "side": {
+          "const": "reserve"
+        },
+        "kind": {
+          "const": "return_in"
+        },
+        "cash_flow_id": {
+          "description": "binance:sub_transfer:{tranId}; one transfer carries the same id on both sides. Revisable: waits on venue verification T2.",
+          "type": "string",
+          "pattern": "^binance:sub_transfer:[A-Za-z0-9_-]{1,64}$"
+        },
+        "amount": {
+          "$ref": "#/$defs/positive_decimal"
+        },
+        "currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "fee": {
+          "$ref": "#/$defs/unsigned_decimal"
+        },
+        "fee_currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "balance_effective_at": {
+          "description": "The venue instant the flow changes the balance, by type: a transfer's time, a deposit's credit time, a withdrawal's apply or completion time, a refund's terminal time (the first observation of the terminal state when the venue has no field). Revisable: waits on venue verification T2, T3, T4.",
+          "$ref": "#/$defs/timestamp"
+        },
+        "venue_status": {
+          "description": "Withdrawals 0, 2, 4 and 7 are pending, 6 succeeded, 1 canceled, 3 rejected; transfers PROCESS, SUCCESS and FAILURE are pending, succeeded and failed.",
+          "enum": [
+            "pending",
+            "succeeded",
+            "failed"
+          ]
+        },
+        "late": {
+          "description": "balance_effective_at precedes this window's coverage_from.",
+          "type": "boolean"
+        }
+      }
+    },
+    "flow_reserve_sub_account_transfer_out": {
+      "description": "a transfer from the reserve to another sub-account of the same master; the counterparty is not reported.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "side",
+        "kind",
+        "cash_flow_id",
+        "amount",
+        "currency",
+        "fee",
+        "fee_currency",
+        "balance_effective_at",
+        "venue_status",
+        "late"
+      ],
+      "properties": {
+        "side": {
+          "const": "reserve"
+        },
+        "kind": {
+          "const": "sub_account_transfer_out"
+        },
+        "cash_flow_id": {
+          "description": "binance:sub_transfer:{tranId}; one transfer carries the same id on both sides. Revisable: waits on venue verification T2.",
+          "type": "string",
+          "pattern": "^binance:sub_transfer:[A-Za-z0-9_-]{1,64}$"
+        },
+        "amount": {
+          "$ref": "#/$defs/positive_decimal"
+        },
+        "currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "fee": {
+          "$ref": "#/$defs/unsigned_decimal"
+        },
+        "fee_currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "balance_effective_at": {
+          "description": "The venue instant the flow changes the balance, by type: a transfer's time, a deposit's credit time, a withdrawal's apply or completion time, a refund's terminal time (the first observation of the terminal state when the venue has no field). Revisable: waits on venue verification T2, T3, T4.",
+          "$ref": "#/$defs/timestamp"
+        },
+        "venue_status": {
+          "description": "Withdrawals 0, 2, 4 and 7 are pending, 6 succeeded, 1 canceled, 3 rejected; transfers PROCESS, SUCCESS and FAILURE are pending, succeeded and failed.",
+          "enum": [
+            "pending",
+            "succeeded",
+            "failed"
+          ]
+        },
+        "late": {
+          "description": "balance_effective_at precedes this window's coverage_from.",
+          "type": "boolean"
+        }
+      }
+    },
+    "flow_reserve_sub_account_transfer_in": {
+      "description": "a transfer into the reserve from another sub-account of the same master; the counterparty is not reported.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "side",
+        "kind",
+        "cash_flow_id",
+        "amount",
+        "currency",
+        "fee",
+        "fee_currency",
+        "balance_effective_at",
+        "venue_status",
+        "late"
+      ],
+      "properties": {
+        "side": {
+          "const": "reserve"
+        },
+        "kind": {
+          "const": "sub_account_transfer_in"
+        },
+        "cash_flow_id": {
+          "description": "binance:sub_transfer:{tranId}; one transfer carries the same id on both sides. Revisable: waits on venue verification T2.",
+          "type": "string",
+          "pattern": "^binance:sub_transfer:[A-Za-z0-9_-]{1,64}$"
+        },
+        "amount": {
+          "$ref": "#/$defs/positive_decimal"
+        },
+        "currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "fee": {
+          "$ref": "#/$defs/unsigned_decimal"
+        },
+        "fee_currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "balance_effective_at": {
+          "description": "The venue instant the flow changes the balance, by type: a transfer's time, a deposit's credit time, a withdrawal's apply or completion time, a refund's terminal time (the first observation of the terminal state when the venue has no field). Revisable: waits on venue verification T2, T3, T4.",
+          "$ref": "#/$defs/timestamp"
+        },
+        "venue_status": {
+          "description": "Withdrawals 0, 2, 4 and 7 are pending, 6 succeeded, 1 canceled, 3 rejected; transfers PROCESS, SUCCESS and FAILURE are pending, succeeded and failed.",
+          "enum": [
+            "pending",
+            "succeeded",
+            "failed"
+          ]
+        },
+        "late": {
+          "description": "balance_effective_at precedes this window's coverage_from.",
+          "type": "boolean"
+        }
+      }
+    },
+    "flow_reserve_withdrawal": {
+      "description": "a withdrawal from the reserve; a sub-account is not expected to withdraw, so the row is an unclaimed outflow.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "side",
+        "kind",
+        "cash_flow_id",
+        "amount",
+        "currency",
+        "fee",
+        "fee_currency",
+        "balance_effective_at",
+        "venue_status",
+        "late",
+        "external_reference",
+        "network",
+        "memo_present"
+      ],
+      "properties": {
+        "side": {
+          "const": "reserve"
+        },
+        "kind": {
+          "const": "withdrawal"
+        },
+        "cash_flow_id": {
+          "description": "binance:withdraw:{id}. Revisable: waits on venue verification T3.",
+          "type": "string",
+          "pattern": "^binance:withdraw:[A-Za-z0-9_-]{1,64}$"
+        },
+        "amount": {
+          "$ref": "#/$defs/positive_decimal"
+        },
+        "currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "fee": {
+          "$ref": "#/$defs/unsigned_decimal"
+        },
+        "fee_currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "balance_effective_at": {
+          "description": "The venue instant the flow changes the balance, by type: a transfer's time, a deposit's credit time, a withdrawal's apply or completion time, a refund's terminal time (the first observation of the terminal state when the venue has no field). Revisable: waits on venue verification T2, T3, T4.",
+          "$ref": "#/$defs/timestamp"
+        },
+        "venue_status": {
+          "description": "Withdrawals 0, 2, 4 and 7 are pending, 6 succeeded, 1 canceled, 3 rejected; transfers PROCESS, SUCCESS and FAILURE are pending, succeeded and failed. Revisable: waits on venue verification T4.",
+          "enum": [
+            "pending",
+            "succeeded",
+            "failed",
+            "canceled",
+            "rejected"
+          ]
+        },
+        "late": {
+          "description": "balance_effective_at precedes this window's coverage_from.",
+          "type": "boolean"
+        },
+        "external_reference": {
+          "description": "The chain transaction hash, null until known and for an internal transfer.",
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[\\x21-\\x7e]+$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "network": {
+          "description": "The venue's network code, null until known. Revisable: waits on alignment with the payout service.",
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[A-Z0-9_]{1,32}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "memo_present": {
+          "description": "Whether the transfer carried a memo or tag; never the memo itself.",
+          "type": "boolean"
+        }
+      }
+    },
+    "flow_reserve_uid_transfer_out": {
+      "description": "a Pay outflow from the reserve; not expected, reported as an unclaimed outflow.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "side",
+        "kind",
+        "cash_flow_id",
+        "amount",
+        "currency",
+        "fee",
+        "fee_currency",
+        "balance_effective_at",
+        "venue_status",
+        "late"
+      ],
+      "properties": {
+        "side": {
+          "const": "reserve"
+        },
+        "kind": {
+          "const": "uid_transfer_out"
+        },
+        "cash_flow_id": {
+          "description": "binance:pay:{transactionId}. Revisable: waits on venue verification T5.",
+          "type": "string",
+          "pattern": "^binance:pay:[A-Za-z0-9_-]{1,64}$"
+        },
+        "amount": {
+          "$ref": "#/$defs/positive_decimal"
+        },
+        "currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "fee": {
+          "$ref": "#/$defs/unsigned_decimal"
+        },
+        "fee_currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "balance_effective_at": {
+          "description": "The venue instant the flow changes the balance, by type: a transfer's time, a deposit's credit time, a withdrawal's apply or completion time, a refund's terminal time (the first observation of the terminal state when the venue has no field). Revisable: waits on venue verification T2, T3, T4.",
+          "$ref": "#/$defs/timestamp"
+        },
+        "venue_status": {
+          "description": "Withdrawals 0, 2, 4 and 7 are pending, 6 succeeded, 1 canceled, 3 rejected; transfers PROCESS, SUCCESS and FAILURE are pending, succeeded and failed. Revisable: waits on venue verification T5.",
+          "enum": [
+            "pending",
+            "succeeded",
+            "failed",
+            "canceled",
+            "rejected"
+          ]
+        },
+        "late": {
+          "description": "balance_effective_at precedes this window's coverage_from.",
+          "type": "boolean"
+        }
+      }
+    },
+    "flow_reserve_uid_transfer_in": {
+      "description": "a Pay inflow to the reserve.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "side",
+        "kind",
+        "cash_flow_id",
+        "amount",
+        "currency",
+        "fee",
+        "fee_currency",
+        "balance_effective_at",
+        "venue_status",
+        "late"
+      ],
+      "properties": {
+        "side": {
+          "const": "reserve"
+        },
+        "kind": {
+          "const": "uid_transfer_in"
+        },
+        "cash_flow_id": {
+          "description": "binance:pay:{transactionId}. Revisable: waits on venue verification T5.",
+          "type": "string",
+          "pattern": "^binance:pay:[A-Za-z0-9_-]{1,64}$"
+        },
+        "amount": {
+          "$ref": "#/$defs/positive_decimal"
+        },
+        "currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "fee": {
+          "$ref": "#/$defs/unsigned_decimal"
+        },
+        "fee_currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "balance_effective_at": {
+          "description": "The venue instant the flow changes the balance, by type: a transfer's time, a deposit's credit time, a withdrawal's apply or completion time, a refund's terminal time (the first observation of the terminal state when the venue has no field). Revisable: waits on venue verification T2, T3, T4.",
+          "$ref": "#/$defs/timestamp"
+        },
+        "venue_status": {
+          "description": "Withdrawals 0, 2, 4 and 7 are pending, 6 succeeded, 1 canceled, 3 rejected; transfers PROCESS, SUCCESS and FAILURE are pending, succeeded and failed. Revisable: waits on venue verification T5.",
+          "enum": [
+            "pending",
+            "succeeded",
+            "failed",
+            "canceled",
+            "rejected"
+          ]
+        },
+        "late": {
+          "description": "balance_effective_at precedes this window's coverage_from.",
+          "type": "boolean"
+        }
+      }
+    },
+    "flow_reserve_deposit": {
+      "description": "a deposit to the reserve.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "side",
+        "kind",
+        "cash_flow_id",
+        "amount",
+        "currency",
+        "fee",
+        "fee_currency",
+        "balance_effective_at",
+        "venue_status",
+        "late",
+        "external_reference",
+        "network",
+        "memo_present"
+      ],
+      "properties": {
+        "side": {
+          "const": "reserve"
+        },
+        "kind": {
+          "const": "deposit"
+        },
+        "cash_flow_id": {
+          "description": "binance:deposit:{id}. Revisable: waits on venue verification T6.",
+          "type": "string",
+          "pattern": "^binance:deposit:[A-Za-z0-9_-]{1,64}$"
+        },
+        "amount": {
+          "$ref": "#/$defs/positive_decimal"
+        },
+        "currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "fee": {
+          "$ref": "#/$defs/unsigned_decimal"
+        },
+        "fee_currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "balance_effective_at": {
+          "description": "The venue instant the flow changes the balance, by type: a transfer's time, a deposit's credit time, a withdrawal's apply or completion time, a refund's terminal time (the first observation of the terminal state when the venue has no field). Revisable: waits on venue verification T2, T3, T4.",
+          "$ref": "#/$defs/timestamp"
+        },
+        "venue_status": {
+          "description": "Withdrawals 0, 2, 4 and 7 are pending, 6 succeeded, 1 canceled, 3 rejected; transfers PROCESS, SUCCESS and FAILURE are pending, succeeded and failed. Revisable: the deposit status mapping is not fixed yet.",
+          "enum": [
+            "pending",
+            "succeeded",
+            "failed",
+            "rejected"
+          ]
+        },
+        "late": {
+          "description": "balance_effective_at precedes this window's coverage_from.",
+          "type": "boolean"
+        },
+        "external_reference": {
+          "description": "The chain transaction hash, null until known and for an internal transfer.",
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[\\x21-\\x7e]+$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "network": {
+          "description": "The venue's network code, null until known. Revisable: waits on alignment with the payout service.",
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[A-Z0-9_]{1,32}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "memo_present": {
+          "description": "Whether the transfer carried a memo or tag; never the memo itself.",
+          "type": "boolean"
+        }
+      }
+    },
+    "flow_reserve_withdrawal_refund": {
+      "description": "the synthetic credit of a failed, canceled or rejected reserve withdrawal.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "side",
+        "kind",
+        "cash_flow_id",
+        "amount",
+        "currency",
+        "fee",
+        "fee_currency",
+        "balance_effective_at",
+        "venue_status",
+        "late"
+      ],
+      "properties": {
+        "side": {
+          "const": "reserve"
+        },
+        "kind": {
+          "const": "withdrawal_refund"
+        },
+        "cash_flow_id": {
+          "description": "the refunded withdrawal's id with the suffix :refund.",
+          "type": "string",
+          "pattern": "^binance:withdraw:[A-Za-z0-9_-]{1,64}:refund$"
+        },
+        "amount": {
+          "description": "Whether the refund includes the fee is pending. Revisable: waits on venue verification T4.",
+          "$ref": "#/$defs/positive_decimal"
+        },
+        "currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "fee": {
+          "$ref": "#/$defs/unsigned_decimal"
+        },
+        "fee_currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "balance_effective_at": {
+          "description": "The venue instant the flow changes the balance, by type: a transfer's time, a deposit's credit time, a withdrawal's apply or completion time, a refund's terminal time (the first observation of the terminal state when the venue has no field). Revisable: waits on venue verification T2, T3, T4.",
+          "$ref": "#/$defs/timestamp"
+        },
+        "venue_status": {
+          "description": "Withdrawals 0, 2, 4 and 7 are pending, 6 succeeded, 1 canceled, 3 rejected; transfers PROCESS, SUCCESS and FAILURE are pending, succeeded and failed.",
+          "enum": [
+            "succeeded"
+          ]
+        },
+        "late": {
+          "description": "balance_effective_at precedes this window's coverage_from.",
+          "type": "boolean"
+        }
+      }
+    },
+    "flow_reserve_other_in": {
+      "description": "any other balance increase of the reserve, with the venue record type it came from.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "side",
+        "kind",
+        "cash_flow_id",
+        "amount",
+        "currency",
+        "fee",
+        "fee_currency",
+        "balance_effective_at",
+        "venue_status",
+        "late",
+        "venue_type"
+      ],
+      "properties": {
+        "side": {
+          "const": "reserve"
+        },
+        "kind": {
+          "const": "other_in"
+        },
+        "cash_flow_id": {
+          "description": "binance:{venue_type}:{id}, a record type other than sub_transfer, withdraw, pay and deposit.",
+          "type": "string",
+          "pattern": "^binance:[a-z][a-z0-9_]{0,31}:[A-Za-z0-9_-]{1,64}$"
+        },
+        "amount": {
+          "$ref": "#/$defs/positive_decimal"
+        },
+        "currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "fee": {
+          "$ref": "#/$defs/unsigned_decimal"
+        },
+        "fee_currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "balance_effective_at": {
+          "description": "The venue instant the flow changes the balance, by type: a transfer's time, a deposit's credit time, a withdrawal's apply or completion time, a refund's terminal time (the first observation of the terminal state when the venue has no field). Revisable: waits on venue verification T2, T3, T4.",
+          "$ref": "#/$defs/timestamp"
+        },
+        "venue_status": {
+          "description": "Withdrawals 0, 2, 4 and 7 are pending, 6 succeeded, 1 canceled, 3 rejected; transfers PROCESS, SUCCESS and FAILURE are pending, succeeded and failed.",
+          "enum": [
+            "pending",
+            "succeeded",
+            "failed"
+          ]
+        },
+        "late": {
+          "description": "balance_effective_at precedes this window's coverage_from.",
+          "type": "boolean"
+        },
+        "venue_type": {
+          "description": "The venue record type of an other balance change; it is also the middle part of the cash_flow_id.",
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{0,31}$"
+        }
+      }
+    },
+    "flow_reserve_other_out": {
+      "description": "any other balance decrease of the reserve, with the venue record type it came from.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "side",
+        "kind",
+        "cash_flow_id",
+        "amount",
+        "currency",
+        "fee",
+        "fee_currency",
+        "balance_effective_at",
+        "venue_status",
+        "late",
+        "venue_type"
+      ],
+      "properties": {
+        "side": {
+          "const": "reserve"
+        },
+        "kind": {
+          "const": "other_out"
+        },
+        "cash_flow_id": {
+          "description": "binance:{venue_type}:{id}, a record type other than sub_transfer, withdraw, pay and deposit.",
+          "type": "string",
+          "pattern": "^binance:[a-z][a-z0-9_]{0,31}:[A-Za-z0-9_-]{1,64}$"
+        },
+        "amount": {
+          "$ref": "#/$defs/positive_decimal"
+        },
+        "currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "fee": {
+          "$ref": "#/$defs/unsigned_decimal"
+        },
+        "fee_currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "balance_effective_at": {
+          "description": "The venue instant the flow changes the balance, by type: a transfer's time, a deposit's credit time, a withdrawal's apply or completion time, a refund's terminal time (the first observation of the terminal state when the venue has no field). Revisable: waits on venue verification T2, T3, T4.",
+          "$ref": "#/$defs/timestamp"
+        },
+        "venue_status": {
+          "description": "Withdrawals 0, 2, 4 and 7 are pending, 6 succeeded, 1 canceled, 3 rejected; transfers PROCESS, SUCCESS and FAILURE are pending, succeeded and failed.",
+          "enum": [
+            "pending",
+            "succeeded",
+            "failed"
+          ]
+        },
+        "late": {
+          "description": "balance_effective_at precedes this window's coverage_from.",
+          "type": "boolean"
+        },
+        "venue_type": {
+          "description": "The venue record type of an other balance change; it is also the middle part of the cash_flow_id.",
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{0,31}$"
+        }
+      }
+    },
+    "flow_master_funding_in": {
+      "description": "a transfer from this reserve into the master account.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "side",
+        "kind",
+        "cash_flow_id",
+        "amount",
+        "currency",
+        "fee",
+        "fee_currency",
+        "balance_effective_at",
+        "venue_status",
+        "late",
+        "evidence_side"
+      ],
+      "properties": {
+        "side": {
+          "const": "master"
+        },
+        "kind": {
+          "const": "funding_in"
+        },
+        "cash_flow_id": {
+          "description": "binance:sub_transfer:{tranId}; one transfer carries the same id on both sides. Revisable: waits on venue verification T2.",
+          "type": "string",
+          "pattern": "^binance:sub_transfer:[A-Za-z0-9_-]{1,64}$"
+        },
+        "amount": {
+          "$ref": "#/$defs/positive_decimal"
+        },
+        "currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "fee": {
+          "$ref": "#/$defs/unsigned_decimal"
+        },
+        "fee_currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "balance_effective_at": {
+          "description": "The venue instant the flow changes the balance, by type: a transfer's time, a deposit's credit time, a withdrawal's apply or completion time, a refund's terminal time (the first observation of the terminal state when the venue has no field). Revisable: waits on venue verification T2, T3, T4.",
+          "$ref": "#/$defs/timestamp"
+        },
+        "venue_status": {
+          "description": "Withdrawals 0, 2, 4 and 7 are pending, 6 succeeded, 1 canceled, 3 rejected; transfers PROCESS, SUCCESS and FAILURE are pending, succeeded and failed.",
+          "enum": [
+            "pending",
+            "succeeded",
+            "failed"
+          ]
+        },
+        "late": {
+          "description": "balance_effective_at precedes this window's coverage_from.",
+          "type": "boolean"
+        },
+        "evidence_side": {
+          "description": "master when the master's own transfer history lists the row; reserve when the row is substituted from the reserve row of the same id because the master history does not list it. Revisable: waits on venue verification T2.",
+          "enum": [
+            "reserve",
+            "master"
+          ]
+        }
+      }
+    },
+    "flow_master_return_out": {
+      "description": "a transfer from the master account into this reserve.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "side",
+        "kind",
+        "cash_flow_id",
+        "amount",
+        "currency",
+        "fee",
+        "fee_currency",
+        "balance_effective_at",
+        "venue_status",
+        "late",
+        "evidence_side"
+      ],
+      "properties": {
+        "side": {
+          "const": "master"
+        },
+        "kind": {
+          "const": "return_out"
+        },
+        "cash_flow_id": {
+          "description": "binance:sub_transfer:{tranId}; one transfer carries the same id on both sides. Revisable: waits on venue verification T2.",
+          "type": "string",
+          "pattern": "^binance:sub_transfer:[A-Za-z0-9_-]{1,64}$"
+        },
+        "amount": {
+          "$ref": "#/$defs/positive_decimal"
+        },
+        "currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "fee": {
+          "$ref": "#/$defs/unsigned_decimal"
+        },
+        "fee_currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "balance_effective_at": {
+          "description": "The venue instant the flow changes the balance, by type: a transfer's time, a deposit's credit time, a withdrawal's apply or completion time, a refund's terminal time (the first observation of the terminal state when the venue has no field). Revisable: waits on venue verification T2, T3, T4.",
+          "$ref": "#/$defs/timestamp"
+        },
+        "venue_status": {
+          "description": "Withdrawals 0, 2, 4 and 7 are pending, 6 succeeded, 1 canceled, 3 rejected; transfers PROCESS, SUCCESS and FAILURE are pending, succeeded and failed.",
+          "enum": [
+            "pending",
+            "succeeded",
+            "failed"
+          ]
+        },
+        "late": {
+          "description": "balance_effective_at precedes this window's coverage_from.",
+          "type": "boolean"
+        },
+        "evidence_side": {
+          "description": "master when the master's own transfer history lists the row; reserve when the row is substituted from the reserve row of the same id because the master history does not list it. Revisable: waits on venue verification T2.",
+          "enum": [
+            "reserve",
+            "master"
+          ]
+        }
+      }
+    },
+    "flow_master_payout_withdrawal": {
+      "description": "a master withdrawal carrying this tenant's payout tag.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "side",
+        "kind",
+        "cash_flow_id",
+        "amount",
+        "currency",
+        "fee",
+        "fee_currency",
+        "balance_effective_at",
+        "venue_status",
+        "late",
+        "external_reference",
+        "network",
+        "memo_present",
+        "payout_tag"
+      ],
+      "properties": {
+        "side": {
+          "const": "master"
+        },
+        "kind": {
+          "const": "payout_withdrawal"
+        },
+        "cash_flow_id": {
+          "description": "binance:withdraw:{id}. Revisable: waits on venue verification T3.",
+          "type": "string",
+          "pattern": "^binance:withdraw:[A-Za-z0-9_-]{1,64}$"
+        },
+        "amount": {
+          "$ref": "#/$defs/positive_decimal"
+        },
+        "currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "fee": {
+          "$ref": "#/$defs/unsigned_decimal"
+        },
+        "fee_currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "balance_effective_at": {
+          "description": "The venue instant the flow changes the balance, by type: a transfer's time, a deposit's credit time, a withdrawal's apply or completion time, a refund's terminal time (the first observation of the terminal state when the venue has no field). Revisable: waits on venue verification T2, T3, T4.",
+          "$ref": "#/$defs/timestamp"
+        },
+        "venue_status": {
+          "description": "Withdrawals 0, 2, 4 and 7 are pending, 6 succeeded, 1 canceled, 3 rejected; transfers PROCESS, SUCCESS and FAILURE are pending, succeeded and failed. Revisable: waits on venue verification T4.",
+          "enum": [
+            "pending",
+            "succeeded",
+            "failed",
+            "canceled",
+            "rejected"
+          ]
+        },
+        "late": {
+          "description": "balance_effective_at precedes this window's coverage_from.",
+          "type": "boolean"
+        },
+        "external_reference": {
+          "description": "The chain transaction hash, null until known and for an internal transfer.",
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[\\x21-\\x7e]+$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "network": {
+          "description": "The venue's network code, null until known. Revisable: waits on alignment with the payout service.",
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[A-Z0-9_]{1,32}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "memo_present": {
+          "description": "Whether the transfer carried a memo or tag; never the memo itself.",
+          "type": "boolean"
+        },
+        "payout_tag": {
+          "description": "The payout tag exactly as the venue records it on the withdrawal (withdrawOrderId). Revisable: waits on venue verification T3.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        }
+      }
+    },
+    "flow_master_payout_uid_transfer": {
+      "description": "an untagged master Pay outflow recognised as a payout: the first one after the named funding transfer, in its currency, whose amount equals the intent payout amount the consumer listed for that transfer.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "side",
+        "kind",
+        "cash_flow_id",
+        "amount",
+        "currency",
+        "fee",
+        "fee_currency",
+        "balance_effective_at",
+        "venue_status",
+        "late",
+        "funding_cash_flow_id"
+      ],
+      "properties": {
+        "side": {
+          "const": "master"
+        },
+        "kind": {
+          "const": "payout_uid_transfer"
+        },
+        "cash_flow_id": {
+          "description": "binance:pay:{transactionId}. Revisable: waits on venue verification T5.",
+          "type": "string",
+          "pattern": "^binance:pay:[A-Za-z0-9_-]{1,64}$"
+        },
+        "amount": {
+          "$ref": "#/$defs/positive_decimal"
+        },
+        "currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "fee": {
+          "$ref": "#/$defs/unsigned_decimal"
+        },
+        "fee_currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "balance_effective_at": {
+          "description": "The venue instant the flow changes the balance, by type: a transfer's time, a deposit's credit time, a withdrawal's apply or completion time, a refund's terminal time (the first observation of the terminal state when the venue has no field). Revisable: waits on venue verification T2, T3, T4.",
+          "$ref": "#/$defs/timestamp"
+        },
+        "venue_status": {
+          "description": "Withdrawals 0, 2, 4 and 7 are pending, 6 succeeded, 1 canceled, 3 rejected; transfers PROCESS, SUCCESS and FAILURE are pending, succeeded and failed. Revisable: waits on venue verification T5.",
+          "enum": [
+            "pending",
+            "succeeded",
+            "failed",
+            "canceled",
+            "rejected"
+          ]
+        },
+        "late": {
+          "description": "balance_effective_at precedes this window's coverage_from.",
+          "type": "boolean"
+        },
+        "funding_cash_flow_id": {
+          "description": "The funding transfer this untagged payout follows; the consumer listed that transfer with the intent payout amount the row's amount equals. Revisable: waits on venue verification T5 and a pending decision.",
+          "type": "string",
+          "pattern": "^binance:sub_transfer:[A-Za-z0-9_-]{1,64}$"
+        }
+      }
+    },
+    "flow_master_withdrawal_refund": {
+      "description": "the synthetic credit of a failed, canceled or rejected payout withdrawal.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "side",
+        "kind",
+        "cash_flow_id",
+        "amount",
+        "currency",
+        "fee",
+        "fee_currency",
+        "balance_effective_at",
+        "venue_status",
+        "late"
+      ],
+      "properties": {
+        "side": {
+          "const": "master"
+        },
+        "kind": {
+          "const": "withdrawal_refund"
+        },
+        "cash_flow_id": {
+          "description": "the refunded withdrawal's id with the suffix :refund.",
+          "type": "string",
+          "pattern": "^binance:withdraw:[A-Za-z0-9_-]{1,64}:refund$"
+        },
+        "amount": {
+          "description": "Whether the refund includes the fee is pending. Revisable: waits on venue verification T4.",
+          "$ref": "#/$defs/positive_decimal"
+        },
+        "currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "fee": {
+          "$ref": "#/$defs/unsigned_decimal"
+        },
+        "fee_currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "balance_effective_at": {
+          "description": "The venue instant the flow changes the balance, by type: a transfer's time, a deposit's credit time, a withdrawal's apply or completion time, a refund's terminal time (the first observation of the terminal state when the venue has no field). Revisable: waits on venue verification T2, T3, T4.",
+          "$ref": "#/$defs/timestamp"
+        },
+        "venue_status": {
+          "description": "Withdrawals 0, 2, 4 and 7 are pending, 6 succeeded, 1 canceled, 3 rejected; transfers PROCESS, SUCCESS and FAILURE are pending, succeeded and failed.",
+          "enum": [
+            "succeeded"
+          ]
+        },
+        "late": {
+          "description": "balance_effective_at precedes this window's coverage_from.",
+          "type": "boolean"
+        }
+      }
+    },
+    "flow_master_reversal_refund_in_deposit": {
+      "description": "a master inflow the consumer listed as the refund of a reversed payout.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "side",
+        "kind",
+        "cash_flow_id",
+        "amount",
+        "currency",
+        "fee",
+        "fee_currency",
+        "balance_effective_at",
+        "venue_status",
+        "late",
+        "external_reference",
+        "network",
+        "memo_present",
+        "reversed_cash_flow_id",
+        "refund_source"
+      ],
+      "properties": {
+        "side": {
+          "const": "master"
+        },
+        "kind": {
+          "const": "reversal_refund_in"
+        },
+        "cash_flow_id": {
+          "description": "binance:deposit:{id}. Revisable: waits on venue verification T6.",
+          "type": "string",
+          "pattern": "^binance:deposit:[A-Za-z0-9_-]{1,64}$"
+        },
+        "amount": {
+          "$ref": "#/$defs/positive_decimal"
+        },
+        "currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "fee": {
+          "$ref": "#/$defs/unsigned_decimal"
+        },
+        "fee_currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "balance_effective_at": {
+          "description": "The venue instant the flow changes the balance, by type: a transfer's time, a deposit's credit time, a withdrawal's apply or completion time, a refund's terminal time (the first observation of the terminal state when the venue has no field). Revisable: waits on venue verification T2, T3, T4.",
+          "$ref": "#/$defs/timestamp"
+        },
+        "venue_status": {
+          "description": "Withdrawals 0, 2, 4 and 7 are pending, 6 succeeded, 1 canceled, 3 rejected; transfers PROCESS, SUCCESS and FAILURE are pending, succeeded and failed. Revisable: the deposit status mapping is not fixed yet.",
+          "enum": [
+            "pending",
+            "succeeded",
+            "failed",
+            "rejected"
+          ]
+        },
+        "late": {
+          "description": "balance_effective_at precedes this window's coverage_from.",
+          "type": "boolean"
+        },
+        "external_reference": {
+          "description": "The chain transaction hash, null until known and for an internal transfer.",
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[\\x21-\\x7e]+$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "network": {
+          "description": "The venue's network code, null until known. Revisable: waits on alignment with the payout service.",
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[A-Z0-9_]{1,32}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "memo_present": {
+          "description": "Whether the transfer carried a memo or tag; never the memo itself.",
+          "type": "boolean"
+        },
+        "reversed_cash_flow_id": {
+          "description": "The payout this listed refund reverses, as the consumer listed it.",
+          "type": "string",
+          "pattern": "^binance:(?:withdraw|pay):[A-Za-z0-9_-]{1,64}$"
+        },
+        "refund_source": {
+          "description": "The observer's in-process judgement of whether the refund came from the payout's receiver; the counterparty itself is never reported. Revisable: waits on venue verification T5, T6.",
+          "enum": [
+            "matches",
+            "differs",
+            "unknown"
+          ]
+        }
+      }
+    },
+    "flow_master_reversal_refund_in_pay": {
+      "description": "a master inflow the consumer listed as the refund of a reversed payout.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "side",
+        "kind",
+        "cash_flow_id",
+        "amount",
+        "currency",
+        "fee",
+        "fee_currency",
+        "balance_effective_at",
+        "venue_status",
+        "late",
+        "reversed_cash_flow_id",
+        "refund_source"
+      ],
+      "properties": {
+        "side": {
+          "const": "master"
+        },
+        "kind": {
+          "const": "reversal_refund_in"
+        },
+        "cash_flow_id": {
+          "description": "binance:pay:{transactionId}. Revisable: waits on venue verification T5.",
+          "type": "string",
+          "pattern": "^binance:pay:[A-Za-z0-9_-]{1,64}$"
+        },
+        "amount": {
+          "$ref": "#/$defs/positive_decimal"
+        },
+        "currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "fee": {
+          "$ref": "#/$defs/unsigned_decimal"
+        },
+        "fee_currency": {
+          "$ref": "#/$defs/currency"
+        },
+        "balance_effective_at": {
+          "description": "The venue instant the flow changes the balance, by type: a transfer's time, a deposit's credit time, a withdrawal's apply or completion time, a refund's terminal time (the first observation of the terminal state when the venue has no field). Revisable: waits on venue verification T2, T3, T4.",
+          "$ref": "#/$defs/timestamp"
+        },
+        "venue_status": {
+          "description": "Withdrawals 0, 2, 4 and 7 are pending, 6 succeeded, 1 canceled, 3 rejected; transfers PROCESS, SUCCESS and FAILURE are pending, succeeded and failed. Revisable: waits on venue verification T5.",
+          "enum": [
+            "pending",
+            "succeeded",
+            "failed",
+            "canceled",
+            "rejected"
+          ]
+        },
+        "late": {
+          "description": "balance_effective_at precedes this window's coverage_from.",
+          "type": "boolean"
+        },
+        "reversed_cash_flow_id": {
+          "description": "The payout this listed refund reverses, as the consumer listed it.",
+          "type": "string",
+          "pattern": "^binance:(?:withdraw|pay):[A-Za-z0-9_-]{1,64}$"
+        },
+        "refund_source": {
+          "description": "The observer's in-process judgement of whether the refund came from the payout's receiver; the counterparty itself is never reported. Revisable: waits on venue verification T5, T6.",
+          "enum": [
+            "matches",
+            "differs",
+            "unknown"
+          ]
+        }
+      }
+    }
+  },
+  "x-custos-invariants": {
+    "subject": "crucible.payout_account.fact.v1.{tenant_id}.{trading_mode}",
+    "stream_key_fields": [
+      "tenant_id",
+      "trading_mode",
+      "account_id",
+      "key_id"
+    ],
+    "sequence_rule": "facts[i].seq == source_seq_start + i; source_seq_end == source_seq_start + len(facts) - 1",
+    "signing_domain_base64": "Q1JVQ0lCTEUtUEFZT1VULUFDQ09VTlQtRkFDVC1CQVRDSC1WMQA=",
+    "signing_header_fields": [
+      "schema_version",
+      "batch_id",
+      "batch_kind",
+      "tenant_id",
+      "trading_mode",
+      "test_marker",
+      "evidence_source",
+      "account_id",
+      "venue",
+      "payout_sub_account",
+      "payout_master_account",
+      "observer_id",
+      "key_id",
+      "reserve_read_key_fp",
+      "master_read_key_fp",
+      "emitted_at",
+      "source_seq_start",
+      "source_seq_end",
+      "payload_digest"
+    ],
+    "signing_header_excluded_batch_fields": [
+      "facts",
+      "signature"
+    ],
+    "payload_digest_formula": "sha256(canonical_json(facts))",
+    "signing_preimage_formula": "DOMAIN || canonical_json(header)",
+    "signature": "ed25519 verify_strict over DOMAIN || canonical_json(header)",
+    "canonicalization": "utf8-json-sort-keys-compact-v1",
+    "rules": [
+      "a reattest or rebaseline batch carries exactly one window; a regular batch one to 16",
+      "within a batch, each window's coverage_from equals the previous window's observed_through; coverage_from precedes observed_through, or equals it in a rebaseline",
+      "emitted_at is not earlier than any window's observed_through",
+      "reserve_read_key_fp and master_read_key_fp differ, and key_checks[0] and key_checks[1] carry them with roles reserve_read and master_read",
+      "a key check is conforming exactly when every required restriction member is a boolean, enableReading and ipRestrict are true and every other boolean member is false; unavailable carries no answer; a nonconforming or unavailable check puts key_nonconforming or key_check_unavailable on its side, and only then",
+      "a side's cash_flows_complete holds exactly when incomplete_reasons is empty; a complete side has a watermark not earlier than observed_through; a complete reserve has both balance lists and other_wallets_zero",
+      "flows_count and content_digest of each side match that side's rows",
+      "rows are ordered reserve first, then by balance_effective_at, then by cash_flow_id; a cash_flow_id appears once per side and window",
+      "balance_effective_at is not later than observed_through; late holds exactly when it precedes coverage_from",
+      "a withdrawal_refund whose withdrawal is in the same window refunds a failed, canceled or rejected withdrawal in the same currency",
+      "a master funding_in or return_out with evidence_side reserve copies the amount, currency, fee, time and status of the reserve funding_out or return_in of the same id in the same window",
+      "an other_in or other_out row's venue_type is its cash_flow_id's record type",
+      "balance lists are ordered by currency without repeats",
+      "a rebaseline window has no reserve rows, a complete reserve side and equal opening and closing balances",
+      "a balance_check reports results only when evaluated; evaluated carries the cutoff, which is not later than observed_through, and the lower-bound result; the upper-bound result and idle_cap come together or not at all"
+    ]
+  }
+}
