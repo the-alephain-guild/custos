@@ -300,9 +300,10 @@ class ShutdownRepair:
                         self._open_attempt.pop(key, None)
                         self._repairing.discard(key)
             except Exception as exc:  # noqa: BLE001 — one instrument's failure must not stop the others
+                # The type only: the text of an exception may carry what is not to be logged.
                 s.log.error(
                     f"[{ctx.pair}] shutdown_protection_repair_failed "
-                    f"error={type(exc).__name__}: {exc}; the next repair tries again",
+                    f"error_type={type(exc).__name__}; the next repair tries again",
                     color=LogColor.RED,
                 )
             self._schedule(ctx, REPAIR_INTERVAL_NS)
@@ -340,7 +341,7 @@ class ShutdownRepair:
         except Exception as exc:  # noqa: BLE001 — what cannot be read is not covered
             s.log.warning(
                 f"[{ctx.pair}] shutdown_protection_unreadable "
-                f"error={type(exc).__name__}: {exc}; looked at again later",
+                f"error_type={type(exc).__name__}; looked at again later",
                 color=LogColor.YELLOW,
             )
             covered = False
@@ -367,7 +368,7 @@ class ShutdownRepair:
             except Exception as exc:  # noqa: BLE001 — a timer callback must not stop the engine
                 s.log.error(
                     f"[{current.pair}] shutdown_protection_timer_failed "
-                    f"error={type(exc).__name__}: {exc}",
+                    f"error_type={type(exc).__name__}",
                     color=LogColor.RED,
                 )
 

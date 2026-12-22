@@ -1493,7 +1493,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
                 _wake_repair(self, event.instrument_id)
         except Exception as exc:  # noqa: BLE001 — engine doesn't guard callbacks; log and continue
             self.log.error(
-                f"Exception in on_order_expired: {type(exc).__name__}: {exc}",
+                f"Exception in on_order_expired: error_type={type(exc).__name__}",
                 color=LogColor.RED,
             )
 

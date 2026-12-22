@@ -214,7 +214,7 @@ def plan_close(strategy: Any, position: Any, *, warn: Callable[[str], None]) -> 
     except Exception as exc:
         # No readable evidence is no evidence, and no evidence means the protective
         # form. This close runs on shutdown and containment paths that must not raise.
-        warn(f"close fallback: could not read order state: {exc}")
+        warn(f"close fallback: could not read order state: error_type={type(exc).__name__}")
         tracker = None
     cash_account = read_cash_account(strategy.cache, position.instrument_id, warn)
     attempt = plan_close_attempt(

@@ -230,6 +230,45 @@ def test_a_repair_that_submits_nothing_leaves_one_look_ahead_that_polls_do_not_m
     assert _repair_alerts(h) == alerts, "a poll does not put the look off"
 
 
+_SECRET = "api_key=do-not-log-me"
+
+
+@pytest.mark.parametrize("where", ["repair", "cover", "timer", "expired", "close plan"])
+def test_what_a_failure_says_in_the_log_is_its_type_not_its_text(where) -> None:
+    """An exception's text may carry what must never be logged: an account's settings, a
+    key. The logs of a shutdown repair, its look ahead, its timer, an expiry and a close
+    plan say the exception's type."""
+    from custos_toolkit_nautilus.adapter.strategy_core import plan_close
+
+    h = _exchange()
+    warned: list[str] = []
+
+    def raises(*_args, **_kw):
+        raise RuntimeError(_SECRET)
+
+    if where == "repair":
+        h._reconciler.ensure_exchange_sl_protection = raises  # type: ignore[method-assign]
+        h._shutdown_repair.repair(h.ctx)
+    elif where == "cover":
+        h.cache.orders_open = raises
+        h._shutdown_repair.wake(h.ctx)
+    elif where == "timer":
+        h._shutdown_repair.wake(h.ctx)
+        h._shutdown_repair.repair = raises  # type: ignore[method-assign]
+        h.clock.advance(2 * _S)
+    elif where == "expired":
+        h._checkpoint = NS(event=raises)
+        NautilusTradingStrategy.on_order_expired(h, NS(instrument_id=h.ctx.instrument_id))
+    else:
+        h.order_tracker_for = raises
+        plan_close(h, h.position, warn=warned.append)
+    calls = (*h.log.error.call_args_list, *h.log.warning.call_args_list)
+    said = [str(call.args[0]) for call in calls] + warned
+    assert said, "the failure was said"
+    assert any("RuntimeError" in line for line in said)
+    assert not any(_SECRET in line for line in said)
+
+
 def test_the_look_ahead_repairs_without_a_bar_or_a_poll() -> None:
     h = _exchange()
     h.ctx.indicators = {}
