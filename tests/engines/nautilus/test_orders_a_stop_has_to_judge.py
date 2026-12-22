@@ -171,6 +171,26 @@ async def test_a_flatten_waits_for_its_own_close_and_does_not_withdraw_it(slow) 
     assert resting and not any(resting)
 
 
+async def test_a_flatten_asks_for_no_second_close_while_the_first_may_still_fill(slow) -> None:
+    """Withdrawing nothing is not the same as nothing being there: the close on its way only
+    reduces, so it is not withdrawn, and while it may still fill no other close is asked for,
+    however long the host waits before it would ask again."""
+    strategy = await _entered_slowly(slow, "flatten")
+    slow.host._shutdown_close_retry_secs = 0
+    slow.host._containment_confirm_secs = 0
+    closes, asked_for = slow.host.flatten_positions, []
+
+    async def counted(*args) -> None:
+        asked_for.append([str(o.client_order_id) for o in slow.venue.cache.orders_inflight()])
+        await closes(*args)
+
+    slow.host.flatten_positions = counted
+    _cancelled(strategy)
+    await asyncio.wait_for(slow.stop(), timeout=10)
+    assert slow.held == [] and slow.resting == []
+    assert asked_for == [[]], "one close, asked for with none on its way"
+
+
 async def test_an_entry_on_its_way_is_withdrawn_while_no_close_would_go_out(slow) -> None:
     strategy = await _entered_slowly(slow, "flatten")
     slow.venue.quiet = True

@@ -169,6 +169,39 @@ async def test_what_could_add_risk_is_withdrawn_all_the_same(runs) -> None:
     assert runs.held == [6.0]
 
 
+@pytest.mark.parametrize("state", ["awaiting release", "released"])
+async def test_a_stop_the_capacity_rule_cannot_prove_is_asked_about_before_it_goes(
+    runs, state
+) -> None:
+    """Judged as one that could add risk -- an amendment of it in flight that the gate did
+    not register, say -- a stop still guards the position. It is not withdrawn before the
+    gate is asked whether a close would go out; withdrawn, that is said."""
+    await _entered(runs, policy=_FLATTEN)
+    (stop,) = _open(runs)
+    judged = runs.host._risk_increasing_orders
+    runs.host._risk_increasing_orders = lambda *args: [
+        order for order in args[2] if order.client_order_id == stop
+    ] or judged(*args)
+    gate = _gated(runs, state)
+    asked: list = []
+    cancel = runs.strategy.cancel_order
+
+    def cancels(order_id, *args, **options) -> None:
+        asked.append(order_id)
+        cancel(order_id, *args, **options)
+        gate.state = "awaiting release"
+
+    runs.strategy.cancel_order = cancels
+    refused = await _stop_refused(runs)
+    if state == "awaiting release":
+        assert asked == [] and _open(runs) == {stop}
+        assert (refused.protection_withdrawn, refused.position_protected) == (False, True)
+    else:
+        assert asked == [stop]
+        assert refused.protection_withdrawn is True
+    assert runs.held == [6.0]
+
+
 @pytest.mark.parametrize("ready", [True, False], ids=["ready", "never ready"])
 @pytest.mark.parametrize("adds_risk", [True, False], ids=["entries", "what only reduces"])
 async def test_with_nothing_held_a_shut_gate_does_not_keep_the_stop_from_ending(

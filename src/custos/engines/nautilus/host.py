@@ -3537,8 +3537,12 @@ class NtTradingNodeHost:
             instrument_ids = self._instrument_ids(positions, orders)
             if not instrument_ids:
                 raise RuntimeError("shutdown venue state has no instrument identity")
+            # Two sets: what is to be withdrawn, and every order that may still trade. A close
+            # on its way only reduces and is waited for, not withdrawn; but while it may still
+            # fill, no other close is asked for -- the position counts as flat to ask for one
+            # only once the second set is empty.
             resting, on_the_way = self._resting_and_adding(deployment_instance_id, runtime, orders)
-            orders = resting + on_the_way
+            to_withdraw = resting + on_the_way
 
             # Resting protection is canceled before the close so Binance does not
             # reject the exact reduce-only market close with -2022. A just-submitted
@@ -3547,7 +3551,7 @@ class NtTradingNodeHost:
                 last_close_request is not None
                 and now - last_close_request < self._shutdown_close_retry_secs
             )
-            if orders and not close_ack_pending:
+            if to_withdraw and not close_ack_pending:
                 canceler = self._canceler(strategies)
                 if canceler is None:
                     raise RuntimeError("shutdown flatten cannot cancel venue orders")
@@ -3557,10 +3561,16 @@ class NtTradingNodeHost:
                 protective: list = []
                 if positions and self._close_gate(deployment_instance_id) is not None:
                     # What could add risk goes first, and whatever the gate says of a close.
+                    # A stop that guards the position is asked for first even where the
+                    # capacity rule cannot prove it only reduces: withdrawn while no close
+                    # would go out, it would leave the position with neither.
                     adding = self._risk_increasing_orders(deployment_instance_id, runtime, resting)
-                    protective = [o for o in resting if all(o is not other for other in adding)]
-                    orders = adding + on_the_way
-                for order in orders:
+                    kept = [o for o in resting if all(o is not other for other in adding)]
+                    candidates = adding + on_the_way
+                    guarding = [o for o in candidates if self._may_guard(runtime, o)]
+                    to_withdraw = [o for o in candidates if all(o is not g for g in guarding)]
+                    protective = guarding + kept
+                for order in to_withdraw:
                     discipline.cancel(canceler, order)
                 for order in protective:
                     self._require_close_admitted(
@@ -3589,6 +3599,17 @@ class NtTradingNodeHost:
             timeout_secs=timeout_secs,
         )
         raise RuntimeError("shutdown flatten confirmation timed out")
+
+    @staticmethod
+    def _may_guard(runtime: _NodeRuntime, order: Any) -> bool:
+        """Whether ``order`` may be a stop that protects the position it closes. One that
+        cannot be judged may be."""
+        from custos.engines.nautilus.runner_safety import NautilusCachedOrderSemantics
+
+        try:
+            return NautilusCachedOrderSemantics(runtime.cache).order_is_protective_stop(order)
+        except Exception:  # noqa: BLE001 - asked about before it is withdrawn, to be safe
+            return True
 
     def _close_gate(self, deployment_instance_id: str) -> RunnerReservationBoundary | None:
         """The boundary of an instance whose orders wait for a signed release, if it has one.
