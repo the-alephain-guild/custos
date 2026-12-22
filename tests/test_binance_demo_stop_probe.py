@@ -130,6 +130,38 @@ def test_sending_needs_the_confirmation_before_the_vault_is_opened(
     assert "must be new" in capsys.readouterr().out
     with pytest.raises(SystemExit):
         probe_script.main(["--send", "--i-understand-this-sends-orders", "--venue", "live"])
+    cleanup = ["--cleanup-only", "--venue", "demo", "--key-id", "k", "--tenant-id", "t"]
+    assert probe_script.main([*cleanup, "--result-file", str(tmp_path / "c.jsonl")]) == 2
+    assert "--i-understand-this-sends-orders" in capsys.readouterr().out
+    # Reading only, it still needs to be told whose key and where to write.
+    assert probe_script.main(["--check-only", "--venue", "demo"]) == 2
+    assert "--key-id" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        probe_script.main(["--send", "--check-only"])
+
+
+def test_the_check_reads_and_sends_nothing() -> None:
+    venue = SimulatedVenue()
+    lines: list[str] = []
+    assert probe_script.check_only(_probe(venue), None, echo=lines.append) == 0
+    assert all(method == "GET" for method, _path, _params in venue.sent)
+    assert json.loads(lines[-1])["position_quantity"] == "0.016"
+    venue.position = Decimal("0.5")
+    assert probe_script.check_only(_probe(venue), None, echo=lines.append) == 2
+    assert all(method == "GET" for method, _path, _params in venue.sent)
+
+
+def test_the_recovery_clears_the_symbol_whoever_left_it() -> None:
+    venue = SimulatedVenue()
+    earlier = _probe(venue)
+    earlier.preflight(None)
+    earlier.open_long("entry")
+    earlier.place_stop("stop", "position", Decimal("0.016"), Decimal("2800"))
+    # A new process knows nothing of the earlier one's orders.
+    lines: list[str] = []
+    assert probe_script.cleanup_only(_probe(venue), None, echo=lines.append) == 0
+    assert venue.position == 0 and not _open_stops(venue)
+    assert json.loads(lines[-1])["ok"] is True
 
 
 # -- ids -----------------------------------------------------------------------

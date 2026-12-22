@@ -26,6 +26,9 @@ Without ``--send`` nothing leaves the machine: the probe runs against an in-proc
 simulation of the venue and prints the requests it would send. With ``--send`` and
 ``--i-understand-this-sends-orders`` it trades on the chosen demo or testnet host.
 Every other host, the production one included, is refused before a request is built.
+``--check-only`` makes the signed reads a run starts with and sends no order;
+``--cleanup-only`` (confirmed the same way) cancels every order on the symbol and
+closes its position, whoever made them, for an account a run could not clean up.
 
 Usage::
 
@@ -619,15 +622,20 @@ class Probe:
 
     # -- preflight ------------------------------------------------------------
 
-    def preflight(self, offset_setter: Callable[[int], None] | None) -> None:
-        s = self.settings
+    def prepare(self, offset_setter: Callable[[int], None] | None) -> None:
+        """The venue's clock and the symbol's trading rules; public reads only."""
         server = self.venue.call("server time", "GET", "/fapi/v1/time", {}, signed=False)
         if server.ok and isinstance(server.data, dict) and offset_setter is not None:
             offset_setter(int(server.data["serverTime"]) - self._now_ms())
         info = self.venue.call("exchange info", "GET", "/fapi/v1/exchangeInfo", {}, signed=False)
         if not info.ok:
             raise ProbeRefused(f"exchange info unavailable: HTTP {info.status}")
-        self.rules = rules_from_exchange_info(info.data, s.symbol)
+        self.rules = rules_from_exchange_info(info.data, self.settings.symbol)
+
+    def preflight(self, offset_setter: Callable[[int], None] | None) -> None:
+        """Everything a run needs to be true before its first order; signed reads only."""
+        s = self.settings
+        self.prepare(offset_setter)
         dual = self._get("position mode", "/fapi/v1/positionSide/dual")
         if not isinstance(dual, dict) or dual.get("dualSidePosition") is not False:
             raise ProbeRefused("the account must be in one-way position mode")
@@ -925,10 +933,18 @@ class Probe:
 
     # -- cleanup ----------------------------------------------------------------
 
-    def clean_up(self) -> dict[str, Any]:
-        """Cancel every order the probe left resting and close any position it opened."""
+    def clean_up(self, *, everything: bool = False) -> dict[str, Any]:
+        """Cancel every order the probe left resting and close any position it opened.
+
+        With ``everything`` the symbol's orders and position are cleared whoever made
+        them: the recovery for a run that could not clean up after itself.
+        """
         report: dict[str, Any] = {"cancelled": [], "failures": []}
-        if self.rules is None or not (self.created_algo_ids or self.created_order_ids):
+        if self.rules is None:
+            report["ok"] = everything is False
+            report["note"] = "the symbol's rules were never read; nothing was sent"
+            return report
+        if not everything and not (self.created_algo_ids or self.created_order_ids):
             # Nothing of the probe's can rest: the account is left exactly as found,
             # even when the preflight refused it for holding something.
             report["ok"] = True
@@ -1473,8 +1489,21 @@ def run(probe: Probe, *, offset_setter: Callable[[int], None] | None = None) -> 
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
-    parser.add_argument("--send", action="store_true", help="trade on the venue")
+    parser = argparse.ArgumentParser(
+        description="Measure how a Binance USD-M demo venue handles reduce-only stops."
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--send", action="store_true", help="run the probe on the venue")
+    mode.add_argument(
+        "--check-only",
+        action="store_true",
+        help="signed reads only: the checks a run makes before its first order",
+    )
+    mode.add_argument(
+        "--cleanup-only",
+        action="store_true",
+        help="cancel every order on the symbol and close its position, whoever made them",
+    )
     parser.add_argument("--i-understand-this-sends-orders", action="store_true", dest="confirmed")
     parser.add_argument("--venue", choices=sorted(VENUE_HOSTS), default="demo")
     parser.add_argument("--key-id")
@@ -1496,16 +1525,26 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _mode(args: argparse.Namespace) -> str | None:
+    for name in ("send", "check_only", "cleanup_only"):
+        if getattr(args, name):
+            return name
+    return None
+
+
 def check_send_arguments(args: argparse.Namespace) -> None:
-    """Refuse a send that is not explicitly confirmed and fully named."""
-    if not args.send:
+    """Refuse a mode that reaches the venue unless it is fully named, and confirmed when
+    it can send an order."""
+    mode = _mode(args)
+    if mode is None:
         return
-    if not args.confirmed:
-        raise ProbeRefused("--send needs --i-understand-this-sends-orders")
+    flag = "--" + mode.replace("_", "-")
+    if mode != "check_only" and not args.confirmed:
+        raise ProbeRefused(f"{flag} needs --i-understand-this-sends-orders")
     base_url_for(args.venue)
     missing = [name for name in ("key_id", "tenant_id", "result_file") if not getattr(args, name)]
     if missing:
-        raise ProbeRefused(f"--send needs {', '.join('--' + m.replace('_', '-') for m in missing)}")
+        raise ProbeRefused(f"{flag} needs {', '.join('--' + m.replace('_', '-') for m in missing)}")
     if args.result_file.exists():
         raise ProbeRefused(f"{args.result_file} exists; the result file must be new")
 
@@ -1552,15 +1591,14 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"outcome": "refused", "reason": str(error)}))
         return 2
 
-    if args.send:
-        return _send(args, settings)
-    return dry_run(settings, reference_price=args.reference_price, echo=print)
-
-
-def _send(args: argparse.Namespace, settings: Settings) -> int:
+    mode = _mode(args)
+    if mode is None:
+        return dry_run(settings, reference_price=args.reference_price, echo=print)
     transport = _real_transport(args)
     journal = Journal(args.result_file)
-    journal.write("start", venue=args.venue, base_url=base_url_for(args.venue), argv=sys.argv[1:])
+    journal.write(
+        "start", mode=mode, venue=args.venue, base_url=base_url_for(args.venue), argv=sys.argv[1:]
+    )
     probe = Probe(
         Venue(transport, journal),
         settings,
@@ -1573,16 +1611,71 @@ def _send(args: argparse.Namespace, settings: Settings) -> int:
         transport.offset_ms = offset_ms
 
     try:
+        if mode == "check_only":
+            return check_only(probe, set_offset, echo=print)
+        if mode == "cleanup_only":
+            return cleanup_only(probe, set_offset, echo=print)
+        return _send(probe, set_offset)
+    finally:
+        journal.close()
+
+
+def _send(probe: Probe, set_offset: Callable[[int], None]) -> int:
+    try:
         outcome = run(probe, offset_setter=set_offset)
     except ProbeRefused as error:
         print(json.dumps({"outcome": "refused", "reason": str(error)}))
         return 2
-    finally:
-        journal.close()
     print(json.dumps(_summary(outcome, probe, simulated=False), default=str))
     if not outcome.cleanup.get("ok"):
         return 1
     return 3 if outcome.aborted else 0
+
+
+def check_only(
+    probe: Probe, set_offset: Callable[[int], None] | None, *, echo: Callable[[str], None]
+) -> int:
+    """The checks a run makes before its first order, and nothing else."""
+    try:
+        probe.preflight(set_offset)
+    except (ProbeRefused, StageFailed, TransportFailure) as error:
+        probe.venue.note("refused", reason=str(error))
+        echo(json.dumps({"outcome": "refused", "reason": str(error)}))
+        return 2
+    sizing = probe.sizing
+    assert sizing is not None
+    probe.venue.note("checked")
+    echo(
+        json.dumps(
+            {
+                "outcome": "checked",
+                "part_quantity": sizing.part,
+                "position_quantity": sizing.position,
+            },
+            default=str,
+        )
+    )
+    return 0
+
+
+def cleanup_only(
+    probe: Probe, set_offset: Callable[[int], None] | None, *, echo: Callable[[str], None]
+) -> int:
+    """Clear the symbol: every order cancelled, the position closed."""
+    try:
+        probe.prepare(set_offset)
+    except (ProbeRefused, StageFailed, TransportFailure) as error:
+        probe.venue.note("refused", reason=str(error))
+        echo(json.dumps({"outcome": "refused", "reason": str(error)}))
+        return 2
+    interrupt = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        report = probe.clean_up(everything=True)
+    finally:
+        signal.signal(signal.SIGINT, interrupt)
+    probe.venue.note("cleanup", **report)
+    echo(json.dumps({"outcome": "cleanup", **report}, default=str))
+    return 0 if report.get("ok") else 1
 
 
 def dry_run(settings: Settings, *, reference_price: Decimal, echo: Callable[[str], None]) -> int:
