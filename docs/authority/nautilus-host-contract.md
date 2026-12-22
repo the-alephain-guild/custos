@@ -434,15 +434,17 @@ not held to cover and is not asked to repair. Where it keeps a position without 
 cover, `nt_shutdown_preserve_protection_unchecked` is logged at WARNING. The offline lane
 checks cover the same way and never meets the exemption.
 
-If the node's run ends after such a stop began to wait and before a stop saw the cover,
-nothing can place the stops any more. That includes a stop that gave up while the run went
-on and a run that ended before the next delivery, a last reading of the venue that failed,
-and a stop that was cancelled. The host remembers this for the instance, as it does a
-flatten cut short (below): every later stop, pause or archive fails with
-`position_unprotected` until a later run of the instance has been ready, and a stop that
-finds no node then logs `nt_stop_preserve_still_unprotected` and reports
-`stopped_gracefully` false. A later stop of the same run that sees the cover, or one
-confirmed under the exemption above, settles it.
+If the node's run ends after such a stop began to wait and before a stop of it was
+confirmed, nothing can place the stops any more. That includes a stop that gave up while
+the run went on and a run that ended before the next delivery, a last reading of the venue
+that failed, and a stop that was cancelled. A reading in between that showed the cover does
+not change that: an order that could add risk may still have been there, and may fill
+after it. The host remembers this for the instance, as it does a flatten cut short
+(below): every later stop, pause or archive fails with `position_unprotected` until a later
+run of the instance has been ready, and a stop that finds no node then logs
+`nt_stop_preserve_still_unprotected` and reports `stopped_gracefully` false. A later stop
+of the same run that is confirmed settles it, under the exemption above as well, and so
+does a `flatten` of it that is confirmed with nothing held.
 
 ### `flatten`
 

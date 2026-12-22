@@ -491,6 +491,141 @@ async def test_a_run_that_ends_after_its_preserve_could_not_finish_is_remembered
     assert not boundary.stopped_gracefully
 
 
+async def test_a_reading_with_nothing_held_but_an_entry_resting_settles_nothing(runs) -> None:
+    """Nothing is held and an entry rests, so the stop withdraws it. Before its cancel is
+    answered the run ends and the venue cannot be read again; the entry may still fill, and
+    nothing would place a stop for what it opens. No reading let the stop be confirmed, so
+    the next one must not pass."""
+    host = runs.host
+    strategy = await runs.deploy(policy=_policy("preserve", timeout=5))
+    for _ in range(3):
+        await runs.bar()
+    entry = strategy.order_factory.limit(
+        instrument_id=_INSTRUMENT.id,
+        order_side=OrderSide.BUY,
+        quantity=_INSTRUMENT.make_qty(1),
+        price=_INSTRUMENT.make_price(D("50")),
+    )
+    Strategy.submit_order(strategy, entry)
+    runs.venue.tick()
+    assert runs.held == [] and _open(runs) == {entry.client_order_id}
+    _declares(strategy)
+    cancels: list = []
+    strategy.cancel_order = lambda order_id, *_args, **_options: cancels.append(order_id)
+    runtime = host._active_nodes[runs.instance]
+    reads = host._open_venue_state
+    readings: list = []
+
+    def fills_then_unreadable(node_runtime):
+        readings.append(len(readings))
+        if len(readings) == 1:
+            return reads(node_runtime)
+        runs.venue.run_error = RuntimeError("the run ended")
+        raise RuntimeError("shutdown venue state could not be confirmed")
+
+    host._open_venue_state = fills_then_unreadable
+    try:
+        with pytest.raises(RuntimeError, match="could not be confirmed"):
+            await asyncio.wait_for(runs.stop(), timeout=10)
+    finally:
+        del host._open_venue_state
+    assert cancels[:1] == [entry.client_order_id], "the stop was to withdraw the entry"
+    await asyncio.wait({runtime.task}, timeout=5)
+    await _settled()
+    assert not host.attached(runs.instance) and runs.held == []
+    assert entry.client_order_id in _open(runs), "the entry rests on, and may fill unguarded"
+    assert host.preserve_unprotected(runs.instance)
+    boundary = await host.stop_at_boundary(runs.instance)
+    assert not boundary.stopped_gracefully
+
+
+async def test_a_stop_that_never_read_the_venue_leaves_a_run_that_ends_unprotected(runs) -> None:
+    """The first reading of the venue fails and the run ends: nothing ever showed the
+    cover."""
+    host = runs.host
+    strategy = await _entered(runs, policy=_policy("preserve", timeout=5))
+    _uncovered(runs, strategy)
+    _declares(strategy)
+    runtime = host._active_nodes[runs.instance]
+
+    def unreadable(_node_runtime):
+        runs.venue.run_error = RuntimeError("the run ended")
+        raise RuntimeError("shutdown venue state could not be confirmed")
+
+    host._open_venue_state = unreadable
+    try:
+        with pytest.raises(RuntimeError, match="could not be confirmed"):
+            await asyncio.wait_for(runs.stop(), timeout=10)
+    finally:
+        del host._open_venue_state
+    await asyncio.wait({runtime.task}, timeout=5)
+    await _settled()
+    assert not host.attached(runs.instance) and runs.held == [6.0]
+    assert host.preserve_unprotected(runs.instance)
+
+
+async def test_a_run_that_is_over_counts_before_its_node_is_let_go(runs) -> None:
+    """The run has ended and the host has not yet let its node go: what was left uncovered
+    is already out of reach."""
+    host = runs.host
+    strategy = await _entered(runs, policy=_policy("preserve", timeout=1))
+    _uncovered(runs, strategy)
+    _declares(strategy)
+    with pytest.raises(EngineStopUnprotected):
+        await asyncio.wait_for(runs.stop(), timeout=10)
+    runtime = host._active_nodes[runs.instance]
+    assert not host.preserve_unprotected(runs.instance), "the run goes on and may cover it"
+
+    ended: list = []
+    host._on_node_task_done = lambda instance, task: ended.append((instance, task))
+    try:
+        runs.venue.run_error = RuntimeError("the run ended")
+        await asyncio.wait({runtime.task}, timeout=5)
+        await _settled()
+        assert ended and host._active_nodes.get(runs.instance) is runtime, (
+            "precondition: the run is over and its node not let go yet"
+        )
+        assert host.preserve_unprotected(runs.instance)
+    finally:
+        del host._on_node_task_done
+    for instance, task in ended:
+        host._on_node_task_done(instance, task)
+    await _settled()
+    assert not host.attached(runs.instance) and host.preserve_unprotected(runs.instance)
+
+
+async def test_a_flatten_that_closes_everything_settles_an_earlier_preserve_left_uncovered(
+    runs,
+) -> None:
+    """A flatten went as a preserve, which saw no cover in time, and the run went on. A later
+    flatten of the same run closes everything: nothing is held that could lack a stop."""
+    host = runs.host
+    strategy = await _entered(runs, policy=_policy("flatten", timeout=1))
+    _uncovered(runs, strategy)
+    _declares(strategy)
+    out_of_reach = host._close_out_of_reach
+    asked: list = []
+
+    def out_of_reach_at_first(instance, runtime):
+        asked.append(instance)
+        if len(asked) == 1:
+            return "execution_control_unavailable"
+        return out_of_reach(instance, runtime)
+
+    host._close_out_of_reach = out_of_reach_at_first
+    with capture_logs() as events:
+        with pytest.raises(EngineStopUnprotected):
+            await asyncio.wait_for(runs.stop(), timeout=10)
+    assert "nt_shutdown_flatten_left_as_preserve" in [e["event"] for e in events]
+    assert host.attached(runs.instance)
+
+    await asyncio.wait_for(runs.stop(), timeout=10)
+    assert runs.held == [] and not host.attached(runs.instance)
+    assert not host.preserve_unprotected(runs.instance)
+    boundary = await host.stop_at_boundary(runs.instance)
+    assert boundary.stopped_gracefully
+
+
 @pytest.mark.parametrize("needs", [False, True], ids=["too small to protect", "to protect"])
 async def test_a_holding_its_strategy_places_no_stop_for_is_not_waited_for(runs, needs) -> None:
     """The runner's own dust rule exempts a holding only on venues that count dust as flat,

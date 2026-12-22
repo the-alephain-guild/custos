@@ -86,7 +86,7 @@ While a stop is under way, the runner refuses some of the strategy's orders. The
 | `superseded_risk_increasing` | The order could add risk, or on a spot account would close more than is left of the position once the other closes are counted |
 | `order_modification_pending` | The order already has an amendment the exchange has not answered. Cancel it instead, or wait |
 
-After `flatten_unfinished`, or after `position_unprotected` where the node ended before a stop saw the stops in place (while the stop waited, or later, before the stop was sent again), every further stop, pause or archive of the instance fails with the same reason. Run the instance again to end that: its start looks at the position, and in a stop mode that rests stops at the exchange it places the stops that are missing, once the instance has been released. Then stop it, with the steps above.
+After `flatten_unfinished`, or after `position_unprotected` where the node ended before a stop was confirmed (while the stop waited, or later, before the stop was sent again; a moment in between with the stops in place does not count, as an entry may still have filled), every further stop, pause or archive of the instance fails with the same reason. Run the instance again to end that: its start looks at the position, and in a stop mode that rests stops at the exchange it places the stops that are missing, once the instance has been released. Then stop it, with the steps above.
 
 Do not restart the runner to end it. The runner keeps this only in memory, so after a restart the stop passes whether or not the position is closed or covered. That a stop was applied after a restart does not mean that the position was closed.
 

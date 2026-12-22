@@ -324,6 +324,29 @@ async def test_a_close_that_went_out_before_its_answer_failed_leaves_nothing(run
     assert runs.held == [] and not runs.host.flatten_unfinished(runs.instance)
 
 
+async def test_a_close_that_failed_with_the_run_settles_an_earlier_preserve_left_uncovered(
+    runs,
+) -> None:
+    """A preserve of this run saw no cover in time and the run went on. A flatten closes
+    everything and fails as the run ends: nothing is held that could lack a stop."""
+    host = runs.host
+    await _entered(runs, policy=_policy("flatten"))
+    host._uncovered_preserves.add(runs.instance)
+    watched = _Watched(runs, leased=False)
+    closes = host.flatten_positions
+
+    async def closes_and_fails(*args) -> None:
+        await closes(*args)
+        await watched.end("over")
+        raise ConnectionError("the engine went away")
+
+    host.flatten_positions = closes_and_fails
+    _assert_stopped(watched, await watched.stop(), "over")
+    assert runs.held == [] and not host.preserve_unprotected(runs.instance)
+    again = await watched.stop()
+    assert again.stopped_gracefully and not again.node_was_running
+
+
 async def test_an_order_nobody_answered_leaves_a_flatten_unfinished(runs) -> None:
     """Sent when the run ended: it may have opened a position since."""
     await runs.deploy(policy=_policy("flatten"))

@@ -179,9 +179,10 @@ become stricter for every strategy. Read these before upgrading:
     range). Meanwhile the strategy places what is missing and the runner cancels
     take-profits that leave no room for a stop. Not covered within the confirmation
     time, the stop fails with `position_unprotected` and is tried again. If the node
-    ends before a stop has seen the cover -- while it waits, or later, before the stop
+    ends before a stop has been confirmed -- while it waits, or later, before the stop
     is tried again -- every later stop, pause or archive fails the same way until
-    the instance has run again; a runner restart is no way to clear it. The offline
+    the instance has run again, or a `flatten` of the same run is confirmed with
+    nothing held; a runner restart is no way to clear it. The offline
     lane reports such a stop unhealthy with the outcome `position_unprotected`, and no
     longer reports a stop that failed as stopped because its node is gone. A holding
     the strategy finds too small for any order to sell gets no stop and is not waited
