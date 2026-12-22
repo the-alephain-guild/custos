@@ -106,6 +106,12 @@ def _declares(strategy, *, repair=None) -> list:
     return repairs
 
 
+async def _settled(turns: int = 5) -> None:
+    """Let the done-callback of a run that ended come to it."""
+    for _ in range(turns):
+        await asyncio.sleep(0)
+
+
 def _stop_order(strategy, quantity: int = 6):
     return strategy.order_factory.stop_market(
         instrument_id=_INSTRUMENT.id,
@@ -341,6 +347,8 @@ async def test_a_local_stop_waiting_for_the_release_confirms_an_uncovered_positi
     assert (said["log_level"], said["reason_code"]) == ("error", "awaiting_opening_release")
     assert said["can_place_protection"] is False
     assert runs.held == [6.0] and not runs.host.attached(runs.instance)
+    # Confirmed under a certain reason: it is not held against the next stop.
+    assert not runs.host.preserve_unprotected(runs.instance)
 
 
 # ---- a preserve stop waits for the cover --------------------------------------------------------
@@ -407,9 +415,80 @@ async def test_a_preserve_stop_that_sees_no_cover_in_time_fails_and_the_node_run
 
     assert uncovered.value.node_ended is False
     assert repairs and runs.host.attached(runs.instance)
-    assert not runs.host.preserve_unprotected(runs.instance), "the node runs on"
     (said,) = [e for e in events if e["event"] == "nt_shutdown_preserve_unprotected"]
     assert (said["log_level"], said["can_place_protection"]) == ("error", True)
+
+    # The failure is not forgotten while the run goes on. It ends before the next delivery,
+    # the position still bare: that stop finds nothing running and fails all the same.
+    runtime = runs.host._active_nodes[runs.instance]
+    runs.venue.run_error = RuntimeError("the run ended")
+    await asyncio.wait({runtime.task}, timeout=5)
+    await _settled()
+    assert not runs.host.attached(runs.instance) and runs.held == [6.0]
+    assert runs.host.preserve_unprotected(runs.instance)
+    with capture_logs() as events:
+        boundary = await runs.host.stop_at_boundary(runs.instance)
+    assert not boundary.node_was_running and not boundary.stopped_gracefully
+    assert "nt_stop_preserve_still_unprotected" in [e["event"] for e in events]
+
+
+async def test_a_later_stop_that_sees_the_cover_settles_an_earlier_failure(runs) -> None:
+    strategy = await _entered(runs, policy=_policy("preserve", timeout=1))
+    _uncovered(runs, strategy)
+    order_gate_submit = strategy.submit_order
+    placing: list = []
+    _declares(
+        strategy,
+        repair=lambda _count: order_gate_submit(_stop_order(strategy)) if placing else None,
+    )
+    with pytest.raises(EngineStopUnprotected):
+        await asyncio.wait_for(runs.stop(), timeout=10)
+    placing.append(True)
+    await asyncio.wait_for(runs.stop(), timeout=10)
+    assert not runs.host.attached(runs.instance)
+    assert not runs.host.preserve_unprotected(runs.instance)
+
+
+@pytest.mark.parametrize("how", ["unreadable", "cancelled"])
+async def test_a_run_that_ends_after_its_preserve_could_not_finish_is_remembered(
+    runs, monkeypatch, how
+) -> None:
+    """The stop saw the position bare and then could not read the venue again, or was
+    cancelled; the run ends. Nothing then shows the cover, so the next stop must not pass."""
+    host = runs.host
+    strategy = await _entered(runs, policy=_policy("preserve", timeout=5))
+    _uncovered(runs, strategy)
+    runtime = host._active_nodes[runs.instance]
+    seen = _declares(strategy)
+
+    if how == "unreadable":
+        reads = host._open_venue_state
+
+        def unreadable_once_over(node_runtime):
+            if len(seen) >= 3:
+                runs.venue.run_error = RuntimeError("the run ended")
+            if node_runtime.task.done():
+                raise RuntimeError("shutdown venue state could not be confirmed")
+            return reads(node_runtime)
+
+        monkeypatch.setattr(host, "_open_venue_state", unreadable_once_over)
+        with pytest.raises(RuntimeError):
+            await asyncio.wait_for(runs.stop(), timeout=10)
+        monkeypatch.undo()
+    else:
+        stopping = asyncio.create_task(runs.stop())
+        while len(seen) < 3:
+            await asyncio.sleep(0)
+        stopping.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await stopping
+        runs.venue.run_error = RuntimeError("the run ended")
+    await asyncio.wait({runtime.task}, timeout=5)
+    await _settled()
+    assert not host.attached(runs.instance)
+    assert host.preserve_unprotected(runs.instance)
+    boundary = await host.stop_at_boundary(runs.instance)
+    assert not boundary.stopped_gracefully
 
 
 async def test_a_covered_position_is_confirmed_at_once_even_where_the_repair_fails(

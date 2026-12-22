@@ -768,6 +768,11 @@ class NtTradingNodeHost:
         # Instances whose run ended while a stop that keeps the positions waited for them
         # to be covered by stops. Known for as long as this process lives.
         self._unprotected_preserves: set[str] = set()
+        # Instances whose last stop that keeps the positions ended without seeing them
+        # covered: it gave up, failed, was cancelled or could not read the venue. Settled
+        # only by a later stop of the run that sees the cover, or by a new run that is
+        # ready. While it is unsettled and no run is on, the stop counts as unprotected.
+        self._uncovered_preserves: set[str] = set()
         # Instances whose last run was stopped before it had read anything of the venue.
         self._stopped_unread: set[str] = set()
         self._stop_timeout_secs = _STOP_TIMEOUT_SECS
@@ -3165,8 +3170,18 @@ class NtTradingNodeHost:
 
         What it holds may be open at the venue without a stop, and nothing here can place
         one: only a new run does. Known for as long as this process lives.
+
+        That includes a run that ended after such a stop had failed, by whatever path: the
+        stop gave up while the run went on, the venue could not be read, or the stop was
+        cancelled, and the run then ended -- between two deliveries as well -- before a
+        stop saw the cover.
         """
-        return deployment_instance_id in self._unprotected_preserves
+        if deployment_instance_id in self._unprotected_preserves:
+            return True
+        if deployment_instance_id not in self._uncovered_preserves:
+            return False
+        runtime = self._active_nodes.get(deployment_instance_id)
+        return runtime is None or runtime.task.done()
 
     @staticmethod
     def _give_up_flatten(deployment_instance_id: str, strategies: tuple) -> None:
@@ -3346,6 +3361,10 @@ class NtTradingNodeHost:
 
         deadline = asyncio.get_running_loop().time() + timeout_secs
         declares = self._declares_venue_protection(strategies)
+        if declares:
+            # Until a reading shows the cover, this stop has not seen it: whatever ends it
+            # before then -- a failure, a cancel, a venue that cannot be read -- leaves that.
+            self._uncovered_preserves.add(deployment_instance_id)
         while asyncio.get_running_loop().time() < deadline:
             if declares:
                 self._repair_protection(deployment_instance_id, strategies)
@@ -3356,6 +3375,8 @@ class NtTradingNodeHost:
                 if declares and held
                 else frozenset()
             )
+            if declares:
+                self._note_cover(deployment_instance_id, unprotected)
             exempt = None
             if unprotected:
                 exempt = self._protection_out_of_reach(deployment_instance_id)
@@ -3376,6 +3397,8 @@ class NtTradingNodeHost:
                     )
                 elif not declares and held:
                     self._warn_protection_unchecked(deployment_instance_id, runtime, held)
+                # Confirmed, also where no stop could be placed for reasons that are certain.
+                self._uncovered_preserves.discard(deployment_instance_id)
                 _log.info(
                     "nt_shutdown_preserve_confirmed",
                     deployment_instance_id=deployment_instance_id,
@@ -3408,6 +3431,8 @@ class NtTradingNodeHost:
             if declares and held
             else frozenset()
         )
+        if declares:
+            self._note_cover(deployment_instance_id, unprotected)
         risk_increasing = self._risk_increasing_orders(
             deployment_instance_id, runtime, orders, unprotected
         )
@@ -3440,6 +3465,13 @@ class NtTradingNodeHost:
                 "the node's run ended with risk-increasing orders still open at the venue"
             )
         raise RuntimeError("shutdown preserve confirmation timed out")
+
+    def _note_cover(self, deployment_instance_id: str, unprotected: frozenset[str]) -> None:
+        """Keep what the latest reading of a preserving stop showed of the cover."""
+        if unprotected:
+            self._uncovered_preserves.add(deployment_instance_id)
+        else:
+            self._uncovered_preserves.discard(deployment_instance_id)
 
     @staticmethod
     def _declares_venue_protection(strategies: tuple) -> bool:
@@ -3852,6 +3884,7 @@ class NtTradingNodeHost:
                 # Its start took over what an earlier run's flatten may have left open.
                 self._unfinished_flattens.discard(instance_id)
                 self._unprotected_preserves.discard(instance_id)
+                self._uncovered_preserves.discard(instance_id)
                 return EngineReadyReceipt.from_authority(
                     authority,
                     checks=checks,
