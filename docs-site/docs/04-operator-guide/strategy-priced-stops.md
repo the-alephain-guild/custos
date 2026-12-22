@@ -12,11 +12,15 @@ Two things differ between the lanes:
 | Record of the stops over a restart | Kept in the state directory | None. A start that finds a position or a stop always quarantines it |
 | Orders | Only after the platform has released the instance. See [production preparation](/operator-guide/production-preparation#opening-preparation-is-currently-closed) for the current state | Not held back |
 
+## Where the mode can be deployed
+
+On testnet and live the mode is deployed only on an exchange and account mode where it was measured that the exchange accepts a reduce-only close while the strategy's stops rest: a stop of the instance closes its position that way, with the stops still at the exchange. Today that is `binance_perpetual` in one-way mode, on testnet, measured on Binance's USD-M futures demo exchange. Live and the other exchanges are not measured yet. There the deployment is refused with `strategy_venue_capability_not_registered`, before the strategy runs and before anything is sent, so the orders at the exchange stay as they are.
+
 ## Where a stop can be moved
 
 On testnet a strategy can tighten a stop that already rests, on `binance_perpetual` in one-way mode, when the runner keeps the record of the stops described below. The new stop is placed first and the old one is cancelled once the exchange has accepted the new one, so for a moment both rest at the exchange. Both only reduce the position. This was measured on Binance's USD-M futures demo exchange, which takes the same API key as the testnet and shows the same account.
 
-On live a stop still stays at the price it was first placed at: nothing has been measured on the production exchange yet. The strategy logs `replacing a resting stop is not available on this venue` when it asks for a move there. On the offline testnet lane, which keeps no record, a move is refused as well.
+Moving a stop is not measured on the production exchange yet either, and the mode cannot be deployed on live at all for now (see above). Where a strategy asks for a move that is not available, it logs `replacing a resting stop is not available on this venue` and the stop stays at the price it was first placed at. On the offline testnet lane, which keeps no record, a move is refused as well.
 
 ## A quarantined instrument
 

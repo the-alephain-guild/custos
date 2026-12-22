@@ -9,6 +9,8 @@ The mode places stops only. It has no take profit, no trailing stop, no break-ev
 
 **A stop can be moved on testnet, but not yet on live.** A stop that rests can only be moved where the toolkit knows that this is safe. Today that is `binance_perpetual` in one-way mode, in a backtest and on testnet. The testnet entry was measured on Binance's USD-M futures demo exchange, which takes the same API key as the testnet and shows the same account. On live and in the sandbox a request to move a resting stop is refused and the stop stays where it was first placed, because nothing has been measured on the production exchange yet. Read the answer of `protect()` in your code, and do not expect live results to match a backtest or a testnet run in which stops were moved.
 
+**On testnet and live the mode runs only where a close with stops resting was measured.** When a runner stops your strategy, it closes the position with a reduce-only order while your stops still rest at the exchange, so the exchange has to accept that. Today it is measured for `binance_perpetual` in one-way mode on testnet. Elsewhere, live included, `declare_run_environment` raises `VenueCapabilityNotRegistered` and the runner refuses the deployment before the strategy starts. Backtests and the sandbox are not affected.
+
 ## Configure
 
 ```yaml
@@ -127,6 +129,7 @@ Pass the same value to the simulated exchange. Without this call no stop is ever
 
 | | Backtest | Sandbox | Testnet | Live |
 |---|---|---|---|---|
+| The mode runs | Yes | Yes | `binance_perpetual`, one-way mode | Not yet |
 | Move a resting stop | `binance_perpetual`, one-way mode, reduce-only enforced | Refused | `binance_perpetual`, one-way mode, when the file of stops is kept | Refused |
 | File of stops over a restart | None | None | Kept on the signed lane, if the runner has a state root | Kept on the signed lane, if the runner has a state root |
 | Environment declared by | You, or your backtest tool | The runner | The runner | The runner |
