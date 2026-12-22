@@ -1894,6 +1894,29 @@ def test_a_close_amended_into_risk_returns_its_notional_once_when_refused(inside
     assert run.claim("close") == Decimal("6")
 
 
+def test_a_close_amended_into_risk_claims_its_larger_size_until_the_venue_answers() -> None:
+    # A sale of four on a long of six, amended to eight: the amendment adds risk and
+    # reserves notional, but until the venue answers the order may still sell eight.
+    run = _Amending(position="6")
+    assert run.place(rog.order("close", quantity="4", price="100", order_type="LIMIT"))
+    run.amend("close", quantity=_quantity("8"))
+    assert run.pending("close")
+    assert run.reduces("2") is False, "eight may still sell, so a sale of two adds risk"
+    run.boundary.fallback_breaker.fail_closed("review_freeze")
+    sent: list = []
+    assert run.gate.submit_order(sent.append, rog.order("more", quantity="2")) is False
+    assert sent == []
+    assert [item.reason_code for item in run.refusals] == ["custos_runner_fallback_breaker_frozen"]
+
+
+def test_an_amended_entry_never_takes_room_from_the_closing_side() -> None:
+    run = _Amending(position="6")
+    assert run.place(rog.order("entry", side="BUY", quantity="1", price="100", order_type="LIMIT"))
+    run.amend("entry", quantity=_quantity("3"))
+    assert run.pending("entry")
+    assert run.reduces("6") is True
+
+
 def test_a_failure_after_the_venue_saw_the_amendment_keeps_the_larger_outcome() -> None:
     run = _Amending()
     assert run.place(rog.order("close", quantity="4"))

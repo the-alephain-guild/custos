@@ -429,9 +429,15 @@ class NautilusCachedOrderSemantics:
             closing = "sell" if bool(position.is_long) else "buy"
             held = _decimal(position.quantity, field="open position quantity")
             counted: dict[str, Decimal] = {}
+            # A claimed order the cache shows open on the other side cannot sell into
+            # this position, whatever an amendment of it may still do.
+            other_side: set[str] = set()
             for order in self._cache.orders(instrument_id=instrument_id):
                 client_order_id = str(order.client_order_id)
-                if bool(order.is_closed) or _order_side(order) != closing:
+                if bool(order.is_closed):
+                    continue
+                if _order_side(order) != closing:
+                    other_side.add(client_order_id)
                     continue
                 if client_order_id == target_order_id:
                     continue
@@ -446,7 +452,7 @@ class NautilusCachedOrderSemantics:
                     return None
                 counted[client_order_id] = self.resting_quantity(order)
             for client_order_id, quantity in claims.by_order.items():
-                if client_order_id == target_order_id:
+                if client_order_id == target_order_id or client_order_id in other_side:
                     continue
                 counted[client_order_id] = max(counted.get(client_order_id, Decimal(0)), quantity)
         except Exception:  # noqa: BLE001 - an unreadable cache proves no room

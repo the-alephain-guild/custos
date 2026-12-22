@@ -448,13 +448,33 @@ class RunnerReservationBoundary:
             return "margin"
 
     def _claims_for(self, instrument_id: str, *, exclude: str | None = None) -> ReductionClaims:
-        """The closes this gate let out on ``instrument_id``, for the capacity rule."""
+        """The closes this gate let out on ``instrument_id``, for the capacity rule.
+
+        An order with an amendment the venue has not answered may still fill at the
+        larger of its two sizes, whichever book the amendment moved it to: an amendment
+        that turned a close into added risk reserves notional, and that reservation says
+        nothing about how much the order may still sell. So every pending amendment
+        claims its larger outcome here, until it is answered or the order ends."""
+        by_order = {
+            client_order_id: quantity
+            for client_order_id, (claimed, quantity) in self._unsettled_reductions.items()
+            if claimed == instrument_id and client_order_id != exclude
+        }
+        for client_order_id, pending in self._pending_modifications.items():
+            modification = pending.modification
+            if (
+                client_order_id == exclude
+                or modification.instrument_id != instrument_id
+                or modification.request is None
+            ):
+                continue
+            larger = max(pending.largest, modification.request[0]) - self._filled_now(
+                client_order_id
+            )
+            if larger > by_order.get(client_order_id, Decimal(0)):
+                by_order[client_order_id] = larger
         return ReductionClaims(
-            by_order={
-                client_order_id: quantity
-                for client_order_id, (claimed, quantity) in self._unsettled_reductions.items()
-                if claimed == instrument_id and client_order_id != exclude
-            },
+            by_order=by_order,
             registered_modifications=frozenset(self._pending_modifications),
             unprovable=(
                 instrument_id in self._native_close_unaccounted
