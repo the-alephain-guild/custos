@@ -234,14 +234,19 @@ async def test_a_preserve_left_uncovered_is_no_clean_shutdown(
     messages = [_message()]
     if asked_before:
         messages.append(_message(generation=2, lifecycle_state="stopped"))
-    lane, stop, engine, jetstream, _ = await _start(tmp_path, messages, engine_type=_UncoveredEngine)
+    lane, stop, engine, jetstream, _ = await _start(
+        tmp_path, messages, engine_type=_UncoveredEngine
+    )
     await _until(lambda: engine.stops if asked_before else engine.deployed)
     with capture_logs() as logs:
         stop.set()
         assert await asyncio.wait_for(lane, timeout=2) == 1
     assert _summaries(logs)[0]["deployments"][0]["outcome"] == "position_unprotected"
     last = _statuses(jetstream)[-1]
-    assert (last["health"], last["stop_summary"]["outcome"]) == ("unhealthy", "position_unprotected")
+    assert (last["health"], last["stop_summary"]["outcome"]) == (
+        "unhealthy",
+        "position_unprotected",
+    )
 
 
 class _GoneWithAnErrorEngine(_Engine):

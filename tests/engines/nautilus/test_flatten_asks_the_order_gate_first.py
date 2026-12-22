@@ -179,9 +179,9 @@ async def test_a_stop_the_capacity_rule_cannot_prove_is_asked_about_before_it_go
     await _entered(runs, policy=_FLATTEN)
     (stop,) = _open(runs)
     judged = runs.host._risk_increasing_orders
-    runs.host._risk_increasing_orders = lambda *args: [
-        order for order in args[2] if order.client_order_id == stop
-    ] or judged(*args)
+    runs.host._risk_increasing_orders = lambda *args: (
+        [order for order in args[2] if order.client_order_id == stop] or judged(*args)
+    )
     gate = _gated(runs, state)
     asked: list = []
     cancel = runs.strategy.cancel_order
