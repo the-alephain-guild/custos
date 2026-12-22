@@ -16,7 +16,11 @@ import pytest
 from structlog.testing import capture_logs
 
 from custos.contracts import TradingMode
-from custos.core.engine_protocol import EngineFlattenUnfinished, EngineStatus
+from custos.core.engine_protocol import (
+    EngineFlattenUnfinished,
+    EngineStatus,
+    EngineStopUnprotected,
+)
 from custos.offline.mode_guard import OfflineModeRefused
 from custos.offline.reconciler import (
     OfflineReconciler,
@@ -834,6 +838,48 @@ async def test_a_stop_after_a_flatten_cut_short_does_not_report_the_position_sto
 
     assert await reconciler.apply(_spec(generation=3)) is Settlement.APPLIED
     assert engine.attached(str(runtime_identity(_spec(), TRADING).deployment_instance_id))
+
+
+class _UncoveredEngine(_FakeEngine):
+    """Its node ends while a stop that keeps the positions waits for them to be covered by
+    stops, once, as the host has it: that stop raises, and the next finds no node."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.unprotected = False
+
+    async def deploy(self, spec: dict, credential: dict, artifact: Any) -> str:
+        self.unprotected = False  # the run came up, and guards what was left
+        return await super().deploy(spec, credential, artifact)
+
+    async def stop(self, deployment_instance_id: str) -> None:
+        ended_uncovered = self.attached(deployment_instance_id)
+        await super().stop(deployment_instance_id)
+        if ended_uncovered:
+            self.unprotected = True
+            raise EngineStopUnprotected(node_ended=True)
+
+    def preserve_unprotected(self, _deployment_instance_id: str) -> bool:
+        return self.unprotected
+
+
+async def test_a_stop_after_a_preserve_left_uncovered_does_not_report_the_position_stopped() -> (
+    None
+):
+    """As after a flatten cut short: the second stop finds nothing running and covers
+    nothing, so it is retried and reported unhealthy until the deployment runs again."""
+    engine, publisher = _UncoveredEngine(), _RecordingPublisher()
+    guard = OfflineExposureGuard(engine=engine, interval=0.001)
+    reconciler = _reconciler(engine, publisher, guard=guard)
+    await reconciler.apply(_spec())
+    stopped = _spec(generation=2, lifecycle_state="stopped")
+
+    for _ in range(3):
+        assert await reconciler.apply(stopped) is Settlement.RETRYABLE
+        assert publisher.published[-1][1]["payload"]["health"] == "unhealthy"
+    assert await guard.evaluate_once() == [], "there is nothing left to guard"
+
+    assert await reconciler.apply(_spec(generation=3)) is Settlement.APPLIED
 
 
 async def test_the_loop_survives_a_message_it_cannot_read() -> None:

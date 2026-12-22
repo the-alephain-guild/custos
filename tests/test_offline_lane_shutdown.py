@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 from structlog.testing import capture_logs
 
-from custos.core.engine_protocol import EngineFlattenUnfinished
+from custos.core.engine_protocol import EngineFlattenUnfinished, EngineStopUnprotected
 from custos.offline.daemon import run_offline_lane
 from custos.offline.safety import OfflineExposureGuard
 from custos.offline.spec import OfflineDeploymentMessage
@@ -209,6 +209,64 @@ async def test_a_flatten_cut_short_is_no_clean_shutdown(tmp_path: Path, asked_be
     assert _summaries(logs)[0]["deployments"][0]["outcome"] == "flatten_unfinished"
     last = _statuses(jetstream)[-1]
     assert (last["health"], last["stop_summary"]["outcome"]) == ("unhealthy", "flatten_unfinished")
+
+
+class _UncoveredEngine(_Engine):
+    """Its node ends while a stop that keeps the positions waits for them to be covered."""
+
+    unprotected = False
+
+    async def stop(self, deployment_instance_id: str) -> None:
+        ended_uncovered = self.attached(deployment_instance_id)
+        await super().stop(deployment_instance_id)
+        if ended_uncovered:
+            self.unprotected = True
+            raise EngineStopUnprotected(node_ended=True)
+
+    def preserve_unprotected(self, _deployment_instance_id: str) -> bool:
+        return self.unprotected
+
+
+@pytest.mark.parametrize("asked_before", [False, True])
+async def test_a_preserve_left_uncovered_is_no_clean_shutdown(
+    tmp_path: Path, asked_before: bool
+) -> None:
+    messages = [_message()]
+    if asked_before:
+        messages.append(_message(generation=2, lifecycle_state="stopped"))
+    lane, stop, engine, jetstream, _ = await _start(tmp_path, messages, engine_type=_UncoveredEngine)
+    await _until(lambda: engine.stops if asked_before else engine.deployed)
+    with capture_logs() as logs:
+        stop.set()
+        assert await asyncio.wait_for(lane, timeout=2) == 1
+    assert _summaries(logs)[0]["deployments"][0]["outcome"] == "position_unprotected"
+    last = _statuses(jetstream)[-1]
+    assert (last["health"], last["stop_summary"]["outcome"]) == ("unhealthy", "position_unprotected")
+
+
+class _GoneWithAnErrorEngine(_Engine):
+    """Its stop fails after the node is gone, for a reason it gives no probe for."""
+
+    async def stop(self, deployment_instance_id: str) -> None:
+        await super().stop(deployment_instance_id)
+        raise RuntimeError("the node's run ended with orders still open at the venue")
+
+
+async def test_a_stop_that_failed_is_not_called_stopped_because_its_node_is_gone(
+    tmp_path: Path,
+) -> None:
+    lane, stop, engine, jetstream, _ = await _start(
+        tmp_path, [_message()], engine_type=_GoneWithAnErrorEngine
+    )
+    await _until(lambda: engine.deployed)
+    with capture_logs() as logs:
+        stop.set()
+        assert await asyncio.wait_for(lane, timeout=2) == 1
+    (summary,) = _summaries(logs)
+    assert summary["clean"] is False
+    assert summary["deployments"][0]["outcome"] == "stop_failed"
+    last = _statuses(jetstream)[-1]
+    assert (last["health"], last["stop_summary"]["outcome"]) == ("unhealthy", "stop_failed")
 
 
 async def test_a_run_still_there_is_not_said_to_have_lost_its_node(tmp_path: Path) -> None:
