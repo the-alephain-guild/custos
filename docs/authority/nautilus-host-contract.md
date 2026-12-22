@@ -180,10 +180,24 @@ failed signed setup never falls back to either.
 The gate is installed before strategy execution and blocks single/list submit,
 modify, native close (including reduce-only and the native default), and every
 other order-creating method. Existing algorithm/emulation bypass rejection stays
-in force. Cancellation remains available only while the bound durable desired
-identity is current; it holds a SQLite `BEGIN IMMEDIATE` control action so a
-new stop/pause desired command waits for that cancellation, then fences later
-actions by the old generation. Refusal recording occurs after that transaction
+in force. Every order action, a cancel included, holds a SQLite `BEGIN IMMEDIATE`
+control action, so a newer desired command and an order action wait for each
+other, and each action after the newer command is recorded is judged anew.
+
+Cancellation is available while the node's own generation is the bound durable
+desired identity, and also once a newer signed command for the same instance and
+the same immutable spec id/digest has been recorded and has not taken effect,
+provided the node holds a valid platform process lease. In that window the node is
+being retired: one that was released on its own generation may send cancels and
+reduce-only orders, and on a spot account also plain reducing orders whose quantity
+fits in what is left of the position; one that was never released may only cancel.
+Orders that could add risk, order lists, and amendments of plain orders are refused
+there. The window ends, and every action including a cancel is refused, once the
+newer command takes effect or a still later one has, once the lease is closed or
+taken over, once a newer command names another spec, or when the gate, the registry
+or the permission cannot be read. A node without a lease, and a node after a newer
+command for another spec, refuse every action from the moment it is recorded.
+Refusal recording occurs after that transaction
 is released, so its signed fact can write the same outbox. Native synchronous
 callbacks reenter the same thread's control transaction and revalidate their own
 authority. Their refusal callbacks are queued until the outermost transaction
@@ -192,19 +206,35 @@ gate call returns. A different thread never inherits that connection. The daemon
 composes one shared outbox; independently constructing another outbox for the same
 path is not a supported callback composition.
 
-This foundation has no `released` state, successful release command consumer,
-acknowledgement producer or opening API. It intentionally keeps all signed
-instances closed, including instances recovered from an older database. It does
-not establish complete account inventory or a persistent signed-daemon process
-fence. Existing local-runtime process fencing is unchanged. A reliable platform
-process fence, stop/pause precedence, complete account inventory, exact signed
-release identity and the atomic acknowledgement/outbox transaction are mandatory
-before any subsequent implementation may open this gate.
+The persisted gate has two states, `awaiting_release` and `revoked`. `released` is
+not stored: it is what the gate answers for `awaiting_release` to a caller that
+holds the current process lease and whose process has a permission for this
+generation. A signed release request is retained first
+(`RunnerStateStore.record_opening_release`); the permission and the signed
+acknowledgement fact are committed in one transaction
+(`commit_acknowledged_opening_release`), and only after that commit does the gate
+answer `released`. A permission belongs to one process, by lease owner and epoch. A
+later process of the instance holds a new owner and starts at `awaiting_release`,
+until it is released again or an earlier acknowledgement of the current running
+command is carried over to it (`opening_release_state.rebind`).
 
-Do not roll this foundation onto a trading instance. Drain and reconcile it at
-the venue before a coordinated upgrade, preserving its evidence and state.
-Reduce-only/native containment cannot close inherited positions while this gate
-is shut; use the venue's authorized operator procedures if intervention is needed.
+The order gate alone sees two more answers, derived in the same transaction and
+never stored either: `superseded_released` and `superseded_unreleased`, for a node in
+the retiring window described above that was, or was never, released on its own
+generation. Every other reader keeps the strict answer: `assert_released` raises for
+both, and the trading gate a node reports in its equity snapshots stays
+`awaiting_release` for a node a newer command replaced.
+
+An instance that comes through a runner restart or upgrade starts at
+`awaiting_release`. Until its new process is released, its orders are refused and its
+cancels pass. Under `awaiting_release` and `superseded_unreleased`, reduce-only and
+native containment cannot close an inherited position: containment keeps the
+reduce-only protective orders and its close is refused, so the position keeps the
+stops that rest. A toolkit strategy's `emergency_close` cancels every order first and
+then closes, so in that state it leaves the position without its stops; nothing in
+the host calls it. Before an upgrade, check at the venue that every position is
+covered by stops, and use the venue's authorized operator procedures if
+intervention is needed.
 There is no grandfathered permission, strategy setting or command-line bypass.
 Local tests establish the refusal boundary only; venue logs, restart failure
 windows, exact-image acceptance and production rollout require separate evidence.
@@ -293,13 +323,114 @@ run being up because it looked at it while it was; one it never saw there counts
 was not. The platform's Papertrade has evidence of its own for what its account holds and is
 not judged by this.
 
-**A stop, and containment, judge every order that may still trade**: those that rest at the
-venue, those it has not answered yet and those the emulator holds. What only reduces the
-position is kept, what could add risk is withdrawn, and neither policy is confirmed while
-an order of the second kind is unanswered. The unanswered close of a stop or of containment
-is waited for and not withdrawn. An order at work is measured by what is left of it to
-fill; whether an order may be sent or amended is judged by its whole quantity. A `preserve`
-stop looks at the orders only: it is confirmed over a position that has no stop as well.
+**A stop, and containment, judge every order that may still trade**: every order the
+cache holds that is not closed. That is those that rest at the venue, those it has not
+answered yet, those the emulator holds, and those built and not sent yet, such as the
+order a native close leaves behind. What only reduces the position is kept, what could
+add risk is withdrawn, and neither policy is confirmed while an order of the second kind
+is unanswered. The unanswered close of a stop or of containment is waited for and not
+withdrawn. An order at work is measured by what is left of it to fill; whether an order
+may be sent or amended is judged by its whole quantity.
+
+### Reduction capacity
+
+Whether a plain order, one without `reduce_only`, only reduces is decided by one rule.
+The order gate applies it to every order and amendment in every gate state, and the host
+applies it to the orders at work when it stops a node or contains a position.
+
+- The closes that claim a position are every order the cache holds on the instrument's
+  closing side that is not closed, whatever its strategy and its reduce-only flag,
+  joined by client order id with the closes this node's gate let out and that have not
+  settled. Each counts at the larger of the two quantities. The order being judged is
+  left out of both.
+- A plain order only reduces when its quantity fits in the one open position less those
+  closes: a new order by its whole quantity, an amendment by the quantity it would
+  leave, and an order at work, judged by the host, by what is left of it against the
+  orders the host has already decided to keep.
+- The room is not proven, and the order counts as one that could add risk, when the cache
+  or a relevant order cannot be read, the instrument does not hold exactly one position,
+  a relevant order is sized in quote currency, a relevant order has an amendment in
+  flight that this gate did not register, or a native close on the instrument could not
+  be found in the cache afterwards. The last is logged as
+  `runner_native_close_unaccounted` and holds for the rest of the run. A reduce-only
+  order sized in quote currency still passes; it only leaves the plain room of its
+  instrument unprovable.
+- The host keeps orders in this order: the gate's claims for closes the cache does not
+  hold yet, then reduce-only orders, which are the protection to keep, then plain stops
+  that protect the position, then every other plain order, each group in the cache's
+  order. A plain stop therefore claims the position before a take-profit does, and a
+  take-profit that does not fit beside the stops is withdrawn.
+
+An amendment is counted at the larger of its two outcomes until the venue's answer can be
+shown to belong to it. NautilusTrader's amendment reports carry no request identity, so a
+report ends the wait only where nothing else could have produced it: the order was sent
+through this gate in this run, the report is not a reconciliation, its quantity equals
+the one asked for, and so do its price and trigger price where the report carries them,
+with no earlier request of the order asking the same. A rejection is taken as the answer
+only when every earlier request that went out ended with such an update. A report that
+cannot be attributed keeps the larger outcome until the order ends. While an amendment
+is in flight the order cannot be amended again, refused with `order_modification_pending`;
+it can always be cancelled. An amendment that produced no amendment event and leaves the
+cache showing no pending update, such as one the strategy turned down or one equal to
+the order, counts as not sent.
+
+### Account model
+
+The order gate acts on the account model of the deployment's connector:
+`ACCOUNT_MODEL_BY_CONNECTOR` (`src/custos/engines/nautilus/venues.py`) records `binance`,
+`okx` and `sodex` as spot, and `binance_perpetual`, `okx_perpetual`, `sodex_perpetual` and
+`papertrade` as margin. A connector with no recorded model cannot have the gate installed,
+and the deployment fails. A spot connector counts as spot only while the cache holds a
+cash account for its venue; missing, unreadable or of another type, it counts as margin
+and `runner_account_model_differs` is logged with the type read. The toolkit chooses its
+close form from the same cache account, so the two agree wherever it can be read; where
+they disagree the gate lets less out.
+
+### `preserve`
+
+Where a strategy of the node declares `rests_exchange_protection()` true, a `preserve`
+stop is confirmed only once what it keeps is covered by stops resting at the venue. A
+strategy that cannot answer is held to the promise. Each poll, in this order:
+
+1. calls the strategy's `repair_protection()`, if it has one, to place what is missing; a
+   failure is logged as `nt_shutdown_protection_repair_failed` and the poll goes on;
+2. reads the venue state again;
+3. judges the cover, per instrument: the instrument holds exactly one open position
+   (more than one is not covered, logged as `nt_position_protection_unjudged` with the
+   instrument), and stops on the closing side that are not pending a cancel or an
+   amendment, sized in base currency and reduce-only or of the position's own strategy
+   rest for all of it, a partly filled stop counting by what is left. Dust is ignored;
+4. withdraws the orders that could add risk. On an instrument that is not covered, every
+   plain closing order other than a stop is withdrawn as well, to leave room for the stop:
+   on a spot account a take-profit is a plain order and claims the same quantity.
+
+The stop is confirmed only where one reading shows both no order that could add risk and
+full cover. If the confirmation time runs out first, `nt_shutdown_preserve_unprotected` is
+logged at ERROR, with `can_place_protection`, `unprotected_instrument_count`,
+`node_ended` and `timeout_secs`, and the stop raises `EngineStopUnprotected`; a signed
+command reports `engine_stop_incomplete` with reason `position_unprotected`, is not
+applied and is tried again with the usual back-off. The strategy keeps placing the stops
+it is missing between attempts.
+
+The cover is not waited for, and the stop is confirmed with `nt_shutdown_preserve_unprotected`
+at ERROR, `can_place_protection=false` and the `reason_code`, only where no stop could be
+placed while this node runs: the order gate answers `opening_gate_superseded` (never
+released, and a newer command replaced it) or `awaiting_opening_release`. Nothing else
+exempts it, a gate that cannot be read included; a lost lease with the cover complete is
+confirmed as usual. While exempt, take-profits are not withdrawn for room.
+
+A strategy that does not declare it (`tick` mode, or a strategy outside the toolkit) is
+not held to cover and is not asked to repair. Where it keeps a position without full
+cover, `nt_shutdown_preserve_protection_unchecked` is logged at WARNING. The offline lane
+checks cover the same way and never meets the exemption.
+
+If the node's run ends while such a stop waits for cover, nothing can place the stops any
+more. The host remembers this for the instance, as it does a flatten cut short (below):
+every later stop, pause or archive fails with `position_unprotected` until a later run of
+the instance has been ready, and a stop that finds no node then logs
+`nt_stop_preserve_still_unprotected` and reports `stopped_gracefully` false.
+
+### `flatten`
 
 A `flatten` policy withdraws every resting order, protective ones included, before it
 closes. If it times out, fails or is cancelled while the node runs, the host calls
@@ -307,13 +438,22 @@ the strategy's `shutdown_incomplete()`, if it has one, which covers again what i
 held, and raises the failure unchanged. The stop placed there passes the order gate like
 any order that only reduces, a frozen breaker included, and only while the gate would let
 any order out: with the signed opening gate not released, cancels pass and neither the
-close nor that stop does. A later stop flattens anew.
+close nor that stop does. A later stop flattens anew. An order built and not sent yet is
+waited for as an unanswered one, and the close is asked for only once the cache holds no
+order that is not closed.
 
 **On the signed lane the close has to be admitted before protection is withdrawn.** A shut
 opening gate lets cancels pass and no order. So while anything is held, the host asks
 before every protective order it withdraws, and before the close, whether the gate would let
-a close out at that moment: the gate released, and the instance's signed command still
-the one the node was started for. Asking reads only; it neither opens the gate nor
+the close out at that moment, in the form it would take. A toolkit strategy answers
+`plans_plain_close(instrument_id)` for each instrument held: whether the close it would
+send now carries no `reduce_only`, on a cash account or as the one plain attempt a
+venue's refusal of the reduce-only form earned. Where any answer is yes the host asks the
+gate `close_refusal(plain=True)`, whether a plain reducing order may leave at all;
+otherwise `close_refusal()`, whether a reduce-only close may. A strategy that has
+`close_all_positions_with_fallback` and no `plans_plain_close` is taken to close plain, as
+is one whose answer raises (`nt_shutdown_close_form_unjudged`); NautilusTrader's own
+`close_all_positions` is reduce-only. Asking reads only; it neither opens the gate nor
 reserves anything. If the answer is no:
 
 - no further protective order is withdrawn, and the stop fails at once with
@@ -326,33 +466,71 @@ reserves anything. If the answer is no:
   withdrawn all the same, and with nothing held but resting orders the stop goes on as it
   does with the gate open.
 
-**A signed stop, pause, archive or replacement is itself a newer command, and it shuts the
-gate of the running node.** The node's orders and its cancels are both refused then:
+### A signed stop is itself a newer command
 
-- under a `flatten` policy with something held, the command fails at once in the way above,
-  for as long as something is held;
-- with an order that could add risk still at work, it cannot be withdrawn. The command fails
-  once its confirmation time has run out, under either policy and with nothing held as well.
-  The order may still fill, and no stop can be placed for what it opens;
-- under `preserve` with nothing but protective orders at work, the command passes and they
-  stay. So does a `flatten` with neither a position nor an order.
+A signed stop, pause, archive or replacement is recorded before the node is stopped, and
+it moves the gate to its own generation. The node is then in the retiring window described
+under [Signed opening preparation](#signed-opening-preparation), with these effects on its
+stop:
 
-Closing the position by hand, and cancelling the instance's orders at the venue, is what lets
-the command pass.
+| The node | The gate lets out | Its stop |
+|---|---|---|
+| Released on its own generation, margin account | cancels and reduce-only orders | `preserve` withdraws what could add risk and keeps the stops. `flatten` withdraws the orders, protective ones included, and sends a reduce-only close. Where the close would be plain, as after the venue refused the reduce-only form for this position, the gate answers `superseded_plain_order`: no protective order is withdrawn and the stop fails with `flatten_not_admitted` |
+| Released on its own generation, spot account | cancels, reduce-only orders, and plain reducing orders that fit the reduction capacity | as on a margin account; with the protective orders withdrawn, the plain close fits and leaves |
+| Never released (it waited for its release) | cancels only | `flatten` is stopped as under `preserve` (`nt_shutdown_flatten_left_as_preserve` with reason `opening_gate_superseded`), and `preserve` is confirmed without waiting for cover, as above. The stops that rest stay |
+| Holds no process lease, or a newer command named another spec | nothing, cancels included | the gate answers `execution_control_unavailable`. `flatten` fails with `flatten_not_admitted` before it withdraws anything; `preserve` cannot withdraw an order that could add risk, and where the strategy declares cover and something is held without it, every attempt fails with `position_unprotected` until the command's attempts run out |
+
+On a margin account only reduce-only orders leave in this window. A plain reducing order
+admitted beside a reduce-only one can be overtaken by it and then open the other side, and
+no local check proves that two separately admitted orders only reduce together; cancels and
+reduce-only orders do in any order of fills. A plain reducing order admitted before the
+newer command, still at work, can still be overtaken that way. The host judges it by the
+reduction capacity and withdraws it where the room is not proven, so the window lasts from
+the reduce-only order's admission until that cancel is confirmed. It is the same window
+as in normal running.
+
+The order gate's refusal reasons for this window, reported like any other refusal:
+
+| Reason | Meaning |
+|---|---|
+| `opening_gate_superseded` | anything but a cancel from a node that was never released before a newer command replaced it |
+| `superseded_plain_order` | a plain order, or an amendment of one, from a released node after a newer command, on a margin account; also the answer to `close_refusal(plain=True)` there |
+| `superseded_risk_increasing` | an order that could add risk, a plain reducing order that does not fit the capacity on a spot account, or an order list, after a newer command |
+| `order_modification_pending` | an amendment of an order that already has one in flight, in any gate state |
+
+The window does not cover the platform's Papertrade, which drains a signed stop by a path
+of its own.
 
 If the gate shuts after some protective orders were withdrawn, the strategy is asked to
 cover the position again and the gate refuses that too. **The position is then without the
 withdrawn stops until the gate opens**; the strategy asks again on every bar. The log and
 the error say how the position is left: `position_protected` is whether stops for all of it
-rested at the venue at that moment, read from the orders there, so that a stop tried again
-and the first one after a restart say it too. `protection_withdrawn` says only whether this
-stop withdrew any protective order itself.
+rested at the venue at that moment, judged as the cover of `preserve` is and read from the
+orders there, so that a stop tried again and the first one after a restart say it too.
+`protection_withdrawn` says only whether this stop withdrew any protective order itself.
 
 **A run that was never ready is not held to its `flatten`.** The gate is released to a run
 that was ready only, so the stop that cleans up after a failed start would be refused for
 good. Where such a run holds a position and no close would go out, it is stopped as under
 `preserve`, its stops left at the venue, and `nt_shutdown_flatten_left_as_preserve` is
 logged. A lane without that gate flattens it as it always did.
+
+**What remains a risk of the venue.** The host asks the order gate only; it cannot know
+whether the venue will take the close. Where the venue refuses a reduce-only close after the
+protection was withdrawn, the flatten fails with `nt_shutdown_flatten_unconfirmed` and
+`shutdown_incomplete()` places the stops again. A toolkit strategy in one of the modes that
+rest a stop at the venue (`exchange`, `hybrid`, `native_trailing`) answers a close refused
+for any reason that is not a server error by cancelling every order of the instrument and
+waiting for its repair to place the stops again; this is unchanged.
+
+`sl_tp_mode: strategy` is therefore deployed on testnet and live only where the venue has
+been shown to accept a reduce-only close while the strategy's stops rest, a table the
+toolkit keeps per connector, account kind, position mode and run environment
+([strategy toolkit contract](strategy-toolkit-contract.md#where-a-strategy-priced-stop-mode-may-run)).
+Elsewhere the strategy refuses its run declaration, and the host refuses the deployment with
+`EngineDeploymentRefused` and reason `strategy_venue_capability_not_registered` before the
+node is built: nothing has reached the venue, and what rests there stays as it is. The
+other three modes start where nothing was measured, with a WARNING.
 
 A strategy told of a flatten that was given up goes on as one that preserves its positions,
 in every stop mode: if its node ends after that, as when the runner's process does, its
@@ -382,10 +560,12 @@ was up and has been stopped in its turn as its policy says:
 - the offline lane reports its stop unhealthy and tries it again, and its shutdown ends with
   the outcome `flatten_unfinished` and a failing exit code.
 
-This is kept in memory. After a restart of the runner a stop of the instance is applied
-again as one whose process ended before it was confirmed, which does not say that the
-position was closed. Somebody who closed it at the venue by hand gets the instance stopped
-that way, or by running it once more.
+This is kept in memory, and so is a `preserve` stop's wait for cover that the end of the
+run cut short (`position_unprotected`). After a restart of the runner a stop of the
+instance is applied as one that found no node to stop, or whose process ended before it
+was confirmed, which does not say that the position was closed or covered. A restart is therefore no way to clear
+either: somebody who closed the position at the venue by hand, or placed its stops there,
+gets the instance stopped by running it once more.
 
 From the moment a stop takes the node until it has released it or given it back, the node
 is that stop's alone. A run that ends meanwhile, by itself, by a failure or cancelled,
