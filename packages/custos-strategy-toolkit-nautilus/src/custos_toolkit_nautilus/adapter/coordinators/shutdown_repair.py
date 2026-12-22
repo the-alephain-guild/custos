@@ -17,9 +17,10 @@ times.
   moves between its orders. A stop the venue refuses does not bring it nearer. Attempts
   refused here, before anything left, back off: ten seconds three times, then 20, 40, 80,
   160 and 300, and 300 after that, until an order leaves, the venue accepts a protective
-  order, the stops cover the position again, or the runner gives up a flatten. A venue that
-  accepts one brings the time back to ten seconds after the last attempt, and the
-  instrument's next look with it. Only ``False`` from ``submit_order`` is seen of a refusal,
+  order, the stops cover the position again, or the runner gives up a flatten. An order
+  that leaves brings the time back to ten seconds after it, also where an earlier order of
+  the same repair was refused; a venue that accepts one brings it back to ten seconds after
+  the last attempt. The instrument's next look moves with it. Only ``False`` from ``submit_order`` is seen of a refusal,
   not its reason, so a refusal for another reason does not shorten the wait.
 - **When the instrument is looked at next.** After every repair, whatever it did, while the
   stops the venue accepted do not cover the position (the runner's own test), a timer of the
@@ -226,7 +227,10 @@ class ShutdownRepair:
         counted = self._last_attempt.get(key) == attempt
         self._last_attempt[key] = attempt
         if not refused:
+            # An order left: the back-off starts again at ten seconds from this one, also
+            # where an earlier order of the same attempt was refused and pushed it out.
             self._refusals.pop(key, None)
+            self._bring_back(instrument_id, now_ns + REPAIR_INTERVAL_NS, look_again=False)
             return
         if counted:
             return
@@ -254,9 +258,19 @@ class ShutdownRepair:
             return
         s = self._strategy
         last_ns = self._last_attempt_ns.get(key, s.clock.timestamp_ns())
-        bound = last_ns + REPAIR_INTERVAL_NS
-        if self._next_submit_ns.get(key, 0) > bound:
+        self._bring_back(instrument_id, last_ns + REPAIR_INTERVAL_NS, look_again=True)
+
+    def _bring_back(self, instrument_id: InstrumentId, bound: int, *, look_again: bool) -> None:
+        """No wait the refusals of ``instrument_id`` had built up lasts past ``bound``: the
+        time the next repair may submit, and the instrument's next look with it. Its timer
+        is set again where that time moved, or wherever ``look_again``."""
+        key = str(instrument_id)
+        later = self._next_submit_ns.get(key, 0) > bound
+        if later:
             self._next_submit_ns[key] = bound
+        if not (later or look_again):
+            return
+        s = self._strategy
         name = timer_name(instrument_id)
         if name not in self._armed:
             return

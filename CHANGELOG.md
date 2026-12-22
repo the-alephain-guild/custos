@@ -197,8 +197,9 @@ become stricter for every strategy. Read these before upgrading:
     mode that rests them at the exchange, on every bar, on the runner's poll and on a
     timer of each instrument, at most every ten seconds per instrument and backing off
     to five minutes while its own order gate keeps refusing them, back to ten seconds
-    once the exchange accepts one. A stop whose submission failed before the engine held
-    it is placed again; one the engine holds is not sent twice. A flatten given up
+    once one leaves or the exchange accepts one. A stop whose submission failed before
+    the engine held it is placed again, also where the engine could not be asked just
+    then and is asked again later; one the engine holds is not sent twice. A flatten given up
     covers the position again at once in all these modes, not only in
     `sl_tp_mode: strategy`.
   - In `exchange`, `hybrid` and `native_trailing` the cover of a position is counted

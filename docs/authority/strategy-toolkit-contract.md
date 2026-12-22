@@ -402,7 +402,10 @@ times:
   before anything leaves back off: ten seconds three times, then 20, 40, 80, 160 and 300
   seconds, and 300 after that, from the fourth such attempt on logged as
   `shutdown_protection_refused_locally`. The back-off starts again at ten seconds once an
-  order leaves, the stops cover the position, or a flatten is given up. A venue that
+  order leaves, the stops cover the position, or a flatten is given up. An order that
+  leaves brings the time back to ten seconds after it, and the instrument's timer with it,
+  also where an earlier order of the same repair was refused and pushed the time out; that
+  it may never be answered does not keep the rest of the position waiting. A venue that
   accepts a protective order brings the time back to ten seconds after the last attempt,
   and the instrument's timer with it. Only `False` from `submit_order` is seen of a
   refusal, not its reason, so a refusal for another reason does not shorten the wait.
@@ -431,6 +434,9 @@ does not hold yet counts what it was sent for. A stop whose submission raised is
 by the cache, since NautilusTrader caches an order before it sends it: one the cache does
 not hold never left, is undone like a refusal and placed again by a later repair; one the
 cache holds may have left, stays tracked, is counted from the cache and is not sent again.
+Where the cache cannot be read just then, the stop may have left: it stays tracked and is
+not sent again at once, and the next count that can read the cache judges it again -- not
+held, it is let go and placed again; held, it counts as any other.
 A failure here is logged by the exception's type, not its text.
 
 ### A refusal of the reduce-only form belongs to one position

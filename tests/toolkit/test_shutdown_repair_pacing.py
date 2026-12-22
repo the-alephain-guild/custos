@@ -431,6 +431,86 @@ def test_the_stops_of_one_repair_are_one_attempt_however_the_clock_moves_between
     assert h._shutdown_repair.local_refusals(h.ctx.instrument_id) == 1
 
 
+@pytest.mark.parametrize("refused_first", [True, False], ids=["refused, then sent", "sent first"])
+def test_an_attempt_that_sends_one_stop_brings_the_next_back_to_ten_seconds(refused_first) -> None:
+    """Two slots short at once, and refused here attempt after attempt, so the repairs back
+    off. Then one repair has one stop refused and the other leave, and the venue does not
+    answer it. An order left: the slot still short is repaired ten seconds later, not after
+    the back-off the refusals had built up."""
+    h = slot_harness({"addon": Decimal("104")})
+    fill_entry(h, "1")
+    h.position.quantity = Decimal("1.5")
+    fill_entry(h, "0.5", slot="addon", price="110")
+    for order in stops(h):
+        reject(h, order)
+    h.now_ns += 40 * _S
+    h._shutdown_position_policy = "preserve"
+    key = h.ctx.instrument_id
+    repair = h._shutdown_repair
+
+    def refused(order) -> bool:
+        h.sent.append(order)
+        return _refused_locally(h, order)
+
+    h.submit_order = refused  # type: ignore[method-assign]
+    NautilusTradingStrategy.repair_protection(h)
+    while repair.local_refusals(key) < 5:
+        _poll(h, 0.2)
+    assert repair.next_submit_ns(key) == h.now_ns + 40 * _S, "backing off"
+    _unanswered(h)
+    in_attempt: list = []
+    times: list[int] = []
+
+    def mixed(order) -> bool | None:
+        in_attempt.append(order)
+        times.append(h.now_ns)
+        h.sent.append(order)
+        if (len(in_attempt) == 1) is refused_first:
+            return _refused_locally(h, order)
+        return None
+
+    h.submit_order = mixed  # type: ignore[method-assign]
+    while not in_attempt:
+        _poll(h, 0.2)
+    attempted_at = times[0]
+    assert len(in_attempt) == 2, "one stop per slot, both in this repair"
+    assert repair.local_refusals(key) == 0
+    assert repair.next_submit_ns(key) == attempted_at + 10 * _S
+    assert _repair_alerts(h) == {timer_name(key): attempted_at + 10 * _S}
+    _poll(h, 10.2)
+    assert len(in_attempt) == 3, "the slot still short gets its stop ten seconds later"
+
+
+def test_a_stop_sent_outside_a_repair_brings_the_next_look_back_as_well() -> None:
+    """Refused here attempt after attempt, the next look is minutes away. A protective order
+    of the instrument then leaves from outside a repair: the next look is ten seconds after
+    it, not where the back-off had put it, and repairs without a poll or a bar."""
+    h = _exchange()
+    key = h.ctx.instrument_id
+    repair = h._shutdown_repair
+
+    def refused(order) -> bool:
+        h.sent.append(order)
+        return _refused_locally(h, order)
+
+    h.submit_order = refused  # type: ignore[method-assign]
+    repair.repair(h.ctx)
+    while repair.local_refusals(key) < 8:
+        h.clock.advance(_POLL)
+    name = timer_name(key)
+    assert _repair_alerts(h) == {name: repair.next_submit_ns(key)}
+    assert repair.next_submit_ns(key) == h.now_ns + 300 * _S
+
+    h.now_ns += _S
+    repair.before_submit(key)
+    repair.after_submit(key, refused=False)
+    assert repair.next_submit_ns(key) == h.now_ns + 10 * _S
+    assert _repair_alerts(h) == {name: h.now_ns + 10 * _S}
+    sent = len(_sent_stops(h))
+    h.clock.advance(10 * _S)
+    assert len(_sent_stops(h)) == sent + 1, "the timer repaired it"
+
+
 @pytest.mark.parametrize("held", [False, True], ids=["never held", "held by the engine"])
 def test_a_stop_whose_submission_raised_is_placed_again_only_where_it_never_left(held) -> None:
     """The engine caches an order before it sends it. One that raised before the engine
@@ -459,3 +539,51 @@ def test_a_stop_whose_submission_raised_is_placed_again_only_where_it_never_left
     else:
         assert len(attempts) == 2, "it never left: placed again after ten seconds"
         assert attempts[1].quantity == first.quantity
+
+
+@pytest.mark.parametrize("held", [False, True], ids=["never held", "held by the engine"])
+def test_a_stop_whose_submission_raised_while_the_cache_could_not_be_read_is_judged_later(
+    held,
+) -> None:
+    """The submission raised, and the cache could not be read just then: the stop may have
+    left, so it stays counted and is not sent again at once. Once the cache can be read, it
+    is judged again. One the engine never held never left, and the next repair places it;
+    one the engine holds is not placed a second time."""
+    h = _exchange()
+    attempts: list[NS] = []
+    reads = h.cache.order
+    unreadable: list[bool] = []
+
+    def order(order_id):
+        if unreadable:
+            unreadable.clear()
+            raise RuntimeError("the cache could not be read")
+        return reads(order_id)
+
+    h.cache.order = order
+
+    def submit_order(submitted) -> bool | None:
+        attempts.append(submitted)
+        if len(attempts) == 1:
+            if not held:
+                h.orders.pop(submitted.client_order_id, None)
+            unreadable.append(True)
+            raise RuntimeError("submission failed")
+        h.sent.append(submitted)
+        return None
+
+    h.submit_order = submit_order  # type: ignore[method-assign]
+    h._shutdown_repair.repair(h.ctx)
+    (first,) = attempts
+    assert first.client_order_id in h.ctx.order_tracker.sl_order_ids, "it may have left"
+    _poll(h, 9.8)
+    assert attempts == [first], "not sent again at once"
+    _poll(h, 10.4)
+    if held:
+        assert attempts == [first], "the engine holds it: not sent again"
+        assert first.client_order_id in h.ctx.order_tracker.sl_order_ids
+    else:
+        assert len(attempts) == 2, "it never left: placed again once the cache could be read"
+        assert attempts[1].quantity == first.quantity
+        assert h.ctx.order_tracker.sl_order_ids == [attempts[1].client_order_id]
+        assert not h.ctx.order_tracker.submission_unknown(attempts[1].client_order_id)

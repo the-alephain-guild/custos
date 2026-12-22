@@ -275,13 +275,26 @@ class OrderReconciler:
         its open quantity. A modification not yet answered leaves the venue holding the
         quantity from before it, which is what the cache still says; counting nothing for
         it would add a whole duplicate stop on every repair. A stop the cache does not have
-        yet is on its way with what it was sent for."""
+        yet is on its way with what it was sent for -- unless its submission raised while
+        the cache could not be read: NautilusTrader caches an order before it sends it, so
+        one the cache, readable now, does not have never left. It is let go and covers
+        nothing, and the repair places the stop again."""
         s = self._strategy
         tracker = ctx.order_tracker
         order_ids = tracker.exchange_sl_order_ids if exchange_managed else tracker.sl_order_ids
         covered = Decimal("0")
         for order_id in order_ids:
             order = s.cache.order(order_id)
+            if tracker.submission_unknown(order_id):
+                if order is None:
+                    tracker.remove_order(order_id)
+                    s.log.warning(
+                        f"[{ctx.pair}] protective order whose submission raised was never "
+                        f"held (id={order_id}); its cover is released",
+                        color=LogColor.YELLOW,
+                    )
+                    continue
+                tracker.submission_judged(order_id)
             if order is None:
                 covered += tracker.protection_quantity_for(order_id)
             elif not (order.is_closed or order.is_pending_cancel):

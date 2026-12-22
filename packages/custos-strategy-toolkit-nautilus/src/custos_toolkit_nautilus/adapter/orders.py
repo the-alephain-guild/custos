@@ -53,6 +53,9 @@ class OrderTracker:
     _close_order_ids: list[ClientOrderId] = field(default_factory=list, repr=False)
     _exchange_sl_order_ids: list[ClientOrderId] = field(default_factory=list, repr=False)
     _protection_quantities: dict[ClientOrderId, Decimal] = field(default_factory=dict, repr=False)
+    # Protective orders whose submission raised while the cache could not be read: they
+    # may have left, and are judged again once the cache can say whether it holds them.
+    _submission_unknown: set[ClientOrderId] = field(default_factory=set, repr=False)
     _entry_order_id: ClientOrderId | None = field(default=None, repr=False)
     # Direction of the pending entry order: 1 = long, -1 = short, 0 = none. Lets callers
     # tell a trend-aligned pending entry from a stale opposite one.
@@ -262,6 +265,7 @@ class OrderTracker:
         self._close_order_ids = []
         self._exchange_sl_order_ids = []
         self._protection_quantities = {}
+        self._submission_unknown = set()
         self._closing_deadline_ns = 0
 
     # Full-close in-flight / cooldown gate.
@@ -383,8 +387,22 @@ class OrderTracker:
         if order_id in self._exchange_sl_order_ids:
             self._exchange_sl_order_ids.remove(order_id)
         self._protection_quantities.pop(order_id, None)
+        self._submission_unknown.discard(order_id)
         if self._entry_order_id is not None and self._entry_order_id == order_id:
             self.clear_entry_order()
+
+    def mark_submission_unknown(self, order_id: ClientOrderId) -> None:
+        """The submission of a tracked protective order raised, and whether it left could
+        not be read: it stays tracked until the cache can say."""
+        self._submission_unknown.add(order_id)
+
+    def submission_unknown(self, order_id: ClientOrderId) -> bool:
+        """Whether it is still to be judged if ``order_id`` left."""
+        return order_id in self._submission_unknown
+
+    def submission_judged(self, order_id: ClientOrderId) -> None:
+        """The cache holds ``order_id``: it left, or may have, and counts as any other."""
+        self._submission_unknown.discard(order_id)
 
     @property
     def sl_order_id(self) -> ClientOrderId | None:

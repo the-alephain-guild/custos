@@ -132,6 +132,9 @@ class SLTPCoordinator:
         caches an order before it sends it, so one the cache does not have never left:
         that is a refusal, and is undone like one. One the cache has may have left: its
         registration stays, its cover is read from the cache, and it is not sent again.
+        Where the cache cannot be read just then, the order may have left: its registration
+        stays and it is not sent again at once, but it is marked, and judged again by the
+        cache once that can be read (``OrderReconciler.covered_quantity``).
         """
         s = self._strategy
         s._shutdown_repair.before_submit(ctx.instrument_id)
@@ -142,6 +145,7 @@ class SLTPCoordinator:
                 held = s.cache.order(order.client_order_id) is not None
             except Exception:  # noqa: BLE001 — what cannot be read may have left
                 held = True
+                ctx.order_tracker.mark_submission_unknown(order.client_order_id)
             s._shutdown_repair.after_submit(ctx.instrument_id, refused=not held)
             if held:
                 raise
