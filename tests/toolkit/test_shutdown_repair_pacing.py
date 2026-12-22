@@ -230,6 +230,24 @@ def test_a_repair_that_submits_nothing_leaves_one_look_ahead_that_polls_do_not_m
     assert _repair_alerts(h) == alerts, "a poll does not put the look off"
 
 
+def test_a_stop_whose_cancel_is_under_way_is_no_cover_and_the_repair_fills_the_gap() -> None:
+    """It is about to be gone. Counted, the repair would place nothing until the venue
+    confirmed the cancel."""
+    h = _exchange()
+    leaving = h.order(
+        OrderType.STOP_MARKET,
+        quantity=h.instrument.make_qty(Decimal("1")),
+        order_side=OrderSide.SELL,
+        reduce_only=True,
+    )
+    leaving.is_pending_cancel = True
+    h.ctx.order_tracker.add_sl_order(leaving.client_order_id, Decimal("1"))
+    assert h._reconciler.covered_quantity(h.ctx, exchange_managed=False) == 0
+    h._shutdown_repair.repair(h.ctx)
+    (placed,) = _sent_stops(h)
+    assert placed.quantity == h.instrument.make_qty(Decimal("1"))
+
+
 _SECRET = "api_key=do-not-log-me"
 
 

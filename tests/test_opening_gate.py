@@ -1054,6 +1054,66 @@ async def test_a_node_without_a_process_lease_keeps_nothing_under_a_newer_comman
     assert runtime.boundary.close_refusal() == "execution_control_unavailable"
 
 
+class _ClaimedForPapertrade:
+    """A process lease as a Papertrade deployment holds it: the same claim, its spec's
+    connector ``papertrade``. Everything else is the lease's own."""
+
+    class _Context:
+        def __init__(self, context) -> None:
+            self._context = context
+
+        def __getattr__(self, name):
+            return getattr(self._context, name)
+
+        @property
+        def spec(self) -> dict:
+            return {**self._context.spec, "connector": "papertrade"}
+
+    def __init__(self, lease) -> None:
+        self._lease = lease
+
+    def __getattr__(self, name):
+        return getattr(self._lease, name)
+
+    @property
+    def context(self):
+        return self._Context(self._lease.context)
+
+
+async def test_a_papertrade_node_keeps_nothing_under_a_newer_command(retiring):
+    """Papertrade drains a signed stop through its own bounded path, so the order gate
+    gives it no retiring window: under a later command for the same spec it may not even
+    cancel, as with no lease at all."""
+    await record(retiring.store, signed_successor(2, "stopped"))
+    assert _verdict(retiring.boundary) == "superseded_released", "precondition: retiring"
+    retiring.gate._process_lease = _ClaimedForPapertrade(retiring.lease)
+    sent: list = []
+    retiring.order_gate.cancel(sent.append, "resting-entry")
+    assert retiring.order_gate.submit_order(sent.append, order("stop", reduce_only=True)) is False
+    assert sent == []
+    assert retiring.boundary.close_refusal() == "execution_control_unavailable"
+    assert retiring.boundary.close_refusal(plain=True) == "execution_control_unavailable"
+    assert "OpeningGateGenerationDiffers" in _refusal_cause(retiring.boundary)
+
+
+async def test_a_successor_marked_applied_ends_the_window_by_its_status_alone(retiring):
+    """A second line: production writes an applied successor together with its applied row,
+    whose higher generation ends the window first. The status ends it as well -- damaged
+    on purpose here, with no applied row moved."""
+    await record(retiring.store, signed_successor(2, "stopped"))
+    assert _verdict(retiring.boundary) == "superseded_released", "precondition: retiring"
+    _tamper(
+        retiring.store,
+        "desired_deployments",
+        "UPDATE desired_deployments SET desired_status='applied'",
+    )
+    sent: list = []
+    retiring.order_gate.cancel(sent.append, "resting-entry")
+    assert sent == []
+    assert retiring.boundary.close_refusal() == "execution_control_unavailable"
+    assert "has taken effect" in _refusal_cause(retiring.boundary)
+
+
 async def test_a_held_released_node_is_asked_for_a_close_under_a_newer_command(retiring):
     await record(retiring.store, signed_successor(2, "stopped"))
     assert retiring.boundary.close_refusal() is None
