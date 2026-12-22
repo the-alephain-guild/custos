@@ -68,6 +68,17 @@ class _Gate:
         if self.state != "released":
             raise RunnerOpeningGateClosed("awaiting_opening_release")
 
+    @contextmanager
+    def order_dispatch_control(self, verdicts):
+        # "superseded" here is a newer command the node may not act under at all: one
+        # without a process lease, or for another deployment spec.
+        with self.control_action():
+            token = verdicts.push("released" if self.state == "released" else "awaiting_release")
+            try:
+                yield verdicts.current
+            finally:
+                verdicts.pop(token)
+
     def defer_refusal(self, _callback) -> bool:
         return False
 

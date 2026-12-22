@@ -557,3 +557,71 @@ def test_unmeasured_venues_declare_no_refusal_classification(module_name: str) -
     assert module.cancel_rejection_kind("order rejected: OrderNotFound") is None
     assert module.cancel_rejection_kind("venue returned HTTP 429: {}") is None
     assert module.safety_request_budget() is None
+
+
+# ---- the account model the order gate acts on ------------------------------------------
+
+
+def test_every_wired_connector_and_papertrade_have_an_account_model() -> None:
+    from custos.engines.nautilus.venues import ACCOUNT_MODEL_BY_CONNECTOR, VENUE_BY_CONNECTOR
+
+    assert set(ACCOUNT_MODEL_BY_CONNECTOR) == set(VENUE_BY_CONNECTOR) | {"papertrade"}
+    assert ACCOUNT_MODEL_BY_CONNECTOR["papertrade"] == "margin"
+
+
+def test_the_account_models_agree_with_each_venue_modules_own_wiring() -> None:
+    from custos.engines.nautilus import venue_okx, venue_sodex
+    from custos.engines.nautilus.venues import account_model_for_connector
+
+    for connector, product in venue_binance._BINANCE_CONNECTORS.items():
+        assert account_model_for_connector(connector) == ("spot" if product == "spot" else "margin")
+    for connector, (_market, _venue, account_type) in venue_sodex._SODEX_CONNECTORS.items():
+        assert account_model_for_connector(connector) == (
+            "spot" if account_type == AccountType.CASH else "margin"
+        )
+    for connector in ("okx", "okx_perpetual"):
+        kind = venue_okx._type(_spec_for(connector))
+        assert account_model_for_connector(connector) == (
+            "spot" if kind == venue_okx.OKXInstrumentType.SPOT else "margin"
+        )
+
+
+def test_the_sandbox_account_type_agrees_with_the_account_model() -> None:
+    from custos.engines.nautilus.venues import VENUE_BY_CONNECTOR, account_model_for_connector
+
+    for connector in VENUE_BY_CONNECTOR:
+        module = _venue_modules()[connector]
+        config = module.build_exec_client_config_sandbox(
+            _spec_for(connector), _credential_for(connector), ["10_000 USDT"]
+        )
+        assert account_model_for_connector(connector) == (
+            "spot" if config.account_type == AccountType.CASH else "margin"
+        ), connector
+
+
+@pytest.mark.parametrize("mode", ["testnet", "live"])
+def test_the_real_binance_exec_config_names_no_account_type(mode: str) -> None:
+    """The model is taken from the connector because the live configs do not carry one."""
+    from custos.engines.nautilus.venues import order_gate_account_binding
+
+    for connector, expected in (
+        ("binance", ("spot", "BINANCE")),
+        ("binance_perpetual", ("margin", None)),
+    ):
+        builder = (
+            venue_binance.build_exec_client_config_testnet
+            if mode == "testnet"
+            else venue_binance.build_exec_client_config_live
+        )
+        config = builder(_spec_for(connector), _credential_for(connector))
+        assert isinstance(config, venue_binance.BinanceExecutionClientConfig)
+        assert getattr(config, "account_type", None) is None
+        assert order_gate_account_binding(connector) == expected
+
+
+def test_a_connector_is_matched_regardless_of_case_and_an_unknown_one_is_refused() -> None:
+    from custos.engines.nautilus.venues import account_model_for_connector
+
+    assert account_model_for_connector("BINANCE") == "spot"
+    with pytest.raises(NotImplementedError):
+        account_model_for_connector("kraken")

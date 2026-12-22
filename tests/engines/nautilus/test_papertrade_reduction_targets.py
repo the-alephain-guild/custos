@@ -147,6 +147,9 @@ class Boundary:
         # This tests the neutral dispatch ABI, not a signed platform deployment.
         pass
 
+    def require_order_verdict(self):
+        pass
+
     def before_dispatch(self, reservations):
         return True
 

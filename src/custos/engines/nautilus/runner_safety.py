@@ -50,6 +50,8 @@ from custos.core.execution_reservation_store import RunnerOpeningGateClosed
 from custos.core.log import get_logger
 from custos.core.order_reservation_boundary import (
     ExecutionControlUnavailable,
+    OrderGateRefusal,
+    ReductionClaims,
     RunnerReservationBoundary,
     RunnerRiskIncreaseFrozenError,
     runner_command_id,
@@ -142,8 +144,17 @@ def _as_native(construct: Callable[[Any], Any], value: Any, *, field: str) -> An
 class NautilusCachedOrderSemantics:
     """Calculate venue-aware notionals from the canonical Nautilus cache."""
 
-    def __init__(self, cache: Any) -> None:
+    def __init__(
+        self, cache: Any, *, account_model: str = "margin", venue: str | None = None
+    ) -> None:
+        if account_model not in {"spot", "margin"}:
+            raise ValueError("account model must be spot or margin")
+        if account_model == "spot" and not venue:
+            raise ValueError("a spot account model names the venue its cache account is on")
         self._cache = cache
+        self._account_model = account_model
+        self._venue = venue
+        self._account_mismatch_reported: str | None = None
 
     @property
     def canonical_cache(self) -> Any:
@@ -268,21 +279,202 @@ class NautilusCachedOrderSemantics:
     def modified_order_is_risk_reducing(
         self,
         intent: Any,
-        already_reducing: Decimal = Decimal(0),
+        claims: ReductionClaims | None = None,
     ) -> bool:
         """Whether the order would still only reduce exposure after this modification.
 
         The judgement has to be made against the order the amendment would leave,
         not the one the cache holds now. Reading the resting quantity here is how a
         legitimate close of a long 1 could be amended to sell 2 and open a short
-        without passing the freeze check or reserving anything.
+        without passing the freeze check or reserving anything. The amended order is
+        left out of both the cache side and the local claims, and its whole new
+        quantity is compared with what the rest leaves.
         """
         order = self._require_cached_order(intent)
-        return self._reduces_exposure(
+        return self._fits_remaining(
             order,
             self.modified_order_quantity(intent),
-            already_reducing,
+            claims or ReductionClaims(),
+            exclude=str(order.client_order_id),
         )
+
+    def modification_request(self, intent: Any) -> tuple[Decimal, Decimal | None, Decimal | None]:
+        """Quantity, price and trigger the amendment asks for; what it omits stays as is.
+
+        That is also how the venue adapters fill an omitted field, so a report of the
+        amendment's outcome can be compared with these values."""
+        order = self._require_cached_order(intent)
+        quantity = intent.quantity if intent.quantity is not None else order.quantity
+        price = intent.price if intent.price is not None else getattr(order, "price", None)
+        trigger = (
+            intent.trigger_price
+            if intent.trigger_price is not None
+            else getattr(order, "trigger_price", None)
+        )
+        return (
+            _decimal(quantity, field="modified order quantity"),
+            None if price is None else _decimal(price, field="modified order price"),
+            None if trigger is None else _decimal(trigger, field="modified order trigger"),
+        )
+
+    @staticmethod
+    def update_report(event: Any) -> tuple[Decimal, Decimal | None, Decimal | None]:
+        """Quantity, price and trigger an ``OrderUpdated`` reports."""
+        price = event.price
+        trigger = event.trigger_price
+        return (
+            _decimal(event.quantity, field="updated order quantity"),
+            None if price is None else _decimal(price, field="updated order price"),
+            None if trigger is None else _decimal(trigger, field="updated order trigger"),
+        )
+
+    @staticmethod
+    def event_is_reconciliation(event: Any) -> bool:
+        flag = event.reconciliation
+        if type(flag) is not bool:
+            raise RuntimeError("order event reconciliation flag is not a boolean")
+        return flag
+
+    @staticmethod
+    def order_is_reduce_only(order: Any) -> bool:
+        return order.is_reduce_only is True
+
+    @staticmethod
+    def order_is_pending_update(order: Any) -> bool:
+        flag = order.is_pending_update
+        if type(flag) is not bool:
+            raise RuntimeError("order pending-update flag is not a boolean")
+        return flag
+
+    @staticmethod
+    def order_is_closed(order: Any) -> bool:
+        return bool(order.is_closed)
+
+    @staticmethod
+    def order_filled_quantity(order: Any) -> Decimal:
+        return _decimal(order.filled_qty, field="order filled quantity")
+
+    def instrument_order_ids(self, instrument_id: Any) -> frozenset[str]:
+        """Every order id the cache holds for an instrument, open or not."""
+        return frozenset(
+            str(order.client_order_id) for order in self._cache.orders(instrument_id=instrument_id)
+        )
+
+    def has_open_position(self, instrument_id: Any) -> bool:
+        return bool(tuple(self._cache.positions_open(instrument_id=instrument_id)))
+
+    def effective_account_model(self) -> str:
+        """The account model the order gate acts on: ``spot`` or ``margin``.
+
+        A connector that settles as margin is margin. One that settles as spot is spot
+        only while the cache holds a cash account for its venue; missing, unreadable or
+        of another type, it is treated as margin -- the model that lets less out. The
+        toolkit reads the same cache account to choose its close form, so the two agree
+        wherever the cache can be read."""
+        if self._account_model != "spot":
+            return "margin"
+        try:
+            from nautilus_trader.model import AccountType, Venue
+
+            account = self._cache.account_for_venue(Venue(str(self._venue)))
+            observed = None if account is None else account.account_type
+            if observed == AccountType.CASH:
+                return "spot"
+        except Exception:  # noqa: BLE001 - an unreadable account is never cash
+            observed = "unavailable"
+        self._report_account_model_differs(observed)
+        return "margin"
+
+    def _report_account_model_differs(self, observed: Any) -> None:
+        text = "unavailable" if observed is None else str(observed)
+        if text == self._account_mismatch_reported:
+            return
+        self._account_mismatch_reported = text
+        _log.warning(
+            "runner_account_model_differs",
+            connector_account_model=self._account_model,
+            cache_account_type=text,
+        )
+
+    def reduction_capacity(
+        self,
+        instrument_id: Any,
+        claims: ReductionClaims,
+        *,
+        target_order_id: str | None = None,
+        ahead: frozenset[str] | None = None,
+    ) -> Decimal | None:
+        """What is left of the one open position after the closes already resting.
+
+        The resting closes are every not-closed order in the cache on the closing side
+        -- whatever strategy and reduce-only flag, ``INITIALIZED`` included -- joined by
+        order id with what this boundary claimed; each counts at the larger of its
+        cached unfilled quantity and the boundary's claim. ``target_order_id`` is left
+        out of both. With ``ahead`` only those orders count, as when a host judges one
+        resting order against the ones it already keeps.
+
+        ``None`` means the room cannot be proven: the cache or a relevant order cannot
+        be read, the instrument does not hold exactly one position, a relevant order is
+        sized in quote currency, a relevant order has an amendment in flight that this
+        boundary did not register, or a native close on it went unaccounted."""
+        if claims.unprovable:
+            return None
+        try:
+            positions = tuple(self._cache.positions_open(instrument_id=instrument_id))
+            if len(positions) != 1:
+                return None
+            position = positions[0]
+            if bool(position.is_closed) or bool(position.is_long) == bool(position.is_short):
+                return None
+            closing = "sell" if bool(position.is_long) else "buy"
+            held = _decimal(position.quantity, field="open position quantity")
+            counted: dict[str, Decimal] = {}
+            for order in self._cache.orders(instrument_id=instrument_id):
+                client_order_id = str(order.client_order_id)
+                if bool(order.is_closed) or _order_side(order) != closing:
+                    continue
+                if client_order_id == target_order_id:
+                    continue
+                if ahead is not None and client_order_id not in ahead:
+                    continue
+                if bool(order.is_quote_quantity):
+                    return None
+                if (
+                    self.order_is_pending_update(order)
+                    and client_order_id not in claims.registered_modifications
+                ):
+                    return None
+                counted[client_order_id] = self.resting_quantity(order)
+            for client_order_id, quantity in claims.by_order.items():
+                if client_order_id == target_order_id:
+                    continue
+                counted[client_order_id] = max(counted.get(client_order_id, Decimal(0)), quantity)
+        except Exception:  # noqa: BLE001 - an unreadable cache proves no room
+            return None
+        return held - sum(counted.values(), Decimal(0))
+
+    def _fits_remaining(
+        self, order: Any, quantity: Decimal, claims: ReductionClaims, *, exclude: str
+    ) -> bool:
+        """Whether a plain order of ``quantity`` fits in the room the others leave."""
+        if self.order_is_reduce_only(order):
+            return True
+        if bool(order.is_quote_quantity):
+            return False
+        positions = tuple(self._cache.positions_open(instrument_id=order.instrument_id))
+        if len(positions) != 1:
+            return False
+        position = positions[0]
+        if bool(position.is_closed) or str(position.strategy_id) != str(order.strategy_id):
+            return False
+        side = _order_side(order)
+        if not (
+            (side == "buy" and bool(position.is_short))
+            or (side == "sell" and bool(position.is_long))
+        ):
+            return False
+        room = self.reduction_capacity(order.instrument_id, claims, target_order_id=exclude)
+        return room is not None and quantity > 0 and quantity <= room
 
     def _require_cached_order(self, intent: Any) -> Any:
         order = self._cache.order(intent.client_order_id)
@@ -345,20 +537,22 @@ class NautilusCachedOrderSemantics:
     def order_is_risk_reducing(
         self,
         order: Any,
-        already_reducing: Decimal = Decimal(0),
+        claims: ReductionClaims | None = None,
     ) -> bool:
         """Whether this order only reduces exposure that is actually still there.
 
-        ``already_reducing`` is the quantity other accepted-but-unsettled plain
-        closes have already claimed on this instrument. Without it each order is
-        judged against the whole open position -- so two closes for the full size
-        both read as reducing, both skip the freeze check and the reservation, and
-        the second one opens the opposite side.
+        A reduce-only order does by the venue's guarantee. A plain one does when its
+        whole quantity fits in what the closes already resting leave of the position
+        (:meth:`reduction_capacity`). Without that each order is judged against the
+        whole open position -- so two closes for the full size both read as reducing,
+        both skip the freeze check and the reservation, and the second one opens the
+        opposite side.
         """
-        return self._reduces_exposure(
+        return self._fits_remaining(
             order,
             _decimal(order.quantity, field="plain close quantity"),
-            already_reducing,
+            claims or ReductionClaims(),
+            exclude=str(order.client_order_id),
         )
 
     def resting_quantity(self, order: Any) -> Decimal:
@@ -431,8 +625,12 @@ class NautilusCachedOrderSemantics:
         return quantity > 0 and quantity <= remaining
 
     def event_is_risk_reducing(self, event: Any) -> bool:
+        """How a fill on an order this gate did not judge is booked; unchanged by the
+        capacity rule, which governs what may leave and not what has already filled."""
         order = self._cache.order(event.client_order_id)
-        return order is not None and self.order_is_risk_reducing(order)
+        return order is not None and self._reduces_exposure(
+            order, _decimal(order.quantity, field="plain close quantity"), Decimal(0)
+        )
 
     def event_exposure_source_order_id(self, event: Any) -> str | None:
         position_id = getattr(event, "position_id", None)
@@ -636,8 +834,28 @@ def _serialized_dispatch(method):
                 stack.enter_context(self._boundary.dispatch_control())
                 if self._startup_check is not None:
                     self._startup_check()
+            except RunnerOpeningGateClosed as error:
+                stack.close()
+                self._dispatch_refusal(method.__name__, args, error.reason_code)
+                return False if method.__name__ in {SUBMIT_ORDER, SUBMIT_ORDER_LIST} else None
+            except ExecutionControlUnavailable:
+                stack.close()
+                _log.warning("runner_execution_control_refused", operation=method.__name__)
+                self._dispatch_refusal(method.__name__, args, _CONTROL_REJECTION_REASON)
+                return False if method.__name__ in {SUBMIT_ORDER, SUBMIT_ORDER_LIST} else None
+            except Exception as error:
+                stack.close()
+                # Unknown boundary failures are visible refusals, never permission
+                # and never the normal awaiting-release outcome.
+                self._dispatch_refusal(
+                    method.__name__, args, self._reservation_refusal_reason(error)
+                )
+                return False if method.__name__ in {SUBMIT_ORDER, SUBMIT_ORDER_LIST} else None
+            # The verdict decides here, outside the try above that would rename a closed
+            # gate as an unavailable one. Cancels pass every verdict.
+            try:
                 if method.__name__ != "cancel":
-                    self._boundary.assert_opening_released()
+                    self._boundary.require_order_verdict()
             except RunnerOpeningGateClosed as error:
                 stack.close()
                 self._dispatch_refusal(method.__name__, args, error.reason_code)
@@ -874,15 +1092,18 @@ class RunnerSafetyOrderGate:
             # nothing itself, and there is no such event any more.
             self._refuse_modification(intent, self._reservation_refusal_reason(exc), exc=exc)
             return None
+        # Events for the order during the call are what show whether the amendment left;
+        # the boundary decides after the call, on success and on failure alike. A
+        # failure after the venue saw the amendment is not a reason to give back the
+        # larger outcome it may still have.
+        self._boundary.begin_modification_call(modification)
         try:
-            return modify(client_order_id, quantity, price, trigger_price, *args, **kwargs)
+            result = modify(client_order_id, quantity, price, trigger_price, *args, **kwargs)
         except Exception:
-            self._compensate(
-                lambda: self._boundary.rollback_modify(
-                    modification, event_id=runner_command_id(intent)
-                )
-            )
+            self._compensate(lambda: self._boundary.end_modification_call(modification))
             raise
+        self._compensate(lambda: self._boundary.end_modification_call(modification))
+        return result
 
     def _compensate(self, rollback: Callable[[], None]) -> None:
         try:
@@ -942,7 +1163,10 @@ class RunnerSafetyOrderGate:
         if not self._control_allows_action():
             return None
         if self._native_close_reduces(args, kwargs, flag_index=4):
-            return close(*args, **kwargs)
+            position = args[0] if args else kwargs.get("position")
+            return self._accounted_native_close(
+                close, getattr(position, "instrument_id", None), args, kwargs
+            )
         return self._refuse_plain_native_close(CLOSE_POSITION)
 
     @_serialized_dispatch
@@ -953,8 +1177,27 @@ class RunnerSafetyOrderGate:
         if not self._control_allows_action():
             return None
         if self._native_close_reduces(args, kwargs, flag_index=5):
-            return close(*args, **kwargs)
+            instrument_id = args[0] if args else kwargs.get("instrument_id")
+            return self._accounted_native_close(close, instrument_id, args, kwargs)
         return self._refuse_plain_native_close(CLOSE_ALL_POSITIONS)
+
+    def _accounted_native_close(self, close, instrument_id, args: tuple, kwargs: dict):
+        """Let a reduce-only native close out, and see whether the cache now shows it.
+
+        Its order never passes ``submit_order``, so it is counted by the cache alone; if
+        the cache cannot show it, the room on that instrument stays unprovable."""
+        before = (
+            self._boundary.native_close_snapshot(instrument_id)
+            if instrument_id is not None
+            else None
+        )
+        try:
+            result = close(*args, **kwargs)
+        except Exception:
+            self._boundary.native_close_unaccounted(instrument_id, "native_close_failed")
+            raise
+        self._boundary.native_close_returned(instrument_id, before)
+        return result
 
     @staticmethod
     def _native_close_reduces(args: tuple, kwargs: dict, *, flag_index: int) -> bool:
@@ -1114,6 +1357,8 @@ class RunnerSafetyOrderGate:
 
     @staticmethod
     def _reservation_refusal_reason(exc: Exception) -> str:
+        if isinstance(exc, OrderGateRefusal):
+            return exc.reason_code
         if isinstance(exc, RunnerStateAuthorityError):
             return _POLICY_REJECTION_REASON
         if isinstance(exc, RunnerRiskIncreaseFrozenError):
@@ -1186,11 +1431,16 @@ def install_recorded_order_gate(
     recorder: ExecutionRefusalRecorder | None,
     on_recording_failure: Callable[[str], None],
     client_order_id_len_limit: int | None,
+    account_model: str,
+    venue: str | None,
     client_order_id_validator: Callable[[str], bool] | None = None,
 ) -> None:
+    """Install the gate with the account model the deployment's connector settles in."""
     if recorder is None:
         raise RuntimeError("runner safety gate requires an execution recorder")
-    boundary.bind_runtime(semantics=NautilusCachedOrderSemantics(cache))
+    boundary.bind_runtime(
+        semantics=NautilusCachedOrderSemantics(cache, account_model=account_model, venue=venue)
+    )
 
     def record(refusal: OrderRefusal) -> None:
         recorder.record_local_refusal(

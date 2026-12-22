@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Protocol
@@ -21,6 +22,38 @@ class RunnerOpeningGateClosed(RuntimeError):
     def __init__(self, reason_code: str) -> None:
         self.reason_code = reason_code
         super().__init__(reason_code)
+
+
+SUPERSEDED_RELEASED = "superseded_released"
+SUPERSEDED_UNRELEASED = "superseded_unreleased"
+SUPERSEDED_VERDICTS = frozenset({SUPERSEDED_RELEASED, SUPERSEDED_UNRELEASED})
+
+
+class OrderGateVerdicts(threading.local):
+    """The order gate's verdicts for the actions this thread is inside, innermost last.
+
+    Per thread because a reentrant action reuses this thread's control connection: a
+    native cancel that publishes a callback synchronously runs the callback's orders
+    inside the same transaction. Another thread sees its own empty stack and waits for
+    the writer lock to judge for itself. Each frame carries a token, so a scope that
+    tries to pop someone else's frame is an error, not a silent restore."""
+
+    def __init__(self) -> None:
+        self.frames: list[tuple[object, str]] = []
+
+    def push(self, verdict: str) -> object:
+        token = object()
+        self.frames.append((token, verdict))
+        return token
+
+    def pop(self, token: object) -> None:
+        if not self.frames or self.frames[-1][0] is not token:
+            raise RunnerStateAuthorityError("order gate verdict scope is out of order")
+        self.frames.pop()
+
+    @property
+    def current(self) -> str | None:
+        return self.frames[-1][1] if self.frames else None
 
 
 class PlatformOpeningGate:
@@ -74,6 +107,32 @@ class PlatformOpeningGate:
             else:
                 with self._process_lease.dispatch_control(connection):
                     yield
+
+    @contextmanager
+    def order_dispatch_control(self, verdicts: OrderGateVerdicts):
+        """Hold one order-gate action and say what the gate may let out during it.
+
+        Used by the reservation boundary alone. Every other reader keeps the strict
+        :meth:`control_action` and :meth:`assert_released`. The verdict is pushed for the
+        innermost scope only and popped before the lease's closing check, the commit
+        and the commit callbacks: an action started from any of those is judged again.
+        """
+        with self._store.opening_control_action(self.authority, order_gate=True) as connection:
+            verdict = self._store._order_gate_verdict(
+                connection, self.authority, self._process_lease
+            )
+            if self._process_lease is None:
+                hold = nullcontext()
+            elif verdict in SUPERSEDED_VERDICTS:
+                hold = self._process_lease.retiring_dispatch_control(connection)
+            else:
+                hold = self._process_lease.dispatch_control(connection)
+            with hold:
+                token = verdicts.push(verdict)
+                try:
+                    yield verdict
+                finally:
+                    verdicts.pop(token)
 
     def defer_refusal(self, callback: Callable[[], None]) -> bool:
         return self._store.defer_opening_control_callback(callback)

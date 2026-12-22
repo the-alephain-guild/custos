@@ -576,6 +576,41 @@ def require_permission(identity, connection, authority, lease=None):
     )
 
 
+def node_permission_is_valid(identity, connection, authority, lease, fingerprint) -> bool:
+    """Whether this process was released on its own generation, after a later command.
+
+    ``require_permission`` binds a permission to the current desired command, which a
+    later command has replaced, so this binds it to the node's own running command
+    instead. No row for this owner means the process was never released: a restarted
+    process has a new owner and never inherits its predecessor's release. A row that
+    exists but does not match, or cannot be verified, raises; it is never read as
+    "never released"."""
+    from custos.core.runner_fact import RunnerStateAuthorityError
+
+    row = connection.execute(
+        "SELECT permission.*,ack.signed_fact_batch,ack.fact_batch_id,ack.account_identity,"
+        "ack.observation,ack.generation AS original_generation "
+        "FROM runner_opening_permissions permission JOIN runner_opening_acknowledgements ack "
+        "USING(release_id) "
+        "WHERE permission.instance_id=? AND permission.generation=? AND permission.owner_id=?",
+        (str(authority.deployment_instance_id), authority.generation, str(lease.owner_id)),
+    ).fetchone()
+    if row is None:
+        if connection.execute(
+            "SELECT 1 FROM runner_opening_permissions "
+            "WHERE instance_id=? AND generation=? AND owner_id=?",
+            (str(authority.deployment_instance_id), authority.generation, str(lease.owner_id)),
+        ).fetchone():
+            raise RunnerStateAuthorityError("opening permission has no retained acknowledgement")
+        return False
+    if row["process_epoch"] != lease.process_epoch or row["command_fingerprint"] != fingerprint:
+        raise RunnerStateAuthorityError("opening permission differs from the retiring process")
+    ack = dict(row)
+    ack["generation"] = row["original_generation"]
+    _verified_ack(identity, ack)
+    return True
+
+
 def rebind(store, lease, manifest, observation, owner=None):
     from custos.core.runner_fact import RunnerStateAuthorityError
     from custos.core.utc_time import render_utc_nanos, utc_timestamp_key

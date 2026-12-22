@@ -766,6 +766,15 @@ class RunnerStateAuthorityError(RunnerFactError):
     """A durable instance is being addressed through a different authority."""
 
 
+class OpeningGateGenerationDiffers(RunnerStateAuthorityError):
+    """The opening gate and desired command now name another generation or identity.
+
+    The order gate is the one caller that looks further: a node whose own command was
+    replaced by a later one for the same deployment spec may still cancel and reduce
+    until that command takes effect. Every other caller treats this as the refusal it
+    always was."""
+
+
 class RunnerOpeningReleaseAwaitingAcknowledgement(RunnerStateAuthorityError):
     """The account matches the command and must remain closed pending acknowledgement."""
 
@@ -6348,10 +6357,21 @@ class RunnerStateStore:
 
     @contextmanager
     def opening_control_action(
-        self, authority: EngineLifecycleAuthority, *, observation_owner=None
+        self,
+        authority: EngineLifecycleAuthority,
+        *,
+        observation_owner=None,
+        order_gate: bool = False,
     ):
-        """Serialize an outbound action with durable desired-command retirement."""
+        """Serialize an outbound action with durable desired-command retirement.
+
+        ``order_gate`` is passed by the order gate alone. It judges the node itself, as
+        its first step inside the same transaction, with :meth:`_order_gate_verdict`;
+        that judgement is the strict one plus the window a later command for the same
+        spec leaves open, so the strict check is not repeated here."""
         control = self._outbox._opening_control
+        if order_gate and observation_owner is not None:
+            raise RunnerStateAuthorityError("an order action carries no opening observation")
         if control.connection is not None:
             if observation_owner is not None:
                 raise RunnerStateAuthorityError(
@@ -6360,13 +6380,15 @@ class RunnerStateStore:
             # Native cancellation publishes callbacks synchronously. A callback
             # must recheck authority using this same transaction, not wait for
             # its own thread's outer SQLite writer lock.
-            self._opening_gate_state(control.connection, authority)
+            if not order_gate:
+                self._opening_gate_state(control.connection, authority)
             yield control.connection
             return
         with self._platform_control_writer(
             authority, commit_risk_breach=observation_owner is None
         ) as connection:
-            self._opening_gate_state(connection, authority)
+            if not order_gate:
+                self._opening_gate_state(connection, authority)
             with (
                 observation_owner.hold(authority)
                 if observation_owner is not None
@@ -6483,7 +6505,7 @@ class RunnerStateStore:
             "generation": authority.generation,
         }
         if any(desired[key] != value or gate[key] != value for key, value in expected.items()):
-            raise RunnerStateAuthorityError("opening gate differs from current signed authority")
+            raise OpeningGateGenerationDiffers("opening gate differs from current signed authority")
         if gate["command_fingerprint"] != desired["command_fingerprint"]:
             raise RunnerStateAuthorityError("opening gate differs from current command fingerprint")
         document = json.loads(desired["canonical_command"])
@@ -6510,6 +6532,141 @@ class RunnerStateStore:
                 require_permission(self._identity, connection, authority, process_lease)
                 return "released"
         return str(gate["state"])
+
+    def _order_gate_verdict(
+        self,
+        connection: sqlite3.Connection,
+        authority: EngineLifecycleAuthority,
+        process_lease=None,
+    ) -> str:
+        """What the order gate may let a node send, judged inside its control transaction.
+
+        The strict gate state comes first and is returned as it is. Only when the gate
+        and desired command have moved to another generation does this look further: a
+        node holding its own process lease, whose deployment spec a later signed command
+        kept, may still cancel and reduce until that command takes effect. Whether it was
+        ever released on its own generation decides between the two retiring verdicts.
+        Anything that cannot be proven is the refusal the strict check raised.
+        """
+        try:
+            return self._opening_gate_state(connection, authority, process_lease)
+        except OpeningGateGenerationDiffers:
+            if process_lease is None or process_lease.authority != authority:
+                raise
+            if process_lease.context.spec.get("connector") == "papertrade":
+                # Papertrade drains a signed stop through its own bounded path.
+                raise
+            fingerprint = self._require_retiring_successor(connection, authority)
+            from custos.core.opening_release_state import node_permission_is_valid
+
+            if node_permission_is_valid(
+                self._identity, connection, authority, process_lease, fingerprint
+            ):
+                return "superseded_released"
+            return "superseded_unreleased"
+
+    def _require_retiring_successor(
+        self, connection: sqlite3.Connection, original: EngineLifecycleAuthority
+    ) -> str:
+        """Prove that a later command for this node's spec is recorded and not yet in effect.
+
+        Returns the fingerprint of the node's own running command. The window ends, and
+        this raises, once the later command is applied, once a still later applied
+        generation exists, or when the later command names another spec. Every other
+        inconsistency raises as well: nothing here is a reason to keep a node trading.
+        """
+        instance = str(original.deployment_instance_id)
+        desired_row = connection.execute(
+            "SELECT * FROM desired_deployments WHERE deployment_instance_id = ?", (instance,)
+        ).fetchone()
+        gate = connection.execute(
+            "SELECT * FROM runner_opening_gate WHERE deployment_instance_id = ?", (instance,)
+        ).fetchone()
+        if desired_row is None or gate is None:
+            raise RunnerStateDurabilityError("opening gate or signed desired command is missing")
+        desired = self._platform_verified_desired(connection, original.deployment_instance_id)
+        command = desired.command
+        if not _is_same_spec_successor(
+            command, original, tenant_id=self._tenant_id, runner_id=self._runner_id
+        ):
+            raise OpeningGateGenerationDiffers("opening gate differs from current signed authority")
+        expected = {
+            "tenant_id": command.tenant_id,
+            "trading_mode": command.trading_mode,
+            "runner_id": str(command.runner_id),
+            "deployment_spec_id": str(command.deployment_spec_id),
+            "deployment_spec_digest": command.deployment_spec_digest,
+            "generation": command.generation,
+        }
+        if (
+            any(desired_row[key] != value or gate[key] != value for key, value in expected.items())
+            or gate["command_fingerprint"] != desired.command_fingerprint
+            or desired_row["command_fingerprint"] != desired.command_fingerprint
+            or gate["state"]
+            != ("awaiting_release" if command.lifecycle_state == "running" else "revoked")
+        ):
+            raise RunnerStateAuthorityError("opening gate differs from its later signed command")
+        status = desired_row["desired_status"]
+        if status == "applied":
+            raise OpeningGateGenerationDiffers("the later signed command has taken effect")
+        if status not in {"recorded", "quarantined"}:
+            raise RunnerStateDurabilityError("the later signed command has an invalid status")
+        lifecycle = connection.execute(
+            "SELECT lifecycle_state, command_fingerprint FROM runner_opening_lifecycle "
+            "WHERE instance_id = ? AND generation = ?",
+            (instance, original.generation),
+        ).fetchone()
+        if lifecycle is None or lifecycle["lifecycle_state"] != "running":
+            raise RunnerStateAuthorityError("a retiring node has no running command history")
+        fingerprint = str(lifecycle["command_fingerprint"])
+        applied = connection.execute(
+            "SELECT generation, command_fingerprint, deployment_spec_id, deployment_spec_digest "
+            "FROM applied_deployments WHERE deployment_instance_id = ?",
+            (instance,),
+        ).fetchone()
+        if applied is not None:
+            # Applied generations only move forward, and only an applied outcome moves
+            # them. A node may have been released before its own row was written.
+            if applied["generation"] > original.generation:
+                raise OpeningGateGenerationDiffers("a later applied command replaced this node")
+            if applied["generation"] == original.generation and (
+                applied["command_fingerprint"] != fingerprint
+                or applied["deployment_spec_id"] != str(original.deployment_spec_id)
+                or applied["deployment_spec_digest"] != original.deployment_spec_digest
+            ):
+                raise RunnerStateAuthorityError(
+                    "the applied command at this generation is not the node's own"
+                )
+        return fingerprint
+
+    def retiring_snapshot_on_control(
+        self, connection: sqlite3.Connection, context: PlatformProcessContext
+    ) -> PlatformProcessSnapshot:
+        """The process snapshot of a retiring node, under the context it was claimed with.
+
+        The current desired command belongs to the later generation, so the ordinary
+        snapshot cannot be built for this node. This keeps the original context and
+        proves instead that the later command keeps its spec and has not taken effect."""
+        if connection is None or connection is not self._outbox._opening_control.connection:
+            raise PlatformFenceError("platform_storage_identity_invalid")
+        try:
+            storage = self._outbox._platform_storage_snapshot_on(
+                connection, self._outbox.path.lstat()
+            )
+        except (OSError, sqlite3.Error, ValueError, TypeError) as error:
+            raise PlatformFenceError("platform_storage_unavailable") from error
+        try:
+            self._require_retiring_successor(connection, context.authority)
+        except (
+            RunnerStateAuthorityError,
+            RunnerStateDurabilityError,
+            sqlite3.Error,
+            KeyError,
+            ValueError,
+            TypeError,
+        ) as error:
+            raise PlatformFenceError("platform_desired_stale") from error
+        return self._platform_snapshot_for_context(connection, storage, context)
 
     async def commit_untrusted_command_rejection(
         self,
@@ -10847,18 +11004,14 @@ class RunnerStateStore:
             (str(instance),),
         ).fetchone()
         command = desired.command
-        event = json.loads(command.exact_signed_event_bytes)
         if (
             original.spec["connector"] != "papertrade"
             or authority.trading_mode != "live"
             or command.lifecycle_state != "stopped"
-            or command.tenant_id != original.tenant_id
-            or command.runner_id != original.runner_id
-            or command.trading_mode != authority.trading_mode
-            or command.deployment_spec_id != authority.deployment_spec_id
-            or command.deployment_spec_digest != authority.deployment_spec_digest
-            or command.generation <= authority.generation
-            or event["event_type"]
+            or not _is_same_spec_successor(
+                command, authority, tenant_id=original.tenant_id, runner_id=original.runner_id
+            )
+            or json.loads(command.exact_signed_event_bytes)["event_type"]
             != f"DeploymentInstanceDesiredStateChanged.{command.runner_id}.{instance}"
             or desired.command_fingerprint != verified.command_fingerprint
             or command.exact_signed_event_bytes != verified.command.exact_signed_event_bytes
@@ -11232,6 +11385,34 @@ class RunnerStateStore:
             raise RunnerStateAuthorityError(
                 "deployment instance desired state belongs to a different authority"
             )
+
+
+def _is_same_spec_successor(
+    command: Any, authority: EngineLifecycleAuthority, *, tenant_id: str, runner_id: UUID
+) -> bool:
+    """Whether ``command`` is a later signed command for the node ``authority`` names.
+
+    Same instance, tenant, mode, runner and deployment spec, a strictly higher
+    generation, and the signed event naming this runner and instance. A command for
+    another spec is not a successor: a platform never sends one for the same instance,
+    and a node must not keep trading under it. The signed event must be a deployment
+    lifecycle event for this runner and instance; a Papertrade opening start is not."""
+    instance = authority.deployment_instance_id
+    event = json.loads(command.exact_signed_event_bytes)
+    return (
+        str(command.deployment_instance_id) == str(instance)
+        and command.tenant_id == tenant_id
+        and str(command.runner_id) == str(runner_id)
+        and command.trading_mode == authority.trading_mode
+        and str(command.deployment_spec_id) == str(authority.deployment_spec_id)
+        and command.deployment_spec_digest == authority.deployment_spec_digest
+        and command.generation > authority.generation
+        and event.get("event_type")
+        in {
+            f"{kind}.{command.runner_id}.{instance}"
+            for kind in ("DeploymentInstanceDesiredStateChanged", "DeploymentSpecReadyForRunner")
+        }
+    )
 
 
 def _require_not_superseded(

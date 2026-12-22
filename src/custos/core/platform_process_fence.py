@@ -1255,6 +1255,11 @@ class PlatformProcessLease:
         return self._account.context.authority
 
     @property
+    def context(self):
+        """The signed context this process was claimed under, kept after a later command."""
+        return self._account.context
+
+    @property
     def owner_id(self) -> UUID:
         return self._owner_id
 
@@ -1350,6 +1355,35 @@ class PlatformProcessLease:
             self._registry._require_current()
             snapshot = self._store.platform_process_snapshot_on_control(
                 outbox_connection, self.authority
+            )
+            self._require_snapshot_identity(snapshot)
+            with self._registry._transaction(write=False) as connection:
+                self._assert_snapshot(connection, snapshot)
+
+    @contextmanager
+    def retiring_dispatch_control(self, outbox_connection: sqlite3.Connection):
+        """Hold the lease for an order action after a later command for the same spec.
+
+        The ordinary hold proves the lease against the current desired command, which a
+        later command has replaced. This keeps the context the lease was claimed with and
+        proves instead that the later command keeps the spec and has not taken effect,
+        then checks owner, epoch, claim, alias heads and lock files exactly as the
+        ordinary hold does, before and after the action. ``assert_current`` and
+        ``checkpoint`` stay strict: they still fail."""
+        with self._state_lock:
+            self._require_open()
+            self._registry._require_current()
+            snapshot = self._store.retiring_snapshot_on_control(
+                outbox_connection, self._account.context
+            )
+            self._require_snapshot_identity(snapshot)
+            with self._registry._transaction(write=False) as connection:
+                self._assert_snapshot(connection, snapshot)
+            yield
+            self._require_open()
+            self._registry._require_current()
+            snapshot = self._store.retiring_snapshot_on_control(
+                outbox_connection, self._account.context
             )
             self._require_snapshot_identity(snapshot)
             with self._registry._transaction(write=False) as connection:

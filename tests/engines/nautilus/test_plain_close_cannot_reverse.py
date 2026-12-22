@@ -102,7 +102,7 @@ def _plain_close(client_order_id: str, quantity: str = "1"):
 
 def _wired(position):
     store = _Store()
-    cache = SimpleNamespace(positions_open=lambda **_kwargs: [position])
+    cache = SimpleNamespace(positions_open=lambda **_kwargs: [position], orders=lambda **_: [])
     boundary = RunnerReservationBoundary(
         store=PlatformReservationStore(store, deployment_instance_id=DEPLOYMENT_INSTANCE_ID),
         runtime_id=DEPLOYMENT_INSTANCE_ID,

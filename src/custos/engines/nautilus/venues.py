@@ -14,7 +14,10 @@ rather than by care -- see ``tests/test_nt_venue_wiring.py``.
 from __future__ import annotations
 
 __all__ = [
+    "ACCOUNT_MODEL_BY_CONNECTOR",
     "VENUE_BY_CONNECTOR",
+    "account_model_for_connector",
+    "order_gate_account_binding",
     "VENUE_MODULE_BY_CONNECTOR",
     "venue_for_connector",
     "venue_module_name_for",
@@ -45,6 +48,36 @@ VENUE_MODULE_BY_CONNECTOR: dict[str, str] = {
     "sodex": "venue_sodex",
     "sodex_perpetual": "venue_sodex",
 }
+
+
+# connector -> how its account settles, for the order gate. Spot holds what it bought
+# and cannot sell what it does not hold; margin can open the other side. Papertrade is
+# margin: it never reaches the rules that tell the two apart, and margin lets less out.
+# Read from the connector and never from the execution config, whose live builders do
+# not carry an account type. A drift-guard test holds this against each venue module.
+ACCOUNT_MODEL_BY_CONNECTOR: dict[str, str] = {
+    "binance": "spot",
+    "okx": "spot",
+    "sodex": "spot",
+    "binance_perpetual": "margin",
+    "okx_perpetual": "margin",
+    "sodex_perpetual": "margin",
+    "papertrade": "margin",
+}
+
+
+def account_model_for_connector(connector: str) -> str:
+    """``spot`` or ``margin`` for a connector, rejecting one with no recorded model."""
+    model = ACCOUNT_MODEL_BY_CONNECTOR.get(str(connector).lower())
+    if model is None:
+        raise NotImplementedError(f"connector {connector!r} has no recorded account model")
+    return model
+
+
+def order_gate_account_binding(connector: str) -> tuple[str, str | None]:
+    """The account model and, for spot, the venue whose cache account confirms it."""
+    model = account_model_for_connector(connector)
+    return model, (venue_for_connector(connector) if model == "spot" else None)
 
 
 def venue_module_name_for(connector: str) -> str:

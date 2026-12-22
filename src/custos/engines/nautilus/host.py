@@ -1514,7 +1514,13 @@ class NtTradingNodeHost:
             spec, credential, identity, runtime_strategy=strategy
         )
         self._attach_runtime_bridges(
-            instance, strategy, cache, fact_context, boundary, source_authority=authority
+            instance,
+            strategy,
+            cache,
+            fact_context,
+            boundary,
+            source_authority=authority,
+            connector=identity.connector,
         )
         opening.mount(strategy)
         try:
@@ -1622,7 +1628,13 @@ class NtTradingNodeHost:
                 cache = node.cache
                 fact_context = self._build_runner_fact_context(spec, credential, identity)
                 fact_bridge = self._attach_runtime_bridges(
-                    instance, strategy, cache, fact_context, boundary, source_authority=authority
+                    instance,
+                    strategy,
+                    cache,
+                    fact_context,
+                    boundary,
+                    source_authority=authority,
+                    connector=identity.connector,
                 )
                 if fact_bridge is None:
                     raise EngineDependencyUnavailable(
@@ -1827,6 +1839,7 @@ class NtTradingNodeHost:
                 cancel_discipline=discipline,
                 source_authority=lifecycle_authority,
                 okx_ledger_slot=ledger_slot,
+                connector=identity.connector,
             )
             confirm_reconciliation_at_start(
                 strategy,
@@ -1983,6 +1996,7 @@ class NtTradingNodeHost:
         cancel_discipline: CancelDiscipline | None = None,
         source_authority: EngineLifecycleAuthority | None = None,
         okx_ledger_slot: OkxLedgerOwnerSlot | None = None,
+        connector: str | None = None,
     ) -> RunnerFactEventBridge | None:
         """Wire the runner onto the strategy, or refuse the deploy.
 
@@ -2076,6 +2090,7 @@ class NtTradingNodeHost:
                 client_order_id_validator,
                 deployment_instance_id=deployment_instance_id,
                 forwarding_failure=forwarding_failure,
+                connector=connector,
             )
         return fact_bridge
 
@@ -2120,8 +2135,12 @@ class NtTradingNodeHost:
         *,
         deployment_instance_id: str,
         forwarding_failure: Callable[[str, str], None],
+        connector: str | None,
     ) -> None:
         """Put the reservation gate in front of the strategy's outbound orders.
+
+        The gate acts on the account model the deployment's connector settles in, so a
+        connector with no recorded model is refused here rather than guessed at.
 
         A refusal produces no nautilus event -- the order is never submitted, and 2.0
         only publishes an order's initialized event inside submit -- so the refusal is
@@ -2130,12 +2149,16 @@ class NtTradingNodeHost:
         contains silently.
         """
         from custos.engines.nautilus.runner_safety import install_recorded_order_gate
+        from custos.engines.nautilus.venues import order_gate_account_binding
 
         if fact_bridge is None:
             raise RuntimeError(
                 "runner safety gate requires the signed fact stream: a refusal it does "
                 "not record is exposure contained without evidence"
             )
+        if connector is None:
+            raise RuntimeError("runner safety gate requires the deployment's connector")
+        account_model, account_venue = order_gate_account_binding(connector)
         install_recorded_order_gate(
             strategy,
             cache=cache,
@@ -2144,6 +2167,8 @@ class NtTradingNodeHost:
             on_recording_failure=functools.partial(forwarding_failure, "execution_records"),
             client_order_id_len_limit=client_order_id_len_limit,
             client_order_id_validator=client_order_id_validator,
+            account_model=account_model,
+            venue=account_venue,
         )
 
     def _forwarding_failure_callback(

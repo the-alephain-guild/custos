@@ -79,9 +79,24 @@ class _Store:
 class OrderModifyRejected:
     """The boundary dispatches on ``type(event).__name__``."""
 
+    reconciliation = False
+
     def __init__(self, client_order_id: str) -> None:
         self.client_order_id = client_order_id
         self.event_id = f"evt-reject-{client_order_id}"
+
+
+class OrderUpdated:
+    """The venue's answer to an amendment, carrying what it now rests at."""
+
+    reconciliation = False
+
+    def __init__(self, order) -> None:
+        self.client_order_id = str(order.client_order_id)
+        self.event_id = f"evt-update-{order.client_order_id}-{order.quantity}"
+        self.quantity = order.quantity
+        self.price = order.price
+        self.trigger_price = None
 
 
 def _long_position(quantity: str = "1"):
@@ -101,7 +116,12 @@ def _sell(client_order_id: str, quantity: str, price: str = "100", *, reduce_onl
         instrument_id=INSTRUMENT.id,
         side="OrderSide.SELL",
         quantity=Decimal(quantity),
+        leaves_qty=Decimal(quantity),
+        filled_qty=Decimal(0),
         price=Decimal(price),
+        trigger_price=None,
+        is_closed=False,
+        is_pending_update=False,
         is_quote_quantity=False,
         is_reduce_only=reduce_only,
         emulation_trigger=None,
@@ -113,14 +133,17 @@ class _Cache:
     """The canonical view: what is resting, and what position is open."""
 
     def __init__(self, position) -> None:
-        self.orders: dict[str, SimpleNamespace] = {}
+        self.orders_by_id: dict[str, SimpleNamespace] = {}
         self.position = position
 
     def order(self, client_order_id):
-        return self.orders.get(str(client_order_id))
+        return self.orders_by_id.get(str(client_order_id))
 
     def positions_open(self, **_kwargs):
         return [] if self.position is None else [self.position]
+
+    def orders(self, **_kwargs):
+        return list(self.orders_by_id.values())
 
     def instrument(self, _instrument_id):
         return INSTRUMENT
@@ -148,23 +171,32 @@ def _wired(position=None, *, frozen: bool = True):
 
 def _submit(gate, cache, order) -> bool:
     def submit(sent, *_args, **_kwargs):
-        cache.orders[str(sent.client_order_id)] = sent
+        cache.orders_by_id[str(sent.client_order_id)] = sent
 
     return gate.submit_order(submit, order)
 
 
-def _modify(gate, cache, client_order_id, *, quantity=None, price=None):
+def _modify(gate, cache, client_order_id, *, quantity=None, price=None, answered=True):
+    """Send an amendment; by default the venue then confirms it with ``OrderUpdated``.
+
+    The order is pending inside the call, as NautilusTrader marks it; ``answered=False``
+    leaves it pending for a case that delivers its own answer."""
     applied: list[tuple] = []
 
     def modify(order_id, new_quantity, new_price, _trigger, *_args, **_kwargs):
         applied.append((str(order_id), new_quantity, new_price))
-        resting = cache.orders[str(order_id)]
-        if new_quantity is not None:
-            resting.quantity = new_quantity
-        if new_price is not None:
-            resting.price = new_price
+        cache.orders_by_id[str(order_id)].is_pending_update = True
 
     gate.modify_order(modify, client_order_id, quantity, price, None)
+    if applied and answered:
+        resting = cache.orders_by_id[str(client_order_id)]
+        resting.is_pending_update = False
+        if quantity is not None:
+            resting.quantity = quantity
+            resting.leaves_qty = quantity
+        if price is not None:
+            resting.price = price
+        gate._boundary.on_order_event(OrderUpdated(resting))  # noqa: SLF001 - the venue's answer
     return applied
 
 
@@ -178,7 +210,7 @@ class TestAnAmendmentCannotTurnACloseIntoAReversal:
         applied = _modify(gate, cache, "close-1", quantity=Decimal("2"), price=Decimal("100"))
 
         assert applied == [], "selling 2 against a long 1 opens a short; it is not a close"
-        assert cache.orders["close-1"].quantity == Decimal("1")
+        assert cache.orders_by_id["close-1"].quantity == Decimal("1")
         assert store.calls == [], "a refused amendment must leave both books untouched"
 
     def test_enlarging_within_the_position_is_still_a_close(self):
@@ -189,7 +221,7 @@ class TestAnAmendmentCannotTurnACloseIntoAReversal:
         applied = _modify(gate, cache, "close-1", quantity=Decimal("2"))
 
         assert len(applied) == 1
-        assert cache.orders["close-1"].quantity == Decimal("2")
+        assert cache.orders_by_id["close-1"].quantity == Decimal("2")
         assert store.calls == [], "a close holds no reservation before or after"
 
     def test_a_reduce_only_amendment_is_never_refused(self):
@@ -260,8 +292,8 @@ class TestARejectedAmendmentPutsBothBooksBack:
     def test_a_rejected_enlargement_releases_the_reservation_it_took(self):
         cache, store, boundary, gate = _wired(frozen=False)
         assert _submit(gate, cache, _sell("close-1", "1")) is True
-        _modify(gate, cache, "close-1", quantity=Decimal("2"), price=Decimal("100"))
-        cache.orders["close-1"].quantity = Decimal("1")
+        _modify(gate, cache, "close-1", quantity=Decimal("2"), price=Decimal("100"), answered=False)
+        cache.orders_by_id["close-1"].quantity = Decimal("1")
 
         boundary.on_order_event(OrderModifyRejected("close-1"))
 
@@ -274,8 +306,8 @@ class TestARejectedAmendmentPutsBothBooksBack:
     def test_a_rejected_shrink_restores_the_reservation_it_released(self):
         cache, store, boundary, gate = _wired(frozen=False)
         assert _submit(gate, cache, _sell("entry-1", "3", "100")) is True
-        _modify(gate, cache, "entry-1", quantity=Decimal("1"))
-        cache.orders["entry-1"].quantity = Decimal("3")
+        _modify(gate, cache, "entry-1", quantity=Decimal("1"), answered=False)
+        cache.orders_by_id["entry-1"].quantity = Decimal("3")
 
         boundary.on_order_event(OrderModifyRejected("entry-1"))
 
@@ -285,8 +317,8 @@ class TestARejectedAmendmentPutsBothBooksBack:
     def test_a_rejected_shrink_of_a_close_restores_the_room_it_gave_back(self):
         cache, _store, boundary, gate = _wired()
         assert _submit(gate, cache, _sell("close-1", "1")) is True
-        _modify(gate, cache, "close-1", quantity=Decimal("0.4"))
-        cache.orders["close-1"].quantity = Decimal("1")
+        _modify(gate, cache, "close-1", quantity=Decimal("0.4"), answered=False)
+        cache.orders_by_id["close-1"].quantity = Decimal("1")
 
         boundary.on_order_event(OrderModifyRejected("close-1"))
 

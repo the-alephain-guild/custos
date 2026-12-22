@@ -43,6 +43,7 @@ from custos.engines.nautilus.runtime_storage import PapertradeRuntimeStorageProb
 from custos.engines.nautilus.strategy_event_forwarding import StrategyEventForwarder
 from custos.engines.nautilus.strategy_hooks import install_hook
 from custos.engines.nautilus.strategy_run_declaration import declare_run
+from custos.engines.nautilus.venues import order_gate_account_binding
 from custos.local.authorization import LocalPermitAuthenticator
 from custos.local.handoff_authorization import LocalHandoffIngress
 from custos.local.manifest import parse_local_manifest
@@ -654,7 +655,10 @@ async def run_local_papertrade(
             native_factory=factory,
             requires_host_ack=bool(acknowledged_dispatch),
         )
-        semantics = NautilusCachedOrderSemantics(cache)
+        account_model, account_venue = order_gate_account_binding(identity.connector)
+        semantics = NautilusCachedOrderSemantics(
+            cache, account_model=account_model, venue=account_venue
+        )
         limits = manifest.limits
         breaker = FallbackBreaker(
             FallbackBreakerConfig(
