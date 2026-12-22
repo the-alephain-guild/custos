@@ -17,7 +17,7 @@
   "emitted_at": "2026-12-22T03:00:05Z",
   "source_seq_start": 1,
   "source_seq_end": 2,
-  "payload_digest": "b4308e15103e3ce0f4bae2a665c7c427167c25011457ff0d9375182f9b979dec",
+  "payload_digest": "6d5d4f0dd65dc08d6d074cd1582d2e2ea7eafa3b17152b190927fd86049576cb",
   "facts": [
     {
       "kind": "payout_account_ledger_window",
@@ -54,8 +54,8 @@
           "status": "evaluated",
           "pass_through_cutoff": "2026-12-21T22:30:00Z",
           "balance_not_below_pass_through": true,
-          "balance_within_idle_cap": null,
-          "idle_cap": null
+          "balance_within_idle_cap": true,
+          "idle_cap": "100"
         }
       },
       "key_checks": [
@@ -194,8 +194,8 @@
           "status": "evaluated",
           "pass_through_cutoff": "2026-12-21T23:00:00Z",
           "balance_not_below_pass_through": true,
-          "balance_within_idle_cap": null,
-          "idle_cap": null
+          "balance_within_idle_cap": true,
+          "idle_cap": "100"
         }
       },
       "key_checks": [
@@ -301,5 +301,5 @@
       "seq": 2
     }
   ],
-  "signature": "32wGQfrkFEXPygpDBNGR8LZFKe8f2fdDhIReJAcucj6Hv2gW8KiWnJfA3SMp6KMIYNvbhS906DdinXn3V439Aw"
+  "signature": "D2-W1XfWvjU4o6gaRkdIegX6ZZHTryRRZJfbS3kka8zJU86vGGjm9jCUM26kHF--aHrzPBqTPtqQSdnT149KDw"
 }

@@ -373,16 +373,10 @@ PENDING_VERIFICATION: Final[tuple[Mapping[str, str], ...]] = tuple(
             "question": "the members the key-restriction answer actually returns",
         },
         {
-            "field": "master.balance_check.balance_within_idle_cap, idle_cap",
-            "waits_on": "decision",
-            "question": "the upper-bound check on the master's idle balance is proposed and "
-            "not yet decided; until it is, an observer reports null",
-        },
-        {
             "field": "flows[] of kind payout_uid_transfer",
-            "waits_on": "decision, T5",
-            "question": "UID payouts paid by hand are proposed and not yet decided; T5 must "
-            "pass before such a payout is paid",
+            "waits_on": "T5",
+            "question": "UID payouts are paid by hand by the cashier; T5 must pass before "
+            "such a payout is paid",
         },
         {
             "field": "flows[].network",
@@ -1278,12 +1272,12 @@ def _check_window(
             and check["balance_not_below_pass_through"] is not None,
             f"{check_path} evaluated needs its cutoff and the lower-bound result",
         )
+        _invariant(
+            check["balance_within_idle_cap"] is not None and check["idle_cap"] is not None,
+            f"{check_path} evaluated needs the upper-bound result and its cap",
+        )
         cutoff = parse_timestamp(check["pass_through_cutoff"], f"{check_path}.cutoff")
         _invariant(cutoff <= through, f"{check_path}.pass_through_cutoff follows the window")
-        _invariant(
-            (check["balance_within_idle_cap"] is None) == (check["idle_cap"] is None),
-            f"{check_path}: the upper-bound result and its cap come together",
-        )
     else:
         _invariant(
             all(
@@ -1329,8 +1323,6 @@ _DECIMAL_SCALE_AND_DIGITS = r"(?![^.]*\.[0-9]{29})(?=(?:0\.0*)?(?:[0-9]\.?){1,29
 def _pending(*waits_on: str) -> str:
     tests = [item for item in waits_on if item.startswith("T")]
     parts = [f"venue verification {', '.join(tests)}"] if tests else []
-    if "decision" in waits_on:
-        parts.append("a pending decision")
     if "alignment" in waits_on:
         parts.append("alignment with the payout service")
     return " Revisable: waits on " + " and ".join(parts) + "."
@@ -1379,7 +1371,7 @@ def payout_account_fact_batch_schema() -> dict[str, Any]:
         "funding_cash_flow_id": {
             "description": "The funding transfer this untagged payout follows; the consumer "
             "listed that transfer with the intent payout amount the row's amount equals."
-            + _pending("decision", "T5"),
+            + _pending("T5"),
             "type": "string",
             "pattern": ID_SOURCE_PATTERNS["sub_transfer"],
         },
@@ -1622,12 +1614,13 @@ def payout_account_fact_batch_schema() -> dict[str, Any]:
                             "balance_within_idle_cap": {
                                 "description": "The master's balance is at most the "
                                 "pass-through amount plus idle_cap, USDT and USDC counted one "
-                                "to one; false is an idle-balance excess." + _pending("decision"),
+                                "to one; false is an idle-balance excess. Present whenever the check is evaluated.",
                                 "type": ["boolean", "null"],
                             },
                             "idle_cap": {
-                                "description": "The cap the upper bound used."
-                                + _pending("decision"),
+                                "description": "The cap the upper bound used, as configured "
+                                "for the master account; present whenever the check is "
+                                "evaluated.",
                                 "oneOf": [{"$ref": "#/$defs/unsigned_decimal"}, {"type": "null"}],
                             },
                         },
@@ -1715,8 +1708,9 @@ def payout_account_fact_batch_schema() -> dict[str, Any]:
         "title": "Custos PayoutAccountFactBatchV1",
         "description": "One observer's signed report of a payout reserve sub-account and the "
         "payout flows of its master account, one window fact per observation window. "
-        "Revision 1 is revisable: fields marked pending wait on venue verifications or "
-        "decisions; see the asset index's pending_verification list.",
+        "Revision 1 is revisable: fields marked pending wait on venue verifications, on "
+        "alignment with the payout service or on venue documentation; see the asset "
+        "index's pending_verification list.",
         "type": "object",
         "additionalProperties": False,
         "required": [*SIGNING_HEADER_FIELDS, "facts", "signature"],
@@ -1826,6 +1820,6 @@ BATCH_RULES: Final[tuple[str, ...]] = (
     "closing balances",
     "a balance_check reports results only when evaluated; it is evaluated only on a complete "
     "master side; evaluated carries the cutoff, which "
-    "is not later than observed_through, and the lower-bound result; the upper-bound result "
-    "and idle_cap come together or not at all",
+    "is not later than observed_through, the lower-bound result, the upper-bound result and "
+    "idle_cap",
 )

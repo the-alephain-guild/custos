@@ -143,13 +143,14 @@ def test_the_signing_preimage_vector_reproduces() -> None:
 
 def test_the_pending_fields_are_listed_and_marked_in_the_schema() -> None:
     waits = {entry["waits_on"] for entry in INDEX["pending_verification"]}
-    assert {"T2", "T3", "T4", "T5", "T6", "T8", "decision"} <= {
-        part.strip() for item in waits for part in item.split(",")
-    }
+    parts = {part.strip() for item in waits for part in item.split(",")}
+    assert {"T2", "T3", "T4", "T5", "T6", "T8"} <= parts
+    # Every decision this contract waited on has been made.
+    assert "decision" not in parts
     text = json.dumps(SCHEMA)
     for verification in ("T2", "T3", "T4", "T5", "T6", "T8"):
         assert re.search(rf"venue verification (?:T[0-9], )*{verification}\b", text), verification
-    assert "a pending decision" in text
+    assert "a pending decision" not in text
     defs = SCHEMA["$defs"]
     assert "T2" in defs["flow_master_funding_in"]["properties"]["cash_flow_id"]["description"]
     assert "T3" in defs["flow_master_payout_withdrawal"]["properties"]["payout_tag"]["description"]
@@ -162,7 +163,9 @@ def test_the_pending_fields_are_listed_and_marked_in_the_schema() -> None:
     assert "T6" in SCHEMA["properties"]["payout_master_account"]["description"]
     window = defs["fact_payout_account_ledger_window"]["properties"]
     check = window["master"]["properties"]["balance_check"]["properties"]
-    assert "decision" in check["balance_within_idle_cap"]["description"]
+    # The upper-bound check is decided: it carries no pending marker.
+    assert "Revisable" not in check["balance_within_idle_cap"]["description"]
+    assert "Revisable" not in check["idle_cap"]["description"]
 
 
 def test_the_contract_reports_no_beneficiary_and_no_master_balance() -> None:

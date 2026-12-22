@@ -92,7 +92,7 @@
     "a payout_uid_transfer whose funding transfer is in the same window names a master funding_in or reserve funding_out of the same currency that takes effect no later than the payout",
     "balance lists are ordered by currency without repeats",
     "a rebaseline window has no reserve rows, a complete reserve side and equal opening and closing balances",
-    "a balance_check reports results only when evaluated; it is evaluated only on a complete master side; evaluated carries the cutoff, which is not later than observed_through, and the lower-bound result; the upper-bound result and idle_cap come together or not at all"
+    "a balance_check reports results only when evaluated; it is evaluated only on a complete master side; evaluated carries the cutoff, which is not later than observed_through, the lower-bound result, the upper-bound result and idle_cap"
   ],
   "pending_verification": [
     {
@@ -156,14 +156,9 @@
       "question": "the members the key-restriction answer actually returns"
     },
     {
-      "field": "master.balance_check.balance_within_idle_cap, idle_cap",
-      "waits_on": "decision",
-      "question": "the upper-bound check on the master's idle balance is proposed and not yet decided; until it is, an observer reports null"
-    },
-    {
       "field": "flows[] of kind payout_uid_transfer",
-      "waits_on": "decision, T5",
-      "question": "UID payouts paid by hand are proposed and not yet decided; T5 must pass before such a payout is paid"
+      "waits_on": "T5",
+      "question": "UID payouts are paid by hand by the cashier; T5 must pass before such a payout is paid"
     },
     {
       "field": "flows[].network",
@@ -180,32 +175,32 @@
     {
       "role": "payout_account_fact_batch_schema",
       "path": "docs/gateway-contract/v1/payout_account_fact_batch_v1.schema.json",
-      "sha256": "7516e836135e176202855a4f8e519882f6ccc7ca08db4909a0d9ce330769d815",
-      "size_bytes": 66728
+      "sha256": "2156d636a07209a797a3da3a4c3d4764b333cd3b1f83e10707e809729fea5a45",
+      "size_bytes": 66764
     },
     {
       "role": "payout_account_fact_batch_golden",
       "path": "docs/authority/payout-account-fact-golden-v1.json",
-      "sha256": "b685e3abb89d5fcba97d47deffeaaefe644ebf31dc513a7cac641ceb3a76e7c5",
-      "size_bytes": 10497
+      "sha256": "352dfd6999698367eeac3d67546326be2659fb0a2034b5e55d85b3d0d72f67ae",
+      "size_bytes": 10499
     },
     {
       "role": "payout_account_fact_signing_preimage_golden",
       "path": "docs/authority/payout-account-fact-signing-preimage-golden-v1.json",
-      "sha256": "212325802fb7cb19b9a6ccea9c741428fe08355951c275e98fb156c8ab91a67a",
+      "sha256": "daadb41dd1bb074466da0db5e87e13ff5aa71b92f613ba728753d0a7da454449",
       "size_bytes": 5078
     },
     {
       "role": "payout_account_fact_conformance_vectors",
       "path": "docs/authority/conformance/payout-account-fact-batch-v1.vectors.json",
-      "sha256": "dae66bb82042d798879622c6bd02c3ab568230e0892f806fdce621145a47a127",
-      "size_bytes": 501583
+      "sha256": "7d5aa22f7b8530698fc1c9fa7e31684415dc08b6fcb9fa64c75fa4275a2f90a6",
+      "size_bytes": 506393
     },
     {
       "role": "payout_account_fact_conformance_sequences",
       "path": "docs/authority/conformance/payout-account-fact-batch-v1.sequences.json",
-      "sha256": "befceae30bc168d5f892179c94361a4104942206f31aa7fcc87f45974ca23cb4",
-      "size_bytes": 112982
+      "sha256": "363c2236f954864ea51ba9f51efc6572f0f778de96b0d71d8d02950211406d90",
+      "size_bytes": 113075
     }
   ]
 }

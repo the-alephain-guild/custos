@@ -4,7 +4,7 @@
   "x-contract-id": "alephain.custos.payout_account_fact_batch.v1",
   "x-contract-revision": 1,
   "title": "Custos PayoutAccountFactBatchV1",
-  "description": "One observer's signed report of a payout reserve sub-account and the payout flows of its master account, one window fact per observation window. Revision 1 is revisable: fields marked pending wait on venue verifications or decisions; see the asset index's pending_verification list.",
+  "description": "One observer's signed report of a payout reserve sub-account and the payout flows of its master account, one window fact per observation window. Revision 1 is revisable: fields marked pending wait on venue verifications, on alignment with the payout service or on venue documentation; see the asset index's pending_verification list.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -422,14 +422,14 @@
                   ]
                 },
                 "balance_within_idle_cap": {
-                  "description": "The master's balance is at most the pass-through amount plus idle_cap, USDT and USDC counted one to one; false is an idle-balance excess. Revisable: waits on a pending decision.",
+                  "description": "The master's balance is at most the pass-through amount plus idle_cap, USDT and USDC counted one to one; false is an idle-balance excess. Present whenever the check is evaluated.",
                   "type": [
                     "boolean",
                     "null"
                   ]
                 },
                 "idle_cap": {
-                  "description": "The cap the upper bound used. Revisable: waits on a pending decision.",
+                  "description": "The cap the upper bound used, as configured for the master account; present whenever the check is evaluated.",
                   "oneOf": [
                     {
                       "$ref": "#/$defs/unsigned_decimal"
@@ -1611,7 +1611,7 @@
           "type": "boolean"
         },
         "funding_cash_flow_id": {
-          "description": "The funding transfer this untagged payout follows; the consumer listed that transfer with the intent payout amount the row's amount equals. Revisable: waits on venue verification T5 and a pending decision.",
+          "description": "The funding transfer this untagged payout follows; the consumer listed that transfer with the intent payout amount the row's amount equals. Revisable: waits on venue verification T5.",
           "type": "string",
           "pattern": "^binance:sub_transfer:[A-Za-z0-9_-]{1,64}$"
         }
@@ -1913,7 +1913,7 @@
       "a payout_uid_transfer whose funding transfer is in the same window names a master funding_in or reserve funding_out of the same currency that takes effect no later than the payout",
       "balance lists are ordered by currency without repeats",
       "a rebaseline window has no reserve rows, a complete reserve side and equal opening and closing balances",
-      "a balance_check reports results only when evaluated; it is evaluated only on a complete master side; evaluated carries the cutoff, which is not later than observed_through, and the lower-bound result; the upper-bound result and idle_cap come together or not at all"
+      "a balance_check reports results only when evaluated; it is evaluated only on a complete master side; evaluated carries the cutoff, which is not later than observed_through, the lower-bound result, the upper-bound result and idle_cap"
     ]
   }
 }

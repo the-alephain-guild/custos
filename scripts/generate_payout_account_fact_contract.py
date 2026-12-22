@@ -6,7 +6,8 @@ reserve sub-account in full and the master account's payout flows. This script
 publishes the schema, a golden batch, the signing-preimage vector, the
 conformance vectors and sequences a consumer runs, and the asset index, each with
 its ``.sha256`` sidecar. The contract is a first revision and revisable: the
-asset index lists the fields that wait on venue verifications or decisions.
+asset index lists the fields that wait on venue verifications, alignment or
+venue documentation.
 
 Every input is a fixed literal and the signing seed is test-only; nothing here
 describes a real account. The sequences' expectations are computed by the
@@ -99,6 +100,8 @@ LIVE_SCOPE = replace(SCOPE, trading_mode="live")
 T0 = datetime(2026, 12, 22, 0, 0, tzinfo=UTC)
 WINDOW = timedelta(minutes=30)
 SETTLEMENT_DELAY = timedelta(hours=2)
+# The master account's idle-balance cap the upper-bound check uses.
+IDLE_CAP = Decimal("100")
 USDT = "USDT"
 # A read-only key's answer, member for member as the venue returns it.
 READ_ONLY_RESTRICTIONS: Mapping[str, bool | int] = MappingProxyType(
@@ -344,6 +347,8 @@ def window(name: str, index: int, spec: WindowSpec, scope=SCOPE) -> dict[str, An
             status="evaluated",
             pass_through_cutoff=start - SETTLEMENT_DELAY + WINDOW,
             balance_not_below_pass_through=True,
+            balance_within_idle_cap=True,
+            idle_cap=IDLE_CAP,
         )
     else:
         # An incomplete master side leaves the pass-through amount unknown.
@@ -682,7 +687,7 @@ def _accepted_vectors() -> list[tuple[str, str, dict[str, Any]]]:
         pass_through_cutoff=_at(-90),
         balance_not_below_pass_through=True,
         balance_within_idle_cap=False,
-        idle_cap=Decimal("100"),
+        idle_cap=IDLE_CAP,
     )
     overprivileged = {**READ_ONLY_RESTRICTIONS, "enableWithdrawals": True}
     late_payout = flow(
@@ -1285,10 +1290,18 @@ def _rejected_vectors() -> list[tuple[str, str, dict[str, Any] | str, dict[str, 
         coarse=True,
     )
     mutate(
+        "reject-check-without-upper-bound",
+        "an evaluated check without the upper-bound result and its cap",
+        invariant,
+        _set((*FACT, "master", "balance_check", "balance_within_idle_cap"), None),
+        _set((*FACT, "master", "balance_check", "idle_cap"), None),
+        coarse=True,
+    )
+    mutate(
         "reject-check-cap-without-result",
         "an idle cap without the upper-bound result",
         invariant,
-        _set((*FACT, "master", "balance_check", "idle_cap"), "100"),
+        _set((*FACT, "master", "balance_check", "balance_within_idle_cap"), None),
         coarse=True,
     )
     mutate(

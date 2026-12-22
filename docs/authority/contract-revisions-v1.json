@@ -450,58 +450,58 @@
       "revision": 1,
       "revision_carrier": "schema",
       "schema_path": "docs/gateway-contract/v1/payout_account_fact_batch_v1.schema.json",
-      "wire_sha256": "281c9ec95a9b01758366b844eb22efda2ac3c7c8029a0726f7ca04a1c296753b",
-      "vectors_sha256": "dae66bb82042d798879622c6bd02c3ab568230e0892f806fdce621145a47a127",
-      "sequences_sha256": "befceae30bc168d5f892179c94361a4104942206f31aa7fcc87f45974ca23cb4",
+      "wire_sha256": "8a391ce4622bc32cb921ede9deb1809a4481d7e4b17dc597a8525d6efbac90bd",
+      "vectors_sha256": "7d5aa22f7b8530698fc1c9fa7e31684415dc08b6fcb9fa64c75fa4275a2f90a6",
+      "sequences_sha256": "363c2236f954864ea51ba9f51efc6572f0f778de96b0d71d8d02950211406d90",
       "vectors_path": "docs/authority/conformance/payout-account-fact-batch-v1.vectors.json",
       "assets": [
         {
           "path": "docs/gateway-contract/v1/payout_account_fact_batch_v1.schema.json",
-          "sha256": "7516e836135e176202855a4f8e519882f6ccc7ca08db4909a0d9ce330769d815",
-          "size_bytes": 66728
+          "sha256": "2156d636a07209a797a3da3a4c3d4764b333cd3b1f83e10707e809729fea5a45",
+          "size_bytes": 66764
         },
         {
           "path": "docs/authority/payout-account-fact-golden-v1.json",
-          "sha256": "b685e3abb89d5fcba97d47deffeaaefe644ebf31dc513a7cac641ceb3a76e7c5",
-          "size_bytes": 10497
+          "sha256": "352dfd6999698367eeac3d67546326be2659fb0a2034b5e55d85b3d0d72f67ae",
+          "size_bytes": 10499
         },
         {
           "path": "docs/authority/payout-account-fact-signing-preimage-golden-v1.json",
-          "sha256": "212325802fb7cb19b9a6ccea9c741428fe08355951c275e98fb156c8ab91a67a",
+          "sha256": "daadb41dd1bb074466da0db5e87e13ff5aa71b92f613ba728753d0a7da454449",
           "size_bytes": 5078
         },
         {
           "path": "docs/authority/payout-account-fact-contract-assets-v1.json",
-          "sha256": "5680ffca8665695faf4a850875455c41556376102388c81325c6888976f06801",
-          "size_bytes": 9669
+          "sha256": "e85ca301d9617f8ea9737aaf54b7477c4df4b0bc6748e38e47e68fcf09ba11c5",
+          "size_bytes": 9355
         },
         {
           "path": "docs/authority/conformance/payout-account-fact-batch-v1.vectors.json",
-          "sha256": "dae66bb82042d798879622c6bd02c3ab568230e0892f806fdce621145a47a127",
-          "size_bytes": 501583
+          "sha256": "7d5aa22f7b8530698fc1c9fa7e31684415dc08b6fcb9fa64c75fa4275a2f90a6",
+          "size_bytes": 506393
         },
         {
           "path": "docs/authority/conformance/payout-account-fact-batch-v1.vectors.json.sha256",
-          "sha256": "3d5baa27bd7b8a911526f2a9e7eb411b2bcdc696a8d8d49fa73c10aa9b180f17",
+          "sha256": "2b6c1bc56dc6eda7166813ce7a3caae58c59b433564b8530d38eabe1ff8e5d96",
           "size_bytes": 108
         },
         {
           "path": "docs/authority/conformance/payout-account-fact-batch-v1.sequences.json",
-          "sha256": "befceae30bc168d5f892179c94361a4104942206f31aa7fcc87f45974ca23cb4",
-          "size_bytes": 112982
+          "sha256": "363c2236f954864ea51ba9f51efc6572f0f778de96b0d71d8d02950211406d90",
+          "size_bytes": 113075
         },
         {
           "path": "docs/authority/conformance/payout-account-fact-batch-v1.sequences.json.sha256",
-          "sha256": "d6c508c951499b490f0eb580b6bba34bb0f3b20909f5f75a3e00cfe713fb1e92",
+          "sha256": "fd32ce8ae1ebb044219f6b59af91021304aa1675db8f80725ceca65f381353fc",
           "size_bytes": 110
         }
       ],
       "history": [
         {
           "revision": 1,
-          "wire_sha256": "281c9ec95a9b01758366b844eb22efda2ac3c7c8029a0726f7ca04a1c296753b",
-          "vectors_sha256": "dae66bb82042d798879622c6bd02c3ab568230e0892f806fdce621145a47a127",
-          "sequences_sha256": "befceae30bc168d5f892179c94361a4104942206f31aa7fcc87f45974ca23cb4",
+          "wire_sha256": "8a391ce4622bc32cb921ede9deb1809a4481d7e4b17dc597a8525d6efbac90bd",
+          "vectors_sha256": "7d5aa22f7b8530698fc1c9fa7e31684415dc08b6fcb9fa64c75fa4275a2f90a6",
+          "sequences_sha256": "363c2236f954864ea51ba9f51efc6572f0f778de96b0d71d8d02950211406d90",
           "note": "first revision; earlier versions of the contract carried no revision"
         }
       ]
