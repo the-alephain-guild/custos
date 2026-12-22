@@ -7,7 +7,7 @@ With `risk.trade.sl_tp_mode: strategy`, your strategy computes the price of its 
 
 The mode places stops only. It has no take profit, no trailing stop, no break-even move and no exit on ticks. Profit exits are your strategy's own exit signals.
 
-**A stop cannot be moved on testnet or live yet.** A stop that rests can only be moved where the toolkit knows that this is safe, and today that is a backtest of `binance_perpetual`. On testnet, on live and in the sandbox a request to move a resting stop is refused and the stop stays where it was first placed. Read the answer of `protect()` in your code, and do not expect live results to match a backtest in which stops were moved.
+**A stop can be moved on testnet, but not yet on live.** A stop that rests can only be moved where the toolkit knows that this is safe. Today that is `binance_perpetual` in one-way mode, in a backtest and on testnet. The testnet entry was measured on Binance's USD-M futures demo exchange, which takes the same API key as the testnet and shows the same account. On live and in the sandbox a request to move a resting stop is refused and the stop stays where it was first placed, because nothing has been measured on the production exchange yet. Read the answer of `protect()` in your code, and do not expect live results to match a backtest or a testnet run in which stops were moved.
 
 ## Configure
 
@@ -125,10 +125,10 @@ strategy.declare_run_environment("backtest", use_reduce_only=True)
 
 Pass the same value to the simulated exchange. Without this call no stop is ever moved, and the results are those of stops that stay where they were first placed.
 
-| | Backtest | Sandbox | Testnet and live |
-|---|---|---|---|
-| Move a resting stop | `binance_perpetual`, one-way mode, reduce-only enforced | Refused | Refused |
-| File of stops over a restart | None | None | Kept on the signed lane, if the runner has a state root |
-| Environment declared by | You, or your backtest tool | The runner | The runner |
+| | Backtest | Sandbox | Testnet | Live |
+|---|---|---|---|---|
+| Move a resting stop | `binance_perpetual`, one-way mode, reduce-only enforced | Refused | `binance_perpetual`, one-way mode, when the file of stops is kept | Refused |
+| File of stops over a restart | None | None | Kept on the signed lane, if the runner has a state root | Kept on the signed lane, if the runner has a state root |
+| Environment declared by | You, or your backtest tool | The runner | The runner | The runner |
 
 The simulated exchange resizes resting reduce-only orders after a fill. A part's stop may then close more than its part in a backtest; the strategy logs a warning when that happens.

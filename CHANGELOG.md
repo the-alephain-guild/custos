@@ -99,9 +99,14 @@ become stricter for every strategy. Read these before upgrading:
   hold a stop order. See
   [strategy-priced stops](https://custos.alephain.com/toolkit/strategy-priced-stops).
   - A resting stop is moved by placing the new one before cancelling the old one,
-    and only where that was shown to be safe. **Today that is the backtest of
-    `binance_perpetual` alone: on testnet and live a request to move a resting stop
-    is refused, and the stop stays where it was placed.**
+    and only where that was shown to be safe. **Today that is `binance_perpetual`
+    with a margin account in one-way mode, in a backtest and on testnet. On live a
+    request to move a resting stop is refused, and the stop stays where it was
+    first placed.** The testnet entry was measured on 2026-12-22 on Binance's USD-M
+    futures demo exchange, which takes the same API key as the testnet and shows
+    the same account; nothing has been measured on the production exchange yet. On
+    testnet a move also needs the runner's state root, so the offline lane refuses
+    it too.
   - A backtest has to declare itself with `declare_run_environment` before it
     starts, or no stop moves in it either.
 - **Stops are recognised after a restart.** On testnet and live the runner gives

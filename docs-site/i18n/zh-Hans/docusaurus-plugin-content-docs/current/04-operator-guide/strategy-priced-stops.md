@@ -12,6 +12,12 @@ sidebar_position: 8
 | 跨重启的止损记录 | 保存在状态目录里 | 没有。启动时只要发现持仓或止损，就会隔离 |
 | 下单 | 平台放行实例之后才能下单。目前的状态见[生产准备](/operator-guide/production-preparation#当前开账准备阶段保持关闭) | 不受限制 |
 
+## 哪里可以移动止损 {#where-a-stop-can-be-moved}
+
+在 testnet 上，单向持仓的 `binance_perpetual` 策略可以收紧已经挂出的止损，前提是 runner 保存了下文所说的止损记录。新止损先挂出，交易所受理后再撤掉旧的，所以有一小段时间两张止损同时挂在交易所。两张都只减仓。这一点是在 Binance U 本位合约的 demo 交易所上实测得出的，它与 testnet 接受同一把 API key，看到的账户也相同。
+
+在 live 上，止损仍然停在最初挂出的价位，因为还没有在正式交易所上实测过。策略在那里请求移动时，会写一条 `replacing a resting stop is not available on this venue`。离线 testnet 通道不保存记录，移动请求同样会被拒绝。
+
 ## 品种被隔离 {#a-quarantined-instrument}
 
 工具包无法确认某个品种的止损是否可靠时，会隔离这个品种。多数情况发生在启动时：交易所显示的情况与之前记录的不同。隔离期间：

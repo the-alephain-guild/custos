@@ -188,10 +188,14 @@ accepted the new one. That is only safe where the venue takes a second reduce-on
 beside the first and lets neither open the other side. Venues where this was shown are
 registered in the toolkit, by connector, account kind, position mode and run environment.
 
-**Only the backtest of `binance_perpetual` with reduce-only enforced is registered today.**
-Everywhere else, testnet and live included, a request that would move a resting stop is
-refused with `replacing a resting stop is not available on this venue`, and the stop stays
-at the price it was placed at. A strategy must read the returned decision and must not
+**`binance_perpetual` with a margin account in one-way mode is registered in two run
+environments today:** the backtest with reduce-only enforced, and testnet. The testnet entry
+rests on a measurement against Binance's USD-M futures demo venue, which accepts the same
+API key as the testnet and reports the same account state. **Live is not registered**,
+because nothing has been measured against the production venue. Everywhere else, live
+included, a request that would move a resting stop is refused with
+`replacing a resting stop is not available on this venue`, and the stop stays at the price
+it was placed at. A strategy must read the returned decision and must not
 take a request for a stop that moved. First stops, the cover of an add and exits do not
 depend on this.
 
@@ -312,12 +316,12 @@ What the host does around it, and what a shut order gate means for the stops, is
 
 ### Where runs differ
 
-| | Backtest | Sandbox | Testnet and live |
-|---|---|---|---|
-| Declared by | whoever runs it: `declare_run_environment("backtest", use_reduce_only=...)` before the start | the runner | the runner |
-| Moving a stop | `binance_perpetual`, margin account, one-way mode, reduce-only enforced | refused | refused |
-| File kept | no | no | yes, with a state root |
-| Stops found at a start | taken back by their order ids | taken back by their order ids | judged by the file |
+| | Backtest | Sandbox | Testnet | Live |
+|---|---|---|---|---|
+| Declared by | whoever runs it: `declare_run_environment("backtest", use_reduce_only=...)` before the start | the runner | the runner | the runner |
+| Moving a stop | `binance_perpetual`, margin account, one-way mode, reduce-only enforced | refused | `binance_perpetual`, margin account, one-way mode, with a state root | refused |
+| File kept | no | no | yes, with a state root | yes, with a state root |
+| Stops found at a start | taken back by their order ids | taken back by their order ids | judged by the file | judged by the file |
 
 A backtest that declares nothing moves no stop, so its results are those of stops that stay
 where they were first placed. The simulated venue also resizes resting reduce-only orders

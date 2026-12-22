@@ -12,6 +12,12 @@ Two things differ between the lanes:
 | Record of the stops over a restart | Kept in the state directory | None. A start that finds a position or a stop always quarantines it |
 | Orders | Only after the platform has released the instance. See [production preparation](/operator-guide/production-preparation#opening-preparation-is-currently-closed) for the current state | Not held back |
 
+## Where a stop can be moved
+
+On testnet a strategy can tighten a stop that already rests, on `binance_perpetual` in one-way mode, when the runner keeps the record of the stops described below. The new stop is placed first and the old one is cancelled once the exchange has accepted the new one, so for a moment both rest at the exchange. Both only reduce the position. This was measured on Binance's USD-M futures demo exchange, which takes the same API key as the testnet and shows the same account.
+
+On live a stop still stays at the price it was first placed at: nothing has been measured on the production exchange yet. The strategy logs `replacing a resting stop is not available on this venue` when it asks for a move there. On the offline testnet lane, which keeps no record, a move is refused as well.
+
 ## A quarantined instrument
 
 The toolkit quarantines an instrument when it cannot vouch for the stops of its position. Usually this happens at a start, when the exchange shows something other than what was recorded before. While it lasts:
