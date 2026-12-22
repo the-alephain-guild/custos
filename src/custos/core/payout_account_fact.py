@@ -50,7 +50,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
-from functools import lru_cache
+from functools import cache, lru_cache
 from types import MappingProxyType
 from typing import Any, Final
 from uuid import UUID
@@ -61,8 +61,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
     Ed25519PublicKey,
 )
-from jsonschema import Draft202012Validator
-from jsonschema.exceptions import best_match
+from jsonschema import Draft202012Validator, validators
+from jsonschema.exceptions import ValidationError, best_match
 
 from custos.core.utc_time import render_utc
 
@@ -449,10 +449,12 @@ def render_decimal(value: Decimal) -> str:
         raise PayoutAccountFactContractError("schema_violation", "a decimal must be finite")
     if value.is_zero():
         return "0"
+    # The range check comes first: formatting a huge exponent would build a
+    # string with that many digits.
+    _check_decimal_range(value, str(value))
     rendered = format(value, "f")
     if "." in rendered:
         rendered = rendered.rstrip("0").rstrip(".")
-    _check_decimal_range(value, rendered)
     return rendered
 
 
@@ -462,9 +464,18 @@ def _check_decimal_range(value: Decimal, text: str) -> None:
     _, digits, exponent = value.as_tuple()
     assert isinstance(exponent, int)
     mantissa = int("".join(map(str, digits)) or "0")
+    # Zero is in range at any exponent. Settling it here keeps the loop below
+    # bounded by the number of digits, whatever exponent a batch carries.
+    if mantissa == 0:
+        return
     while exponent < 0 and mantissa % 10 == 0:
         mantissa //= 10
         exponent += 1
+    # 10**29 already exceeds 2**96 - 1, so a larger exponent needs no power.
+    if exponent > 29:
+        raise PayoutAccountFactContractError(
+            "decimal_out_of_range", f"decimal {text!r} exceeds scale 28 or mantissa 2**96 - 1"
+        )
     if exponent > 0:
         mantissa *= 10**exponent
     scale = -min(exponent, 0)
@@ -963,9 +974,30 @@ def decode_payout_account_fact_batch(raw: str | bytes) -> dict[str, Any]:
     return value
 
 
+# JSON Schema patterns use ECMA-262 semantics, where "$" without the multiline
+# flag matches only at the end of the input. Python's "$" also matches before
+# one trailing newline, which would let "id\n" through; "\Z" is the ECMA "$".
+_UNESCAPED_DOLLAR = re.compile(r"(?<!\\)((?:\\\\)*)\$")
+
+
+@cache
+def _ecma_pattern(pattern: str) -> re.Pattern[str]:
+    return re.compile(_UNESCAPED_DOLLAR.sub(r"\1\\Z", pattern))
+
+
+def _ecma_pattern_keyword(validator: Any, pattern: str, instance: Any, schema: Any) -> Any:
+    if validator.is_type(instance, "string") and not _ecma_pattern(pattern).search(instance):
+        yield ValidationError(f"{instance!r} does not match {pattern!r}")
+
+
+_EcmaPatternValidator = validators.extend(Draft202012Validator, {"pattern": _ecma_pattern_keyword})
+
+
 @lru_cache(maxsize=1)
-def _schema_validator() -> Draft202012Validator:
-    return Draft202012Validator(payout_account_fact_batch_schema())
+def schema_validator() -> Any:
+    """The published schema checked with ECMA-262 pattern semantics, as a consumer must."""
+
+    return _EcmaPatternValidator(payout_account_fact_batch_schema())
 
 
 def _decimal_fields(batch: Mapping[str, Any]) -> Iterable[tuple[str, object, bool]]:
@@ -976,7 +1008,8 @@ def _decimal_fields(batch: Mapping[str, Any]) -> Iterable[tuple[str, object, boo
         if not isinstance(fact, dict):
             continue
         path = f"$.facts[{index}]"
-        for row_index, row in enumerate(fact.get("flows") or []):
+        flows = fact.get("flows")
+        for row_index, row in enumerate(flows if isinstance(flows, list) else []):
             if isinstance(row, dict):
                 if "amount" in row:
                     yield f"{path}.flows[{row_index}].amount", row["amount"], True
@@ -985,7 +1018,8 @@ def _decimal_fields(batch: Mapping[str, Any]) -> Iterable[tuple[str, object, boo
         reserve = fact.get("reserve")
         if isinstance(reserve, dict):
             for name in ("opening_balances", "closing_balances"):
-                for item_index, item in enumerate(reserve.get(name) or []):
+                items = reserve.get(name)
+                for item_index, item in enumerate(items if isinstance(items, list) else []):
                     if isinstance(item, dict) and "amount" in item:
                         yield f"{path}.reserve.{name}[{item_index}].amount", item["amount"], False
         master = fact.get("master")
@@ -1015,7 +1049,7 @@ def validate_payout_account_fact_batch(batch: Any) -> None:
             except PayoutAccountFactContractError as exc:
                 if exc.error_class != "schema_violation":
                     raise
-    error = best_match(_schema_validator().iter_errors(batch))
+    error = best_match(schema_validator().iter_errors(batch))
     if error is not None:
         location = "$" + "".join(f"[{part!r}]" for part in error.absolute_path)
         raise PayoutAccountFactContractError(
@@ -1176,9 +1210,12 @@ def _check_window(
         )
         if manifest["cash_flows_complete"]:
             _invariant(manifest["watermark"] is not None, f"{side_path} complete needs watermark")
-        if manifest["watermark"] is not None and manifest["cash_flows_complete"]:
+        if manifest["watermark"] is not None:
+            # A watermark must be a real instant on either side; only a
+            # complete side must reach observed_through.
             watermark = parse_timestamp(manifest["watermark"], f"{side_path}.watermark")
-            _invariant(watermark >= through, f"{side_path}.watermark precedes observed_through")
+            if manifest["cash_flows_complete"]:
+                _invariant(watermark >= through, f"{side_path}.watermark precedes observed_through")
     for name in ("opening_balances", "closing_balances"):
         balances = reserve[name]
         if balances is not None:

@@ -35,6 +35,11 @@ sequences.
   `scripts/generate_payout_account_fact_contract.py`. The revision is revisable:
   the asset index lists the fields that wait on venue verifications or decisions.
   The runner does not produce these facts and no collector exists yet.
+  The decoder checks schema patterns with JSON Schema's own end-of-input `$`
+  (Python's `$` also accepts one trailing newline), settles a decimal whose
+  exponent alone is out of range without building the number, refuses a
+  non-list `flows` or balance list as a schema violation instead of failing,
+  and parses a watermark on an incomplete side too. Counter-vectors cover each.
 - **Order events and fill corrections in RunnerFact V1.** Two optional fact
   kinds join the closed union. `RunnerOrderEventFact.v1` records an order's life
   one engine event at a time (initialized, submitted, updated, rejected, denied,

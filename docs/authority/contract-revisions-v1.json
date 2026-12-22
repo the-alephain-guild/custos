@@ -451,7 +451,7 @@
       "revision_carrier": "schema",
       "schema_path": "docs/gateway-contract/v1/payout_account_fact_batch_v1.schema.json",
       "wire_sha256": "281c9ec95a9b01758366b844eb22efda2ac3c7c8029a0726f7ca04a1c296753b",
-      "vectors_sha256": "e78b27cab0dacb967bbbfe1e8789af30cac601ba271035d6f906b13885a24a26",
+      "vectors_sha256": "dae66bb82042d798879622c6bd02c3ab568230e0892f806fdce621145a47a127",
       "sequences_sha256": "befceae30bc168d5f892179c94361a4104942206f31aa7fcc87f45974ca23cb4",
       "vectors_path": "docs/authority/conformance/payout-account-fact-batch-v1.vectors.json",
       "assets": [
@@ -472,17 +472,17 @@
         },
         {
           "path": "docs/authority/payout-account-fact-contract-assets-v1.json",
-          "sha256": "f6aafb29f33734751ff355409752450b02b7d6d25c0b11ba9d24d95deac63904",
+          "sha256": "5680ffca8665695faf4a850875455c41556376102388c81325c6888976f06801",
           "size_bytes": 9669
         },
         {
           "path": "docs/authority/conformance/payout-account-fact-batch-v1.vectors.json",
-          "sha256": "e78b27cab0dacb967bbbfe1e8789af30cac601ba271035d6f906b13885a24a26",
-          "size_bytes": 466906
+          "sha256": "dae66bb82042d798879622c6bd02c3ab568230e0892f806fdce621145a47a127",
+          "size_bytes": 501583
         },
         {
           "path": "docs/authority/conformance/payout-account-fact-batch-v1.vectors.json.sha256",
-          "sha256": "21e486344188626bce3d1b2e702fdcdb7ff0343dc5e939903bf1cef09200c789",
+          "sha256": "3d5baa27bd7b8a911526f2a9e7eb411b2bcdc696a8d8d49fa73c10aa9b180f17",
           "size_bytes": 108
         },
         {
@@ -500,7 +500,7 @@
         {
           "revision": 1,
           "wire_sha256": "281c9ec95a9b01758366b844eb22efda2ac3c7c8029a0726f7ca04a1c296753b",
-          "vectors_sha256": "e78b27cab0dacb967bbbfe1e8789af30cac601ba271035d6f906b13885a24a26",
+          "vectors_sha256": "dae66bb82042d798879622c6bd02c3ab568230e0892f806fdce621145a47a127",
           "sequences_sha256": "befceae30bc168d5f892179c94361a4104942206f31aa7fcc87f45974ca23cb4",
           "note": "first revision; earlier versions of the contract carried no revision"
         }

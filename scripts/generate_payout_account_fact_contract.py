@@ -979,6 +979,51 @@ def _rejected_vectors() -> list[tuple[str, str, dict[str, Any] | str, dict[str, 
         "reject-no-facts", "a batch without a window", schema, _set(("facts",), []), payload=True
     )
     mutate(
+        "reject-flows-not-a-list",
+        "a window whose flows member is a number",
+        schema,
+        _set((*FACT, "flows"), 5),
+        contents=False,
+    )
+    mutate(
+        "reject-balances-not-a-list",
+        "reserve balances that are a boolean",
+        schema,
+        _set((*FACT, "reserve", "opening_balances"), True),
+        payload=True,
+    )
+    mutate(
+        "reject-id-trailing-newline",
+        "a batch id followed by a newline",
+        schema,
+        _set(("batch_id",), "80b7b26f-974d-43de-afac-b2944479a402\n"),
+    )
+    mutate(
+        "reject-cash-flow-id-trailing-newline",
+        "a venue identifier followed by a newline",
+        schema,
+        _set((*ROW, 2, "cash_flow_id"), "binance:withdraw:00000000000000000000000000000001\n"),
+    )
+    mutate(
+        "reject-impossible-watermark-incomplete-side",
+        "a watermark that is no real instant on an incomplete side",
+        schema,
+        _set((*FACT, "master", "cash_flows_complete"), False),
+        _set((*FACT, "master", "incomplete_reasons"), ["venue_read_failed"]),
+        _set((*FACT, "master", "watermark"), "2026-02-30T00:00:00Z"),
+        _set(
+            (*FACT, "master", "balance_check"),
+            {
+                "status": "unknown",
+                "pass_through_cutoff": None,
+                "balance_not_below_pass_through": None,
+                "balance_within_idle_cap": None,
+                "idle_cap": None,
+            },
+        ),
+        coarse=True,
+    )
+    mutate(
         "reject-balance-check-status",
         "a balance check status outside the enum",
         schema,
@@ -1021,6 +1066,26 @@ def _rejected_vectors() -> list[tuple[str, str, dict[str, Any] | str, dict[str, 
         "decimal_out_of_range",
         _set((*FACT, "reserve", "closing_balances", 0, "amount"), "79228162514264337593543950336"),
         coarse=True,
+    )
+    # A decoder settles these at once: the exponent alone is out of range, and a
+    # zero is in range whatever its exponent.
+    mutate(
+        "reject-huge-exponent-amount",
+        "an amount whose exponent alone is out of range",
+        "decimal_out_of_range",
+        _set((*ROW, 2, "amount"), "1E+999999999999999999"),
+    )
+    mutate(
+        "reject-huge-exponent-zero-fee",
+        "a zero fee written with a huge negative exponent",
+        "non_canonical_decimal",
+        _set((*ROW, 0, "fee"), "0E-999999999999999999"),
+    )
+    mutate(
+        "reject-huge-exponent-zero-balance",
+        "a zero balance written with a huge negative exponent",
+        "non_canonical_decimal",
+        _set((*FACT, "reserve", "closing_balances", 0, "amount"), "0E-999999999999999999"),
     )
     float_batch = raw(base).replace('"amount":"40"', '"amount":40.0', 1)
     add("reject-binary-float", "a binary float amount", float_batch, reject("binary_float"))

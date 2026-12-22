@@ -198,8 +198,8 @@
     {
       "role": "payout_account_fact_conformance_vectors",
       "path": "docs/authority/conformance/payout-account-fact-batch-v1.vectors.json",
-      "sha256": "e78b27cab0dacb967bbbfe1e8789af30cac601ba271035d6f906b13885a24a26",
-      "size_bytes": 466906
+      "sha256": "dae66bb82042d798879622c6bd02c3ab568230e0892f806fdce621145a47a127",
+      "size_bytes": 501583
     },
     {
       "role": "payout_account_fact_conformance_sequences",

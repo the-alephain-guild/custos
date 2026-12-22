@@ -39,7 +39,17 @@ SCHEMA = json.loads(
         encoding="utf-8"
     )
 )
-VALIDATOR = Draft202012Validator(SCHEMA)
+VALIDATOR = contract.schema_validator()
+
+
+def test_patterns_follow_ecma_end_of_input_not_python_end_of_line() -> None:
+    # Python's "$" also matches before one trailing newline; JSON Schema's does not.
+    raw = next(v["raw"] for v in VECTORS["vectors"] if v["id"] == "reject-id-trailing-newline")
+    value = json.loads(raw)
+    assert Draft202012Validator(SCHEMA).is_valid(value)
+    assert not VALIDATOR.is_valid(value)
+
+
 GOLDEN = json.loads(
     (ROOT / "docs/authority/payout-account-fact-golden-v1.json").read_text(encoding="utf-8")
 )
