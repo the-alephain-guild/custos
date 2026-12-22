@@ -76,7 +76,7 @@ def declare_run(
             "protective stops and keeps no checkpoint of them; rebuild the strategy with a "
             f"released toolkit to run it on {trading_mode}",
         )
-    declare_environment(trading_mode)
+    _declared(declare_environment, trading_mode)
     if not kept:
         return
     if state_root is None:
@@ -161,6 +161,22 @@ def _judged(look: Callable[[Path], object], directory: Path) -> None:
     except CheckpointDirectoryError as error:
         raise EngineDeploymentRefused(
             "protective_checkpoint_directory_unsafe", str(error)
+        ) from None
+
+
+def _declared(declare_environment: Callable[[str], object], trading_mode: str) -> None:
+    """Declare the run environment. A strategy that refuses to run there because what its
+    stop mode needs of the venue was never measured for it refuses for good, before any
+    node is built: nothing has reached the venue, and what rests there stays as it is."""
+    from custos_toolkit_nautilus.adapter.protective_replacement import (
+        VenueCapabilityNotRegistered,
+    )
+
+    try:
+        declare_environment(trading_mode)
+    except VenueCapabilityNotRegistered as error:
+        raise EngineDeploymentRefused(
+            "strategy_venue_capability_not_registered", str(error)
         ) from None
 
 

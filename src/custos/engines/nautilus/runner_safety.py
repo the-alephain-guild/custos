@@ -37,7 +37,7 @@ import re
 from asyncio import get_running_loop
 from collections.abc import Callable
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from functools import partial, wraps
 from typing import Any
@@ -559,34 +559,86 @@ class NautilusCachedOrderSemantics:
         """What is left to fill of an order that was sent."""
         return _decimal(order.leaves_qty, field="order leaves quantity")
 
-    def resting_order_is_risk_reducing(self, order: Any, already_reducing: Decimal) -> bool:
-        """The same of an order that was sent, by what is left of it.
+    def resting_order_is_kept(
+        self, order: Any, claims: ReductionClaims, *, ahead: frozenset[str]
+    ) -> bool:
+        """Whether a plain order that was sent only reduces, judged after the orders
+        ``ahead`` of it, by what is left of it.
 
         What it has filled is gone from the position as well, so its whole quantity says
         more than it can still do: a sale of six that sold two of the six held would read as
-        one that sells two too many. Whether an order may go out, or be amended, is still
-        asked of its whole quantity.
-        """
-        return self._reduces_exposure(order, self.resting_quantity(order), already_reducing)
+        one that sells two too many. What is left counts at the larger of the cache's
+        unfilled quantity and what the gate claims for it, which covers an amendment the
+        venue has not answered. The room is :meth:`reduction_capacity` over the orders
+        ``ahead`` and whatever the gate claims for orders the cache does not hold. An order
+        sized in quote currency, or with an amendment in flight the gate did not register,
+        cannot be proven to fit. Whether an order may go out, or be amended, is still asked
+        of its whole quantity, at the gate."""
+        client_order_id = str(order.client_order_id)
+        if bool(order.is_quote_quantity):
+            return False
+        if (
+            self.order_is_pending_update(order)
+            and client_order_id not in claims.registered_modifications
+        ):
+            return False
+        positions = tuple(self._cache.positions_open(instrument_id=order.instrument_id))
+        if len(positions) != 1:
+            return False
+        position = positions[0]
+        closing = "sell" if bool(position.is_long) else "buy"
+        if (
+            bool(position.is_closed)
+            or _order_side(order) != closing
+            or str(position.strategy_id) != str(order.strategy_id)
+        ):
+            return False
+        in_cache = {
+            str(cached.client_order_id)
+            for cached in self._cache.orders(instrument_id=order.instrument_id)
+            if not bool(cached.is_closed)
+        }
+        counted = replace(
+            claims,
+            by_order={
+                claimed: quantity
+                for claimed, quantity in claims.by_order.items()
+                if claimed not in in_cache or claimed in ahead
+            },
+        )
+        room = self.reduction_capacity(
+            order.instrument_id, counted, target_order_id=client_order_id, ahead=ahead
+        )
+        left = max(self.resting_quantity(order), claims.by_order.get(client_order_id, Decimal(0)))
+        return room is not None and left <= room
+
+    def order_is_protective_stop(self, order: Any) -> bool:
+        """Whether ``order`` is a stop that would close the one open position on its
+        instrument: of a stop type, on the closing side, sized in the base currency, not
+        being cancelled, and reduce-only or the holder's own."""
+        positions = tuple(self._cache.positions_open(instrument_id=order.instrument_id))
+        return len(positions) == 1 and self._protects(order, positions[0])
+
+    @staticmethod
+    def _protects(order: Any, position: Any) -> bool:
+        closing = "sell" if bool(position.is_long) else "buy"
+        return (
+            "STOP" in str(order.order_type)
+            and _order_side(order) == closing
+            and not bool(order.is_pending_cancel)
+            and not bool(order.is_quote_quantity)
+            and (bool(order.is_reduce_only) or str(order.strategy_id) == str(position.strategy_id))
+        )
 
     def position_is_protected(self, position: Any) -> bool:
         """Whether stops that rest at the venue would close all of ``position``.
 
-        One the venue has not answered yet is not known to rest there, and one whose cancel
-        is under way is about to be gone."""
-        closing = "sell" if bool(position.is_long) else "buy"
+        One the venue has not answered yet is not known to rest there, one whose cancel is
+        under way is about to be gone, and one with an amendment the venue has not answered
+        may rest for less than it says. A stop filled in part counts by what is left of it."""
         covered = Decimal(0)
         for order in self._cache.orders_open(instrument_id=position.instrument_id):
-            if (
-                "STOP" in str(order.order_type)
-                and _order_side(order) == closing
-                and not bool(order.is_pending_cancel)
-                and not bool(order.is_quote_quantity)
-                and (
-                    bool(order.is_reduce_only)
-                    or str(order.strategy_id) == str(position.strategy_id)
-                )
-            ):
+            if self._protects(order, position) and not self.order_is_pending_update(order):
                 covered += self.resting_quantity(order)
         return covered >= _decimal(position.quantity, field="open position quantity")
 

@@ -63,6 +63,23 @@ class EngineFlattenUnfinished(RuntimeError):
         )
 
 
+class EngineStopUnprotected(RuntimeError):
+    """A stop that keeps the positions was not confirmed: what is held was not covered by
+    stops resting at the venue within the confirmation time.
+
+    The strategy declared that it rests stops at the venue, so a stop that leaves its
+    positions waits until they are covered. The command is tried again; meanwhile the
+    strategy keeps placing the stops it is missing. ``node_ended`` says the node's run ended
+    while it waited, so nothing is left that could place them."""
+
+    def __init__(self, *, node_ended: bool = False) -> None:
+        super().__init__(
+            "the positions kept by this stop are not covered by stops resting at the venue"
+            + ("; the node's run ended while the stop waited for them" if node_ended else "")
+        )
+        self.node_ended = node_ended
+
+
 class EngineFlattenNotAdmitted(RuntimeError):
     """A stop that was to close every position was given up, for the order gate would have
     let no close out. The node runs on.

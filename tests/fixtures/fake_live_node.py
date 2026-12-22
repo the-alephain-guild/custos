@@ -23,10 +23,25 @@ __all__ = [
 ]
 
 
+class _Orders(list):
+    """The open orders a test rests, which is also what ``cache.orders()`` answers: every
+    order the cache holds, here the open, the in-flight and the emulated ones."""
+
+    def __init__(self, cache: FakeCache) -> None:
+        super().__init__()
+        self._cache = cache
+
+    def __call__(self, instrument_id=None) -> list:
+        every = [*self, *self._cache.in_flight, *self._cache.emulated]
+        if instrument_id is None:
+            return every
+        return [item for item in every if item.instrument_id == instrument_id]
+
+
 class FakeCache:
     def __init__(self) -> None:
         self.positions: list = []
-        self.orders: list = []
+        self.orders: list = _Orders(self)
         # Sent and not answered yet, and held by the emulator: neither is open.
         self.in_flight: list = []
         self.emulated: list = []

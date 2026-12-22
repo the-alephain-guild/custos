@@ -271,23 +271,25 @@ async def test_containment_does_not_withdraw_its_own_close_beside_a_protective_s
     await slow.stop()
 
 
-def test_the_orders_judged_are_the_open_the_unanswered_and_the_emulated_each_once() -> None:
-    resting, changing, sent, held = (
-        SimpleNamespace(client_order_id=name, is_reduce_only=False)
-        for name in ("resting", "changing", "sent", "held")
+def test_the_orders_judged_are_every_one_not_closed_each_once() -> None:
+    resting, changing, sent, held, built, done = (
+        SimpleNamespace(client_order_id=name, is_reduce_only=False, is_closed=name == "done")
+        for name in ("resting", "changing", "sent", "held", "built", "done")
     )
     cache = SimpleNamespace(
-        positions_open=lambda: ["position"],
+        positions_open=lambda **_by: ["position"],
+        orders=lambda: [resting, changing, sent, held, built, done],
         orders_open=lambda: [resting, changing],
         orders_inflight=lambda: [changing, sent],
         orders_emulated=lambda: [held],
     )
     runtime = SimpleNamespace(cache=cache)
     positions, orders = NtTradingNodeHost._open_venue_state(runtime)
-    assert (positions, orders) == (["position"], [resting, changing, sent, held])
-    # One that is being changed rests there. One nobody can judge counts as adding risk.
+    assert (positions, orders) == (["position"], [resting, changing, sent, held, built])
+    # One that is being changed rests there; one just built, as a native close leaves it, is
+    # on its way. One nobody can judge counts as adding risk.
     split = NtTradingNodeHost()._resting_and_adding("instance", runtime, orders)
-    assert split == ([resting, changing, held], [sent])
+    assert split == ([resting, changing, held], [sent, built])
 
 
 # ---- orders that filled in part --------------------------------------------------------------
@@ -365,7 +367,7 @@ class _Sells(Strategy):
         elif self._quotes == 4:
             orders = self.cache.orders_open()
             left = {o.client_order_id: o.leaves_qty.as_decimal() for o in orders}
-            adding = NtTradingNodeHost._risk_increasing_orders(
+            adding = NtTradingNodeHost()._risk_increasing_orders(
                 "instance", SimpleNamespace(cache=self.cache), orders
             )
             semantics = NautilusCachedOrderSemantics(self.cache)
@@ -435,6 +437,7 @@ def _stop_order(side: str = "SELL", left: str = "6", **changes) -> SimpleNamespa
             "is_reduce_only": True,
             "is_quote_quantity": False,
             "is_pending_cancel": False,
+            "is_pending_update": False,
             "strategy_id": "S-1",
             **changes,
         }
@@ -451,6 +454,8 @@ def _stop_order(side: str = "SELL", left: str = "6", **changes) -> SimpleNamespa
         (_LONG, [], False),
         (_LONG, [_stop_order("BUY")], False),
         (_LONG, [_stop_order(is_pending_cancel=True)], False),
+        # An amendment the venue has not answered: it may rest for less than it says.
+        (_LONG, [_stop_order(is_pending_update=True)], False),
         (_LONG, [_stop_order(is_quote_quantity=True)], False),
         (_LONG, [_stop_order(order_type="LIMIT")], False),
         (_LONG, [_stop_order(order_type="MARKET_IF_TOUCHED")], False),

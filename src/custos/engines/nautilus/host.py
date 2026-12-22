@@ -41,6 +41,7 @@ from custos.core.engine_protocol import (
     EngineReadyReceipt,
     EngineStatus,
     EngineStopBoundary,
+    EngineStopUnprotected,
     EngineTerminalEvent,
     OrderSnapshot,
     PositionSnapshot,
@@ -162,6 +163,10 @@ _STOP_TIMEOUT_SECS = 30.0
 # After the graceful stop times out the run task is cancelled; a run that does not
 # end within this bound either may still be running, and is reaped in the background.
 _REAP_TIMEOUT_SECS = 10.0
+# Why a stop that keeps its positions may be confirmed without the stops that cover them:
+# the order gate lets no order out at all, and nothing but a release, which a node that is
+# being stopped does not get, would change that.
+_PROTECTION_OUT_OF_REACH = frozenset({"opening_gate_superseded", "awaiting_opening_release"})
 # Nautilus's continuous open-order check, off by default. It is what settles an
 # order the venue says it does not have: after this many misses it asks for the
 # order directly and, still missing, marks it rejected. Its threshold leaves an
@@ -760,6 +765,9 @@ class NtTradingNodeHost:
         self._stopping: set[str] = set()
         # Instances whose run ended before the flatten of its stop was confirmed.
         self._unfinished_flattens: set[str] = set()
+        # Instances whose run ended while a stop that keeps the positions waited for them
+        # to be covered by stops. Known for as long as this process lives.
+        self._unprotected_preserves: set[str] = set()
         # Instances whose last run was stopped before it had read anything of the venue.
         self._stopped_unread: set[str] = set()
         self._stop_timeout_secs = _STOP_TIMEOUT_SECS
@@ -2573,8 +2581,15 @@ class NtTradingNodeHost:
         if runtime is None:
             # No node and no reap: nothing is being stopped, whatever an earlier stop left.
             self._stopping.discard(deployment_instance_id)
-            unfinished = self.flatten_unfinished(deployment_instance_id)
-            if unfinished:
+            unprotected = self.preserve_unprotected(deployment_instance_id)
+            unfinished = self.flatten_unfinished(deployment_instance_id) or unprotected
+            if unprotected:
+                # Nothing runs that could place the stops it waited for.
+                _log.error(
+                    "nt_stop_preserve_still_unprotected",
+                    deployment_instance_id=deployment_instance_id,
+                )
+            elif unfinished:
                 # Nothing runs that could close it, so this stop is no better than the one
                 # that was cut short.
                 _log.error(
@@ -3098,14 +3113,16 @@ class NtTradingNodeHost:
         self._unfinished_flattens.discard(deployment_instance_id)
 
     def _close_out_of_reach(self, deployment_instance_id: str, runtime: _NodeRuntime) -> str | None:
-        """Why the gate would let no close out for a position held by a run that was never
-        ready; None where there is no such reason.
+        """Why the gate will never let a close out for a position this run holds; None where
+        there is no such reason.
 
         The gate is released to a run that was ready. A stop that fails until then, as that of
         a run whose start failed, would fail for good: the instance could be neither stopped
-        nor started again. Such a run is stopped with the position and its stops left."""
+        nor started again. A run that was ready and never released, and whose signed command
+        a newer one replaced, will never be released either. Either run is stopped with the
+        position and its stops left."""
         boundary = self._close_gate(deployment_instance_id)
-        if runtime.seen.ready or boundary is None:
+        if boundary is None:
             return None
         try:
             positions, _orders = self._open_venue_state(runtime)
@@ -3113,7 +3130,10 @@ class NtTradingNodeHost:
             return None
         if not self._without_dust(deployment_instance_id, runtime, positions):
             return None
-        return boundary.close_refusal()
+        reason_code = boundary.close_refusal()
+        if not runtime.seen.ready:
+            return reason_code
+        return reason_code if reason_code == "opening_gate_superseded" else None
 
     @staticmethod
     def _log_flatten_confirmed(deployment_instance_id: str) -> None:
@@ -3137,6 +3157,16 @@ class NtTradingNodeHost:
         lives.
         """
         return deployment_instance_id in self._unfinished_flattens
+
+    def preserve_unprotected(self, deployment_instance_id: str) -> bool:
+        """Whether a run of this instance ended while its stop, which keeps the positions,
+        waited for them to be covered by stops resting at the venue, and no later run of it
+        has been ready since.
+
+        What it holds may be open at the venue without a stop, and nothing here can place
+        one: only a new run does. Known for as long as this process lives.
+        """
+        return deployment_instance_id in self._unprotected_preserves
 
     @staticmethod
     def _give_up_flatten(deployment_instance_id: str, strategies: tuple) -> None:
@@ -3172,16 +3202,25 @@ class NtTradingNodeHost:
 
     @staticmethod
     def _open_venue_state(runtime: _NodeRuntime) -> tuple[list, list]:
-        """The open positions, and every order that may still trade, each once: those that
-        rest at the venue, those it has not answered yet and those the emulator holds."""
+        """The open positions, and every order that may still trade, each once and in the
+        cache's order: every order the cache holds that is not closed. That is those that
+        rest at the venue, those it has not answered yet, those the emulator holds, and those
+        just built and not sent yet, as the order a native close leaves behind."""
         cache = runtime.cache
         try:
             positions = list(cache.positions_open())
-            orders = {
+            at_work = {
                 str(order.client_order_id): order
                 for group in (cache.orders_open, cache.orders_inflight, cache.orders_emulated)
                 for order in group()
             }
+            orders = {
+                str(order.client_order_id): order
+                for order in cache.orders()
+                if str(order.client_order_id) in at_work or not bool(order.is_closed)
+            }
+            for client_order_id, order in at_work.items():
+                orders.setdefault(client_order_id, order)
         except Exception as exc:  # noqa: BLE001 - an unreadable venue cache is not confirmation
             raise RuntimeError("shutdown venue state could not be confirmed") from exc
         return positions, list(orders.values())
@@ -3195,45 +3234,76 @@ class NtTradingNodeHost:
         For whoever closes the position. Its close is on its way until it is answered, beside
         the protection still there: judged together, one of the two would be one too many, and
         the close would be withdrawn. So the ones on their way are judged by themselves, and
-        one that only reduces is in neither list: it is waited for."""
-        open_ids = {str(order.client_order_id) for order in runtime.cache.orders_open()}
-        unanswered = [
-            order
-            for order in runtime.cache.orders_inflight()
-            if str(order.client_order_id) not in open_ids
-        ]
+        one that only reduces is in neither list: it is waited for. An order built and not
+        sent yet is on its way as well."""
+        at_rest = {
+            str(order.client_order_id)
+            for group in (runtime.cache.orders_open, runtime.cache.orders_emulated)
+            for order in group()
+        }
+        unanswered = [order for order in orders if str(order.client_order_id) not in at_rest]
         unanswered_ids = {str(order.client_order_id) for order in unanswered}
         resting = [order for order in orders if str(order.client_order_id) not in unanswered_ids]
         return resting, self._risk_increasing_orders(deployment_instance_id, runtime, unanswered)
 
-    @staticmethod
     def _risk_increasing_orders(
-        deployment_instance_id: str, runtime: _NodeRuntime, orders: list
+        self,
+        deployment_instance_id: str,
+        runtime: _NodeRuntime,
+        orders: list,
+        unprotected: frozenset[str] = frozenset(),
     ) -> list:
-        """The working orders that could add exposure, judged as the submission gate does,
-        except that an order at work is judged by what is left of it to fill.
+        """The working orders that could add exposure, by the order gate's capacity rule.
 
-        By what each order would do to its strategy's open position, not by its
-        reduce-only flag: a spot venue refuses that flag, so its exits carry none, and
-        judged by the flag they were withdrawn as risk-increasing. Each order is judged
-        against what the orders before it already claim of the position, so two exits
-        for the whole of it do not both pass. Reduce-only orders go first: their answer
-        does not depend on the claims, and they are the protection to keep.
+        By what each order would do to the one open position on its instrument, not by its
+        reduce-only flag: a spot venue refuses that flag, so its exits carry none. A plain
+        order is kept only where what is left of it to fill fits in what the orders kept
+        before it leave of the position; anything that cannot be proven so is counted as
+        risk-increasing and withdrawn. The order of judgement is: what this node's gate
+        claims for closes the cache does not hold, then reduce-only orders, which the venue
+        keeps reducing and which are the protection to keep, then the plain stops that
+        protect the position, then every other plain order; within each group the cache's
+        order. So a plain stop claims the position before a take-profit does.
 
-        Anything that cannot be judged is counted as risk-increasing, so the judgement
-        only ever withdraws more than the flag did, never less.
+        On an instrument in ``unprotected``, every plain closing order that is not a stop is
+        withdrawn as well, to leave room for the stop the strategy has yet to place.
         """
+        from custos.core.order_reservation_boundary import ReductionClaims
         from custos.engines.nautilus.runner_safety import NautilusCachedOrderSemantics
 
         semantics = NautilusCachedOrderSemantics(runtime.cache)
-        claimed: dict[str, Decimal] = {}
+        boundary = self._runner_safety_boundaries.get(deployment_instance_id)
+        # Without a boundary nothing registered an amendment: one in flight is unprovable.
+        claims_of = getattr(boundary, "reduction_claims", None)
+        if not callable(claims_of):
+            claims_of = None
+
+        def rank(order: Any) -> int:
+            try:
+                if bool(order.is_reduce_only):
+                    return 0
+                return 1 if semantics.order_is_protective_stop(order) else 2
+            except Exception:  # noqa: BLE001 - judged last; its own judgement says the rest
+                return 2
+
+        kept: dict[str, set[str]] = {}
         risk_increasing = []
-        for order in sorted(orders, key=lambda order: not bool(order.is_reduce_only)):
+        ranked = sorted(enumerate(orders), key=lambda item: (rank(item[1]), item[0]))
+        for _index, order in ranked:
             try:
                 instrument_id = semantics.order_instrument_id(order)
-                already = claimed.get(instrument_id, Decimal(0))
-                if semantics.resting_order_is_risk_reducing(order, already):
-                    claimed[instrument_id] = already + semantics.resting_quantity(order)
+                ahead = kept.setdefault(instrument_id, set())
+                if bool(order.is_reduce_only):
+                    ahead.add(str(order.client_order_id))
+                    continue
+                room_for_a_stop = instrument_id in unprotected and (
+                    not semantics.order_is_protective_stop(order)
+                )
+                claims = claims_of(instrument_id) if claims_of is not None else ReductionClaims()
+                if not room_for_a_stop and semantics.resting_order_is_kept(
+                    order, claims, ahead=frozenset(ahead)
+                ):
+                    ahead.add(str(order.client_order_id))
                     continue
             except Exception as exc:  # noqa: BLE001 - unjudged counts as risk-increasing
                 _log.error(
@@ -3263,13 +3333,49 @@ class NtTradingNodeHost:
     ) -> None:
         """Preserve positions/protection while removing risk-increasing orders.
 
+        Where a strategy declares that it rests stops at the venue, the stop is confirmed
+        only once everything held is covered by them as well: each poll first asks the
+        strategy to place what is missing, then reads the venue again, and confirms only
+        where that one reading shows both no risk-increasing order and full cover. While
+        an instrument is not covered, its plain closing orders other than stops are
+        withdrawn to leave room for the stop. Only a gate that lets no order out at all, for
+        reasons that do not pass while this node runs, lets the stop be confirmed without
+        the cover, said at ERROR.
+
         A run that ends meanwhile withdraws nothing any more: what is left then is left."""
 
         deadline = asyncio.get_running_loop().time() + timeout_secs
+        declares = self._declares_venue_protection(strategies)
         while asyncio.get_running_loop().time() < deadline:
-            _positions, orders = self._open_venue_state(runtime)
-            risk_increasing = self._risk_increasing_orders(deployment_instance_id, runtime, orders)
-            if not risk_increasing:
+            if declares:
+                self._repair_protection(deployment_instance_id, strategies)
+            positions, orders = self._open_venue_state(runtime)
+            held = self._without_dust(deployment_instance_id, runtime, positions)
+            unprotected = (
+                self._unprotected_instruments(deployment_instance_id, runtime, held)
+                if declares and held
+                else frozenset()
+            )
+            exempt = None
+            if unprotected:
+                exempt = self._protection_out_of_reach(deployment_instance_id)
+            risk_increasing = self._risk_increasing_orders(
+                deployment_instance_id,
+                runtime,
+                orders,
+                frozenset() if exempt is not None else unprotected,
+            )
+            if not risk_increasing and (not unprotected or exempt is not None):
+                if exempt is not None:
+                    _log.error(
+                        "nt_shutdown_preserve_unprotected",
+                        deployment_instance_id=deployment_instance_id,
+                        reason_code=exempt,
+                        can_place_protection=False,
+                        unprotected_instrument_count=len(unprotected),
+                    )
+                elif not declares and held:
+                    self._warn_protection_unchecked(deployment_instance_id, runtime, held)
                 _log.info(
                     "nt_shutdown_preserve_confirmed",
                     deployment_instance_id=deployment_instance_id,
@@ -3278,7 +3384,7 @@ class NtTradingNodeHost:
                 return
             elif runtime.task.done():
                 break
-            else:
+            elif risk_increasing:
                 canceler = next(
                     (
                         strategy
@@ -3295,22 +3401,101 @@ class NtTradingNodeHost:
                 for order in risk_increasing:
                     discipline.cancel(canceler, order)
             await asyncio.sleep(self._shutdown_poll_secs)
-        _positions, orders = self._open_venue_state(runtime)
-        risk_increasing = self._risk_increasing_orders(deployment_instance_id, runtime, orders)
-        _log.error(
-            "nt_shutdown_preserve_unconfirmed",
-            deployment_instance_id=deployment_instance_id,
-            risk_increasing_order_count=len(risk_increasing),
-            residual_orders=self._cancel_discipline(deployment_instance_id).residual(
-                risk_increasing
-            ),
-            timeout_secs=timeout_secs,
+        positions, orders = self._open_venue_state(runtime)
+        held = self._without_dust(deployment_instance_id, runtime, positions)
+        unprotected = (
+            self._unprotected_instruments(deployment_instance_id, runtime, held)
+            if declares and held
+            else frozenset()
         )
-        if runtime.task.done():
+        risk_increasing = self._risk_increasing_orders(
+            deployment_instance_id, runtime, orders, unprotected
+        )
+        if risk_increasing:
+            _log.error(
+                "nt_shutdown_preserve_unconfirmed",
+                deployment_instance_id=deployment_instance_id,
+                risk_increasing_order_count=len(risk_increasing),
+                residual_orders=self._cancel_discipline(deployment_instance_id).residual(
+                    risk_increasing
+                ),
+                timeout_secs=timeout_secs,
+            )
+        ended = runtime.task.done()
+        if unprotected:
+            if ended:
+                # Nothing runs that could place the stops: the next stop must not pass.
+                self._unprotected_preserves.add(deployment_instance_id)
+            _log.error(
+                "nt_shutdown_preserve_unprotected",
+                deployment_instance_id=deployment_instance_id,
+                can_place_protection=not ended,
+                unprotected_instrument_count=len(unprotected),
+                node_ended=ended,
+                timeout_secs=timeout_secs,
+            )
+            raise EngineStopUnprotected(node_ended=ended)
+        if ended:
             raise RuntimeError(
                 "the node's run ended with risk-increasing orders still open at the venue"
             )
         raise RuntimeError("shutdown preserve confirmation timed out")
+
+    @staticmethod
+    def _declares_venue_protection(strategies: tuple) -> bool:
+        """Whether a strategy of the node says that it rests stops at the venue for what
+        it holds. A strategy that says nothing of it makes no such promise."""
+        for strategy in strategies:
+            declared = getattr(strategy, "rests_exchange_protection", None)
+            if not callable(declared):
+                continue
+            try:
+                if declared() is True:
+                    return True
+            except Exception:  # noqa: BLE001 - one that cannot say is held to the promise
+                return True
+        return False
+
+    @staticmethod
+    def _repair_protection(deployment_instance_id: str, strategies: tuple) -> None:
+        """Ask each strategy to place the stops it is missing. Its failure is said and the
+        stop goes on: what the venue then shows is what is judged."""
+        for strategy in strategies:
+            repair = getattr(strategy, "repair_protection", None)
+            if not callable(repair):
+                continue
+            try:
+                repair()
+            except Exception as exc:  # noqa: BLE001 - the cover is judged from the venue
+                _log.error(
+                    "nt_shutdown_protection_repair_failed",
+                    deployment_instance_id=deployment_instance_id,
+                    strategy=type(strategy).__name__,
+                    error_type=type(exc).__name__,
+                )
+
+    def _protection_out_of_reach(self, deployment_instance_id: str) -> str | None:
+        """Why no stop could be placed while this node runs, where that is certain: it was
+        never released and a newer signed command replaced it, or it waits for its release
+        and nothing but a release would let a stop out. None otherwise, also where the gate
+        cannot be read."""
+        boundary = self._close_gate(deployment_instance_id)
+        if boundary is None:
+            return None
+        reason_code = boundary.close_refusal()
+        return reason_code if reason_code in _PROTECTION_OUT_OF_REACH else None
+
+    def _warn_protection_unchecked(
+        self, deployment_instance_id: str, runtime: _NodeRuntime, held: list
+    ) -> None:
+        """Say that a stop keeps positions it did not check the cover of: the strategy makes
+        no promise to rest stops at the venue."""
+        if self._unprotected_instruments(deployment_instance_id, runtime, held, quiet=True):
+            _log.warning(
+                "nt_shutdown_preserve_protection_unchecked",
+                deployment_instance_id=deployment_instance_id,
+                position_count=len(held),
+            )
 
     async def _flatten_and_confirm_shutdown(
         self,
@@ -3378,11 +3563,15 @@ class NtTradingNodeHost:
                 for order in orders:
                     discipline.cancel(canceler, order)
                 for order in protective:
-                    self._require_close_admitted(deployment_instance_id, protection_withdrawn)
+                    self._require_close_admitted(
+                        deployment_instance_id, protection_withdrawn, positions
+                    )
                     if discipline.cancel(canceler, order):
                         protection_withdrawn = True
             elif not orders and positions and not close_ack_pending:
-                self._require_close_admitted(deployment_instance_id, protection_withdrawn)
+                self._require_close_admitted(
+                    deployment_instance_id, protection_withdrawn, positions
+                )
                 await self.flatten_positions(deployment_instance_id, "shutdown_policy")
                 last_close_request = now
             await asyncio.sleep(self._shutdown_poll_secs)
@@ -3409,11 +3598,17 @@ class NtTradingNodeHost:
         return boundary if gated and callable(getattr(boundary, "close_refusal", None)) else None
 
     def _require_close_admitted(
-        self, deployment_instance_id: str, protection_withdrawn: bool
+        self, deployment_instance_id: str, protection_withdrawn: bool, positions: list
     ) -> None:
-        """Raise unless the order gate would let a close out now."""
+        """Raise unless the order gate would let a close out now, in the form the close
+        would take: a strategy that would close with a plain order is asked about one."""
         boundary = self._close_gate(deployment_instance_id)
-        reason_code = boundary.close_refusal() if boundary is not None else None
+        if boundary is None:
+            return
+        runtime = self._active_nodes.get(deployment_instance_id)
+        strategies = runtime.strategies if runtime is not None else ()
+        plain = self._close_would_be_plain(deployment_instance_id, strategies, positions)
+        reason_code = boundary.close_refusal(plain=plain)
         if reason_code is None:
             return
         position_protected = self._positions_protected(deployment_instance_id)
@@ -3430,20 +3625,44 @@ class NtTradingNodeHost:
             position_protected=position_protected,
         )
 
+    @staticmethod
+    def _close_would_be_plain(
+        deployment_instance_id: str, strategies: tuple, positions: list
+    ) -> bool:
+        """Whether the close the host would ask for now could go out as a plain order.
+
+        Bound to the close :meth:`_request_close` calls: a strategy with a close that falls
+        back to a plain order answers for it when it can say what it would send, and is taken
+        to send a plain one when it cannot; NautilusTrader's own close is reduce-only."""
+        instrument_ids = {position.instrument_id for position in positions}
+        for strategy in strategies:
+            if not callable(getattr(strategy, "close_all_positions_with_fallback", None)):
+                continue
+            plans = getattr(strategy, "plans_plain_close", None)
+            if not callable(plans):
+                return True
+            for instrument_id in instrument_ids:
+                try:
+                    if plans(instrument_id):
+                        return True
+                except Exception as exc:  # noqa: BLE001 - one that cannot say may be plain
+                    _log.error(
+                        "nt_shutdown_close_form_unjudged",
+                        deployment_instance_id=deployment_instance_id,
+                        strategy=type(strategy).__name__,
+                        error_type=type(exc).__name__,
+                    )
+                    return True
+        return False
+
     def _positions_protected(self, deployment_instance_id: str) -> bool:
         """Whether stops for all of every position held rest at the venue now. False too where
         that cannot be told."""
-        from custos.engines.nautilus.runner_safety import NautilusCachedOrderSemantics
-
         runtime = self._active_nodes.get(deployment_instance_id)
         if runtime is None:
             return False
         try:
-            positions = self._without_dust(
-                deployment_instance_id, runtime, list(runtime.cache.positions_open())
-            )
-            semantics = NautilusCachedOrderSemantics(runtime.cache)
-            return all(semantics.position_is_protected(position) for position in positions)
+            positions = list(runtime.cache.positions_open())
         except Exception as exc:  # noqa: BLE001 - not told is not protected
             _log.error(
                 "nt_position_protection_unjudged",
@@ -3451,6 +3670,45 @@ class NtTradingNodeHost:
                 error_type=type(exc).__name__,
             )
             return False
+        held = self._without_dust(deployment_instance_id, runtime, positions)
+        return not self._unprotected_instruments(deployment_instance_id, runtime, held)
+
+    def _unprotected_instruments(
+        self,
+        deployment_instance_id: str,
+        runtime: _NodeRuntime,
+        held: list,
+        *,
+        quiet: bool = False,
+    ) -> frozenset[str]:
+        """The instruments of ``held`` that stops resting at the venue do not cover.
+
+        Judged per instrument, so one stop is never counted for two positions: an instrument
+        with more than one open position is not covered, whatever rests on it. One that
+        cannot be judged is not covered either."""
+        from custos.engines.nautilus.runner_safety import NautilusCachedOrderSemantics
+
+        semantics = NautilusCachedOrderSemantics(runtime.cache)
+        by_instrument: dict[str, list] = {}
+        for position in held:
+            by_instrument.setdefault(str(position.instrument_id), []).append(position)
+        unprotected = set()
+        for instrument_id, positions in by_instrument.items():
+            try:
+                if len(positions) != 1:
+                    raise RuntimeError("more than one open position on the instrument")
+                if semantics.position_is_protected(positions[0]):
+                    continue
+            except Exception as exc:  # noqa: BLE001 - not told is not protected
+                if not quiet:
+                    _log.error(
+                        "nt_position_protection_unjudged",
+                        deployment_instance_id=deployment_instance_id,
+                        instrument_id=instrument_id,
+                        error_type=type(exc).__name__,
+                    )
+            unprotected.add(instrument_id)
+        return frozenset(unprotected)
 
     def stop_residue(self, deployment_instance_id: str) -> dict[str, int] | None:
         """What a stop has yet to see withdrawn, counted by why each order is still open.
@@ -3572,6 +3830,7 @@ class NtTradingNodeHost:
                 runtime.seen.ready = True
                 # Its start took over what an earlier run's flatten may have left open.
                 self._unfinished_flattens.discard(instance_id)
+                self._unprotected_preserves.discard(instance_id)
                 return EngineReadyReceipt.from_authority(
                     authority,
                     checks=checks,

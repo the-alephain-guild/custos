@@ -223,6 +223,71 @@ async def test_a_strategy_of_another_kind_is_asked_nothing(root, mode) -> None:
     await host.stop(spec["deployment_instance_id"])
 
 
+class _Unmeasured(_Toolkit):
+    """A released toolkit whose stop mode needs what was never measured on this venue."""
+
+    def declare_run_environment(self, environment: str) -> None:
+        from custos_toolkit_nautilus.adapter.protective_replacement import (
+            RunDeclaration,
+            VenueCapabilityNotRegistered,
+            VenueKey,
+        )
+
+        self.told.append(("environment", environment))
+        raise VenueCapabilityNotRegistered(
+            VenueKey(
+                connector="okx_perpetual",
+                margin_account=True,
+                hedging=False,
+                environment=RunDeclaration.of(environment).environment,
+            )
+        )
+
+
+@pytest.mark.parametrize("mode", ["testnet", "live"])
+async def test_a_stop_mode_unmeasured_on_the_venue_is_refused_before_anything_is_built(
+    root, mode
+) -> None:
+    """For good, and before a node is built, an account taken or a directory made: nothing
+    has reached the venue, and what rests there stays as it is."""
+    spec = _of(mode)
+    strategy, host = _Unmeasured(spec), _host(root)
+    with pytest.raises(EngineDeploymentRefused) as refused:
+        await _deploy(host, spec, strategy)
+    assert refused.value.reason_code == "strategy_venue_capability_not_registered"
+    assert "connector=okx_perpetual account=margin mode=one-way" in str(refused.value)
+    assert strategy.told == [("environment", mode)], "not started, no directory declared"
+    assert FakeBuilder.instances == [] and host._active_nodes == {}
+    assert host._execution_account_partitions == {}
+    assert list(root.iterdir()) == []
+
+
+@pytest.mark.parametrize(("mode", "refused"), [("testnet", False), ("live", True)])
+async def test_a_strategy_priced_stop_mode_runs_only_where_its_venue_was_measured(
+    root, tmp_path, mode, refused
+) -> None:
+    """The toolkit's own declaration, from its configured connector and position mode:
+    measured on the Binance perpetual test venue, not yet on the live one."""
+    from tests.toolkit.test_protective_slots_on_engine import _PRICES, _config, _Scripted
+
+    connector = "binance_perpetual"
+    config = _config(tmp_path, connector=connector)
+    spec = _of(mode, leverage=config.trading.leverage)
+    strategy, host = _Scripted(config, {}, _PRICES), _host(root)
+    if refused:
+        with pytest.raises(EngineDeploymentRefused) as refusal:
+            await _deploy(host, spec, strategy)
+        assert refusal.value.reason_code == "strategy_venue_capability_not_registered"
+        assert f"connector={connector} account=margin mode=one-way run={mode}" in str(refusal.value)
+        assert FakeBuilder.instances == [] and host._active_nodes == {}
+        assert host._execution_account_partitions == {}
+        assert list(root.iterdir()) == []
+    else:
+        await _deploy(host, spec, strategy)
+        assert spec["deployment_instance_id"] in host._active_nodes
+        await host.stop(spec["deployment_instance_id"])
+
+
 def test_the_daemon_hands_its_state_root_to_the_host(root) -> None:
     args = _ns()
     args.production_state_root = root

@@ -840,6 +840,66 @@ async def test_a_stop_the_order_gate_kept_from_closing_is_tried_again(
     assert store.events == ["load_state", "lease"] and store.stop_commits == []
 
 
+@pytest.mark.parametrize("lifecycle_state", ["stopped", "paused", "archived"])
+async def test_a_stop_that_left_positions_uncovered_is_tried_again(lifecycle_state) -> None:
+    from custos.core.engine_lifecycle import EngineStopIncomplete
+    from custos.core.engine_protocol import EngineStopUnprotected
+
+    class _Uncovered(_StopBoundaryEngine):
+        async def stop_at_boundary(self, deployment_instance_id: str):
+            raise EngineStopUnprotected()
+
+    store = _StopBoundaryStore()
+    with pytest.raises(EngineStopIncomplete) as incomplete:
+        await _supervisor(store, _Uncovered(None)).apply_non_running(
+            delivery_id="stop", verified=_verified(generation=2, lifecycle_state=lifecycle_state)
+        )
+    assert incomplete.value.reason_code == "position_unprotected"
+    assert incomplete.value.code.value == "position_unprotected"
+    assert store.events == ["load_state", "lease"] and store.stop_commits == []
+
+
+@pytest.mark.parametrize("lifecycle_state", ["stopped", "paused", "archived"])
+@pytest.mark.parametrize("ended_uncovered", [True, False])
+async def test_a_run_that_ended_while_its_stop_waited_for_cover_fails_later_stops(
+    lifecycle_state, ended_uncovered
+) -> None:
+    """The node is gone and the next stop finds nothing running. While the host remembers
+    that a run ended uncovered, that stop is not applied; without the memory it is."""
+    from datetime import UTC, datetime
+
+    from custos.core.engine_lifecycle import EngineStopIncomplete
+    from custos.core.engine_protocol import EngineStopBoundary
+
+    now = datetime.now(UTC)
+
+    class _Remembers(_StopBoundaryEngine):
+        def preserve_unprotected(self, deployment_instance_id: str) -> bool:
+            return ended_uncovered
+
+    engine = _Remembers(
+        EngineStopBoundary(
+            stop_requested_at=now,
+            node_was_running=False,
+            stopped_gracefully=not ended_uncovered,
+            run_task_failed=False,
+            reaped=True,
+            stop_effective_at=now,
+        )
+    )
+    store = _StopBoundaryStore()
+    supervisor = _supervisor(store, engine)
+    verified = _verified(generation=2, lifecycle_state=lifecycle_state)
+    if ended_uncovered:
+        with pytest.raises(EngineStopIncomplete) as incomplete:
+            await supervisor.apply_non_running(delivery_id="stop", verified=verified)
+        assert incomplete.value.reason_code == "position_unprotected"
+        assert not store.stop_commits and "commit_ready" not in store.events
+    else:
+        await supervisor.apply_non_running(delivery_id="stop", verified=verified)
+        assert store.stop_commits or "commit_ready" in store.events
+
+
 async def test_pause_and_archive_keep_the_plain_applied_commit() -> None:
     store = _StopBoundaryStore()
     engine = _Engine([])

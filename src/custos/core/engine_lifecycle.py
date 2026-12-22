@@ -21,6 +21,7 @@ from custos.core.engine_protocol import (
     EngineNodeCapacity,
     EngineReadyReceipt,
     EngineStopBoundary,
+    EngineStopUnprotected,
     EngineTerminalEvent,
     ExecutionEngineProtocol,
 )
@@ -151,7 +152,9 @@ class EngineStopIncomplete(EngineLifecycleBlocked):
     final state is unknown. ``flatten_unfinished`` means the node is gone and the
     flatten its stop declared was not confirmed before that: a position may be open
     at the venue. ``flatten_not_admitted`` means the node runs on: the order gate
-    would have let no close out. ``cleanup`` marks the stop
+    would have let no close out. ``position_unprotected`` means a stop that keeps the
+    positions found them not covered by stops resting at the venue, or a run of the
+    instance ended while its stop waited for that. ``cleanup`` marks the stop
     of a start that failed, as opposed to the stop a command asked for.
     """
 
@@ -164,6 +167,7 @@ class EngineStopIncomplete(EngineLifecycleBlocked):
             "cleanup_stop_failed",
             "flatten_unfinished",
             "flatten_not_admitted",
+            "position_unprotected",
         ],
         *,
         cleanup: bool = False,
@@ -1280,19 +1284,25 @@ class EngineLifecycleSupervisor:
             raise EngineStopIncomplete("flatten_unfinished") from error
         except EngineFlattenNotAdmitted as error:
             raise EngineStopIncomplete("flatten_not_admitted") from error
+        except EngineStopUnprotected as error:
+            raise EngineStopIncomplete("position_unprotected") from error
 
     def _require_no_unfinished_flatten(self, instance_id: str) -> None:
         """Before a stop, pause or archive is applied: no run of the instance lost its node
-        while its stop was closing the position.
+        while its stop was closing the position, or while it waited for the positions it
+        keeps to be covered by stops.
 
         That stop failed, and the one tried after it finds nothing running and succeeds,
-        having closed nothing. Applied, it would record the instance as one that was stopped
-        as its policy asks. A command that runs the instance is not held back by this: its
-        start is what guards the position.
+        having closed or covered nothing. Applied, it would record the instance as one that
+        was stopped as its policy asks. A command that runs the instance is not held back by
+        this: its start is what guards the position.
         """
         unfinished = getattr(self._engine, "flatten_unfinished", None)
         if callable(unfinished) and unfinished(instance_id):
             raise EngineStopIncomplete("flatten_unfinished")
+        unprotected = getattr(self._engine, "preserve_unprotected", None)
+        if callable(unprotected) and unprotected(instance_id):
+            raise EngineStopIncomplete("position_unprotected")
 
     async def _stop_within_bound(self, instance_id: str) -> None:
         """Stop the instance's node for a command, or raise EngineStopIncomplete.

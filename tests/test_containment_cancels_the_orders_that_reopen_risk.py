@@ -174,6 +174,10 @@ class _PlainOrder:
     is_quote_quantity: bool = False
     instrument_id: str = "vBTC_vUSDC.SODEX_SPOT"
     strategy_id: str = "S-1"
+    order_type: str = "OrderType.LIMIT"
+    is_closed: bool = False
+    is_pending_update: bool = False
+    is_pending_cancel: bool = False
 
     @property
     def leaves_qty(self) -> str:
