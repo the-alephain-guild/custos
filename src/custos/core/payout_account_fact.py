@@ -27,6 +27,17 @@ read-only keys can read), and two booleans depend on decisions still pending.
 ``PENDING_VERIFICATION`` lists every such field with the question it waits on;
 the schema descriptions say the same per field. A verification that changes a
 pattern, an enum or a rule raises the contract revision.
+
+Known limitations of revision 1:
+
+- A window carries at most ``MAX_FLOWS_PER_WINDOW`` (2000) flows, and a reattest
+  batch carries exactly one window, so a reattest across a long revoked span
+  that has more flows than that cannot be reported in one window yet.
+- The list the consumer hands the observer each window (the reversal refund
+  ids to collect, the intent ``payout_amount`` of each UID funding transfer, and
+  the pass-through amounts with their cutoff C) is not part of this contract:
+  crucible defines it in its slice 5, and this contract only reports what the
+  observer found with it.
 """
 
 from __future__ import annotations
@@ -396,6 +407,8 @@ _TIMESTAMP = re.compile(
 )
 _KEY_ID = re.compile(r"^ed25519-[0-9a-f]{32}$")
 _MAX_MANTISSA: Final = 2**96 - 1
+# Sequence numbers are stored by the consumer as a signed 64-bit integer.
+MAX_SEQ: Final = 2**63 - 1
 _MAX_SCALE: Final = 28
 _ED25519_ORDER: Final = 2**252 + 27742317777372353535851937790883648493
 
@@ -436,19 +449,25 @@ def render_decimal(value: Decimal) -> str:
         raise PayoutAccountFactContractError("schema_violation", "a decimal must be finite")
     if value.is_zero():
         return "0"
-    rendered = format(value.normalize(), "f")
+    rendered = format(value, "f")
     if "." in rendered:
         rendered = rendered.rstrip("0").rstrip(".")
-    _check_decimal_range(Decimal(rendered), rendered)
+    _check_decimal_range(value, rendered)
     return rendered
 
 
 def _check_decimal_range(value: Decimal, text: str) -> None:
-    sign, digits, exponent = value.as_tuple()
-    del sign
+    # Integer arithmetic only: Decimal.normalize() rounds to the context
+    # precision and would misjudge, or silently change, a 29-digit mantissa.
+    _, digits, exponent = value.as_tuple()
     assert isinstance(exponent, int)
-    scale = max(0, -exponent)
     mantissa = int("".join(map(str, digits)) or "0")
+    while exponent < 0 and mantissa % 10 == 0:
+        mantissa //= 10
+        exponent += 1
+    if exponent > 0:
+        mantissa *= 10**exponent
+    scale = -min(exponent, 0)
     if scale > _MAX_SCALE or mantissa > _MAX_MANTISSA:
         raise PayoutAccountFactContractError(
             "decimal_out_of_range", f"decimal {text!r} exceeds scale 28 or mantissa 2**96 - 1"
@@ -870,8 +889,49 @@ def verify_payout_account_fact_signature(batch: Mapping[str, Any], public_key: b
 # ---- decode checks ----------------------------------------------------------
 
 
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _refuse_lone_surrogates(value: Any) -> None:
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if _LONE_SURROGATE.search(item):
+                raise PayoutAccountFactContractError(
+                    "schema_violation", "a string holds a lone surrogate"
+                )
+        elif isinstance(item, dict):
+            stack.extend(item)
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+
+
 def decode_payout_account_fact_batch(raw: str | bytes) -> dict[str, Any]:
-    """Parse batch bytes, refusing binary floats and repeated members, then validate."""
+    """Parse batch bytes, refusing binary floats and repeated members, then validate.
+
+    Bytes must be strict UTF-8 without a byte order mark; ``json.loads`` alone
+    would also take UTF-16, UTF-32 and a UTF-8 BOM. A lone surrogate, raw or
+    written as an escape, is refused: it has no UTF-8 encoding, so the batch
+    could not be canonicalized or signed.
+    """
+
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            text = bytes(raw).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise PayoutAccountFactContractError(
+                "schema_violation", f"batch bytes are not UTF-8: {exc.reason}"
+            ) from exc
+    elif isinstance(raw, str):
+        text = raw
+    else:
+        raise PayoutAccountFactContractError("schema_violation", "a batch is text or bytes")
+    if text.startswith("\ufeff"):
+        raise PayoutAccountFactContractError("schema_violation", "batch starts with a BOM")
+    if _LONE_SURROGATE.search(text):
+        raise PayoutAccountFactContractError("schema_violation", "batch holds a lone surrogate")
 
     def refuse_float(text: str) -> Any:
         raise PayoutAccountFactContractError("binary_float", f"binary float {text} in batch")
@@ -889,7 +949,7 @@ def decode_payout_account_fact_batch(raw: str | bytes) -> dict[str, Any]:
 
     try:
         value = json.loads(
-            raw,
+            text,
             parse_float=refuse_float,
             parse_constant=refuse_constant,
             object_pairs_hook=unique,
@@ -898,6 +958,7 @@ def decode_payout_account_fact_batch(raw: str | bytes) -> dict[str, Any]:
         if isinstance(exc, PayoutAccountFactContractError):
             raise
         raise PayoutAccountFactContractError("schema_violation", f"not JSON: {exc}") from exc
+    _refuse_lone_surrogates(value)
     validate_payout_account_fact_batch(value)
     return value
 
@@ -997,6 +1058,8 @@ def _check_batch_rules(batch: Mapping[str, Any]) -> None:
         batch["reserve_read_key_fp"] != batch["master_read_key_fp"],
         "the reserve and master read-only keys must be different keys",
     )
+    fact_ids = [fact["fact_id"] for fact in facts]
+    _invariant(len(set(fact_ids)) == len(fact_ids), "each window of a batch has its own fact_id")
     emitted_at = parse_timestamp(batch["emitted_at"], "$.emitted_at")
     previous_through: datetime | None = None
     for index, fact in enumerate(facts):
@@ -1059,6 +1122,26 @@ def _check_window(
                     and original["currency"] == row["currency"],
                     f"{row_path} refunds a withdrawal that did not fail in its currency",
                 )
+        if row["kind"] == "reversal_refund_in" and row["cash_flow_id"].startswith(
+            "binance:deposit:"
+        ):
+            _invariant(
+                row["refund_source"] == "unknown",
+                f"{row_path}: a deposit names no payer, so its refund_source is unknown",
+            )
+        if row["kind"] == "payout_uid_transfer":
+            payout_at = parse_timestamp(row["balance_effective_at"], row_path)
+            for side, funding_kind in (("master", "funding_in"), ("reserve", "funding_out")):
+                funding = by_id.get((side, row["funding_cash_flow_id"]))
+                if funding is None:
+                    continue
+                _invariant(
+                    funding["kind"] == funding_kind
+                    and funding["currency"] == row["currency"]
+                    and parse_timestamp(funding["balance_effective_at"], row_path) <= payout_at,
+                    f"{row_path} follows a funding transfer of another kind, currency or later "
+                    "instant",
+                )
         if row.get("evidence_side") == "reserve":
             counterpart = {"funding_in": "funding_out", "return_out": "return_in"}[row["kind"]]
             source = by_id.get(("reserve", row["cash_flow_id"]))
@@ -1120,7 +1203,10 @@ def _check_window(
         _invariant(check["role"] == role, f"{check_path}.role must be {role}")
         _invariant(check["key_fp"] == fingerprint, f"{check_path}.key_fp differs from header")
         checked_at = parse_timestamp(check["checked_at"], f"{check_path}.checked_at")
-        _invariant(checked_at <= through, f"{check_path} checked after observed_through")
+        _invariant(
+            coverage_from <= checked_at <= through,
+            f"{check_path}.checked_at must fall within the window",
+        )
         restrictions = check["restrictions"]
         if check["outcome"] == "unavailable":
             _invariant(restrictions is None, f"{check_path} unavailable carries no answer")
@@ -1146,6 +1232,10 @@ def _check_window(
     check = master["balance_check"]
     check_path = f"{path}.master.balance_check"
     if check["status"] == "evaluated":
+        _invariant(
+            master["cash_flows_complete"],
+            f"{check_path} is evaluated only on a complete master side",
+        )
         _invariant(
             check["pass_through_cutoff"] is not None
             and check["balance_not_below_pass_through"] is not None,
@@ -1337,6 +1427,12 @@ def payout_account_fact_batch_schema() -> dict[str, Any]:
             }
             for extra in extras:
                 properties[extra] = extra_field_schemas[extra]
+            if rule.kind == "reversal_refund_in" and source == "deposit":
+                properties["refund_source"] = {
+                    "description": "A deposit record names no payer, so revision 1 reports "
+                    "unknown for a refund by deposit." + _pending("T6"),
+                    "enum": ["unknown"],
+                }
             if rule.kind == "withdrawal_refund":
                 properties["amount"] = {
                     "description": "Whether the refund includes the fee is pending."
@@ -1408,7 +1504,7 @@ def payout_account_fact_batch_schema() -> dict[str, Any]:
         ],
         "properties": {
             "kind": {"const": WINDOW_FACT_KIND},
-            "seq": {"type": "integer", "minimum": 1},
+            "seq": {"type": "integer", "minimum": 1, "maximum": MAX_SEQ},
             "fact_id": uuid,
             "coverage_from": {
                 "description": "Equals the observed_through of the account's previous valid "
@@ -1470,7 +1566,9 @@ def payout_account_fact_batch_schema() -> dict[str, Any]:
                         "properties": {
                             "status": {
                                 "description": "unknown when the observer lost its reading "
-                                "before it could compare.",
+                                "before it could compare, or could not compare because the "
+                                "master side of the window is incomplete; evaluated only on a "
+                                "complete master side.",
                                 "enum": list(BALANCE_CHECK_STATUSES),
                             },
                             "pass_through_cutoff": {
@@ -1568,8 +1666,8 @@ def payout_account_fact_batch_schema() -> dict[str, Any]:
         "reserve_read_key_fp": digest,
         "master_read_key_fp": digest,
         "emitted_at": timestamp,
-        "source_seq_start": {"type": "integer", "minimum": 1},
-        "source_seq_end": {"type": "integer", "minimum": 1},
+        "source_seq_start": {"type": "integer", "minimum": 1, "maximum": MAX_SEQ},
+        "source_seq_end": {"type": "integer", "minimum": 1, "maximum": MAX_SEQ},
         "payload_digest": digest,
     }
     return {
@@ -1604,7 +1702,12 @@ def payout_account_fact_batch_schema() -> dict[str, Any]:
                         "evidence_source": {"const": "venue_api"},
                     }
                 },
-                "else": {"properties": {"test_marker": {"const": True}}},
+                "else": {
+                    "properties": {
+                        "test_marker": {"const": True},
+                        "evidence_source": {"const": "recorded"},
+                    }
+                },
             }
         ],
         "$defs": {
@@ -1651,11 +1754,14 @@ def payout_account_fact_batch_schema() -> dict[str, Any]:
 
 BATCH_RULES: Final[tuple[str, ...]] = (
     "a reattest or rebaseline batch carries exactly one window; a regular batch one to 16",
+    "the windows of a batch have distinct fact_ids",
     "within a batch, each window's coverage_from equals the previous window's "
     "observed_through; coverage_from precedes observed_through, or equals it in a rebaseline",
     "emitted_at is not earlier than any window's observed_through",
     "reserve_read_key_fp and master_read_key_fp differ, and key_checks[0] and key_checks[1] "
     "carry them with roles reserve_read and master_read",
+    "a key check's checked_at is not earlier than its window's coverage_from nor later than "
+    "its observed_through",
     "a key check is conforming exactly when every required restriction member is a boolean, "
     "enableReading and ipRestrict are true and every other boolean member is false; "
     "unavailable carries no answer; a nonconforming or unavailable check puts "
@@ -1674,10 +1780,15 @@ BATCH_RULES: Final[tuple[str, ...]] = (
     "currency, fee, time and status of the reserve funding_out or return_in of the same id "
     "in the same window",
     "an other_in or other_out row's venue_type is its cash_flow_id's record type",
+    "a reversal_refund_in by deposit has refund_source unknown",
+    "a payout_uid_transfer whose funding transfer is in the same window names a master "
+    "funding_in or reserve funding_out of the same currency that takes effect no later than "
+    "the payout",
     "balance lists are ordered by currency without repeats",
     "a rebaseline window has no reserve rows, a complete reserve side and equal opening and "
     "closing balances",
-    "a balance_check reports results only when evaluated; evaluated carries the cutoff, which "
+    "a balance_check reports results only when evaluated; it is evaluated only on a complete "
+    "master side; evaluated carries the cutoff, which "
     "is not later than observed_through, and the lower-bound result; the upper-bound result "
     "and idle_cap come together or not at all",
 )

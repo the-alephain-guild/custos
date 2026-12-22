@@ -420,3 +420,142 @@ def test_a_signed_batch_carries_the_test_marker_off_live_only() -> None:
     assert contract.payout_account_fact_subject("acme", "live") == (
         "crucible.payout_account.fact.v1.acme.live"
     )
+
+
+# ---- review findings of revision 1 ------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "12345678901234567890123456789",
+        "1.0000000000000000000000000001",
+        "79228162514264337593543950335",
+    ],
+)
+def test_a_29_digit_mantissa_is_written_without_rounding(text: str) -> None:
+    assert render_decimal(Decimal(text)) == text
+    assert contract.check_decimal(text, "$.x", positive=True) == Decimal(text)
+
+
+def test_a_mantissa_above_2_96_is_refused_by_the_producer() -> None:
+    with pytest.raises(PayoutAccountFactContractError) as caught:
+        render_decimal(Decimal("79228162514264337593543950336"))
+    assert caught.value.error_class == "decimal_out_of_range"
+    assert render_decimal(Decimal("7.9228162514264337593543950335E+28")) == (
+        "79228162514264337593543950335"
+    )
+
+
+def test_review_vectors_are_published() -> None:
+    ids = {vector["id"] for vector in VECTORS["vectors"]}
+    assert {
+        "accept-29-digit-mantissa",
+        "accept-seq-at-signed-64-bit-bound",
+        "accept-zero-length-rebaseline",
+        "reject-deposit-refund-source-known",
+        "reject-evaluated-on-incomplete-master",
+        "reject-key-checked-before-window",
+        "reject-sandbox-venue-api",
+        "reject-seq-above-signed-64-bit",
+        "reject-repeated-fact-id",
+        "reject-uid-payout-other-currency",
+        "reject-uid-payout-names-a-return",
+        "reject-uid-payout-before-funding",
+        "reject-lone-surrogate",
+    } <= ids
+    by_id = {vector["id"]: vector for vector in VECTORS["vectors"]}
+    assert '"1.0000000000000000000000000001"' in by_id["accept-29-digit-mantissa"]["raw"]
+
+
+def test_a_refund_by_deposit_reports_no_known_payer() -> None:
+    deposit = SCHEMA["$defs"]["flow_master_reversal_refund_in_deposit"]["properties"]
+    pay = SCHEMA["$defs"]["flow_master_reversal_refund_in_pay"]["properties"]
+    assert deposit["refund_source"]["enum"] == ["unknown"]
+    assert pay["refund_source"]["enum"] == ["matches", "differs", "unknown"]
+
+
+def test_a_non_live_batch_carries_only_recorded_evidence() -> None:
+    with pytest.raises(PayoutAccountFactContractError) as caught:
+        GENERATOR["batch"]("sandbox-api", [GENERATOR["_plain"]()], evidence_source="venue_api")
+    assert caught.value.error_class == "schema_violation"
+
+
+def test_an_incomplete_master_side_reports_no_evaluated_check() -> None:
+    evaluated = MasterBalanceCheck(
+        status="evaluated", pass_through_cutoff=T0, balance_not_below_pass_through=True
+    )
+    overprivileged = {**GENERATOR["READ_ONLY_RESTRICTIONS"], "enableWithdrawals": True}
+    spec = GENERATOR["_plain"](master_key=overprivileged, balance_check=evaluated)
+    with pytest.raises(PayoutAccountFactContractError) as caught:
+        GENERATOR["batch"]("incomplete-master", [spec])
+    assert caught.value.error_class == "invariant_violation"
+    assert "complete master side" in str(caught.value)
+    # Left to the builder, an incomplete master side reports its check as unknown.
+    default = GENERATOR["batch"](
+        "incomplete-master", [GENERATOR["_plain"](master_key=overprivileged)]
+    )
+    assert default["facts"][0]["master"]["balance_check"]["status"] == "unknown"
+
+
+def _golden_text() -> str:
+    return contract.canonical_json_bytes(GOLDEN).decode("utf-8")
+
+
+def test_strict_utf8_bytes_are_accepted() -> None:
+    assert decode_payout_account_fact_batch(_golden_text().encode("utf-8")) == GOLDEN
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"\xef\xbb\xbf" + json.dumps(GOLDEN).encode("utf-8"),
+        json.dumps(GOLDEN).encode("utf-16"),
+        json.dumps(GOLDEN).encode("utf-16-le"),
+        json.dumps(GOLDEN).encode("utf-32"),
+        json.dumps(GOLDEN).encode("utf-8").replace(b"acme", b"acm\xff", 1),
+    ],
+    ids=["utf8-bom", "utf16-bom", "utf16-le", "utf32", "invalid-utf8"],
+)
+def test_bytes_other_than_strict_utf8_are_refused(payload: bytes) -> None:
+    with pytest.raises(PayoutAccountFactContractError) as caught:
+        decode_payout_account_fact_batch(payload)
+    assert caught.value.error_class == "schema_violation"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "\ufeff" + json.dumps(GOLDEN),
+        _golden_text().replace('"acme"', '"acme\\udfff"', 1),
+        _golden_text().replace(
+            f'"{GOLDEN["payout_master_account"]}"',
+            f'"{GOLDEN["payout_master_account"]}\ud800"',
+            1,
+        ),
+    ],
+    ids=["str-bom", "escaped-lone-surrogate", "raw-lone-surrogate"],
+)
+def test_text_with_a_bom_or_lone_surrogate_is_refused(text: str) -> None:
+    with pytest.raises(PayoutAccountFactContractError) as caught:
+        decode_payout_account_fact_batch(text)
+    assert caught.value.error_class == "schema_violation"
+
+
+def test_a_surrogate_pair_escape_is_one_character_and_kept() -> None:
+    value = json.loads(_golden_text())
+    value["payout_master_account"] = "master\U0001f600"
+    text = json.dumps(value, ensure_ascii=True)
+    assert "\\ud83d\\ude00" in text
+    assert decode_payout_account_fact_batch(text)["payout_master_account"] == "master\U0001f600"
+
+
+def test_sequence_numbers_are_bounded_to_a_signed_64_bit_integer() -> None:
+    window = SCHEMA["$defs"]["fact_payout_account_ledger_window"]["properties"]
+    assert window["seq"]["maximum"] == 2**63 - 1
+    assert SCHEMA["properties"]["source_seq_start"]["maximum"] == 2**63 - 1
+    assert SCHEMA["properties"]["source_seq_end"]["maximum"] == 2**63 - 1
+    with pytest.raises(PayoutAccountFactContractError):
+        GENERATOR["batch"](
+            "seq-over", [GENERATOR["_plain"](), GENERATOR["_plain"](30)], seq=2**63 - 1
+        )

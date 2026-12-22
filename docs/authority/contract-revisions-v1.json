@@ -450,15 +450,15 @@
       "revision": 1,
       "revision_carrier": "schema",
       "schema_path": "docs/gateway-contract/v1/payout_account_fact_batch_v1.schema.json",
-      "wire_sha256": "92b0bf7899fc2fbdafc4013dc4d6f4f8d152eda44f4fb69a2dc7a2406e6cc83c",
-      "vectors_sha256": "fe16efc60f184501db111a8097cf5647fc06c3f1acc8acaa4ef194b240ccde8c",
+      "wire_sha256": "281c9ec95a9b01758366b844eb22efda2ac3c7c8029a0726f7ca04a1c296753b",
+      "vectors_sha256": "e78b27cab0dacb967bbbfe1e8789af30cac601ba271035d6f906b13885a24a26",
       "sequences_sha256": "befceae30bc168d5f892179c94361a4104942206f31aa7fcc87f45974ca23cb4",
       "vectors_path": "docs/authority/conformance/payout-account-fact-batch-v1.vectors.json",
       "assets": [
         {
           "path": "docs/gateway-contract/v1/payout_account_fact_batch_v1.schema.json",
-          "sha256": "d16d8cc8b0bf1b983f90671219eed38bac50ac9e8cb3081d379637b2c951ff14",
-          "size_bytes": 66038
+          "sha256": "7516e836135e176202855a4f8e519882f6ccc7ca08db4909a0d9ce330769d815",
+          "size_bytes": 66728
         },
         {
           "path": "docs/authority/payout-account-fact-golden-v1.json",
@@ -472,17 +472,17 @@
         },
         {
           "path": "docs/authority/payout-account-fact-contract-assets-v1.json",
-          "sha256": "90f2dfd15cefed62d93703fa801bc89bbfa394de09a5e7c4a840d7a1cc5d67c5",
-          "size_bytes": 9201
+          "sha256": "f6aafb29f33734751ff355409752450b02b7d6d25c0b11ba9d24d95deac63904",
+          "size_bytes": 9669
         },
         {
           "path": "docs/authority/conformance/payout-account-fact-batch-v1.vectors.json",
-          "sha256": "fe16efc60f184501db111a8097cf5647fc06c3f1acc8acaa4ef194b240ccde8c",
-          "size_bytes": 399086
+          "sha256": "e78b27cab0dacb967bbbfe1e8789af30cac601ba271035d6f906b13885a24a26",
+          "size_bytes": 466906
         },
         {
           "path": "docs/authority/conformance/payout-account-fact-batch-v1.vectors.json.sha256",
-          "sha256": "4a70a5b6933534806ec956890733a3ae64d3f85ab8e916aef3ed14b4032d150c",
+          "sha256": "21e486344188626bce3d1b2e702fdcdb7ff0343dc5e939903bf1cef09200c789",
           "size_bytes": 108
         },
         {
@@ -499,8 +499,8 @@
       "history": [
         {
           "revision": 1,
-          "wire_sha256": "92b0bf7899fc2fbdafc4013dc4d6f4f8d152eda44f4fb69a2dc7a2406e6cc83c",
-          "vectors_sha256": "fe16efc60f184501db111a8097cf5647fc06c3f1acc8acaa4ef194b240ccde8c",
+          "wire_sha256": "281c9ec95a9b01758366b844eb22efda2ac3c7c8029a0726f7ca04a1c296753b",
+          "vectors_sha256": "e78b27cab0dacb967bbbfe1e8789af30cac601ba271035d6f906b13885a24a26",
           "sequences_sha256": "befceae30bc168d5f892179c94361a4104942206f31aa7fcc87f45974ca23cb4",
           "note": "first revision; earlier versions of the contract carried no revision"
         }

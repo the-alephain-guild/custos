@@ -105,11 +105,13 @@
     },
     "source_seq_start": {
       "type": "integer",
-      "minimum": 1
+      "minimum": 1,
+      "maximum": 9223372036854775807
     },
     "source_seq_end": {
       "type": "integer",
-      "minimum": 1
+      "minimum": 1,
+      "maximum": 9223372036854775807
     },
     "payload_digest": {
       "$ref": "#/$defs/digest"
@@ -150,6 +152,9 @@
         "properties": {
           "test_marker": {
             "const": true
+          },
+          "evidence_source": {
+            "const": "recorded"
           }
         }
       }
@@ -201,7 +206,8 @@
         },
         "seq": {
           "type": "integer",
-          "minimum": 1
+          "minimum": 1,
+          "maximum": 9223372036854775807
         },
         "fact_id": {
           "$ref": "#/$defs/uuid"
@@ -390,7 +396,7 @@
               ],
               "properties": {
                 "status": {
-                  "description": "unknown when the observer lost its reading before it could compare.",
+                  "description": "unknown when the observer lost its reading before it could compare, or could not compare because the master side of the window is incomplete; evaluated only on a complete master side.",
                   "enum": [
                     "evaluated",
                     "unknown",
@@ -1766,10 +1772,8 @@
           "pattern": "^binance:(?:withdraw|pay):[A-Za-z0-9_-]{1,64}$"
         },
         "refund_source": {
-          "description": "The observer's in-process judgement of whether the refund came from the payout's receiver; the counterparty itself is never reported. Revisable: waits on venue verification T5, T6.",
+          "description": "A deposit record names no payer, so revision 1 reports unknown for a refund by deposit. Revisable: waits on venue verification T6.",
           "enum": [
-            "matches",
-            "differs",
             "unknown"
           ]
         }
@@ -1892,9 +1896,11 @@
     "canonicalization": "utf8-json-sort-keys-compact-v1",
     "rules": [
       "a reattest or rebaseline batch carries exactly one window; a regular batch one to 16",
+      "the windows of a batch have distinct fact_ids",
       "within a batch, each window's coverage_from equals the previous window's observed_through; coverage_from precedes observed_through, or equals it in a rebaseline",
       "emitted_at is not earlier than any window's observed_through",
       "reserve_read_key_fp and master_read_key_fp differ, and key_checks[0] and key_checks[1] carry them with roles reserve_read and master_read",
+      "a key check's checked_at is not earlier than its window's coverage_from nor later than its observed_through",
       "a key check is conforming exactly when every required restriction member is a boolean, enableReading and ipRestrict are true and every other boolean member is false; unavailable carries no answer; a nonconforming or unavailable check puts key_nonconforming or key_check_unavailable on its side, and only then",
       "a side's cash_flows_complete holds exactly when incomplete_reasons is empty; a complete side has a watermark not earlier than observed_through; a complete reserve has both balance lists and other_wallets_zero",
       "flows_count and content_digest of each side match that side's rows",
@@ -1903,9 +1909,11 @@
       "a withdrawal_refund whose withdrawal is in the same window refunds a failed, canceled or rejected withdrawal in the same currency",
       "a master funding_in or return_out with evidence_side reserve copies the amount, currency, fee, time and status of the reserve funding_out or return_in of the same id in the same window",
       "an other_in or other_out row's venue_type is its cash_flow_id's record type",
+      "a reversal_refund_in by deposit has refund_source unknown",
+      "a payout_uid_transfer whose funding transfer is in the same window names a master funding_in or reserve funding_out of the same currency that takes effect no later than the payout",
       "balance lists are ordered by currency without repeats",
       "a rebaseline window has no reserve rows, a complete reserve side and equal opening and closing balances",
-      "a balance_check reports results only when evaluated; evaluated carries the cutoff, which is not later than observed_through, and the lower-bound result; the upper-bound result and idle_cap come together or not at all"
+      "a balance_check reports results only when evaluated; it is evaluated only on a complete master side; evaluated carries the cutoff, which is not later than observed_through, and the lower-bound result; the upper-bound result and idle_cap come together or not at all"
     ]
   }
 }

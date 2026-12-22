@@ -75,9 +75,11 @@
   },
   "rules": [
     "a reattest or rebaseline batch carries exactly one window; a regular batch one to 16",
+    "the windows of a batch have distinct fact_ids",
     "within a batch, each window's coverage_from equals the previous window's observed_through; coverage_from precedes observed_through, or equals it in a rebaseline",
     "emitted_at is not earlier than any window's observed_through",
     "reserve_read_key_fp and master_read_key_fp differ, and key_checks[0] and key_checks[1] carry them with roles reserve_read and master_read",
+    "a key check's checked_at is not earlier than its window's coverage_from nor later than its observed_through",
     "a key check is conforming exactly when every required restriction member is a boolean, enableReading and ipRestrict are true and every other boolean member is false; unavailable carries no answer; a nonconforming or unavailable check puts key_nonconforming or key_check_unavailable on its side, and only then",
     "a side's cash_flows_complete holds exactly when incomplete_reasons is empty; a complete side has a watermark not earlier than observed_through; a complete reserve has both balance lists and other_wallets_zero",
     "flows_count and content_digest of each side match that side's rows",
@@ -86,9 +88,11 @@
     "a withdrawal_refund whose withdrawal is in the same window refunds a failed, canceled or rejected withdrawal in the same currency",
     "a master funding_in or return_out with evidence_side reserve copies the amount, currency, fee, time and status of the reserve funding_out or return_in of the same id in the same window",
     "an other_in or other_out row's venue_type is its cash_flow_id's record type",
+    "a reversal_refund_in by deposit has refund_source unknown",
+    "a payout_uid_transfer whose funding transfer is in the same window names a master funding_in or reserve funding_out of the same currency that takes effect no later than the payout",
     "balance lists are ordered by currency without repeats",
     "a rebaseline window has no reserve rows, a complete reserve side and equal opening and closing balances",
-    "a balance_check reports results only when evaluated; evaluated carries the cutoff, which is not later than observed_through, and the lower-bound result; the upper-bound result and idle_cap come together or not at all"
+    "a balance_check reports results only when evaluated; it is evaluated only on a complete master side; evaluated carries the cutoff, which is not later than observed_through, and the lower-bound result; the upper-bound result and idle_cap come together or not at all"
   ],
   "pending_verification": [
     {
@@ -176,8 +180,8 @@
     {
       "role": "payout_account_fact_batch_schema",
       "path": "docs/gateway-contract/v1/payout_account_fact_batch_v1.schema.json",
-      "sha256": "d16d8cc8b0bf1b983f90671219eed38bac50ac9e8cb3081d379637b2c951ff14",
-      "size_bytes": 66038
+      "sha256": "7516e836135e176202855a4f8e519882f6ccc7ca08db4909a0d9ce330769d815",
+      "size_bytes": 66728
     },
     {
       "role": "payout_account_fact_batch_golden",
@@ -194,8 +198,8 @@
     {
       "role": "payout_account_fact_conformance_vectors",
       "path": "docs/authority/conformance/payout-account-fact-batch-v1.vectors.json",
-      "sha256": "fe16efc60f184501db111a8097cf5647fc06c3f1acc8acaa4ef194b240ccde8c",
-      "size_bytes": 399086
+      "sha256": "e78b27cab0dacb967bbbfe1e8789af30cac601ba271035d6f906b13885a24a26",
+      "size_bytes": 466906
     },
     {
       "role": "payout_account_fact_conformance_sequences",

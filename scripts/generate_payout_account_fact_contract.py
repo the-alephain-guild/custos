@@ -39,6 +39,7 @@ from custos.core.payout_account_fact import (
     CONTRACT_ID,
     CONTRACT_REVISION,
     FLOW_KINDS,
+    MAX_SEQ,
     PENDING_VERIFICATION,
     SIGNATURE_RULE,
     SIGNING_DOMAIN,
@@ -63,6 +64,7 @@ from custos.core.payout_account_fact import (
     payout_account_fact_batch_schema,
     payout_account_fact_stream_key,
     payout_account_fact_subject,
+    render_decimal,
     side_content_digest,
     signed_payout_account_fact_batch,
     signing_header,
@@ -120,7 +122,8 @@ READ_ONLY_RESTRICTIONS: Mapping[str, bool | int] = MappingProxyType(
 ERROR_CLASS_DEFINITIONS = {
     "schema_violation": (
         "a message the published schema refuses: a missing or forbidden member, a wrong "
-        "type, a value outside its enum or pattern, a bound"
+        "type, a value outside its enum or pattern, a bound; also bytes that are not strict "
+        "UTF-8 JSON, such as a byte order mark, another encoding or a lone surrogate"
     ),
     "binary_float": "a JSON number where the contract carries a decimal string",
     "non_canonical_decimal": (
@@ -315,7 +318,7 @@ def _closing(opening: Mapping[str, str], flows: Sequence[PayoutAccountFlow]) -> 
         totals[item.currency] = totals.get(item.currency, Decimal(0)) + sign * item.amount
         if item.fee:
             totals[item.fee_currency] = totals.get(item.fee_currency, Decimal(0)) - item.fee
-    return {currency: format(amount.normalize(), "f") for currency, amount in totals.items()}
+    return {currency: render_decimal(amount) for currency, amount in totals.items()}
 
 
 def window(name: str, index: int, spec: WindowSpec, scope=SCOPE) -> dict[str, Any]:
@@ -334,11 +337,17 @@ def window(name: str, index: int, spec: WindowSpec, scope=SCOPE) -> dict[str, An
     closing = spec.closing
     if closing is None and opening is not None:
         closing = _closing(opening, spec.flows)
-    balance_check = spec.balance_check or MasterBalanceCheck(
-        status="evaluated",
-        pass_through_cutoff=start - SETTLEMENT_DELAY + WINDOW,
-        balance_not_below_pass_through=True,
-    )
+    if spec.balance_check is not None:
+        balance_check = spec.balance_check
+    elif master_read:
+        balance_check = MasterBalanceCheck(
+            status="evaluated",
+            pass_through_cutoff=start - SETTLEMENT_DELAY + WINDOW,
+            balance_not_below_pass_through=True,
+        )
+    else:
+        # An incomplete master side leaves the pass-through amount unknown.
+        balance_check = MasterBalanceCheck(status="unknown")
     return ledger_window_fact(
         fact_id=_fact_id(name, index),
         coverage_from=start,
@@ -817,6 +826,41 @@ def _accepted_vectors() -> list[tuple[str, str, dict[str, Any]]]:
             "two contiguous windows in one batch",
             batch("two-windows", [_plain(0), _plain(30)]),
         ),
+        (
+            "accept-29-digit-mantissa",
+            "an amount whose mantissa has 29 digits, written without rounding",
+            batch(
+                "mantissa-29",
+                [
+                    _plain(
+                        flows=[
+                            flow(
+                                "master",
+                                "funding_in",
+                                _sub(91),
+                                "1.0000000000000000000000000001",
+                                2,
+                                evidence_side="master",
+                            )
+                        ]
+                    )
+                ],
+            ),
+        ),
+        (
+            "accept-seq-at-signed-64-bit-bound",
+            "a window numbered with the largest signed 64-bit integer",
+            batch("seq-bound", [_plain()], seq=MAX_SEQ),
+        ),
+        (
+            "accept-zero-length-rebaseline",
+            "a rebaseline window whose key checks and reading share one instant",
+            batch(
+                "rebaseline-instant",
+                [_plain(end=0, closing={USDT: "3100"})],
+                kind="rebaseline",
+            ),
+        ),
     ]
 
 
@@ -1264,6 +1308,110 @@ def _rejected_vectors() -> list[tuple[str, str, dict[str, Any] | str, dict[str, 
         "a rebaseline window with a reserve flow",
         resign(rebaseline),
         reject(invariant, **SCHEMA_COARSE),
+    )
+    # Review findings of revision 1.
+    master_kinds = batch("deposit-refund-source", [_master_every_kind()])
+    master_kinds["facts"][0]["flows"][4]["refund_source"] = "matches"
+    add(
+        "reject-deposit-refund-source-known",
+        "a refund by deposit claiming to know its payer",
+        resign(master_kinds),
+        reject(schema),
+    )
+    mutate(
+        "reject-evaluated-on-incomplete-master",
+        "a master balance check evaluated on an incomplete master side",
+        invariant,
+        _set((*FACT, "master", "cash_flows_complete"), False),
+        _set((*FACT, "master", "incomplete_reasons"), ["venue_read_failed"]),
+        _set((*FACT, "master", "watermark"), None),
+        coarse=True,
+    )
+    mutate(
+        "reject-key-checked-before-window",
+        "a key check made before its window's coverage_from",
+        invariant,
+        _set((*FACT, "key_checks", 1, "checked_at"), "2026-12-21T23:59:59Z"),
+        coarse=True,
+    )
+    mutate(
+        "reject-sandbox-venue-api",
+        "a non-live batch claiming venue API evidence",
+        schema,
+        _set(("evidence_source",), "venue_api"),
+    )
+    mutate(
+        "reject-seq-above-signed-64-bit",
+        "a sequence number above the largest signed 64-bit integer",
+        schema,
+        _set(("source_seq_start",), MAX_SEQ + 1),
+        _set(("source_seq_end",), MAX_SEQ + 1),
+        _set((*FACT, "seq"), MAX_SEQ + 1),
+    )
+    repeated = batch("repeated-fact-id", [_plain(0), _plain(30)])
+    repeated["facts"][1]["fact_id"] = repeated["facts"][0]["fact_id"]
+    add(
+        "reject-repeated-fact-id",
+        "two windows of a batch with one fact_id",
+        resign(repeated),
+        reject(invariant, **SCHEMA_COARSE),
+    )
+    uid_currency = batch("uid-funding-currency", [_master_every_kind()])
+    uid_currency["facts"][0]["flows"][7]["currency"] = "USDC"
+    uid_currency["facts"][0]["flows"][7]["fee_currency"] = "USDC"
+    add(
+        "reject-uid-payout-other-currency",
+        "a UID payout in another currency than its funding transfer",
+        resign(uid_currency),
+        reject(invariant, **SCHEMA_COARSE),
+    )
+    uid_early = batch("uid-funding-early", [_master_every_kind()])
+    uid_early["facts"][0]["flows"][7]["funding_cash_flow_id"] = _sub(22)
+    add(
+        "reject-uid-payout-names-a-return",
+        "a UID payout naming a return transfer as its funding",
+        resign(uid_early),
+        reject(invariant, **SCHEMA_COARSE),
+    )
+    uid_before = batch(
+        "uid-funding-before",
+        [
+            _plain(
+                flows=[
+                    flow("master", "funding_in", _sub(95), "15", 4, evidence_side="master"),
+                    flow(
+                        "master",
+                        "payout_uid_transfer",
+                        _pay(95),
+                        "15",
+                        5,
+                        funding_cash_flow_id=_sub(95),
+                    ),
+                ]
+            )
+        ],
+    )
+    uid_rows = uid_before["facts"][0]["flows"]
+    uid_rows[0]["balance_effective_at"] = "2026-12-22T00:06:00Z"
+    uid_rows.reverse()
+    add(
+        "reject-uid-payout-before-funding",
+        "a UID payout taking effect before its funding transfer",
+        resign(uid_before),
+        reject(invariant, **SCHEMA_COARSE),
+    )
+    surrogate = raw(base).replace(
+        f'"payout_sub_account":"{SCOPE.payout_sub_account}"',
+        f'"payout_sub_account":"{SCOPE.payout_sub_account}\\ud800"',
+        1,
+    )
+    if surrogate == raw(base):
+        raise RuntimeError("the lone-surrogate vector did not change the batch")
+    add(
+        "reject-lone-surrogate",
+        "a string holding a lone surrogate escape",
+        surrogate,
+        reject(schema, **SCHEMA_COARSE),
     )
     # Admission and signature.
     for vector_id, covers, name, item in (
