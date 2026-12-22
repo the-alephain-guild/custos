@@ -19,6 +19,11 @@ import pytest
 
 pytest.importorskip("nautilus_trader")
 
+from tests.toolkit._protective_harness import any_venue_measured  # noqa: E402,F401
+
+# What a start holds back on a testnet or live run, not whether this venue may take it.
+pytestmark = pytest.mark.usefixtures("any_venue_measured")
+
 from custos_toolkit_nautilus.adapter.strategy_core import BlockReason  # noqa: E402
 from nautilus_trader.model import OrderSide  # noqa: E402
 

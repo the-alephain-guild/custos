@@ -12,6 +12,10 @@ What a venue does is not the same in a backtest, on a testnet and live, and a
 strategy cannot tell which of these it runs in. Whoever runs the strategy declares
 it (``NautilusTradingStrategy.declare_run_environment``). Without a declaration no
 venue is registered.
+
+A second table says where a reduce-only close is accepted while stops rest
+(``REDUCE_ONLY_CLOSE_WITH_STOPS_RESTING``); it decides where ``sl_tp_mode: strategy``
+may be deployed on a testnet or live venue at all.
 """
 
 from __future__ import annotations
@@ -124,3 +128,50 @@ _REGISTERED: dict[VenueKey, VenueCapabilities] = {
 def capabilities_for(key: VenueKey) -> VenueCapabilities | None:
     """What is registered for ``key``; None when nothing has been shown for it."""
     return _REGISTERED.get(key)
+
+
+# Where a reduce-only market close has been shown to be accepted while the position's
+# reduce-only stops rest, together covering more than the position. A runner stopping a
+# margin account sends nothing but cancels and reduce-only orders once a newer signed
+# command is there, so where this has not been shown a close could be refused with the
+# stops still resting. This says nothing about replacing a stop (``_REGISTERED``).
+#
+# A row is added only once the probe has passed in that run environment, account mode
+# and order path. ``sl_tp_mode: strategy`` is refused at deployment on any testnet or live
+# venue not listed here; the other modes that rest a stop on the venue start and say so.
+REDUCE_ONLY_CLOSE_WITH_STOPS_RESTING: frozenset[VenueKey] = frozenset(
+    {
+        # Binance USD-M futures, one-way: measured on 2026-12-22 by
+        # scripts/binance_demo_stop_probe.py on the Binance USD-M demo venue. With two
+        # reduce-only stops resting for 0.048 against a position of 0.032, a reduce-only
+        # market close of 0.032 was accepted and closed the position to flat. The same
+        # caveat about the testnet host applies as for the replacement row above; live is
+        # not registered.
+        VenueKey(
+            connector="binance_perpetual",
+            margin_account=True,
+            hedging=False,
+            environment=RunEnvironment.TESTNET,
+        ),
+    }
+)
+
+
+def reduce_only_close_measured(key: VenueKey) -> bool:
+    """Whether a reduce-only close with stops resting has been shown for ``key``."""
+    return key in REDUCE_ONLY_CLOSE_WITH_STOPS_RESTING
+
+
+class VenueCapabilityNotRegistered(Exception):
+    """A strategy-priced stop mode was declared for a venue nothing has been measured on.
+
+    Raised by ``declare_run_environment`` before the strategy is built into a node, so
+    nothing has been sent to the venue and what rests there stays as it is.
+    """
+
+    def __init__(self, key: VenueKey) -> None:
+        self.key = key
+        super().__init__(
+            "sl_tp_mode=strategy is not deployed on this venue: a reduce-only close with "
+            f"the strategy's stops resting has not been measured there ({key.describe()})"
+        )

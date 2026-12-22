@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, cast
 
 from nautilus_trader.model import (
     Bar,
@@ -196,6 +196,39 @@ def decide_order_form(*, cash_account: bool | None, attempt: CloseAttempt) -> Or
     return OrderForm(reduce_only=True, submitted=False, spends_hatch=False)
 
 
+class ClosePlan(NamedTuple):
+    """What a close of one position would be, and the evidence it was decided on."""
+
+    tracker: "OrderTracker | None"
+    cash_account: bool | None
+    attempt: CloseAttempt
+    form: OrderForm
+
+
+def plan_close(strategy: Any, position: Any, *, warn: Callable[[str], None]) -> ClosePlan:
+    """What ``strategy``'s close of ``position`` would be now, by the evidence it holds:
+    the venue's refusals the instrument's tracker recorded (``order_tracker_for``) and the
+    account. Reads only; ``warn`` is told what could not be read."""
+    try:
+        tracker = strategy.order_tracker_for(position.instrument_id)
+    except Exception as exc:
+        # No readable evidence is no evidence, and no evidence means the protective
+        # form. This close runs on shutdown and containment paths that must not raise.
+        warn(f"close fallback: could not read order state: {exc}")
+        tracker = None
+    cash_account = read_cash_account(strategy.cache, position.instrument_id, warn)
+    attempt = plan_close_attempt(
+        reduce_only_refused=bool(tracker is not None and tracker.reduce_only_refused),
+        plain_close_submitted=bool(tracker is not None and tracker.plain_close_submitted),
+    )
+    return ClosePlan(
+        tracker,
+        cash_account,
+        attempt,
+        decide_order_form(cash_account=cash_account, attempt=attempt),
+    )
+
+
 def read_order_form(
     cache: "Cache", instrument_id: InstrumentId, warn: Callable[[str], None]
 ) -> OrderForm:
@@ -228,9 +261,7 @@ def build_close_order(
     )
 
 
-def order_only_reduces(
-    order: "Order", *, cash_account: bool | None, strategy_id: object
-) -> bool:
+def order_only_reduces(order: "Order", *, cash_account: bool | None, strategy_id: object) -> bool:
     """Whether a working order can only take exposure away, by what the venue records.
 
     This is the evidence that survives a restart, when the order tracker is empty. On
@@ -792,23 +823,27 @@ class NautilusStrategyCore(Strategy, ABC):
         for position in self.cache.positions_open(instrument_id=instrument_id):
             self._close_position_with_fallback(position)
 
+    def rests_exchange_protection(self) -> bool:
+        """Whether every position this strategy opens is protected by a stop resting at the
+        venue, which a runner may then wait for before it says the strategy stopped.
+
+        Core places no protection of its own, so it promises none."""
+        return False
+
+    def plans_plain_close(self, instrument_id: Any) -> bool:
+        """Whether ``close_all_positions_with_fallback(instrument_id)``, asked now, would
+        send a close without reduce_only: on a cash account, or as the one plain attempt a
+        refusal of the reduce-only form earned. It is decided as that close decides, and
+        nothing is changed by asking. With no open position nothing would be sent."""
+        return any(
+            not plan_close(self, position, warn=lambda _message: None).form.reduce_only
+            for position in self.cache.positions_open(instrument_id=instrument_id)
+        )
+
     def _close_position_with_fallback(self, position: Any) -> None:
         """Submit one close, in the strongest form the evidence allows."""
 
-        try:
-            tracker = self.order_tracker_for(position.instrument_id)
-        except Exception as exc:
-            # No readable evidence is no evidence, and no evidence means the protective
-            # form. This close runs on shutdown and containment paths that must not raise.
-            self._log_warning(f"close fallback: could not read order state: {exc}")
-            tracker = None
-
-        cash_account = read_cash_account(self.cache, position.instrument_id, self._log_warning)
-        attempt = plan_close_attempt(
-            reduce_only_refused=bool(tracker is not None and tracker.reduce_only_refused),
-            plain_close_submitted=bool(tracker is not None and tracker.plain_close_submitted),
-        )
-        form = decide_order_form(cash_account=cash_account, attempt=attempt)
+        tracker, cash_account, attempt, form = plan_close(self, position, warn=self._log_warning)
         if form.spends_hatch:
             self._log_warning(
                 f"Closing {position.instrument_id} without reduce_only: the venue refused "

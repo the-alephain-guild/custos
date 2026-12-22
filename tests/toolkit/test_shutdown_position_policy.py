@@ -13,6 +13,9 @@ from custos_toolkit_nautilus.adapter.coordinators import (  # noqa: E402
     CheckpointKeeper,
     PairContextCoordinator,
 )
+from custos_toolkit_nautilus.adapter.coordinators.shutdown_repair import (  # noqa: E402
+    ShutdownRepair,
+)
 from custos_toolkit_nautilus.adapter.strategy_core import (  # noqa: E402
     BlockReason,
     BlockReasons,
@@ -89,6 +92,7 @@ def _stop_stub(tmp_path, position_policy: str):
     )
     strategy._pair_context_coordinator = PairContextCoordinator(strategy)
     strategy._checkpoint = CheckpointKeeper(strategy)
+    strategy._shutdown_repair = ShutdownRepair(strategy)
     return strategy, entry, protection
 
 

@@ -19,6 +19,7 @@ import pytest
 pytest.importorskip("nautilus_trader")
 
 from custos_toolkit_nautilus.adapter.coordinators import StartupValidator
+from custos_toolkit_nautilus.adapter.sltp_mode import SLTPMode
 from nautilus_trader.common import LogColor
 
 
@@ -30,6 +31,9 @@ def _strategy(*, capital_mode="compound", initial_capital=1000, balance="5000", 
         ),
         _get_actual_balance=lambda: Decimal(balance),
         log=MagicMock(),
+        # Nothing to look up for the venue: a tick strategy rests no stop there.
+        _mode=SLTPMode.TICK,
+        run_declaration=None,
     )
 
 

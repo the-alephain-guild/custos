@@ -28,7 +28,26 @@ from nautilus_trader.model import (
 )
 
 if TYPE_CHECKING:
+    from custos_toolkit_nautilus.adapter.pair_context import PairContext
     from custos_toolkit_nautilus.adapter.trading_strategy import NautilusTradingStrategy
+
+
+def observe_lifecycle(strategy: NautilusTradingStrategy, ctx: PairContext) -> None:
+    """Tell ``ctx``'s tracker what position the cache holds now, so a new lifecycle (a
+    position opened, flipped, or closed and opened again) begins when it is first seen.
+
+    Called on every fill (NautilusTrader updates the position before it publishes the
+    fill), at a restart's recovery, and before a refusal of the reduce-only form is
+    recorded. Seen late, a lifecycle begins late, which only keeps an earlier refusal from
+    counting for it. More than one open position for the instrument is no single
+    lifecycle."""
+    positions = [
+        position
+        for position in strategy.cache.positions_open(instrument_id=ctx.instrument_id)
+        if not position.is_closed
+    ]
+    ts_opened = int(positions[0].ts_opened) if len(positions) == 1 else None
+    ctx.order_tracker.observe_position(ts_opened, strategy.clock.timestamp_ns())
 
 
 class TradeEventHandler:

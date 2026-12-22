@@ -15,6 +15,11 @@ import pytest
 
 pytest.importorskip("nautilus_trader")
 
+from tests.toolkit._protective_harness import any_venue_measured  # noqa: E402,F401
+
+# What a testnet or live run keeps, not whether this venue may take it.
+pytestmark = pytest.mark.usefixtures("any_venue_measured")
+
 from custos_toolkit_nautilus.adapter.protective_checkpoint import (  # noqa: E402
     CHECKPOINT_NAME,
     CheckpointDirectoryError,

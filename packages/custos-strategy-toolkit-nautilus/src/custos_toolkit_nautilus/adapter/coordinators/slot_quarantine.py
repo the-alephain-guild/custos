@@ -118,9 +118,7 @@ class SlotQuarantine:
     """What goes on for a quarantined instrument. Dependencies are reached through the
     strategy and the slot-stop coordinator that owns this."""
 
-    def __init__(
-        self, strategy: NautilusTradingStrategy, stops: ProtectiveStopCoordinator
-    ) -> None:
+    def __init__(self, strategy: NautilusTradingStrategy, stops: ProtectiveStopCoordinator) -> None:
         self._strategy = strategy
         self._stops = stops
         # The orders last said to keep a quarantine from ending, by instrument.
@@ -232,7 +230,9 @@ class SlotQuarantine:
         order = s.cache.order(client_order_id)
         was_stop = order is None or order.order_type == OrderType.STOP_MARKET
         slots.detach_order(client_order_id)
-        slots.repair_deadlines[GUARD] = s.clock.timestamp_ns() + REPAIR_COOLDOWN_NS
+        slots.repair_deadlines[GUARD] = s._shutdown_repair.cooldown_until(
+            ctx.instrument_id, s.clock.timestamp_ns() + REPAIR_COOLDOWN_NS
+        )
         s.log.error(
             f"[{ctx.pair}] Order {client_order_id} of the quarantined position was refused "
             f"({reason})",

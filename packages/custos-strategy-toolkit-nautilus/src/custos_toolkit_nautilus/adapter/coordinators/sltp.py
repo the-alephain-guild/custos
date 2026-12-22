@@ -129,7 +129,9 @@ class SLTPCoordinator:
         races back finds its owner; a refusal has to undo it.
         """
         s = self._strategy
+        s._shutdown_repair.before_submit(ctx.instrument_id)
         dispatched = cast(bool | None, s.submit_order(order))
+        s._shutdown_repair.after_submit(ctx.instrument_id, refused=dispatched is False)
         if dispatched is not False:
             return True
         ctx.order_tracker.remove_order(order.client_order_id)

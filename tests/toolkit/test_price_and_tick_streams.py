@@ -43,6 +43,9 @@ from custos_toolkit_nautilus.adapter.coordinators import (  # noqa: E402
     ExecutionCoordinator,
     PairContextCoordinator,
 )
+from custos_toolkit_nautilus.adapter.coordinators.shutdown_repair import (  # noqa: E402
+    ShutdownRepair,
+)
 from custos_toolkit_nautilus.adapter.sltp_mode import SLTPMode  # noqa: E402
 from custos_toolkit_nautilus.adapter.tick_monitor import TickMonitorManager  # noqa: E402
 from custos_toolkit_nautilus.adapter.trading_strategy import NautilusTradingStrategy  # noqa: E402
@@ -104,6 +107,7 @@ def _strategy(
         setattr(strat, action, recorder(action))
     strat._get_tick_monitoring_config = lambda: strat.config.risk.tick_monitoring
     strat._pair_context_coordinator = PairContextCoordinator(strat)
+    strat._shutdown_repair = ShutdownRepair(strat)
     return strat
 
 

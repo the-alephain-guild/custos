@@ -37,6 +37,7 @@ from custos_toolkit_nautilus.adapter.coordinators import (
     SLTPCoordinator,
     TradeEventHandler,
 )
+from custos_toolkit_nautilus.adapter.coordinators.shutdown_repair import ShutdownRepair
 from custos_toolkit_nautilus.adapter.pair_context import PairContext
 from custos_toolkit_nautilus.adapter.sltp_mode import SLTPMode
 from nautilus_trader.model import BarType, InstrumentId, OrderSide, OrderType
@@ -150,13 +151,16 @@ def test_handle_quote_tick_native_trailing_early_returns():
 
 
 def _native_submit_stub(cache):
-    return SimpleNamespace(
+    stub = SimpleNamespace(
         cache=cache,
         config=MagicMock(),
         log=MagicMock(),
         submit_order=MagicMock(),
         _order_signal_map={},
+        _shutdown_position_policy=None,
     )
+    stub._shutdown_repair = ShutdownRepair(stub)
+    return stub
 
 
 def test_submit_native_trailing_submits_and_tracks():
@@ -403,8 +407,14 @@ def test_restart_reclaims_every_partial_fill_protection_lot(mode, order_type, tr
             quantity=Decimal("0.0039"),
         ),
     ]
+    for order in orders:
+        order.is_closed = False
+        order.is_pending_cancel = False
+        order.leaves_qty = order.quantity
     cache = MagicMock()
     cache.orders_open.return_value = orders
+    # Coverage is what the venue still holds of each reclaimed lot.
+    cache.order.side_effect = {order.client_order_id: order for order in orders}.get
     strategy = SimpleNamespace(
         _mode=mode,
         cache=cache,
@@ -533,7 +543,9 @@ def test_protection_noop_when_open_trailing_exists():
     ctx.order_tracker.set_exchange_sl_order("O-TR-1", Decimal("1"))
     cache = MagicMock()
     cache.positions_open.return_value = [MagicMock(is_long=True, quantity=Decimal("1"))]
-    cache.order.return_value = MagicMock(is_closed=False)
+    cache.order.return_value = MagicMock(
+        is_closed=False, is_pending_cancel=False, leaves_qty=Decimal("1")
+    )
     stub = _protection_stub("native_trailing", cache)
 
     stub.ensure_native_trailing_protection(ctx)
@@ -548,7 +560,9 @@ def test_protection_noop_when_trailing_inflight():
     ctx.order_tracker.set_exchange_sl_order("O-TR-1", Decimal("1"))
     cache = MagicMock()
     cache.positions_open.return_value = [MagicMock(is_long=True, quantity=Decimal("1"))]
-    cache.order.return_value = MagicMock(is_open=False, is_closed=False)
+    cache.order.return_value = MagicMock(
+        is_open=False, is_closed=False, is_pending_cancel=False, leaves_qty=Decimal("1")
+    )
     stub = _protection_stub("native_trailing", cache)
 
     stub.ensure_native_trailing_protection(ctx)
@@ -578,7 +592,9 @@ def test_protection_rebuilds_only_the_missing_partial_fill_delta():
     position = MagicMock(is_long=True, avg_px_open=100.0, quantity=Decimal("0.0070"))
     cache = MagicMock()
     cache.positions_open.return_value = [position]
-    cache.order.return_value = MagicMock(is_closed=False)
+    cache.order.return_value = MagicMock(
+        is_closed=False, is_pending_cancel=False, leaves_qty=Decimal("0.0031")
+    )
     cache.instrument.return_value = None
     cache.bar.return_value = None
     strategy = SimpleNamespace(
@@ -605,7 +621,9 @@ def test_hybrid_protection_rebuilds_only_the_missing_partial_fill_delta():
     position = MagicMock(is_long=True, avg_px_open=100.0, quantity=Decimal("0.0070"))
     cache = MagicMock()
     cache.positions_open.return_value = [position]
-    cache.order.return_value = MagicMock(is_closed=False)
+    cache.order.return_value = MagicMock(
+        is_closed=False, is_pending_cancel=False, leaves_qty=Decimal("0.0031")
+    )
     cache.instrument.return_value = None
     cache.bar.return_value = None
     strategy = SimpleNamespace(

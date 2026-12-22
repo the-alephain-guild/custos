@@ -929,7 +929,11 @@ def test_new_risk_stays_paused_once_a_flatten_was_given_up(tmp_path, resumed) ->
 
 
 def test_in_another_mode_a_flatten_given_up_places_no_slot_stop(tmp_path) -> None:
-    """There the slots protect nothing, whatever they may hold."""
+    """There the slots protect nothing, whatever they may hold. What that mode rests on
+    the venue itself is put back (test_shutdown_protection_repair.py); none of it is a
+    slot's."""
+    from custos_toolkit_nautilus.adapter.protective_order_ids import parse_slot_order_id
+
     seen: dict = {}
 
     def shut_down(s: _Watched, _ctx) -> None:
@@ -938,8 +942,14 @@ def test_in_another_mode_a_flatten_given_up_places_no_slot_stop(tmp_path) -> Non
         mode, s._mode = s._mode, SLTPMode.EXCHANGE
         s.shutdown_incomplete()
         s._mode = mode
-        seen["sent"], seen["policy"] = _sent_since(s, seen), s._shutdown_position_policy
+        seen["slot_orders"] = [
+            str(o.client_order_id)
+            for o in s.cache.orders()
+            if o.client_order_id not in seen["before"]
+            and parse_slot_order_id(str(o.client_order_id)) is not None
+        ]
+        seen["policy"] = s._shutdown_position_policy
 
     strategy = _Watched(_config(tmp_path), {0: _enter("600")}, _PRICES, {2: shut_down})
     _run(_engine(strategy, _bars(4)))
-    assert (seen["sent"], seen["policy"]) == ([], "preserve")
+    assert (seen["slot_orders"], seen["policy"]) == ([], "preserve")

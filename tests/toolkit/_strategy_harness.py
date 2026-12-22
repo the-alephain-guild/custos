@@ -20,6 +20,7 @@ from custos_toolkit_nautilus.adapter.coordinators import (
     ExecutionCoordinator,
     PairContextCoordinator,
 )
+from custos_toolkit_nautilus.adapter.coordinators.shutdown_repair import ShutdownRepair
 from custos_toolkit_nautilus.adapter.orders import (
     OrderTracker,
     StopLossSubmitter,
@@ -84,6 +85,8 @@ class Harness:
             is_closed=False,
             side="LONG",
             instrument_id=self.instrument.id,
+            ts_opened=0,
+            strategy_id=StrategyId("Harness-000"),
         )
         self.positions = [self.position]
         self.orders: dict[str, NS] = {}
@@ -176,6 +179,13 @@ class Harness:
         self.pause = MagicMock()
         self.lift_block = MagicMock()
         self.on_trade_closed = MagicMock()
+        self._shutdown_repair = ShutdownRepair(self)
+        # The position began before any order a test builds (their ts_init is 0), so a
+        # refusal of one of its closes is evidence about it.
+        self.ctx.order_tracker.observe_position(self.position.ts_opened, -1)
+
+    def rests_exchange_protection(self) -> bool:
+        return self._mode is not SLTPMode.TICK
 
     def of(self, instrument_id: object, found: list[NS]) -> list[NS]:
         """Those of ``found`` that are ``instrument_id``'s. With one instrument traded
@@ -196,6 +206,10 @@ class Harness:
             is_reduce_only=kw.get("reduce_only", False),
             is_open=True,
             is_closed=False,
+            is_pending_cancel=False,
+            is_pending_update=False,
+            is_quote_quantity=False,
+            leaves_qty=kw["quantity"],
             ts_init=0,
             trigger_price=kw.get("trigger_price"),
             price=kw.get("price"),

@@ -47,10 +47,12 @@ from nautilus_trader.model import (
     ClientId,
     ClientOrderId,
     InstrumentId,
+    OmsType,
     OrderAccepted,
     OrderCanceled,
     OrderCancelRejected,
     OrderDenied,
+    OrderExpired,
     OrderFilled,
     OrderUpdated,
     OrderRejected,
@@ -86,14 +88,26 @@ from custos_toolkit_nautilus.adapter.coordinators import (
     TradeEventHandler,
     WarmupCoordinator,
 )
+from custos_toolkit_nautilus.adapter.coordinators.shutdown_repair import ShutdownRepair
+from custos_toolkit_nautilus.adapter.coordinators.trade_event_handler import observe_lifecycle
 from custos_toolkit_nautilus.adapter.filter_manager import FilterManager
-from custos_toolkit_nautilus.adapter.orders import OrderTracker
+from custos_toolkit_nautilus.adapter.orders import (
+    NATIVE_TRAILING_MAX_PCT,
+    NATIVE_TRAILING_MIN_PCT,
+    OrderTracker,
+)
 from custos_toolkit_nautilus.adapter.pair_context import PairContext
 from custos_toolkit_nautilus.adapter.protective_checkpoint import (
     RECONCILIATION_CONFIRMING_VENUES,
     check_directory,
 )
-from custos_toolkit_nautilus.adapter.protective_replacement import RunDeclaration, RunEnvironment
+from custos_toolkit_nautilus.adapter.protective_replacement import (
+    RunDeclaration,
+    RunEnvironment,
+    VenueCapabilityNotRegistered,
+    VenueKey,
+    reduce_only_close_measured,
+)
 from custos_toolkit_nautilus.adapter.protective_slots import POSITION_SLOT, StopDecision
 from custos_toolkit_nautilus.adapter.runtime_types import Position
 from custos_toolkit_nautilus.adapter.signal_correlation import (
@@ -129,6 +143,34 @@ def _reached_by_cancel_of_all(
             if side == OrderSide.NO_ORDER_SIDE or order.side == side:
                 reached.setdefault(order.client_order_id, order)
     return reached
+
+
+def _after_fill(strategy: "NautilusTradingStrategy", instrument_id: InstrumentId) -> None:
+    """A fill: the lifecycle is brought up to date, and while a shutdown preserves the
+    position it is looked at again soon. NautilusTrader updates the position before it
+    publishes the fill, so the cache already holds what the fill left."""
+    ctx = strategy._get_context_from_instrument(instrument_id)
+    if ctx is None:
+        return
+    observe_lifecycle(strategy, ctx)
+    strategy._shutdown_repair.wake(ctx)
+
+
+def _wake_repair(strategy: "NautilusTradingStrategy", instrument_id: InstrumentId) -> None:
+    """An order of ``instrument_id`` changed: while a shutdown preserves its position,
+    whether the stops still cover it is looked at again soon. Nothing is sent here."""
+    ctx = strategy._get_context_from_instrument(instrument_id)
+    if ctx is not None:
+        strategy._shutdown_repair.wake(ctx)
+
+
+def _is_protective_order(ctx: PairContext, client_order_id: ClientOrderId) -> bool:
+    """Whether ``client_order_id`` is one of the stops or take-profits protecting
+    ``ctx``'s position, as the strategy tracks them."""
+    return (
+        client_order_id in ctx.order_tracker.protection_order_ids
+        or client_order_id in ctx.protective_slots.tracked_order_ids()
+    )
 
 
 class NautilusTradingStrategy(NautilusStrategyCore):
@@ -281,6 +323,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         self._risk_control_coordinator = RiskControlCoordinator(self)
         self._protective_stops = ProtectiveStopCoordinator(self)
         self._checkpoint = CheckpointKeeper(self)
+        self._shutdown_repair = ShutdownRepair(self)
         self._run_declaration: RunDeclaration | None = None
         self._checkpoint_directory: _Path | None = None
         self._reconciliation_confirmed: str | None = None
@@ -354,6 +397,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         """
         self._checkpoint.reset()
         self._shutdown_position_policy = None
+        self._shutdown_repair.clear()
 
     def on_trade_closed(self, ctx: PairContext, realized_pnl: Decimal) -> None:
         """Optional hook: receive the trade result (realized PnL) after a position closes.
@@ -391,6 +435,12 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         handles a replaced protective stop is registered per run environment, and a
         strategy cannot see which one it is in, so without a declaration a resting
         ``sl_tp_mode: strategy`` stop is never replaced.
+
+        On a testnet or live venue ``sl_tp_mode: strategy`` is refused here, with
+        ``VenueCapabilityNotRegistered``, unless the venue has been shown to accept a
+        reduce-only close while the strategy's stops rest
+        (``protective_replacement.REDUCE_ONLY_CLOSE_WITH_STOPS_RESTING``). Nothing has
+        reached the venue by then, and a refused declaration is not kept.
         """
         self._refuse_after_start("declare_run_environment")
         declaration = RunDeclaration.of(environment, use_reduce_only=use_reduce_only)
@@ -399,7 +449,28 @@ class NautilusTradingStrategy(NautilusStrategyCore):
                 f"run environment already declared as {self._run_declaration}; "
                 f"refusing {declaration}"
             )
+        if self._mode.uses_strategy_stops and declaration.environment in (
+            RunEnvironment.TESTNET,
+            RunEnvironment.LIVE,
+        ):
+            # The configuration already holds this mode to a perpetual connector, so the
+            # account is a margin one by the connector; the cache is not read.
+            key = self._close_capability_key(declaration, margin_account=True)
+            if not reduce_only_close_measured(key):
+                raise VenueCapabilityNotRegistered(key)
         self._run_declaration = declaration
+
+    def _close_capability_key(
+        self, declaration: RunDeclaration, *, margin_account: bool
+    ) -> VenueKey:
+        """The venue this strategy is declared to run on, as the capability tables key it."""
+        return VenueKey(
+            connector=str(self.config.trading.connector),
+            margin_account=margin_account,
+            hedging=self.config.oms_type == OmsType.HEDGING,
+            environment=declaration.environment,
+            use_reduce_only=declaration.use_reduce_only,
+        )
 
     @property
     def run_declaration(self) -> RunDeclaration | None:
@@ -466,6 +537,41 @@ class NautilusTradingStrategy(NautilusStrategyCore):
     def reconciliation_confirmed(self) -> str | None:
         """The venue declared with ``declare_reconciliation_confirmed``, if any."""
         return self._reconciliation_confirmed
+
+    def rests_exchange_protection(self) -> bool:
+        """Whether this configuration puts a stop on the venue for every position it opens,
+        which a runner preserving the positions at a stop may wait for.
+
+        ``tick`` never does. ``strategy`` and ``hybrid`` always do: a slot without a price
+        of its own and the hybrid safety stop are both placed at the ``max_loss_pct``
+        bound. ``exchange`` does with a ``fixed`` or ``atr`` stop-loss and places none with
+        any other method. ``native_trailing`` does while its ``trailing_pct`` is one the
+        venue takes; outside that range no trailing stop is ever built."""
+        trade = self.config.risk.trade
+        if self._mode is SLTPMode.TICK:
+            return False
+        if self._mode is SLTPMode.EXCHANGE:
+            return trade.stop_loss.method in ("fixed", "atr")
+        if self._mode is SLTPMode.NATIVE_TRAILING:
+            trailing_pct = Decimal(str(trade.stop_loss.trailing.trailing_pct))
+            return NATIVE_TRAILING_MIN_PCT <= trailing_pct <= NATIVE_TRAILING_MAX_PCT
+        return True
+
+    def repair_protection(self) -> None:
+        """Put back what the stops at the venue do not cover, for every instrument, while a
+        shutdown preserves the positions: after ``prepare_shutdown("preserve")``, or once
+        ``shutdown_incomplete()`` gave up a flatten. A runner calls this on every poll while
+        it waits for the positions to be protected before it confirms the stop.
+
+        It does nothing during a flatten, outside a shutdown, in ``tick`` mode, or for an
+        instrument with no position or one its stops cover. Repairs of one instrument that
+        submit are at least ten seconds apart, so asking often sends no more; between
+        polls the instrument's own timer goes on (see ``coordinators.shutdown_repair``).
+        One instrument's failure is logged and the others are repaired all the same."""
+        if not self._shutdown_repair.preserving:
+            return
+        for ctx in list(self._contexts.values()):
+            self._shutdown_repair.repair(ctx)
 
     def confirm_instrument_flat(self, instrument_id: InstrumentId) -> bool:
         """An operator confirms that ``instrument_id`` has no position and none of this
@@ -565,9 +671,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
 
     def modify_orders(
         self,
-        updates: Sequence[
-            tuple[ClientOrderId, Quantity | None, Price | None, Price | None]
-        ] = (),
+        updates: Sequence[tuple[ClientOrderId, Quantity | None, Price | None, Price | None]] = (),
         client_id: ClientId | None = None,
         params: dict[Any, Any] | None = None,
     ) -> None:
@@ -886,6 +990,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
             # says nothing of what it holds now.
             self._shutdown_position_policy = None
             self._reconciliation_confirmed = None
+        self._shutdown_repair.clear()
         self._started = True
         judges = self._judges_its_start()
         judged = False
@@ -1011,6 +1116,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         policy = self._shutdown_position_policy
         if policy is None and self._judges_its_start():
             policy = "preserve"
+        self._shutdown_repair.stop()
         with self._checkpoint.event():
             # snapshot-on-stop has been removed -- state is persisted by the framework via
             # on_save at trader.save() (stop/dispose) time (when save_state is enabled).
@@ -1097,19 +1203,24 @@ class NautilusTradingStrategy(NautilusStrategyCore):
                 self._protective_stops.maintain(ctx)
 
     def _on_bar_in_shutdown(self, bar: Bar) -> None:
-        """Keep the slot stops up while the shutdown lasts, as on any bar: a position that is
-        preserved, or left by a flatten that did not finish, is protected by nothing else.
-        During a flatten the position is being closed and nothing is placed."""
+        """Keep the stops up while the shutdown lasts, in every mode that rests one on the
+        venue: a position that is preserved, or left by a flatten that did not finish, is
+        protected by nothing else. During a flatten the position is being closed and nothing
+        is placed. The repair is paced as any other while a shutdown lasts
+        (``coordinators.shutdown_repair``)."""
         ctx = self._get_context_from_instrument(bar.bar_type.instrument_id)
-        if ctx is None or not self._mode.uses_strategy_stops or self._checkpoint.flattening:
+        if ctx is None or self._checkpoint.flattening:
             return
         with self._checkpoint.event():
-            self._protective_stops.maintain(ctx)
+            self._shutdown_repair.repair(ctx, on_bar=True)
 
     def shutdown_incomplete(self) -> None:
-        """The runner gave up on its flatten (see the base class). In ``sl_tp_mode:
-        strategy`` every position still open is covered again before this returns, by what
-        it holds now; a close still on its way may fill beside the stop, which only reduces.
+        """The runner gave up on its flatten (see the base class). Every position still open
+        is covered again before this returns, by what it holds now, in every mode that rests
+        a stop on the venue: whatever held a repair back before the flatten is let go, since
+        the runner has just cancelled the stops it judged. A close still on its way may fill
+        beside the stop, which only reduces. What is still missing afterwards is repaired as
+        while any shutdown preserves a position.
 
         After a start that failed before it judged what it found, the slots say nothing of
         what is held. Every position still open is then quarantined for the rest of the run
@@ -1124,21 +1235,21 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         The next ``prepare_shutdown("flatten")`` cancels and closes anew."""
         flattening = self._checkpoint.flattening
         super().shutdown_incomplete()
-        if not flattening or not self._mode.uses_strategy_stops:
+        if not flattening:
             return
         with self._checkpoint.event():
-            if self._checkpoint.never_judged:
+            if self._mode.uses_strategy_stops and self._checkpoint.never_judged:
                 self._protective_stops.recovery.hold_unjudged()
             for ctx in list(self._contexts.values()):
-                try:
-                    with self._checkpoint.judged("covering the position after a flatten"):
-                        self._protective_stops.cover_after_flatten(ctx)
-                except Exception as exc:  # noqa: BLE001 — the others must be covered too
-                    self.log.error(
-                        f"[{ctx.pair}] The position could not be covered after the flatten "
-                        f"({type(exc).__name__}: {exc}); the next bar tries again",
-                        color=LogColor.RED,
+                self._shutdown_repair.restart(ctx)
+                if self._mode.uses_strategy_stops:
+                    self._shutdown_repair.repair(
+                        ctx,
+                        heal=self._protective_stops.cover_after_flatten,
+                        what="covering the position after a flatten",
                     )
+                else:
+                    self._shutdown_repair.repair(ctx)
 
     def _sample_drawdown_baseline(self) -> None:
         """Raise the high-water mark to what the account is worth on this bar.
@@ -1339,6 +1450,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         try:
             with self._checkpoint.event():
                 self._trade_event_handler.handle_order_filled(event)
+                _after_fill(self, event.instrument_id)
         except Exception as exc:  # noqa: BLE001 — engine doesn't guard callbacks; log and continue
             self.log.error(
                 f"Exception in on_order_filled: {type(exc).__name__}: {exc}",
@@ -1349,10 +1461,11 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         """Handle an order the venue accepted, with top-level exception protection."""
         try:
             with self._checkpoint.event():
-                if self._mode.uses_strategy_stops:
-                    ctx = self._get_context_from_instrument(event.instrument_id)
-                    if ctx is not None:
-                        self._protective_stops.on_accepted(ctx, event.client_order_id)
+                ctx = self._get_context_from_instrument(event.instrument_id)
+                if ctx is not None and _is_protective_order(ctx, event.client_order_id):
+                    self._shutdown_repair.venue_accepted(event.instrument_id)
+                if self._mode.uses_strategy_stops and ctx is not None:
+                    self._protective_stops.on_accepted(ctx, event.client_order_id)
         except Exception as exc:  # noqa: BLE001 — engine doesn't guard callbacks; log and continue
             self.log.error(
                 f"Exception in on_order_accepted: {type(exc).__name__}: {exc}",
@@ -1363,13 +1476,24 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         """Handle an order the venue modified, with top-level exception protection."""
         try:
             with self._checkpoint.event():
-                if self._mode.uses_strategy_stops:
-                    ctx = self._get_context_from_instrument(event.instrument_id)
-                    if ctx is not None:
-                        self._protective_stops.on_updated(ctx, event)
+                ctx = self._get_context_from_instrument(event.instrument_id)
+                if self._mode.uses_strategy_stops and ctx is not None:
+                    self._protective_stops.on_updated(ctx, event)
+                _wake_repair(self, event.instrument_id)
         except Exception as exc:  # noqa: BLE001 — engine doesn't guard callbacks; log and continue
             self.log.error(
                 f"Exception in on_order_updated: {type(exc).__name__}: {exc}",
+                color=LogColor.RED,
+            )
+
+    def on_order_expired(self, event: OrderExpired) -> None:
+        """An order the venue let expire: a stop it was is no longer there."""
+        try:
+            with self._checkpoint.event():
+                _wake_repair(self, event.instrument_id)
+        except Exception as exc:  # noqa: BLE001 — engine doesn't guard callbacks; log and continue
+            self.log.error(
+                f"Exception in on_order_expired: {type(exc).__name__}: {exc}",
                 color=LogColor.RED,
             )
 
@@ -1378,6 +1502,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         try:
             with self._checkpoint.event():
                 self._trade_event_handler.handle_position_closed(event)
+                _wake_repair(self, event.instrument_id)
         except Exception as exc:  # noqa: BLE001 — engine doesn't guard callbacks; log and continue
             self.log.error(
                 f"Exception in on_position_closed: {type(exc).__name__}: {exc}",
@@ -1401,6 +1526,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
                     instrument_id=event.instrument_id,
                 )
                 self._trade_event_handler.handle_order_canceled(event)
+                _wake_repair(self, event.instrument_id)
         except Exception as exc:  # noqa: BLE001 — engine doesn't guard callbacks; log and continue
             self.log.error(
                 f"Exception in on_order_canceled: {type(exc).__name__}: {exc}",
@@ -1418,6 +1544,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         try:
             with self._checkpoint.event():
                 self._reconciler.handle_order_rejected(event)
+                _wake_repair(self, event.instrument_id)
         except Exception as exc:  # noqa: BLE001 — engine doesn't guard callbacks; log and continue
             self.log.error(f"on_order_rejected handler failed: {exc}")
 
@@ -1431,6 +1558,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         try:
             with self._checkpoint.event():
                 self._reconciler.handle_order_denied(event)
+                _wake_repair(self, event.instrument_id)
         except Exception as exc:  # noqa: BLE001 — engine doesn't guard callbacks; log and continue
             self.log.error(f"on_order_denied handler failed: {exc}")
 

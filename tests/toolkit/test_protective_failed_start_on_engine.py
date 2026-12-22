@@ -16,6 +16,11 @@ import pytest
 
 pytest.importorskip("nautilus_trader")
 
+from tests.toolkit._protective_harness import any_venue_measured  # noqa: E402,F401
+
+# What a failed start does on a testnet or live run, not whether this venue may take it.
+pytestmark = pytest.mark.usefixtures("any_venue_measured")
+
 from nautilus_trader.model import OrderSide  # noqa: E402
 
 from tests.toolkit.test_protective_checkpoint_cancels_on_engine import (  # noqa: E402

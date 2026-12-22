@@ -371,9 +371,7 @@ class ProtectiveStopCoordinator:
             or ctx.order_tracker.entry_order_id == client_order_id
         )
 
-    def _account_unexplained(
-        self, ctx: PairContext, event: OrderFilled, before: Decimal
-    ) -> None:
+    def _account_unexplained(self, ctx: PairContext, event: OrderFilled, before: Decimal) -> None:
         """Account a fill by what it did to the position (``fill_effect``)."""
         s = self._strategy
         slots = ctx.protective_slots
@@ -389,9 +387,7 @@ class ProtectiveStopCoordinator:
                 ctx,
                 f"a fill of {event.client_order_id} that nothing explains does not add up "
                 f"({before} and {filled} are not {after})",
-                found=own_slot_orders(
-                    resting_orders(s, ctx), owner_token(str(s.strategy_id))
-                ),
+                found=own_slot_orders(resting_orders(s, ctx), owner_token(str(s.strategy_id))),
             )
             return
         s.log.warning(
@@ -503,7 +499,9 @@ class ProtectiveStopCoordinator:
             return True
         refusals = slots.refusals.get(owner, 0) + 1
         slots.refusals[owner] = refusals
-        slots.repair_deadlines[owner] = s.clock.timestamp_ns() + REPAIR_COOLDOWN_NS
+        slots.repair_deadlines[owner] = s._shutdown_repair.cooldown_until(
+            ctx.instrument_id, s.clock.timestamp_ns() + REPAIR_COOLDOWN_NS
+        )
         s.log.error(
             f"[{ctx.pair}] Slot {owner} stop {client_order_id} was refused ({reason}); "
             f"its other stops stay, coverage is restored after a cooldown "
@@ -528,8 +526,8 @@ class ProtectiveStopCoordinator:
             return
         owner = slots.owner_of(client_order_id)
         if slots.is_guard(client_order_id):
-            slots.repair_deadlines[GUARD] = (
-                self._strategy.clock.timestamp_ns() + REPAIR_COOLDOWN_NS
+            slots.repair_deadlines[GUARD] = self._strategy._shutdown_repair.cooldown_until(
+                ctx.instrument_id, self._strategy.clock.timestamp_ns() + REPAIR_COOLDOWN_NS
             )
         slots.detach_order(client_order_id)
         if owner is None:
@@ -624,7 +622,9 @@ class ProtectiveStopCoordinator:
                 continue
             if slot.stop_price is None or slot.quantity <= self._covered(ctx, slot.name):
                 continue
-            slots.repair_deadlines[slot.name] = now_ns + REPAIR_COOLDOWN_NS
+            slots.repair_deadlines[slot.name] = s._shutdown_repair.cooldown_until(
+                ctx.instrument_id, now_ns + REPAIR_COOLDOWN_NS
+            )
             s.log.error(
                 f"[{ctx.pair}] Slot {slot.name} coverage is short; placing the missing stop",
                 color=LogColor.RED,
@@ -737,9 +737,7 @@ class ProtectiveStopCoordinator:
             # bound, so every stop counts and the first one's price is the slot's.
             newest = found[-1][1] if replaces else found[0][1]
             price = Decimal(str(newest.trigger_price))
-            kept = [
-                o for _, o in found if not replaces or Decimal(str(o.trigger_price)) == price
-            ]
+            kept = [o for _, o in found if not replaces or Decimal(str(o.trigger_price)) == price]
             older = tuple(o.client_order_id for _, o in found if o not in kept)
             if name == POSITION_SLOT:
                 slots.position.stop_price = price
@@ -1065,7 +1063,9 @@ class ProtectiveStopCoordinator:
             if oid not in slots.superseded and self._is_live(oid)
         )
 
-    def _cancel(self, ctx: PairContext, order_id: ClientOrderId, *, abandoning: bool = False) -> None:
+    def _cancel(
+        self, ctx: PairContext, order_id: ClientOrderId, *, abandoning: bool = False
+    ) -> None:
         """Cancel ``order_id`` unless it is done or a cancel for it is still unanswered.
 
         The cancel is written to the checkpoint first (with the replacement it ends,
@@ -1487,10 +1487,15 @@ class ProtectiveStopCoordinator:
             slots.attach_order(name, order_id, sent_quantity)
         if replacement is not None:
             slots.begin_replacement(name, replacement)
-        if cast(bool | None, s.submit_order(order)) is False:
+        s._shutdown_repair.before_submit(ctx.instrument_id)
+        refused = cast(bool | None, s.submit_order(order)) is False
+        s._shutdown_repair.after_submit(ctx.instrument_id, refused=refused)
+        if refused:
             slots.detach_order(order_id)
             if guard:
-                slots.repair_deadlines[GUARD] = now_ns + REPAIR_COOLDOWN_NS
+                slots.repair_deadlines[GUARD] = s._shutdown_repair.cooldown_until(
+                    ctx.instrument_id, now_ns + REPAIR_COOLDOWN_NS
+                )
             if replacing is not None:
                 slots.end_replacement(name)
             s.log.error(

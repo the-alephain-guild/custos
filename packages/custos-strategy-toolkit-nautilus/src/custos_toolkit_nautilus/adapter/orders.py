@@ -85,8 +85,16 @@ class OrderTracker:
     # Set only on positive evidence that the venue refused reduce-only itself, and only
     # this may drop reduce_only from the next close. Cleared on a confirmed close.
     _reduce_only_refused: bool = field(default=False, repr=False)
+    # The lifecycle the refusal was recorded in (see ``observe_position``): a refusal is
+    # the evidence of the position it was recorded for and of no later one.
+    _reduce_only_refused_in: int | None = field(default=None, repr=False)
     # The plain close is one attempt per position, so this records that it was spent.
     _plain_close_submitted: bool = field(default=False, repr=False)
+    # When the position now held began, on the strategy's clock; None before one is seen.
+    # A netting position closed and opened again keeps its id, and only its ts_opened
+    # changes; an add changes neither.
+    _lifecycle_start_ns: int | None = field(default=None, repr=False)
+    _lifecycle_opened_ns: int | None = field(default=None, repr=False)
 
     @staticmethod
     def _protection_quantity(quantity: Quantity | Decimal | None) -> Decimal:
@@ -296,20 +304,49 @@ class OrderTracker:
         """
         self._close_reject_count = 0
         self._reduce_only_refused = False
+        self._reduce_only_refused_in = None
         self._plain_close_submitted = False
+
+    # The position's lifecycle: from no position (or the other side) to one, until it is
+    # confirmed closed.
+
+    def observe_position(self, ts_opened: int | None, now_ns: int) -> None:
+        """What the cache holds now: the open position's ``ts_opened``, or None for none.
+
+        A position seen for the first time, or with another ``ts_opened`` than the last
+        one seen (a flip, or a netting position closed and opened again), begins a new
+        lifecycle at ``now_ns``. An add changes nothing. Nothing else is reset here: the
+        one plain close attempt stays spent until the position is confirmed closed.
+        """
+        if ts_opened is None:
+            self._lifecycle_opened_ns = None
+            return
+        if ts_opened != self._lifecycle_opened_ns:
+            self._lifecycle_opened_ns = ts_opened
+            self._lifecycle_start_ns = now_ns
+
+    @property
+    def lifecycle_start_ns(self) -> int | None:
+        """When the position now held began; None before one was seen."""
+        return self._lifecycle_start_ns
 
     # Escape hatch for a venue that refuses reduce-only on a position that is really
     # there. Kept separate from the reject count above, because that count also rises on
     # rejections whose reason is unknown, and an unknown reason is not evidence.
 
     def record_reduce_only_refusal(self) -> None:
-        """Record that the venue specifically refused the reduce-only form."""
+        """Record that the venue specifically refused the reduce-only form, for the
+        position whose lifecycle is current."""
         self._reduce_only_refused = True
+        self._reduce_only_refused_in = self._lifecycle_start_ns
 
     @property
     def reduce_only_refused(self) -> bool:
-        """Whether reduce-only was refused for the position currently open."""
-        return self._reduce_only_refused
+        """Whether reduce-only was refused for the position currently open: a refusal
+        recorded in an earlier lifecycle is not evidence about this one."""
+        return self._reduce_only_refused and (
+            self._reduce_only_refused_in == self._lifecycle_start_ns
+        )
 
     def mark_plain_close_submitted(self) -> None:
         """Record that the one permitted plain close order has gone out."""

@@ -324,6 +324,7 @@ def test_a_start_judges_everything_before_it_acts_and_guards_before_it_restores(
             is_closed=False,
             side="LONG",
             instrument_id=_ETH,
+            ts_opened=0,
         )
     )
     h.position.quantity = D("3")

@@ -10,6 +10,7 @@ from __future__ import annotations
 from decimal import Decimal
 from types import SimpleNamespace as NS
 
+import pytest
 from custos_toolkit.signals.types import Signal, SignalDirection
 from custos_toolkit_nautilus.adapter.coordinators import ProtectiveStopCoordinator
 from custos_toolkit_nautilus.adapter.coordinators.protective_stops import SLOT_METADATA_KEY
@@ -27,6 +28,17 @@ from tests.toolkit._strategy_harness import Harness
 REGISTERED_RUN = RunDeclaration(RunEnvironment.BACKTEST, use_reduce_only=True)
 
 
+@pytest.fixture
+def any_venue_measured(monkeypatch):
+    """Let ``sl_tp_mode: strategy`` be declared for any testnet or live venue, as if a
+    reduce-only close with stops resting had been measured on it. For tests about what a
+    testnet or live run does once it is deployed; whether it is deployed is tested on its
+    own (test_strategy_venue_capability.py)."""
+    from custos_toolkit_nautilus.adapter import trading_strategy
+
+    monkeypatch.setattr(trading_strategy, "reduce_only_close_measured", lambda _key: True)
+
+
 class Clock:
     """A clock whose alerts fire when the test says so."""
 
@@ -42,6 +54,9 @@ class Clock:
 
     def set_time_alert_ns(self, name: str, alert_time_ns: int, callback) -> None:
         self.alerts[name] = (alert_time_ns, callback)
+
+    def cancel_timer(self, name: str) -> None:
+        self.alerts.pop(name, None)
 
     def fire(self, prefix: str = "protective-cover-") -> None:
         """Fire the alerts whose name starts with ``prefix``, whenever they are due."""
