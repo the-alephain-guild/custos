@@ -696,10 +696,13 @@ def test_a_poll_that_goes_unanswered_in_stage_three_no_longer_ends_the_run() -> 
 def _trigger_findings(path: list[str], lowest: str, final: str, executed: list[str]) -> object:
     findings = probe_script.Findings()
     findings.triggers = {
-        "final_position": Decimal(final),
+        "final_position_reading": Decimal(final),
+        "lowest_position_reading": Decimal(lowest),
         "running_position": {"lowest": Decimal(lowest), "final": Decimal(final), "path": path},
+        "settlement": {"settled": True},
         "outcomes": {
             f"stop {n}": {
+                "status": "FINISHED",
                 "actual_order_id": str(100 + n),
                 "quantity": Decimal("0.016"),
                 "triggered_order": {"executed_qty": qty},
@@ -754,6 +757,158 @@ def test_a_changed_id_fails_the_round_trip() -> None:
     findings.ids = [{"unchanged": False, "client_reads_back": False, "wire_id": "x"}]
     verdict = judge(findings, None)
     assert verdict["client_ids_round_trip"]["verdict"] is Verdict.FAIL
+
+
+# -- waiting for the venue to settle -------------------------------------------
+
+# The third stage of a demo venue run, trimmed to the fields the verdict reads: a part
+# stop (0.016), a replacing main stop (0.032) and the main stop (0.032) on a 0.032
+# long, all three triggered in the same millisecond. The part stop and the replacing
+# one filled 0.016 each; the main stop was refused. The verdict the run wrote was
+# taken while the main stop was still TRIGGERING and the position read still showed
+# 0.032; the answers recorded after it are in the file.
+DEMO_RUN = Path(__file__).parent / "fixtures" / "binance_demo_stop_probe_run.jsonl"
+MAIN_STOP = "stage 3 round 0 main stop"
+
+
+def _demo_run() -> list[dict[str, object]]:
+    return probe_script.read_result_file(DEMO_RUN)
+
+
+def _replace_body(records: list[dict[str, object]], label: str, n: int, body: object) -> None:
+    (record,) = [r for r in records if r.get("label") == label and r["n"] == n]
+    record["body"] = json.dumps(body)
+
+
+def test_the_demo_run_judged_again_closed_to_zero_and_refused_the_stop_on_flat() -> None:
+    judged = probe_script.rejudge(_demo_run())
+    assert judged["recorded_verdicts"]["triggered_stops_close_to_zero"] == "fail"
+    trig = judged["verdicts"]["triggered_stops_close_to_zero"]
+    assert trig["verdict"] is Verdict.PASS, trig["reason"]
+    basis = trig["basis"]
+    assert basis["running_position"]["path"] == ["0.032", "0.016", "0.000"]
+    assert basis["final_position"] == 0 and basis["lowest_position"] == 0
+    assert basis["final_position_reading"] == 0
+    assert basis["settlement"]["settled"] and not basis["settlement"]["stops_not_final"]
+    assert basis["oversize_stop_closed_to_position"] is True
+    assert basis["stop_triggered_on_flat"] is True
+    (on_flat,) = basis["stops_triggered_on_flat"]
+    assert on_flat == {
+        "stop": MAIN_STOP,
+        "status": "REJECTED",
+        "reject_reason": "Reduce only reject",
+        "executed_qty": Decimal(0),
+    }
+    assert all(v["verdict"] is Verdict.PASS for v in judged["verdicts"].values())
+    assert all(judged["recommendation"].values())
+
+
+def test_a_position_read_that_never_catches_up_with_the_fills_is_inconclusive() -> None:
+    records = _demo_run()
+    judged_at = next(r["n"] for r in records if r["kind"] == "verdicts")
+    # Only what the run had seen when it judged: every read still shows 0.032.
+    trig = probe_script.rejudge([r for r in records if r["n"] <= judged_at])["verdicts"][
+        "triggered_stops_close_to_zero"
+    ]
+    assert trig["verdict"] is Verdict.INCONCLUSIVE
+    assert "position read 0.032, fills add up to 0.000" in trig["reason"]
+    assert trig["basis"]["final_position"] == 0
+    assert trig["basis"]["final_position_reading"] == Decimal("0.032")
+
+
+def test_a_stop_still_triggering_is_inconclusive() -> None:
+    records = _demo_run()
+    # Every later answer about the main stop shows it as the verdict's own query did.
+    for record in records:
+        if record["kind"] != "reply" or "body" not in record:
+            continue
+        data = json.loads(str(record["body"]))
+        rows = data if isinstance(data, list) else [data]
+        for row in rows:
+            if isinstance(row, dict) and row.get("algoStatus") == "REJECTED":
+                row["algoStatus"] = "TRIGGERING"
+                row.pop("rejectReason", None)
+        record["body"] = json.dumps(data)
+    trig = probe_script.rejudge(records)["verdicts"]["triggered_stops_close_to_zero"]
+    assert trig["verdict"] is Verdict.INCONCLUSIVE
+    assert f"{MAIN_STOP}: TRIGGERING" in trig["reason"]
+
+
+def test_a_stop_that_reverses_the_position_fails() -> None:
+    records = _demo_run()
+    (fills,) = [r for r in records if r.get("label") == "stage 3 fills" and r["kind"] == "reply"]
+    rows = json.loads(str(fills["body"]))
+    # The main stop filling in full after the other two had closed the position.
+    later = rows[-1]["time"] + 1
+    rows.append(
+        {"id": 367224409, "orderId": 16905121139, "side": "SELL", "qty": "0.032", "time": later}
+    )
+    fills["body"] = json.dumps(rows)
+    trig = probe_script.rejudge(records)["verdicts"]["triggered_stops_close_to_zero"]
+    assert trig["verdict"] is Verdict.FAIL
+    assert trig["reason"] == "the fills took the position below zero"
+    assert trig["basis"]["lowest_position"] == Decimal("-0.032")
+
+
+def test_a_position_read_below_zero_fails_even_when_the_fills_are_not() -> None:
+    records = _demo_run()
+    _replace_body(records, "position", 143, [{"symbol": "ETHUSDT", "positionAmt": "-0.016"}])
+    trig = probe_script.rejudge(records)["verdicts"]["triggered_stops_close_to_zero"]
+    assert trig["verdict"] is Verdict.FAIL
+    assert trig["reason"] == "the position was read below zero"
+
+
+def test_a_run_waits_for_triggered_stops_and_the_position_read_to_settle() -> None:
+    venue = SimulatedVenue(position_lag_reads=4, trigger_lag_reads=2)
+    outcome = run(_probe(venue))
+    trig = outcome.verdicts["triggered_stops_close_to_zero"]
+    assert trig["verdict"] is Verdict.PASS, trig["reason"]
+    settlement = trig["basis"]["settlement"]
+    assert settlement["settled"] and settlement["waited_secs"] > 0
+    (on_flat,) = trig["basis"]["stops_triggered_on_flat"]
+    assert on_flat["status"] == "REJECTED" and on_flat["reject_reason"] == "Reduce only reject"
+    assert outcome.cleanup["ok"] and venue.position == 0
+
+
+def test_stops_that_do_not_settle_within_the_limit_leave_the_question_open() -> None:
+    venue = SimulatedVenue(trigger_lag_reads=10**6)
+    outcome = run(_probe(venue, settle_secs=60.0))
+    trig = outcome.verdicts["triggered_stops_close_to_zero"]
+    assert trig["verdict"] is Verdict.INCONCLUSIVE
+    assert trig["reason"].startswith("not settled within 60.0 seconds: stops not final")
+    assert trig["basis"]["settlement"]["waited_secs"] >= 60.0
+    assert outcome.cleanup["ok"] and venue.position == 0
+
+
+def test_a_run_judged_again_from_its_result_file_gets_the_same_verdicts(tmp_path: Path) -> None:
+    path = tmp_path / "result.jsonl"
+    outcome = run(_probe(SimulatedVenue(position_lag_reads=3), path))
+    again = probe_script.rejudge(probe_script.read_result_file(path))
+    assert {name: v["verdict"] for name, v in again["verdicts"].items()} == {
+        name: v["verdict"] for name, v in outcome.verdicts.items()
+    }
+    assert again["recommendation"] == outcome.recommendation
+
+
+def test_rejudging_a_result_file_only_reads_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def no_network(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("rejudging opened a connection")
+
+    def no_vault(_args: object) -> None:
+        raise AssertionError("the vault must not be opened")
+
+    monkeypatch.setattr(socket.socket, "connect", no_network)
+    monkeypatch.setattr(socket, "create_connection", no_network)
+    monkeypatch.setattr(probe_script, "_real_transport", no_vault)
+    copy = tmp_path / "result.jsonl"
+    copy.write_bytes(DEMO_RUN.read_bytes())
+    assert probe_script.main(["--rejudge", str(copy)]) == 0
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["verdicts"]["triggered_stops_close_to_zero"]["verdict"] == "pass"
+    assert copy.read_bytes() == DEMO_RUN.read_bytes()
+    assert probe_script.main(["--rejudge", str(tmp_path / "missing.jsonl")]) == 2
 
 
 def test_reply_codes_are_read_from_the_body() -> None:

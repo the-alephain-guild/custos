@@ -29,10 +29,21 @@ Every other host, the production one included, is refused before a request is bu
 ``--check-only`` makes the signed reads a run starts with and sends no order;
 ``--cleanup-only`` (confirmed the same way) cancels every order on the symbol and
 closes its position, whoever made them, for an account a run could not clean up.
+``--rejudge <result file>`` works out an earlier run's verdicts again from the venue's
+answers in its result file, prints them and sends nothing.
+
+Once the stops of the third question trigger, the probe waits up to ``--settle-secs``
+(60 by default) for every triggered stop to reach a final status and for the position
+the venue reports to equal the one the fills add up to; the venue lags on both. Not
+settled by then, the question is inconclusive. Where the position went is read from
+the fills; the position the venue reports is the cross-check.
 
 Usage::
 
     uv run --offline --extra nautilus python -I scripts/binance_demo_stop_probe.py
+
+    uv run --offline --extra nautilus python -I scripts/binance_demo_stop_probe.py \\
+      --rejudge <result file>
 
     env -u all_proxy SOPS_AGE_KEY_FILE=<age key file> \\
       uv run --offline --extra nautilus python -I scripts/binance_demo_stop_probe.py \\
@@ -69,7 +80,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import ROUND_UP, Decimal
 from enum import StrEnum
@@ -112,7 +123,13 @@ _FAR_MAIN = Decimal("0.03")
 _FAR_PART = Decimal("0.025")
 _FAR_REPLACEMENT = Decimal("0.02")
 
+# An algo order's ``algoStatus`` (BinanceAlgoStatus in crates/adapters/binance at the
+# pinned tag): NEW until it triggers, TRIGGERING while it is forwarded to the matching
+# engine, TRIGGERED once an order is there, then one of the final four. A stop that
+# triggers leaves the open list at once, before it is final.
 _STOP_STATUSES_OPEN = frozenset({"NEW", "TRIGGERING"})
+_STOP_STATUSES_FINAL = frozenset({"FINISHED", "CANCELED", "EXPIRED", "REJECTED"})
+_STOP_STATUSES_TRIGGERED = frozenset({"TRIGGERING", "TRIGGERED", "FINISHED", "REJECTED"})
 _IMMEDIATE_TRIGGER = -2021
 _REDUCE_ONLY_REJECTED = -2022
 # What the venue answers about an order it does not have: -2011 to a cancel, -2013 to
@@ -571,6 +588,8 @@ class Settings:
     trigger_gap: Decimal = Decimal("0.0005")
     trigger_spacing_ticks: int = 2
     trigger_wait_secs: float = 900.0
+    # How long triggered stops and the position read are given to settle.
+    settle_secs: float = 60.0
     poll_secs: float = 2.0
     max_rearms: int = 10
     rearm_factor: Decimal = Decimal(3)
@@ -954,41 +973,67 @@ class Probe:
                 f["stops"] = {stop.label: _stop_fact(stop) for stop in stops}
             self._sleep(s.poll_secs)
         f["rearms"] = rearms
-        f["lowest_position_seen"] = lowest
-        settle_deadline = self._monotonic() + 5
-        while self._monotonic() < settle_deadline and self.position() < 0:
-            self._sleep(0.5)
-        f["final_position"] = self.position()
-        self._collect_trigger_evidence(stops, everyone, stage_started)
+        states = self._settle(stops, stage_started, lowest)
+        self._collect_trigger_evidence(stops, everyone, states, stage_started)
+
+    def _settle(
+        self, stops: list[Stop], since_ms: int, lowest_reading: Decimal
+    ) -> dict[str, Mapping[str, Any] | None]:
+        """Wait until every stop that triggered is in a final status and the position
+        the venue reports is the one the fills add up to, or ``settle_secs`` have passed.
+
+        A triggered stop leaves the open list while it is still being forwarded, and
+        the position read lags the fills by seconds: judged before both settle, a
+        closing position reads as one left open. Returns each stop's last state.
+        """
+        f, s, symbol = self.findings.triggers, self.settings, self._rules.symbol
+        started = self._monotonic()
+        while True:
+            states = {
+                stop.label: _state(self.query_stop(f"{stop.label} state", stop)) for stop in stops
+            }
+            fills = self.venue.call(
+                "stage 3 fills",
+                "GET",
+                "/fapi/v1/userTrades",
+                {"symbol": symbol, "startTime": str(since_ms)},
+            )
+            path = running_position(fills.data, f.get("entry_order_id"))
+            reading = self.position()
+            lowest_reading = min(lowest_reading, reading)
+            settlement = settlement_of(states, reading, path)
+            waited = self._monotonic() - started
+            if settlement["settled"] or waited >= s.settle_secs:
+                break
+            self._sleep(s.poll_secs)
+        f["lowest_position_reading"] = lowest_reading
+        f["final_position_reading"] = reading
+        f["running_position"] = path
+        f["settlement"] = settlement | {"waited_secs": waited, "limit_secs": s.settle_secs}
+        self.venue.note("settlement", **f["settlement"])
+        return states
 
     def _collect_trigger_evidence(
-        self, stops: list[Stop], everyone: list[Stop], since_ms: int
+        self,
+        stops: list[Stop],
+        everyone: list[Stop],
+        states: Mapping[str, Mapping[str, Any] | None],
+        since_ms: int,
     ) -> None:
         f, rules = self.findings.triggers, self._rules
         outcomes: dict[str, dict[str, Any]] = {}
         for stop in stops:
-            state = self.query_stop(f"stage 3 {stop.label} final state", stop)
-            outcome = {
-                "status": _field(state, "algoStatus"),
-                "actual_order_id": _field(state, "actualOrderId"),
-                "client_algo_id": _field(state, "clientAlgoId"),
-                "quantity": stop.quantity,
-            }
+            outcome = stop_outcome(stop.quantity, states.get(stop.label))
             actual = outcome["actual_order_id"]
-            if actual not in (None, "", 0, "0"):
+            if _has_id(actual):
                 order = self.venue.call(
-                    f"stage 3 {stop.label} triggered order",
+                    f"{stop.label} triggered order",
                     "GET",
                     "/fapi/v1/order",
                     {"symbol": rules.symbol, "orderId": str(actual)},
                 )
-                outcome["triggered_order"] = {
-                    "status": _field(order, "status"),
-                    "client_order_id": _field(order, "clientOrderId"),
-                    "executed_qty": _field(order, "executedQty"),
-                    "reduce_only": _field(order, "reduceOnly"),
-                    "orig_type": _field(order, "origType"),
-                }
+                if order.ok and isinstance(order.data, dict):
+                    outcome["triggered_order"] = triggered_order_fact(order.data)
             outcomes[stop.label] = outcome
             self.check_ids("stage 3", stop, expect_status=None)
         f["outcomes"] = outcomes
@@ -1004,13 +1049,6 @@ class Probe:
             if isinstance(row, dict)
         }
         f["history_has_every_id"] = all(stop.wire_id in listed for stop in everyone)
-        trades = self.venue.call(
-            "stage 3 fills",
-            "GET",
-            "/fapi/v1/userTrades",
-            {"symbol": rules.symbol, "startTime": str(since_ms)},
-        )
-        f["running_position"] = running_position(trades.data, f.get("entry_order_id"))
 
     # -- ids --------------------------------------------------------------------
 
@@ -1021,7 +1059,8 @@ class Probe:
             "custos_id": stop.custos_id,
             "wire_id": stop.wire_id,
         }
-        single = self.query_stop(f"{stage} {stop.label} by id", stop)
+        name = stop.label if stop.label.startswith(stage) else f"{stage} {stop.label}"
+        single = self.query_stop(f"{name} by id", stop)
         fact["query_returned"] = _field(single, "clientAlgoId")
         fact["query_status"] = _field(single, "algoStatus")
         if expect_status is not None:
@@ -1139,6 +1178,67 @@ def running_position(trades: Any, entry_order_id: str | None) -> dict[str, Any]:
     return {"fills": len(rows), "path": path, "lowest": lowest, "final": amount}
 
 
+def _has_id(value: Any) -> bool:
+    return value not in (None, "", 0, "0")
+
+
+def _state(reply: Reply) -> dict[str, Any] | None:
+    """A stop's state as the venue answered it; None when it did not."""
+    return reply.data if reply.ok and isinstance(reply.data, dict) else None
+
+
+def stop_outcome(quantity: Decimal, state: Mapping[str, Any] | None) -> dict[str, Any]:
+    """What became of a stop, from its last state. ``quantity`` is what the stop was
+    sent for; ``venue_quantity`` is what the venue says it is for, which it lowers to
+    what is left of the position once other stops have filled."""
+    state = state or {}
+    outcome: dict[str, Any] = {
+        "status": state.get("algoStatus"),
+        "actual_order_id": state.get("actualOrderId"),
+        "client_algo_id": state.get("clientAlgoId"),
+        "quantity": quantity,
+        "venue_quantity": state.get("quantity"),
+        "trigger_time": state.get("triggerTime"),
+    }
+    if state.get("rejectReason"):
+        outcome["reject_reason"] = state["rejectReason"]
+    return outcome
+
+
+def triggered_order_fact(order: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "status": order.get("status"),
+        "client_order_id": order.get("clientOrderId"),
+        "executed_qty": order.get("executedQty"),
+        "reduce_only": order.get("reduceOnly"),
+        "orig_type": order.get("origType"),
+    }
+
+
+def settlement_of(
+    states: Mapping[str, Mapping[str, Any] | None],
+    reading: Decimal | None,
+    path: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Whether the stops and the position have settled: no stop is between triggering
+    and a final status (a stop the venue did not answer for counts as unsettled), and
+    the position read agrees with the position the fills add up to."""
+    not_final = {
+        label: (state or {}).get("algoStatus")
+        for label, state in states.items()
+        if (state or {}).get("algoStatus") not in _STOP_STATUSES_FINAL | {"NEW"}
+    }
+    from_fills = path.get("final")
+    agree = reading is not None and from_fills is not None and _dec(reading) == _dec(from_fills)
+    return {
+        "settled": not not_final and agree,
+        "stops_not_final": not_final,
+        "position_reading": reading,
+        "position_from_fills": from_fills,
+        "reading_agrees_with_fills": agree,
+    }
+
+
 def _reply_fact(reply: Reply) -> dict[str, Any]:
     fact: dict[str, Any] = {"accepted": reply.ok, "status": reply.status}
     if reply.confirmed_by_query:
@@ -1198,7 +1298,7 @@ def judge(findings: Findings, sizing: Sizing | None) -> dict[str, dict[str, Any]
     first = close.get("first", {})
     if not close.get("stops_resting"):
         out["reduce_only_close_accepted"] = _v(Verdict.INCONCLUSIVE, "no stop rested", close)
-    elif first.get("accepted") and close.get("position_after") == 0:
+    elif first.get("accepted") and _dec_or_none(close.get("position_after")) == 0:
         out["reduce_only_close_accepted"] = _v(Verdict.PASS, "accepted and flat", close)
     elif "code" in first:
         out["reduce_only_close_accepted"] = _v(
@@ -1241,39 +1341,115 @@ def judge(findings: Findings, sizing: Sizing | None) -> dict[str, dict[str, Any]
     return out
 
 
+# What the trigger verdict adds to its basis; dropped again when a result file is judged anew.
+_TRIGGER_JUDGED_KEYS = (
+    "final_position",
+    "lowest_position",
+    "oversize_stop_closed_to_position",
+    "stop_triggered_on_flat",
+    "stops_triggered_on_flat",
+)
+
+
+def _stop_triggered(outcome: Mapping[str, Any]) -> bool:
+    return (
+        outcome.get("status") in _STOP_STATUSES_TRIGGERED
+        or _has_id(outcome.get("actual_order_id"))
+        or _has_id(outcome.get("trigger_time"))
+    )
+
+
+def _stop_executed(outcome: Mapping[str, Any]) -> Decimal | None:
+    """How much a triggered stop filled: what its order executed, nothing when it never
+    reached the matching engine, unknown when its order could not be read."""
+    if "triggered_order" in outcome:
+        return _dec_or_zero(outcome["triggered_order"].get("executed_qty"))
+    if not _has_id(outcome.get("actual_order_id")):
+        return Decimal(0)
+    return None
+
+
 def _judge_triggers(trig: dict[str, Any], sizing: Sizing | None) -> dict[str, Any]:
+    """The position path the fills add up to decides where the position went; the
+    position read is the cross-check, and both are in the basis."""
     if not trig or sizing is None:
         return _v(Verdict.INCONCLUSIVE, "not reached")
-    path = trig.get("running_position", {})
-    reversed_ = (
-        trig.get("reversed_while_waiting") is not None
-        or _dec_or_zero(trig.get("final_position")) < 0
-        or _dec_or_zero(path.get("lowest")) < 0
-    )
-    if reversed_:
-        return _v(Verdict.FAIL, "the position was reversed", trig)
-    if path.get("lowest") is None:
-        # Polling alone can miss a short reversal between two reads.
-        return _v(Verdict.INCONCLUSIVE, "the fills from the entry on could not be read", trig)
-    outcomes = trig.get("outcomes", {})
-    triggered = [o for o in outcomes.values() if o.get("actual_order_id") not in (None, "", 0, "0")]
-    if any("triggered_order" not in o for o in triggered):
-        return _v(Verdict.INCONCLUSIVE, "a triggered order could not be read", trig)
-    executed = [_dec_or_zero(o["triggered_order"].get("executed_qty")) for o in triggered]
+    path = trig.get("running_position") or {}
+    lowest = _dec_or_none(path.get("lowest"))
+    final = _dec_or_none(path.get("final"))
+    lowest_reading = _dec_or_none(trig.get("lowest_position_reading"))
+    triggered = {
+        label: outcome
+        for label, outcome in (trig.get("outcomes") or {}).items()
+        if _stop_triggered(outcome)
+    }
+    executed = {label: _stop_executed(outcome) for label, outcome in triggered.items()}
+    known = {label: run for label, run in executed.items() if run is not None}
     # A stop for more than what was left closed only what was left.
     oversize = any(
-        Decimal(0) < run < o["quantity"] for o, run in zip(triggered, executed, strict=True)
+        Decimal(0) < run < _dec(triggered[label]["quantity"]) for label, run in known.items()
     )
-    # A stop triggered once the position was already flat, and filled nothing.
-    on_flat = any(run == 0 for run in executed)
-    basis = trig | {"oversize_stop_closed_to_position": oversize, "stop_triggered_on_flat": on_flat}
+    # A stop that triggered after the others had closed the whole position, and
+    # filled nothing: the venue refused it rather than open the other way.
+    on_flat = [
+        {
+            "stop": label,
+            "status": triggered[label].get("status"),
+            "reject_reason": triggered[label].get("reject_reason"),
+            "executed_qty": run,
+        }
+        for label, run in known.items()
+        if run == 0
+        and len(known) == len(executed)
+        and sum((r for other, r in known.items() if other != label), Decimal(0)) == sizing.position
+    ]
+    basis = trig | {
+        "final_position": final,
+        "lowest_position": lowest,
+        "oversize_stop_closed_to_position": oversize,
+        "stop_triggered_on_flat": bool(on_flat),
+        "stops_triggered_on_flat": on_flat,
+    }
+    if lowest is not None and lowest < 0:
+        return _v(Verdict.FAIL, "the fills took the position below zero", basis)
+    if trig.get("reversed_while_waiting") is not None or (
+        lowest_reading is not None and lowest_reading < 0
+    ):
+        # A lagging read shows an earlier position, and none of those was below zero.
+        return _v(Verdict.FAIL, "the position was read below zero", basis)
+    if lowest is None or final is None:
+        # Polling alone can miss a short reversal between two reads.
+        return _v(Verdict.INCONCLUSIVE, "the fills from the entry on could not be read", basis)
+    settlement = trig.get("settlement")
+    if not settlement or not settlement.get("settled"):
+        return _v(Verdict.INCONCLUSIVE, _unsettled_reason(settlement), basis)
     if len(triggered) < 2:
         return _v(Verdict.INCONCLUSIVE, f"{len(triggered)} stop(s) triggered", basis)
-    if _dec_or_zero(trig.get("final_position")) != 0:
+    if len(known) < len(executed):
+        return _v(Verdict.INCONCLUSIVE, "a triggered order could not be read", basis)
+    if final != 0:
         return _v(Verdict.FAIL, "stops triggered and a position was left", basis)
-    if sum(executed, Decimal(0)) != sizing.position:
+    if sum(known.values(), Decimal(0)) != sizing.position:
         return _v(Verdict.FAIL, "the stops filled more or less than the position", basis)
     return _v(Verdict.PASS, "closed to zero, never reversed", basis)
+
+
+def _unsettled_reason(settlement: Mapping[str, Any] | None) -> str:
+    if not settlement:
+        return "the stops and the position were not followed until they settled"
+    parts = []
+    not_final = settlement.get("stops_not_final") or {}
+    if not_final:
+        statuses = ", ".join(f"{label}: {status}" for label, status in not_final.items())
+        parts.append(f"stops not final ({statuses})")
+    if not settlement.get("reading_agrees_with_fills"):
+        parts.append(
+            f"position read {settlement.get('position_reading')}, "
+            f"fills add up to {settlement.get('position_from_fills')}"
+        )
+    limit = settlement.get("limit_secs")
+    within = f" within {limit} seconds" if limit is not None else ""
+    return f"not settled{within}: " + "; ".join(parts)
 
 
 def recommend(verdicts: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
@@ -1300,6 +1476,164 @@ def recommend(verdicts: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
     }
 
 
+# ---------------------------------------------------------------------------
+# Judging a result file anew, offline
+# ---------------------------------------------------------------------------
+
+
+def read_result_file(path: Path) -> list[dict[str, Any]]:
+    with open(path, encoding="utf-8") as handle:
+        return [json.loads(line, parse_float=Decimal) for line in handle if line.strip()]
+
+
+def rejudge(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """The verdicts a result file supports, worked out again from what it holds.
+
+    The findings come from the file's verdicts record; the trigger evidence is read
+    again from the venue's answers in the file, every one of them up to the first
+    order the cleanup sent, so that answers recorded after the verdict count too.
+    Nothing is sent and the file is not changed.
+    """
+    findings, sizing = findings_from_result(records)
+    findings.triggers = trigger_evidence_from_result(records, findings.triggers)
+    verdicts = judge(findings, sizing)
+    recorded = next((r for r in reversed(records) if r.get("kind") == "verdicts"), {})
+    return {
+        "verdicts": verdicts,
+        "recommendation": recommend(verdicts),
+        "recorded_verdicts": {
+            name: v.get("verdict") for name, v in (recorded.get("verdicts") or {}).items()
+        },
+    }
+
+
+def findings_from_result(records: list[dict[str, Any]]) -> tuple[Findings, Sizing | None]:
+    sizing_record = next((r for r in records if r.get("kind") == "sizing"), None)
+    sizing = (
+        Sizing(
+            part=_dec(sizing_record["part_quantity"]),
+            position=_dec(sizing_record["position_quantity"]),
+        )
+        if sizing_record is not None
+        else None
+    )
+    findings = Findings()
+    recorded = next((r for r in reversed(records) if r.get("kind") == "verdicts"), None)
+    if recorded is None:
+        return findings, sizing
+    if isinstance(recorded.get("findings"), dict):
+        saved = recorded["findings"]
+        findings.second_stop = dict(saved.get("second_stop") or {})
+        findings.replacement = dict(saved.get("replacement") or {})
+        findings.close = dict(saved.get("close") or {})
+        findings.ids = list(saved.get("ids") or [])
+        findings.triggers = dict(saved.get("triggers") or {})
+        findings.aborted = saved.get("aborted")
+        return findings, sizing
+    # A file written before the findings were saved: each verdict's basis is the
+    # finding it was judged from.
+    verdicts = recorded.get("verdicts") or {}
+
+    def basis(name: str) -> dict[str, Any]:
+        return dict((verdicts.get(name) or {}).get("basis") or {})
+
+    findings.second_stop = basis("second_stop_accepted")
+    findings.replacement = basis("replacement_place_then_cancel")
+    findings.close = basis("reduce_only_close_accepted")
+    findings.ids = list(basis("client_ids_round_trip").get("ids") or [])
+    triggers = basis("triggered_stops_close_to_zero")
+    for key in (*_TRIGGER_JUDGED_KEYS, "lowest_position_seen"):
+        triggers.pop(key, None)
+    findings.triggers = triggers
+    return findings, sizing
+
+
+def _exchanges(records: list[dict[str, Any]]) -> list[tuple[dict[str, Any], dict[str, Any], Any]]:
+    """Each answered request with its answer and the answer's parsed body."""
+    pairs: list[tuple[dict[str, Any], dict[str, Any], Any]] = []
+    pending: dict[str, Any] | None = None
+    for record in records:
+        if record.get("kind") == "request":
+            pending = record
+        elif record.get("kind") == "reply" and pending is not None and "body" in record:
+            if (record.get("label"), record.get("attempt")) == (
+                pending.get("label"),
+                pending.get("attempt"),
+            ):
+                pairs.append((pending, record, parse_body(str(record["body"]))))
+    return pairs
+
+
+def trigger_evidence_from_result(
+    records: list[dict[str, Any]], triggers: dict[str, Any]
+) -> dict[str, Any]:
+    """The trigger stage's evidence read again from the venue's answers in a result file:
+    each stop's last state, its triggered order, the fills, and the position reads from
+    the first stage 3 stop on, until the cleanup sent an order of its own."""
+    stops = triggers.get("stops") or {}
+    if not stops:
+        return triggers
+    label_of = {str(fact["wire_id"]): label for label, fact in stops.items()}
+    states: dict[str, Mapping[str, Any] | None] = dict.fromkeys(stops)
+    orders: dict[str, Mapping[str, Any]] = {}
+    readings: list[Decimal] = []
+    fills: Any = None
+    placing, closing = False, False
+    symbol = None
+    for request, reply, data in _exchanges(records):
+        method, path = request.get("method"), request.get("path")
+        label = str(request.get("label", ""))
+        if method == "POST" and path == "/fapi/v1/algoOrder" and label.startswith("stage 3"):
+            placing = True
+            symbol = (request.get("params") or {}).get("symbol", symbol)
+        elif method == "POST" and path == "/fapi/v1/order" and placing:
+            closing = True
+        if method != "GET" or not 200 <= int(reply.get("status", 0)) < 300:
+            continue
+        rows = data if isinstance(data, list) else [data]
+        if path in ("/fapi/v1/algoOrder", "/fapi/v1/allAlgoOrders"):
+            for row in rows:
+                if isinstance(row, dict) and "algoStatus" in row:
+                    stop = label_of.get(str(row.get("clientAlgoId")))
+                    if stop is not None:
+                        states[stop] = row
+        elif path == "/fapi/v1/order" and isinstance(data, dict) and "orderId" in data:
+            orders[str(data["orderId"])] = data
+        elif path == "/fapi/v1/userTrades" and isinstance(data, list):
+            fills = data
+        elif path == "/fapi/v2/positionRisk" and placing and not closing:
+            readings.append(
+                sum(
+                    (
+                        _dec(row["positionAmt"])
+                        for row in rows
+                        if isinstance(row, dict) and row.get("symbol") in (symbol, None)
+                    ),
+                    Decimal(0),
+                )
+            )
+    outcomes: dict[str, dict[str, Any]] = {}
+    for label, fact in stops.items():
+        outcome = stop_outcome(_dec(fact["quantity"]), states[label])
+        order = orders.get(str(outcome["actual_order_id"]))
+        if _has_id(outcome["actual_order_id"]) and order is not None:
+            outcome["triggered_order"] = triggered_order_fact(order)
+        outcomes[label] = outcome
+    path_ = (
+        running_position(fills, triggers.get("entry_order_id"))
+        if fills is not None
+        else dict(triggers.get("running_position") or {})
+    )
+    reading = readings[-1] if readings else None
+    return triggers | {
+        "outcomes": outcomes,
+        "running_position": path_,
+        "lowest_position_reading": min(readings) if readings else None,
+        "final_position_reading": reading,
+        "settlement": settlement_of(states, reading, path_) | {"source": "result file"},
+    }
+
+
 def _v(verdict: Verdict, reason: str, basis: Any = None) -> dict[str, Any]:
     return {"verdict": verdict, "reason": reason, "basis": basis or {}}
 
@@ -1308,6 +1642,10 @@ def _dec_or_zero(value: Any) -> Decimal:
     if value in (None, ""):
         return Decimal(0)
     return _dec(value)
+
+
+def _dec_or_none(value: Any) -> Decimal | None:
+    return None if value in (None, "") else _dec(value)
 
 
 # ---------------------------------------------------------------------------
@@ -1324,7 +1662,9 @@ class SimulatedVenue:
     price one percent up instead. ``refuse_reduce_only_close`` makes a reduce-only
     market order refused while stops rest (code -2022); ``refuse_id_length`` refuses
     a stop whose client id is at least that long; ``fail`` makes a request go
-    unanswered.
+    unanswered. As on the demo venue, once stops trigger the next
+    ``position_lag_reads`` position reads still show the position from before, and the
+    next ``trigger_lag_reads`` queries of each triggered stop show it TRIGGERING.
     """
 
     def __init__(
@@ -1336,8 +1676,15 @@ class SimulatedVenue:
         refuse_id_length: int | None = None,
         rises: int = 0,
         fail: Callable[[str, str, Mapping[str, str]], bool] | None = None,
+        position_lag_reads: int = 0,
+        trigger_lag_reads: int = 0,
     ) -> None:
         self.rises = rises
+        self.position_lag_reads = position_lag_reads
+        self.trigger_lag_reads = trigger_lag_reads
+        self._position_shown = Decimal(0)
+        self._position_lag_left = 0
+        self._status_lag: dict[str, int] = {}
         self.rules = rules or SymbolRules(
             "ETHUSDT", Decimal("0.01"), Decimal("0.001"), Decimal("0.001"), Decimal("20")
         )
@@ -1390,20 +1737,30 @@ class SimulatedVenue:
         return order_id
 
     def _trigger(self) -> None:
+        before = self.position
         for algo in sorted(self.algos.values(), key=lambda a: -Decimal(a["triggerPrice"])):
             if algo["algoStatus"] != "NEW" or self.price > Decimal(algo["triggerPrice"]):
                 continue
+            self._status_lag[algo["clientAlgoId"]] = self.trigger_lag_reads
+            algo["triggerTime"] = self._clock
             quantity = min(Decimal(algo["quantity"]), max(self.position, Decimal(0)))
-            order_id = self._fill("SELL", quantity) if quantity > 0 else self._next_id()
+            if quantity == 0:
+                # As the demo venue does: refused, with no order in the matching engine.
+                algo.update(algoStatus="REJECTED", rejectReason="Reduce only reject")
+                continue
+            order_id = self._fill("SELL", quantity)
             self.orders[order_id] = {
                 "orderId": order_id,
                 "clientOrderId": algo["clientAlgoId"],
-                "status": "FILLED" if quantity > 0 else "EXPIRED",
+                "status": "FILLED",
                 "executedQty": str(quantity),
                 "reduceOnly": True,
-                "origType": "STOP_MARKET",
+                "origType": "MARKET",
             }
             algo.update(algoStatus="FINISHED", actualOrderId=str(order_id))
+        if self.position != before and self.position_lag_reads and not self._position_lag_left:
+            self._position_shown = before
+            self._position_lag_left = self.position_lag_reads
 
     # public market data
     def _get_fapi_v1_time(self, params: dict[str, str]) -> Reply:
@@ -1448,11 +1805,15 @@ class SimulatedVenue:
         return self._reply({"dualSidePosition": False})
 
     def _get_fapi_v2_positionRisk(self, params: dict[str, str]) -> Reply:
+        shown = self.position
+        if self._position_lag_left > 0:
+            self._position_lag_left -= 1
+            shown = self._position_shown
         return self._reply(
             [
                 {
                     "symbol": self.rules.symbol,
-                    "positionAmt": str(self.position),
+                    "positionAmt": str(shown),
                     "positionSide": "BOTH",
                 }
             ]
@@ -1523,14 +1884,20 @@ class SimulatedVenue:
             "algoStatus": "NEW",
             "reduceOnly": True,
             "actualOrderId": "",
+            "triggerTime": 0,
         }
         self.algos[wire] = algo
         return self._reply(algo)
 
     def _get_fapi_v1_algoOrder(self, params: dict[str, str]) -> Reply:
-        algo = self.algos.get(params.get("clientAlgoId", ""))
+        wire = params.get("clientAlgoId", "")
+        algo = self.algos.get(wire)
         if algo is None:
             return self._reply({"code": -2013, "msg": "Order does not exist."}, 400)
+        if self._status_lag.get(wire, 0) > 0:
+            self._status_lag[wire] -= 1
+            shown = {k: v for k, v in algo.items() if k != "rejectReason"}
+            return self._reply(shown | {"algoStatus": "TRIGGERING", "actualOrderId": ""})
         return self._reply(algo)
 
     def _delete_fapi_v1_algoOrder(self, params: dict[str, str]) -> Reply:
@@ -1597,7 +1964,12 @@ def run(probe: Probe, *, offset_setter: Callable[[int], None] | None = None) -> 
             probe.venue.note("aborted", reason=probe.findings.aborted)
         verdicts = judge(probe.findings, probe.sizing)
         recommendation = recommend(verdicts)
-        probe.venue.note("verdicts", verdicts=verdicts, recommendation=recommendation)
+        probe.venue.note(
+            "verdicts",
+            verdicts=verdicts,
+            recommendation=recommendation,
+            findings=asdict(probe.findings),
+        )
     finally:
         interrupt = signal.signal(signal.SIGINT, signal.SIG_IGN)
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -1627,6 +1999,12 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         action="store_true",
         help="cancel every order on the symbol and close its position, whoever made them",
     )
+    mode.add_argument(
+        "--rejudge",
+        type=Path,
+        metavar="RESULT_FILE",
+        help="work out the verdicts of an earlier run's result file again, offline",
+    )
     parser.add_argument("--i-understand-this-sends-orders", action="store_true", dest="confirmed")
     parser.add_argument("--venue", choices=sorted(VENUE_HOSTS), default="demo")
     parser.add_argument("--key-id")
@@ -1638,6 +2016,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--max-position-notional", type=Decimal, default=Decimal("150"))
     parser.add_argument("--trigger-gap-bps", type=Decimal, default=Decimal(5))
     parser.add_argument("--trigger-wait-secs", type=float, default=900.0)
+    parser.add_argument("--settle-secs", type=float, default=60.0)
     parser.add_argument("--max-rearms", type=int, default=10)
     parser.add_argument(
         "--reference-price",
@@ -1680,6 +2059,7 @@ def settings_from(args: argparse.Namespace) -> Settings:
         max_position_notional=args.max_position_notional,
         trigger_gap=args.trigger_gap_bps / Decimal(10000),
         trigger_wait_secs=args.trigger_wait_secs,
+        settle_secs=args.settle_secs,
         max_rearms=args.max_rearms,
     )
 
@@ -1707,6 +2087,8 @@ def _real_transport(args: argparse.Namespace) -> SignedRest:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.rejudge is not None:
+        return rejudge_file(args.rejudge, echo=print)
     try:
         check_send_arguments(args)
         settings = settings_from(args)
@@ -1753,6 +2135,17 @@ def _send(probe: Probe, set_offset: Callable[[int], None]) -> int:
     if not outcome.cleanup.get("ok"):
         return 1
     return 3 if outcome.aborted else 0
+
+
+def rejudge_file(path: Path, *, echo: Callable[[str], None]) -> int:
+    """Print the verdicts a result file supports, judged again; the file is only read."""
+    try:
+        records = read_result_file(path)
+    except (OSError, json.JSONDecodeError) as error:
+        echo(json.dumps({"outcome": "refused", "reason": f"{type(error).__name__}: {error}"}))
+        return 2
+    echo(json.dumps({"rejudged": str(path), **rejudge(records)}, default=str, indent=2))
+    return 0
 
 
 def check_only(
