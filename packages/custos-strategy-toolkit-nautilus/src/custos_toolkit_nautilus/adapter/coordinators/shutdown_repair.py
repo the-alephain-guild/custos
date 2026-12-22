@@ -72,6 +72,16 @@ def timer_name(instrument_id: InstrumentId) -> str:
     return f"shutdown-repair-{instrument_id}"
 
 
+def is_dust(strategy: NautilusTradingStrategy, ctx: PairContext, quantity: Decimal) -> bool:
+    """Whether a holding of ``quantity`` on ``ctx``'s instrument is too small for any order
+    to sell, priced at the newest bar: the toolkit places no stop for it, here or in its
+    self-heal."""
+    cache = strategy.cache
+    latest = cache.bar(ctx.bar_type)
+    price = None if latest is None else Decimal(str(latest.close))
+    return read_dust(cache, ctx.instrument_id, quantity, price, lambda _message: None) is not None
+
+
 def stops_cover_position(strategy: NautilusTradingStrategy, ctx: PairContext) -> bool:
     """Whether stops the venue accepted would close all of ``ctx``'s position.
 
@@ -92,9 +102,7 @@ def stops_cover_position(strategy: NautilusTradingStrategy, ctx: PairContext) ->
         return False
     position = positions[0]
     quantity = Decimal(str(position.quantity))
-    latest = cache.bar(ctx.bar_type)
-    price = None if latest is None else Decimal(str(latest.close))
-    if read_dust(cache, ctx.instrument_id, quantity, price, lambda _message: None) is not None:
+    if is_dust(strategy, ctx, quantity):
         return True
     closing = OrderSide.SELL if position.is_long else OrderSide.BUY
     covered = Decimal("0")

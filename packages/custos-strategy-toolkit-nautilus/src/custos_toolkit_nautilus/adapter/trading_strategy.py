@@ -88,7 +88,7 @@ from custos_toolkit_nautilus.adapter.coordinators import (
     TradeEventHandler,
     WarmupCoordinator,
 )
-from custos_toolkit_nautilus.adapter.coordinators.shutdown_repair import ShutdownRepair
+from custos_toolkit_nautilus.adapter.coordinators.shutdown_repair import ShutdownRepair, is_dust
 from custos_toolkit_nautilus.adapter.coordinators.trade_event_handler import observe_lifecycle
 from custos_toolkit_nautilus.adapter.filter_manager import FilterManager
 from custos_toolkit_nautilus.adapter.orders import (
@@ -572,6 +572,34 @@ class NautilusTradingStrategy(NautilusStrategyCore):
             return
         for ctx in list(self._contexts.values()):
             self._shutdown_repair.repair(ctx)
+
+    def needs_protection(self, instrument_id: InstrumentId | str) -> bool:
+        """Whether this strategy places a venue stop for what it holds on ``instrument_id``.
+
+        False only for a holding too small for any order to sell -- dust, priced at the
+        newest bar, the judgement its repairs and self-heal make -- for which it places
+        none. A runner waiting for the positions to be covered need not wait for that
+        one. True for an instrument it does not trade, holds nothing on, or holds more
+        than once, and wherever that cannot be told."""
+        try:
+            key = (
+                instrument_id
+                if isinstance(instrument_id, InstrumentId)
+                else InstrumentId.from_str(str(instrument_id))
+            )
+            ctx = self._contexts.get(key)
+            if ctx is None:
+                return True
+            positions = [
+                position
+                for position in self.cache.positions_open(instrument_id=key)
+                if not position.is_closed
+            ]
+            if len(positions) != 1:
+                return True
+            return not is_dust(self, ctx, Decimal(str(positions[0].quantity)))
+        except Exception:  # noqa: BLE001 — what cannot be told is to be protected
+            return True
 
     def confirm_instrument_flat(self, instrument_id: InstrumentId) -> bool:
         """An operator confirms that ``instrument_id`` has no position and none of this

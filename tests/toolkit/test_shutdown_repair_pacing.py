@@ -248,6 +248,30 @@ def test_a_stop_whose_cancel_is_under_way_is_no_cover_and_the_repair_fills_the_g
     assert placed.quantity == h.instrument.make_qty(Decimal("1"))
 
 
+@pytest.mark.parametrize(
+    ("held", "needs"), [("0.0004", False), ("1", True)], ids=["dust", "a real holding"]
+)
+def test_what_a_runner_is_told_needs_a_stop_is_what_the_repair_places_one_for(held, needs) -> None:
+    """One judgement for both: a holding the repair leaves alone as dust is one the runner
+    is told needs no stop, and one it would cover is one the runner is told to wait for."""
+    from custos_toolkit_nautilus.adapter.coordinators.shutdown_repair import stops_cover_position
+
+    h = _exchange()
+    h.position.quantity = Decimal(held)
+    assert NautilusTradingStrategy.needs_protection(h, h.ctx.instrument_id) is needs
+    assert NautilusTradingStrategy.needs_protection(h, str(h.ctx.instrument_id)) is needs
+    assert stops_cover_position(h, h.ctx) is not needs
+    h._shutdown_repair.repair(h.ctx)
+    assert bool(_sent_stops(h)) is needs
+
+
+def test_an_instrument_the_strategy_does_not_trade_or_cannot_judge_needs_a_stop() -> None:
+    h = _exchange()
+    assert NautilusTradingStrategy.needs_protection(h, "ETH-USDT.OKX") is True
+    h.cache.positions_open = lambda **_kw: (_ for _ in ()).throw(RuntimeError("unreadable"))
+    assert NautilusTradingStrategy.needs_protection(h, h.ctx.instrument_id) is True
+
+
 _SECRET = "api_key=do-not-log-me"
 
 

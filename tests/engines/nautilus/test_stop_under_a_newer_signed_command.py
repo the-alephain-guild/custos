@@ -491,6 +491,33 @@ async def test_a_run_that_ends_after_its_preserve_could_not_finish_is_remembered
     assert not boundary.stopped_gracefully
 
 
+@pytest.mark.parametrize("needs", [False, True], ids=["too small to protect", "to protect"])
+async def test_a_holding_its_strategy_places_no_stop_for_is_not_waited_for(runs, needs) -> None:
+    """The runner's own dust rule exempts a holding only on venues that count dust as flat,
+    and prices it its own way; the strategy, which places the stops, may find the same
+    holding too small for any order and place none. The stop does not wait for that one."""
+    strategy = await _entered(runs, policy=_policy("preserve", timeout=1))
+    _uncovered(runs, strategy)
+    _declares(strategy)
+    asked: list = []
+    strategy.needs_protection = lambda instrument_id: asked.append(str(instrument_id)) or needs
+
+    with capture_logs() as events:
+        if needs:
+            with pytest.raises(EngineStopUnprotected):
+                await asyncio.wait_for(runs.stop(), timeout=10)
+        else:
+            await asyncio.wait_for(runs.stop(), timeout=10)
+
+    assert asked and set(asked) == {str(_INSTRUMENT.id)}
+    names = [e["event"] for e in events]
+    assert ("nt_shutdown_preserve_confirmed" in names) is not needs
+    assert ("nt_shutdown_preserve_dust_left_unprotected" in names) is not needs
+    assert names.count("nt_shutdown_preserve_dust_left_unprotected") <= 1
+    if not needs:
+        assert not runs.host.preserve_unprotected(runs.instance)
+
+
 async def test_a_covered_position_is_confirmed_at_once_even_where_the_repair_fails(
     runs,
 ) -> None:

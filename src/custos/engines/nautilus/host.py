@@ -773,6 +773,9 @@ class NtTradingNodeHost:
         # only by a later stop of the run that sees the cover, or by a new run that is
         # ready. While it is unsettled and no run is on, the stop counts as unprotected.
         self._uncovered_preserves: set[str] = set()
+        # The dust a preserving stop last said it does not wait for, per instance, so a
+        # poll says it once.
+        self._dust_left_said: dict[str, set[str]] = {}
         # Instances whose last run was stopped before it had read anything of the venue.
         self._stopped_unread: set[str] = set()
         self._stop_timeout_secs = _STOP_TIMEOUT_SECS
@@ -3371,7 +3374,7 @@ class NtTradingNodeHost:
             positions, orders = self._open_venue_state(runtime)
             held = self._without_dust(deployment_instance_id, runtime, positions)
             unprotected = (
-                self._unprotected_instruments(deployment_instance_id, runtime, held)
+                self._uncovered_to_protect(deployment_instance_id, runtime, strategies, held)
                 if declares and held
                 else frozenset()
             )
@@ -3427,7 +3430,7 @@ class NtTradingNodeHost:
         positions, orders = self._open_venue_state(runtime)
         held = self._without_dust(deployment_instance_id, runtime, positions)
         unprotected = (
-            self._unprotected_instruments(deployment_instance_id, runtime, held)
+            self._uncovered_to_protect(deployment_instance_id, runtime, strategies, held)
             if declares and held
             else frozenset()
         )
@@ -3465,6 +3468,43 @@ class NtTradingNodeHost:
                 "the node's run ended with risk-increasing orders still open at the venue"
             )
         raise RuntimeError("shutdown preserve confirmation timed out")
+
+    def _uncovered_to_protect(
+        self, deployment_instance_id: str, runtime: _NodeRuntime, strategies: tuple, held: list
+    ) -> frozenset[str]:
+        """The instruments of ``held`` without full cover that a strategy places stops for.
+
+        The runner's own dust rule exempts a holding only on a venue that counts dust as
+        flat, and prices it as the runner does; the strategy prices it at its newest bar,
+        on every venue, and places no stop for a holding it finds too small for any order.
+        Waiting for that stop would never end, so an instrument its strategy says it holds
+        dust on (``needs_protection`` false) is not waited for, and that is said. One a
+        strategy does not answer for, or cannot, is."""
+        unprotected = self._unprotected_instruments(deployment_instance_id, runtime, held)
+        left: set[str] = set()
+        for strategy in strategies:
+            needs = getattr(strategy, "needs_protection", None)
+            if not callable(needs):
+                continue
+            for instrument_id in unprotected - left:
+                try:
+                    if needs(instrument_id) is False:
+                        left.add(instrument_id)
+                except Exception as exc:  # noqa: BLE001 - not told is to be protected
+                    _log.error(
+                        "nt_position_protection_need_unjudged",
+                        deployment_instance_id=deployment_instance_id,
+                        instrument_id=instrument_id,
+                        error_type=type(exc).__name__,
+                    )
+        if left and self._dust_left_said.get(deployment_instance_id) != left:
+            self._dust_left_said[deployment_instance_id] = set(left)
+            _log.warning(
+                "nt_shutdown_preserve_dust_left_unprotected",
+                deployment_instance_id=deployment_instance_id,
+                instrument_count=len(left),
+            )
+        return frozenset(unprotected - left)
 
     def _note_cover(self, deployment_instance_id: str, unprotected: frozenset[str]) -> None:
         """Keep what the latest reading of a preserving stop showed of the cover."""
