@@ -44,6 +44,11 @@ as the runner honours it. Every request and the venue's answer, as received, is
 written to the result file as one JSON line each, followed by the verdicts and the
 cleanup report. The key, the secret and request signatures are never written.
 
+A read or a cancel that gets no answer is sent again, up to four more times after
+pauses of 1, 2, 4 and 8 seconds, stamped and signed afresh each time; every attempt is
+written with its number. An order is sent once: if its answer is lost, it is looked up
+by its client id, and the run goes on only if the venue has it.
+
 However the run ends, a failure or an interrupt included, every order the probe
 created is cancelled and any position it opened is closed; the result says whether
 that succeeded. A second interrupt does not stop the cleanup.
@@ -64,7 +69,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import ROUND_UP, Decimal
 from enum import StrEnum
@@ -110,6 +115,9 @@ _FAR_REPLACEMENT = Decimal("0.02")
 _STOP_STATUSES_OPEN = frozenset({"NEW", "TRIGGERING"})
 _IMMEDIATE_TRIGGER = -2021
 _REDUCE_ONLY_REJECTED = -2022
+# What the venue answers about an order it does not have: -2011 to a cancel, -2013 to
+# a query. Either may come back from the algo order endpoint.
+_ORDER_UNKNOWN = frozenset({-2011, -2013})
 
 
 class Verdict(StrEnum):
@@ -308,6 +316,16 @@ class Reply:
     status: int
     body: str
     data: Any
+    # How many times the request went out before this answer came back.
+    attempts: int = 1
+    # The request's own answer was lost; this is the answer to the query that settled it.
+    confirmed_by_query: bool = False
+
+    @property
+    def unknown_after_resend(self) -> bool:
+        """The venue does not know the order, and the request had gone out before: an
+        earlier attempt may have done what was asked, so only a later query can tell."""
+        return self.attempts > 1 and self.code in _ORDER_UNKNOWN
 
     @property
     def ok(self) -> bool:
@@ -432,32 +450,109 @@ class Journal:
 # Bodies larger than this are summarised in the journal by length and digest.
 _BODY_KEPT = 1 << 16
 
+# A read or a cancel that gets no answer is sent again after each of these pauses, in
+# seconds, freshly stamped and signed; an order is never sent twice.
+RETRY_PAUSES: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0)
+_RESENT_METHODS = frozenset({"GET", "DELETE"})
+
 
 class Venue:
     """Venue calls, each written to the journal with the venue's answer as received."""
 
-    def __init__(self, transport: Transport, journal: Journal) -> None:
+    def __init__(
+        self,
+        transport: Transport,
+        journal: Journal,
+        *,
+        sleep: Callable[[float], None] = time.sleep,
+        pauses: tuple[float, ...] = RETRY_PAUSES,
+    ) -> None:
         self._transport = transport
         self._journal = journal
+        self._sleep = sleep
+        self._pauses = pauses
 
     def call(
         self, label: str, method: str, path: str, params: Mapping[str, str], *, signed: bool = True
     ) -> Reply:
-        self._journal.write("request", label=label, method=method, path=path, params=dict(params))
-        try:
-            reply = self._transport.send(method, path, params, signed=signed)
-        except TransportFailure as error:
-            self._journal.write("reply", label=label, transport_error=str(error))
-            raise
+        """One request and its answer. A read or a cancel left unanswered is sent again
+        after each of the pauses, every attempt journalled with its number; once they are
+        used up the failure is raised. Any other request goes out once."""
+        pauses = self._pauses if method in _RESENT_METHODS else ()
+        attempt = 1
+        while True:
+            self._journal.write(
+                "request",
+                label=label,
+                method=method,
+                path=path,
+                params=dict(params),
+                attempt=attempt,
+            )
+            try:
+                # The transport stamps and signs each attempt afresh.
+                reply = self._transport.send(method, path, params, signed=signed)
+            except TransportFailure as error:
+                self._journal.write(
+                    "reply", label=label, attempt=attempt, transport_error=str(error)
+                )
+                if attempt > len(pauses):
+                    raise
+                self._sleep(pauses[attempt - 1])
+                attempt += 1
+                continue
+            break
         if len(reply.body) > _BODY_KEPT:
             body: dict[str, Any] = {
                 "length": len(reply.body),
                 "sha256": hashlib.sha256(reply.body.encode()).hexdigest(),
             }
-            self._journal.write("reply", label=label, status=reply.status, body_summary=body)
+            self._journal.write(
+                "reply", label=label, attempt=attempt, status=reply.status, body_summary=body
+            )
         else:
-            self._journal.write("reply", label=label, status=reply.status, body=reply.body)
-        return reply
+            self._journal.write(
+                "reply", label=label, attempt=attempt, status=reply.status, body=reply.body
+            )
+        return replace(reply, attempts=attempt)
+
+    def place(
+        self,
+        label: str,
+        path: str,
+        params: Mapping[str, str],
+        *,
+        lookup: tuple[str, Mapping[str, str]],
+    ) -> Reply:
+        """Send an order once. If its answer is lost, the order is looked up by the client
+        id it went out with: found, the venue accepted it and the run goes on; otherwise
+        the failure stands. It is never sent again, so it never needs a second id."""
+        try:
+            return self.call(label, "POST", path, params)
+        except TransportFailure:
+            # Give a request that did arrive time to be booked before asking for it.
+            if self._pauses:
+                self._sleep(self._pauses[0])
+            lookup_path, lookup_params = lookup
+            found = self.call(
+                f"{label}, looked up after its answer was lost", "GET", lookup_path, lookup_params
+            )
+            if found.ok:
+                outcome = "accepted, confirmed by query"
+            elif found.code in _ORDER_UNKNOWN:
+                outcome = "not found by query"
+            else:
+                outcome = "query inconclusive"
+            self.note(
+                "order answer lost",
+                label=label,
+                outcome=outcome,
+                lookup_status=found.status,
+                lookup_code=found.code,
+            )
+            if found.ok:
+                return replace(found, confirmed_by_query=True)
+            raise
 
     def note(self, kind: str, **fields: Any) -> None:
         self._journal.write(kind, **fields)
@@ -583,7 +678,8 @@ class Probe:
         order_id = self._order_id("c" if reduce_only else "e")
         self.created_order_ids.append(order_id)
         params = market_request(self._rules, side, quantity, order_id, reduce_only=reduce_only)
-        return self.venue.call(label, "POST", "/fapi/v1/order", params)
+        lookup = {"symbol": self._rules.symbol, "origClientOrderId": order_id}
+        return self.venue.place(label, "/fapi/v1/order", params, lookup=("/fapi/v1/order", lookup))
 
     def place_stop(
         self, label: str, slot: str, quantity: Decimal, trigger: Decimal
@@ -591,19 +687,30 @@ class Probe:
         custos_id = self.ids.next(slot)
         stop = Stop(label, slot, custos_id, nt_wire_client_id(custos_id), quantity, trigger)
         self.created_algo_ids.append(stop.wire_id)
-        reply = self.venue.call(
+        reply = self.venue.place(
             label,
-            "POST",
             "/fapi/v1/algoOrder",
             stop_request(self._rules, quantity, trigger, stop.wire_id),
+            lookup=("/fapi/v1/algoOrder", {"clientAlgoId": stop.wire_id}),
         )
         stop.accepted = reply.ok
         return stop, reply
 
     def cancel_stop(self, label: str, stop: Stop) -> Reply:
-        return self.venue.call(
+        """Cancel a stop. A resent cancel the venue answers with "unknown order" says
+        nothing by itself, since the lost attempt may have cancelled it: the stop's state
+        decides, and a cancelled stop is reported as cancelled, confirmed by that query."""
+        reply = self.venue.call(
             label, "DELETE", "/fapi/v1/algoOrder", {"clientAlgoId": stop.wire_id}
         )
+        if not reply.unknown_after_resend:
+            return reply
+        state = self.query_stop(f"{label}, state after a resent cancel", stop)
+        status = _field(state, "algoStatus")
+        self.venue.note("cancel answer lost", label=label, algo_status=status)
+        if status == "CANCELED":
+            return replace(state, confirmed_by_query=True)
+        return reply
 
     def query_stop(self, label: str, stop: Stop) -> Reply:
         return self.venue.call(label, "GET", "/fapi/v1/algoOrder", {"clientAlgoId": stop.wire_id})
@@ -961,7 +1068,7 @@ class Probe:
                         "/fapi/v1/algoOrder",
                         {"clientAlgoId": str(wire)} if wire else {"algoId": str(row.get("algoId"))},
                     )
-                    (report["cancelled"] if reply.ok else report["failures"]).append(str(wire))
+                    _record_cleanup_cancel(report, reply, str(wire))
                 for row in self.open_orders():
                     reply = self.venue.call(
                         f"cleanup cancel order {row.get('clientOrderId')}",
@@ -969,9 +1076,7 @@ class Probe:
                         "/fapi/v1/order",
                         {"symbol": symbol, "orderId": str(row.get("orderId"))},
                     )
-                    (report["cancelled"] if reply.ok else report["failures"]).append(
-                        str(row.get("clientOrderId"))
-                    )
+                    _record_cleanup_cancel(report, reply, str(row.get("clientOrderId")))
                 amount = self.position()
                 if amount != 0:
                     side = "SELL" if amount > 0 else "BUY"
@@ -1002,6 +1107,17 @@ class Probe:
         return report
 
 
+def _record_cleanup_cancel(report: dict[str, Any], reply: Reply, name: str) -> None:
+    """File a cleanup cancel by its answer. "Unknown order" to a resent cancel is neither
+    a cancel nor a failure: the lists read after the cancels decide."""
+    if reply.ok:
+        report["cancelled"].append(name)
+    elif reply.unknown_after_resend:
+        report.setdefault("cancel_answer_lost", []).append(name)
+    else:
+        report["failures"].append(name)
+
+
 def running_position(trades: Any, entry_order_id: str | None) -> dict[str, Any]:
     """The position after each fill from the entry's first fill on, in the venue's order.
 
@@ -1025,6 +1141,8 @@ def running_position(trades: Any, entry_order_id: str | None) -> dict[str, Any]:
 
 def _reply_fact(reply: Reply) -> dict[str, Any]:
     fact: dict[str, Any] = {"accepted": reply.ok, "status": reply.status}
+    if reply.confirmed_by_query:
+        fact["confirmed_by_query"] = True
     if reply.code is not None:
         fact["code"] = reply.code
         fact["msg"] = reply.data.get("msg")
@@ -1368,7 +1486,12 @@ class SimulatedVenue:
         return self._reply(self.orders[order_id] | {"status": "NEW", "executedQty": "0"})
 
     def _get_fapi_v1_order(self, params: dict[str, str]) -> Reply:
-        order = self.orders.get(int(params["orderId"]))
+        if "origClientOrderId" in params:
+            wanted = params["origClientOrderId"]
+            found = [o for o in self.orders.values() if o["clientOrderId"] == wanted]
+            order = found[0] if found else None
+        else:
+            order = self.orders.get(int(params["orderId"]))
         if order is None:
             return self._reply({"code": -2013, "msg": "Order does not exist."}, 400)
         return self._reply(order)
@@ -1683,7 +1806,7 @@ def dry_run(settings: Settings, *, reference_price: Decimal, echo: Callable[[str
     simulated = SimulatedVenue(price=reference_price)
     clock = _DryClock()
     probe = Probe(
-        Venue(simulated, Journal(None)),
+        Venue(simulated, Journal(None), sleep=clock.sleep),
         settings,
         now_ms=clock.now_ms,
         sleep=clock.sleep,

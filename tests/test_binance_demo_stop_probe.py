@@ -10,7 +10,9 @@ from __future__ import annotations
 import io
 import json
 import socket
+import urllib.error
 import urllib.parse
+from collections.abc import Callable, Mapping
 from decimal import Decimal
 from pathlib import Path
 
@@ -36,6 +38,8 @@ from scripts.binance_demo_stop_probe import (  # noqa: E402
     SimulatedVenue,
     SlotIds,
     SymbolRules,
+    Transport,
+    TransportFailure,
     Venue,
     Verdict,
     base_url_for,
@@ -68,15 +72,57 @@ class _Clock:
         return self.now
 
 
-def _probe(venue: SimulatedVenue, path: Path | None = None, **settings: object) -> Probe:
-    clock = _Clock()
+def _probe(
+    venue: SimulatedVenue,
+    path: Path | None = None,
+    *,
+    transport: Transport | None = None,
+    clock: _Clock | None = None,
+    journal: Journal | None = None,
+    **settings: object,
+) -> Probe:
+    clock = clock or _Clock()
     return Probe(
-        Venue(venue, Journal(path)),
+        Venue(transport or venue, journal or Journal(path), sleep=clock.sleep),
         Settings(**settings),  # type: ignore[arg-type]
         now_ms=clock.now_ms,
         sleep=clock.sleep,
         monotonic=clock.monotonic,
     )
+
+
+class _LosesAnswers:
+    """Hands every request to the simulated venue, then drops the answer of those
+    ``lose`` picks: the venue did what was asked, the probe never hears of it."""
+
+    def __init__(
+        self, venue: SimulatedVenue, lose: Callable[[str, str, Mapping[str, str]], bool]
+    ) -> None:
+        self.venue = venue
+        self.lose = lose
+
+    def send(self, method: str, path: str, params: Mapping[str, str], *, signed: bool) -> Reply:
+        reply = self.venue.send(method, path, params, signed=signed)
+        if self.lose(method, path, params):
+            raise TransportFailure(f"{method} {path}: answer lost")
+        return reply
+
+
+def _first(method: str, path: str) -> Callable[[str, str, Mapping[str, str]], bool]:
+    """A predicate true for the first request with this method and path only."""
+    seen = [0]
+
+    def pick(m: str, p: str, _params: Mapping[str, str]) -> bool:
+        if (m, p) != (method, path):
+            return False
+        seen[0] += 1
+        return seen[0] == 1
+
+    return pick
+
+
+def _records(journal: Journal, kind: str) -> list[dict[str, object]]:
+    return [r for r in journal.records if r["kind"] == kind]
 
 
 def _open_stops(venue: SimulatedVenue) -> list[str]:
@@ -451,6 +497,197 @@ def test_a_position_too_large_for_the_cap_is_refused() -> None:
     with pytest.raises(ProbeRefused, match="max-position-notional"):
         run(_probe(venue, symbol="ETHUSDT"))
     assert all(method == "GET" for method, _path, _params in venue.sent)
+
+
+# -- requests that get no answer -------------------------------------------------
+
+
+def test_an_unanswered_read_is_sent_again_until_it_is_answered() -> None:
+    unanswered = [2]
+
+    def first_two_reads_fail(_method: str, path: str, _params: object) -> bool:
+        if path == "/fapi/v2/positionRisk" and unanswered[0] > 0:
+            unanswered[0] -= 1
+            return True
+        return False
+
+    venue = SimulatedVenue(fail=first_two_reads_fail)
+    venue.position = Decimal("0.016")
+    clock, journal = _Clock(), Journal(None)
+    probe = _probe(venue, clock=clock, journal=journal)
+    probe.rules = venue.rules
+    started = clock.now
+    assert probe.position() == Decimal("0.016")
+    assert clock.now - started == 1.0 + 2.0
+    lines = [(r["kind"], r["attempt"], "transport_error" in r) for r in journal.records]
+    assert lines == [
+        ("request", 1, False),
+        ("reply", 1, True),
+        ("request", 2, False),
+        ("reply", 2, True),
+        ("request", 3, False),
+        ("reply", 3, False),
+    ]
+
+
+def test_a_read_that_is_never_answered_fails_after_four_resends() -> None:
+    venue = SimulatedVenue(fail=lambda _m, path, _q: path == "/fapi/v2/positionRisk")
+    clock, journal = _Clock(), Journal(None)
+    probe = _probe(venue, clock=clock, journal=journal)
+    probe.rules = venue.rules
+    started = clock.now
+    with pytest.raises(TransportFailure):
+        probe.position()
+    assert [path for _m, path, _q in venue.sent].count("/fapi/v2/positionRisk") == 5
+    assert clock.now - started == 1.0 + 2.0 + 4.0 + 8.0
+    assert [r["attempt"] for r in _records(journal, "reply")] == [1, 2, 3, 4, 5]
+
+
+class _DropsFirstConnection(_RecordingOpener):
+    def open(self, request: object, timeout: float) -> _Response:
+        del timeout
+        self.requests.append(request)
+        if len(self.requests) == 1:
+            raise urllib.error.URLError("connection reset")
+        return _Response()
+
+
+def test_a_resent_read_is_stamped_and_signed_again() -> None:
+    opener = _DropsFirstConnection()
+    clock = iter(range(1_766_000_000_000, 1_766_000_100_000, 1_000))
+    rest = SignedRest(
+        "https://demo-fapi.binance.com",
+        api_key="the-api-key",
+        api_secret="the-api-secret",
+        opener=opener,  # type: ignore[arg-type]
+        now_ms=lambda: next(clock),
+    )
+    venue = Venue(rest, Journal(None), sleep=lambda _secs: None)
+    reply = venue.call("open algo orders", "GET", "/fapi/v1/openAlgoOrders", {"symbol": "ETHUSDT"})
+    assert reply.ok and reply.attempts == 2
+    queries = [urllib.parse.urlsplit(r.full_url).query for r in opener.requests]  # type: ignore[attr-defined]
+    first, second = (urllib.parse.parse_qs(query) for query in queries)
+    assert first["timestamp"] != second["timestamp"]
+    assert first["signature"] != second["signature"]
+    unsigned, _, signature = queries[1].rpartition("&signature=")
+    assert urllib.parse.unquote(signature) == sign(unsigned, "the-api-secret", "HMAC")
+
+
+def _probe_with_a_stop(
+    venue: SimulatedVenue, transport: Transport, journal: Journal
+) -> tuple[Probe, probe_script.Stop]:
+    probe = _probe(venue, transport=transport, journal=journal)
+    probe.preflight(None)
+    probe.open_long("entry")
+    stop, _reply = probe.place_stop("stop", "position", Decimal("0.016"), Decimal("2800"))
+    assert stop.accepted
+    return probe, stop
+
+
+def test_a_resent_cancel_the_venue_no_longer_knows_is_settled_by_the_stop_state() -> None:
+    venue = SimulatedVenue()
+    journal = Journal(None)
+    flaky = _LosesAnswers(venue, _first("DELETE", "/fapi/v1/algoOrder"))
+    probe, stop = _probe_with_a_stop(venue, flaky, journal)
+    reply = probe.cancel_stop("cancel", stop)
+    # The first attempt cancelled the stop; the second is told the order is unknown.
+    first, second = (r for r in _records(journal, "reply") if r["label"] == "cancel")
+    assert "transport_error" in first and "-2011" in str(second["body"])
+    assert reply.ok and reply.confirmed_by_query
+    assert probe_script._reply_fact(reply)["confirmed_by_query"] is True
+    (note,) = _records(journal, "cancel answer lost")
+    assert note["algo_status"] == "CANCELED"
+
+
+def test_a_resent_cancel_of_a_stop_that_triggered_meanwhile_is_not_a_cancel() -> None:
+    venue = SimulatedVenue()
+    journal = Journal(None)
+    probe, stop = _probe_with_a_stop(venue, venue, journal)
+    dropped: list[bool] = []
+
+    def triggers_then_drops(method: str, path: str, params: Mapping[str, str]) -> bool:
+        if method == "DELETE" and path == "/fapi/v1/algoOrder" and not dropped:
+            dropped.append(True)
+            venue.algos[params["clientAlgoId"]]["algoStatus"] = "FINISHED"
+            return True
+        return False
+
+    venue.fail = triggers_then_drops
+    reply = probe.cancel_stop("cancel", stop)
+    assert not reply.ok and reply.code == -2011 and not reply.confirmed_by_query
+    (note,) = _records(journal, "cancel answer lost")
+    assert note["algo_status"] == "FINISHED"
+
+
+def test_a_cleanup_cancel_whose_answer_was_lost_is_not_a_failure() -> None:
+    venue = SimulatedVenue()
+    flaky = _LosesAnswers(venue, _first("DELETE", "/fapi/v1/algoOrder"))
+    probe, _stop = _probe_with_a_stop(venue, flaky, Journal(None))
+    report = probe.clean_up()
+    assert report["ok"] and not report["failures"]
+    assert venue.position == 0 and not _open_stops(venue)
+
+
+def test_an_order_whose_answer_was_lost_goes_on_once_its_client_id_is_found() -> None:
+    venue = SimulatedVenue()
+    journal = Journal(None)
+    lose_order = _first("POST", "/fapi/v1/order")
+    lose_stop = _first("POST", "/fapi/v1/algoOrder")
+    flaky = _LosesAnswers(venue, lambda m, p, q: lose_order(m, p, q) or lose_stop(m, p, q))
+    probe = _probe(venue, transport=flaky, journal=journal)
+    probe.preflight(None)
+    probe.open_long("entry")
+    assert probe.sizing is not None and venue.position == probe.sizing.position
+    stop, reply = probe.place_stop("stop", "position", probe.sizing.position, Decimal("2800"))
+    assert stop.accepted and reply.confirmed_by_query
+    # Each order went out once, under the id it was made with, and was looked up by it.
+    posts = [params for method, _path, params in venue.sent if method == "POST"]
+    assert len(posts) == 2
+    lookups = [
+        params
+        for method, path, params in venue.sent
+        if method == "GET" and path in ("/fapi/v1/order", "/fapi/v1/algoOrder")
+    ]
+    assert lookups == [
+        {"symbol": "ETHUSDT", "origClientOrderId": posts[0]["newClientOrderId"]},
+        {"clientAlgoId": stop.wire_id},
+    ]
+    notes = _records(journal, "order answer lost")
+    assert [n["outcome"] for n in notes] == ["accepted, confirmed by query"] * 2
+
+
+def test_an_order_whose_answer_was_lost_and_that_the_venue_does_not_have_fails() -> None:
+    venue = SimulatedVenue(fail=_first("POST", "/fapi/v1/order"))
+    journal = Journal(None)
+    probe = _probe(venue, journal=journal)
+    probe.preflight(None)
+    with pytest.raises(TransportFailure, match="simulated"):
+        probe.open_long("entry")
+    assert venue.position == 0
+    assert [method for method, _path, _params in venue.sent].count("POST") == 1
+    assert venue.sent[-1][:2] == ("GET", "/fapi/v1/order")
+    (note,) = _records(journal, "order answer lost")
+    assert note["outcome"] == "not found by query" and note["lookup_code"] == -2013
+
+
+def test_a_poll_that_goes_unanswered_in_stage_three_no_longer_ends_the_run() -> None:
+    stops_placed, dropped = [0], [False]
+
+    def one_poll_lost_while_waiting(method: str, path: str, _params: object) -> bool:
+        if method == "POST" and path == "/fapi/v1/algoOrder":
+            stops_placed[0] += 1
+        # Stage 1 places three stops and stage 3 three more; the next read of the
+        # position is the first poll of the wait for them to trigger.
+        if stops_placed[0] >= 6 and path == "/fapi/v2/positionRisk" and not dropped[0]:
+            dropped[0] = True
+            return True
+        return False
+
+    venue = SimulatedVenue(fail=one_poll_lost_while_waiting)
+    outcome = run(_probe(venue))
+    assert dropped[0] and outcome.aborted is None
+    assert all(v["verdict"] is Verdict.PASS for v in outcome.verdicts.values())
+    assert outcome.cleanup["ok"] and venue.position == 0
 
 
 # -- verdicts ------------------------------------------------------------------
