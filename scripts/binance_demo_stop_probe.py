@@ -64,10 +64,11 @@ However the run ends, a failure or an interrupt included, every order the probe
 created is cancelled and any position it opened is closed; the result says whether
 that succeeded. A second interrupt does not stop the cleanup. The close is reduce-only.
 Only where the venue refuses it with nothing resting does the cleanup close with a plain
-order, once in a probe's life, and only where the fills since the run began add up to
-the position the venue reports: that read lags, and a plain order sized by a stale one
-opens the other side. ``--cleanup-only`` therefore never closes plainly a position it
-did not see opened; one the venue will not reduce is left for the operator.
+order, once in a probe's life, and only where the fills of the orders the probe sent add
+up to the position the venue reports: that read lags, and a plain order sized by a stale
+one opens the other side. Fills of other orders, from before the run as well, are not
+counted. ``--cleanup-only`` never closes plainly a position it did not see opened; one
+the venue will not reduce is left for the operator.
 
 The cleanup cancels every order on the symbol and closes its whole position, whoever
 made them. While a probe runs, no runner may trade the same symbol on the same account:
@@ -1134,10 +1135,10 @@ class Probe:
                     if reply.code == _REDUCE_ONLY_REJECTED and not self.open_algo_orders():
                         # Nothing rests to account for the refusal. A plain order closes
                         # the exact amount, once, as the runner does -- and only where
-                        # the fills since the run began add up to the position read: a
-                        # read that lags a stop the venue triggered would have it open
+                        # the fills of the probe's own orders add up to the position read:
+                        # a read that lags a stop the venue triggered would have it open
                         # the other side.
-                        skipped = self._plain_close_refused_by(amount)
+                        skipped = self._plain_close_refused_by(amount, everything=everything)
                         if skipped is None:
                             self._plain_close_used = True
                             reply = self.market(
@@ -1164,15 +1165,21 @@ class Probe:
         report["ok"] = False
         return report
 
-    def _plain_close_refused_by(self, amount: Decimal) -> str | None:
+    def _plain_close_refused_by(self, amount: Decimal, *, everything: bool) -> str | None:
         """Why the cleanup may not close ``amount`` with a plain order; None where it may.
 
-        Once per probe, whatever happens to that order. And only where the position read
-        is borne out by the fills since the run began, which started flat: the read lags
-        the venue, and a plain order sized by a stale read reverses the position."""
+        Once per probe, whatever happens to that order, and never in a cleanup of the
+        whole symbol (``--cleanup-only``), whose position the probe did not open. And only
+        where the position read is borne out by the fills of the orders this probe sent,
+        which it sent flat: the read lags the venue, and a plain order sized by a stale
+        read reverses the position. A fill of any other order is not counted, one from
+        before the run included. A fill or an order that cannot be read refuses it."""
         if self._plain_close_used:
             return "the plain close was used once already"
+        if everything:
+            return "a cleanup of the whole symbol does not close a position plainly"
         try:
+            own = self._own_venue_order_ids()
             fills = self.venue.call(
                 "cleanup fills",
                 "GET",
@@ -1181,17 +1188,62 @@ class Probe:
             )
         except TransportFailure:
             return "the fills could not be read"
+        if own is None:
+            return "the probe's own orders could not be read"
         if not fills.ok or not isinstance(fills.data, list):
             return "the fills could not be read"
         from_fills = Decimal(0)
         for row in fills.data:
             if not isinstance(row, dict):
                 return "the fills could not be read"
-            quantity = _dec(row["qty"])
-            from_fills += quantity if row.get("side") == "BUY" else -quantity
+            if str(row.get("orderId")) not in own:
+                continue
+            side = row.get("side")
+            try:
+                quantity = _dec(row.get("qty"))
+            except (TypeError, ArithmeticError):
+                return "the fills could not be read"
+            if side not in ("BUY", "SELL") or not quantity.is_finite():
+                return "the fills could not be read"
+            from_fills += quantity if side == "BUY" else -quantity
         if from_fills != amount:
             return f"the position read {amount} differs from the fills' {from_fills}"
         return None
+
+    def _own_venue_order_ids(self) -> set[str] | None:
+        """The venue's ids of the orders this probe sent, and of those its stops became
+        once they triggered; None where one cannot be read. One the venue does not know
+        never reached it and has no fill."""
+        own: set[str] = set()
+        symbol = self._rules.symbol
+        for client_id in self.created_order_ids:
+            reply = self.venue.call(
+                f"cleanup order {client_id}",
+                "GET",
+                "/fapi/v1/order",
+                {"symbol": symbol, "origClientOrderId": client_id},
+            )
+            if reply.code in _ORDER_UNKNOWN:
+                continue
+            order_id = _field(reply, "orderId")
+            if not reply.ok or not _has_id(order_id):
+                return None
+            own.add(str(order_id))
+        for wire in self.created_algo_ids:
+            reply = self.venue.call(
+                f"cleanup stop {wire}", "GET", "/fapi/v1/algoOrder", {"clientAlgoId": wire}
+            )
+            if reply.code in _ORDER_UNKNOWN:
+                continue
+            if not reply.ok or not isinstance(reply.data, dict):
+                return None
+            actual = reply.data.get("actualOrderId")
+            if _has_id(actual):
+                own.add(str(actual))
+            elif reply.data.get("algoStatus") in _STOP_STATUSES_TRIGGERED - {"REJECTED"}:
+                # Triggered, and the order it became is not known: its fills cannot be told.
+                return None
+        return own
 
 
 def _record_cleanup_cancel(report: dict[str, Any], reply: Reply, name: str) -> None:

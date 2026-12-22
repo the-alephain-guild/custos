@@ -500,12 +500,80 @@ def test_a_cleanup_sends_no_plain_close_on_a_position_read_the_fills_do_not_bear
     probe.preflight(None)
     probe.open_long("entry")
     held = venue.position
-    venue._fill("SELL", held)  # a stop the venue triggered
+    _a_stop_of_the_probe_triggers(venue, probe)
+    assert venue.position == 0
     venue._position_shown, venue._position_lag_left = held, 1_000
     report = probe.clean_up()
     assert venue.position == 0, "no short opened"
     assert all(sale.get("reduceOnly") == "true" for sale in _sales(venue))
     assert report["ok"] is False and "plain_close_skipped" in report
+
+
+def _a_stop_of_the_probe_triggers(venue: SimulatedVenue, probe: Probe) -> None:
+    """The probe places a stop for the whole position, and the venue triggers it."""
+    probe.place_stop("stop", "position", probe.sizing.position, venue.price - 10)  # type: ignore[union-attr]
+    venue.price -= 20
+    venue._trigger()
+
+
+def test_a_fill_from_before_the_run_does_not_bear_out_a_stale_position_read() -> None:
+    """Thirty seconds before the run a short of the same size was bought back. The probe
+    opens its long, its stop closes it, and the position read still shows the long. Summed
+    with that earlier buy, the fills since a minute before the run add up to the read;
+    the probe's own orders add up to nothing, so no plain sale goes out to open a short."""
+    venue = SimulatedVenue()
+    probe = _probe(venue)
+    probe.preflight(None)
+    size = probe.sizing.position  # type: ignore[union-attr]
+    venue.trades.append(
+        {
+            "id": 1,
+            "orderId": 1,
+            "side": "BUY",
+            "qty": str(size),
+            "price": str(venue.price),
+            "time": probe.started_ms - 30_000,
+        }
+    )
+    probe.open_long("entry")
+    _a_stop_of_the_probe_triggers(venue, probe)
+    venue._position_shown, venue._position_lag_left = size, 1_000
+
+    report = probe.clean_up()
+
+    assert venue.position == 0, "no short opened"
+    assert all(sale.get("reduceOnly") == "true" for sale in _sales(venue))
+    assert "differs from the fills" in report["plain_close_skipped"]
+
+
+def test_a_cleanup_only_run_never_closes_plainly() -> None:
+    """A position someone else opened a moment before, which the venue will not reduce:
+    the fills bear the position out, but this probe sent none of them."""
+    venue = _ClosesOnlyPlainlyAndNeverFills()
+    probe = _probe(venue)
+    probe.prepare(None)
+    venue._fill("BUY", Decimal("0.5"))
+    report = probe.clean_up(everything=True)
+    assert [sale for sale in _sales(venue) if sale.get("reduceOnly") != "true"] == []
+    assert "whole symbol" in report["plain_close_skipped"]
+    assert report["ok"] is False
+
+
+def test_a_fill_without_its_quantity_refuses_the_plain_close_and_the_cleanup_goes_on() -> None:
+    venue = _ClosesOnlyPlainlyAndNeverFills()
+    probe = _probe(venue)
+    probe.preflight(None)
+    probe.open_long("entry")
+    for trade in venue.trades:
+        del trade["qty"]
+    report = probe.clean_up()
+    sales = _sales(venue)
+    assert [sale for sale in sales if sale.get("reduceOnly") != "true"] == []
+    assert len([sale for sale in sales if sale.get("reduceOnly") == "true"]) == 3, (
+        "every attempt of the cleanup ran"
+    )
+    assert report["plain_close_skipped"] == "the fills could not be read"
+    assert report["failures"] == [] and report["ok"] is False
 
 
 class _ClosesOnlyPlainlyAndNeverFills(SimulatedVenue):
