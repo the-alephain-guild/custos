@@ -369,13 +369,15 @@ This holds for every stop mode. A runner that stops a node under `preserve` wait
 confirms the stop, until what the strategy keeps is covered by stops resting at the venue,
 where the strategy promises such stops
 ([Nautilus host contract](nautilus-host-contract.md#preserve)). Three methods tell it what
-to expect and let it ask for repairs. None of them changes a decision of the strategy.
+to expect and let it ask for repairs. None of them, nor `needs_protection()` below, changes a
+decision of the strategy.
 
 | Method | Answers |
 |---|---|
 | `rests_exchange_protection()` | Whether every position this configuration opens gets a stop resting at the venue. `tick`: no. `strategy` and `hybrid`: yes, a slot without a price of its own and the hybrid safety stop being placed at the `max_loss_pct` bound. `exchange`: yes with `stop_loss.method` `fixed` or `atr`, no with any other method, which places no stop. `native_trailing`: yes while `trailing_pct` is from 0.001 to 0.10, the range the venue takes; outside it no trailing stop is built. The core strategy class answers no |
 | `repair_protection()` | Places, for every instrument, what the stops at the venue do not cover, while a shutdown preserves the positions: after `prepare_shutdown("preserve")`, or once `shutdown_incomplete()` gave up a flatten. It does nothing during a flatten, outside a shutdown, in a configuration that promises no stop, and for an instrument with no position or one its stops cover. One instrument's failure is logged (`shutdown_protection_repair_failed`) and the others are repaired all the same |
 | `plans_plain_close(instrument_id)` | Whether `close_all_positions_with_fallback(instrument_id)`, asked now, would send a close without `reduce_only`: on a cash account, or as the one plain attempt that a refusal of the reduce-only form earned. It decides as that close decides and changes nothing. With no open position it answers no |
+| `needs_protection(instrument_id)` | Whether the strategy places a venue stop for what it holds on the instrument. No only for a holding too small for any order to sell, priced at the newest bar: the judgement its repairs and self-heal make, which place no stop for it. Yes for an instrument it does not trade, holds nothing on or holds more than once on, and wherever that cannot be told. The runner does not wait for the cover of an instrument answered no |
 
 A position counts as covered where stops the venue accepted on the closing side, not pending
 a cancel or an amendment, sized in base currency, and reduce-only or of the position's own
@@ -394,12 +396,16 @@ times:
 - **When the next repair may submit.** Every protective order of the instrument submitted
   while the shutdown preserves it moves this ten seconds ahead, before it is submitted, so
   a repair started from inside that submission already finds it ahead. One repair may
-  submit one order per missing stop. A stop the venue refuses does not bring the time
-  nearer. Orders the strategy's submit refuses before anything leaves back off: ten
-  seconds three times, then 20, 40, 80, 160 and 300 seconds, and 300 after that, from the
-  fourth such refusal on logged as `shutdown_protection_refused_locally`. The back-off
-  starts again at ten seconds once an order leaves, the venue accepts a protective order,
-  the stops cover the position, or a flatten is given up.
+  submit one order per missing stop, and what it submits is one attempt however the clock
+  moves between its orders; a submission outside a repair is an attempt of its own. A stop
+  the venue refuses does not bring the time nearer. Attempts the strategy's submit refuses
+  before anything leaves back off: ten seconds three times, then 20, 40, 80, 160 and 300
+  seconds, and 300 after that, from the fourth such attempt on logged as
+  `shutdown_protection_refused_locally`. The back-off starts again at ten seconds once an
+  order leaves, the stops cover the position, or a flatten is given up. A venue that
+  accepts a protective order brings the time back to ten seconds after the last attempt,
+  and the instrument's timer with it. Only `False` from `submit_order` is seen of a
+  refusal, not its reason, so a refusal for another reason does not shorten the wait.
 - **When the instrument is looked at next.** After every repair, whatever it did, while the
   position is not covered, its timer is set for the later of that time and ten seconds from
   now. A timer already set is left as it is, so polling does not push it back. A cover that
@@ -421,7 +427,11 @@ The self-heal of `exchange`, `hybrid` and `native_trailing` counts the cover fro
 by the stops the strategy tracks as protection: a stop that is done or whose cancel is under
 way counts nothing, one with an amendment not yet answered counts what the cache still
 holds for it, which the venue still holds, and any other its open quantity. A stop the cache
-does not hold yet counts what it was sent for.
+does not hold yet counts what it was sent for. A stop whose submission raised is told apart
+by the cache, since NautilusTrader caches an order before it sends it: one the cache does
+not hold never left, is undone like a refusal and placed again by a later repair; one the
+cache holds may have left, stays tracked, is counted from the cache and is not sent again.
+A failure here is logged by the exception's type, not its text.
 
 ### A refusal of the reduce-only form belongs to one position
 

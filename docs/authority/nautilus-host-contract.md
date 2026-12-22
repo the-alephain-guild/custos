@@ -362,7 +362,11 @@ applies it to the orders at work when it stops a node or contains a position.
   take-profit that does not fit beside the stops is withdrawn.
 
 An amendment is counted at the larger of its two outcomes until the venue's answer can be
-shown to belong to it. NautilusTrader's amendment reports carry no request identity, so a
+shown to belong to it, whichever way the amendment moved the order: one that turns a close
+into an order that adds risk reserves notional for it, and the order still claims the larger
+of its two sizes, less what has filled, on the closing side until it is answered. A claimed
+order the cache shows open on the other side of the position takes no room from closes.
+NautilusTrader's amendment reports carry no request identity, so a
 report ends the wait only where nothing else could have produced it: the order was sent
 through this gate in this run, the report is not a reconciliation, its quantity equals
 the one asked for, and so do its price and trigger price where the report carries them,
@@ -399,7 +403,13 @@ strategy that cannot answer is held to the promise. Each poll, in this order:
    (more than one is not covered, logged as `nt_position_protection_unjudged` with the
    instrument), and stops on the closing side that are not pending a cancel or an
    amendment, sized in base currency and reduce-only or of the position's own strategy
-   rest for all of it, a partly filled stop counting by what is left. Dust is ignored;
+   rest for all of it, a partly filled stop counting by what is left. Dust is ignored: by
+   the runner's own rule on a venue that counts dust as flat, and on any venue where the
+   strategy answers `needs_protection(instrument_id)` false, which the toolkit does for a
+   holding too small for any order to sell, priced at its newest bar, for which it places
+   no stop. That is logged once per stop as `nt_shutdown_preserve_dust_left_unprotected`.
+   An instrument no strategy answers for, or whose answer raises
+   (`nt_position_protection_need_unjudged`), is judged as any other;
 4. withdraws the orders that could add risk. On an instrument that is not covered, every
    plain closing order other than a stop is withdrawn as well, to leave room for the stop:
    on a spot account a take-profit is a plain order and claims the same quantity.
@@ -424,11 +434,15 @@ not held to cover and is not asked to repair. Where it keeps a position without 
 cover, `nt_shutdown_preserve_protection_unchecked` is logged at WARNING. The offline lane
 checks cover the same way and never meets the exemption.
 
-If the node's run ends while such a stop waits for cover, nothing can place the stops any
-more. The host remembers this for the instance, as it does a flatten cut short (below):
-every later stop, pause or archive fails with `position_unprotected` until a later run of
-the instance has been ready, and a stop that finds no node then logs
-`nt_stop_preserve_still_unprotected` and reports `stopped_gracefully` false.
+If the node's run ends after such a stop began to wait and before a stop saw the cover,
+nothing can place the stops any more. That includes a stop that gave up while the run went
+on and a run that ended before the next delivery, a last reading of the venue that failed,
+and a stop that was cancelled. The host remembers this for the instance, as it does a
+flatten cut short (below): every later stop, pause or archive fails with
+`position_unprotected` until a later run of the instance has been ready, and a stop that
+finds no node then logs `nt_stop_preserve_still_unprotected` and reports
+`stopped_gracefully` false. A later stop of the same run that sees the cover, or one
+confirmed under the exemption above, settles it.
 
 ### `flatten`
 
@@ -440,12 +454,16 @@ any order that only reduces, a frozen breaker included, and only while the gate 
 any order out: with the signed opening gate not released, cancels pass and neither the
 close nor that stop does. A later stop flattens anew. An order built and not sent yet is
 waited for as an unanswered one, and the close is asked for only once the cache holds no
-order that is not closed.
+order that is not closed: a close on its way that only reduces is neither withdrawn nor
+followed by another close while it may still fill, however long ago it was asked for.
 
 **On the signed lane the close has to be admitted before protection is withdrawn.** A shut
 opening gate lets cancels pass and no order. So while anything is held, the host asks
 before every protective order it withdraws, and before the close, whether the gate would let
-the close out at that moment, in the form it would take. A toolkit strategy answers
+the close out at that moment, in the form it would take. A stop that guards the position
+counts as protective here even where the capacity rule cannot prove that it only reduces,
+for one with an amendment in flight the gate did not register say: it is asked about
+before it is withdrawn, and its withdrawal counts as protection withdrawn. A toolkit strategy answers
 `plans_plain_close(instrument_id)` for each instrument held: whether the close it would
 send now carries no `reduce_only`, on a cash account or as the one plain attempt a
 venue's refusal of the reduce-only form earned. Where any answer is yes the host asks the
@@ -560,8 +578,12 @@ was up and has been stopped in its turn as its policy says:
 - the offline lane reports its stop unhealthy and tries it again, and its shutdown ends with
   the outcome `flatten_unfinished` and a failing exit code.
 
-This is kept in memory, and so is a `preserve` stop's wait for cover that the end of the
-run cut short (`position_unprotected`). After a restart of the runner a stop of the
+A `preserve` stop's wait for cover that the end of the run cut short is held against later
+stops the same way, with reason `position_unprotected`; the offline lane reports it, and
+its shutdown ends with it, as the outcome `position_unprotected`. On that lane a stop that
+raised is not reported as stopped only because its node is gone.
+
+Both are kept in memory. After a restart of the runner a stop of the
 instance is applied as one that found no node to stop, or whose process ended before it
 was confirmed, which does not say that the position was closed or covered. A restart is therefore no way to clear
 either: somebody who closed the position at the venue by hand, or placed its stops there,

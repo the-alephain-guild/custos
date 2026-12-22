@@ -155,7 +155,10 @@ become stricter for every strategy. Read these before upgrading:
   - A `flatten` stop asks whether a close may go out, in the form the strategy would
     send it, before it cancels a protective order. If not, it fails at once with
     reason `flatten_not_admitted` and leaves the protective orders. Before, they were
-    cancelled first and the position was left with neither.
+    cancelled first and the position was left with neither. A stop that guards the
+    position is asked about first even where it cannot be shown to only reduce, and a
+    close on its way is waited for: no second close is asked for while it may still
+    fill.
   - On the signed lane a stop, pause, archive or replacement is a newer signed
     command, and the running node goes on cancelling its orders and closing or
     keeping its position under it, as long as the node holds its process lease and
@@ -176,8 +179,13 @@ become stricter for every strategy. Read these before upgrading:
     range). Meanwhile the strategy places what is missing and the runner cancels
     take-profits that leave no room for a stop. Not covered within the confirmation
     time, the stop fails with `position_unprotected` and is tried again. If the node
-    ends while it waits, every later stop, pause or archive fails the same way until
-    the instance has run again; a runner restart is no way to clear it. The stop does
+    ends before a stop has seen the cover -- while it waits, or later, before the stop
+    is tried again -- every later stop, pause or archive fails the same way until
+    the instance has run again; a runner restart is no way to clear it. The offline
+    lane reports such a stop unhealthy with the outcome `position_unprotected`, and no
+    longer reports a stop that failed as stopped because its node is gone. A holding
+    the strategy finds too small for any order to sell gets no stop and is not waited
+    for. The stop does
     not wait where the instance can send no order at all (never released, or waiting
     for its release), and logs `nt_shutdown_preserve_unprotected` at ERROR. A strategy
     that promises no stop at the exchange is not waited for and gets a WARNING,
@@ -185,7 +193,9 @@ become stricter for every strategy. Read these before upgrading:
   - While a shutdown keeps a position, the strategy places missing stops in every stop
     mode that rests them at the exchange, on every bar, on the runner's poll and on a
     timer of each instrument, at most every ten seconds per instrument and backing off
-    to five minutes while its own order gate keeps refusing them. A flatten given up
+    to five minutes while its own order gate keeps refusing them, back to ten seconds
+    once the exchange accepts one. A stop whose submission failed before the engine held
+    it is placed again; one the engine holds is not sent twice. A flatten given up
     covers the position again at once in all these modes, not only in
     `sl_tp_mode: strategy`.
   - In `exchange`, `hybrid` and `native_trailing` the cover of a position is counted
@@ -478,7 +488,9 @@ become stricter for every strategy. Read these before upgrading:
 - **An amendment counts at the larger of its two outcomes until its answer is known.** The
   engine's amendment reports name no request, so a report ends the wait only where it can
   belong to no other request; until then, and until the order ends where that cannot be
-  shown, the order counts at the larger quantity and cannot be amended again.
+  shown, the order counts at the larger quantity and cannot be amended again. This holds
+  also for an amendment that turns a close into an order that adds risk: its notional is
+  reserved, and it still claims the larger quantity against the position.
 - **A stop withdraws plain orders that could reverse the position, and keeps stops
   first.** A stop and containment judge the orders at work by the same rule as the order
   gate, a stop before a take-profit, and cancel what does not fit.
