@@ -62,7 +62,16 @@ by its client id, and the run goes on only if the venue has it.
 
 However the run ends, a failure or an interrupt included, every order the probe
 created is cancelled and any position it opened is closed; the result says whether
-that succeeded. A second interrupt does not stop the cleanup.
+that succeeded. A second interrupt does not stop the cleanup. The close is reduce-only.
+Only where the venue refuses it with nothing resting does the cleanup close with a plain
+order, once in a probe's life, and only where the fills since the run began add up to
+the position the venue reports: that read lags, and a plain order sized by a stale one
+opens the other side. ``--cleanup-only`` therefore never closes plainly a position it
+did not see opened; one the venue will not reduce is left for the operator.
+
+The cleanup cancels every order on the symbol and closes its whole position, whoever
+made them. While a probe runs, no runner may trade the same symbol on the same account:
+its orders would be cancelled and its position closed.
 """
 
 from __future__ import annotations
@@ -642,6 +651,8 @@ class Probe:
         # which is only the probe's: the preflight requires nothing to rest before.
         self.created_algo_ids: list[str] = []
         self.created_order_ids: list[str] = []
+        # The cleanup closes with a plain order at most once in a probe's life.
+        self._plain_close_used = False
 
     # -- plumbing -----------------------------------------------------------
 
@@ -1121,11 +1132,19 @@ class Probe:
                     side = "SELL" if amount > 0 else "BUY"
                     reply = self.market("cleanup close", side, abs(amount), reduce_only=True)
                     if reply.code == _REDUCE_ONLY_REJECTED and not self.open_algo_orders():
-                        # Nothing rests to account for the refusal; close the exact
-                        # amount once with a plain order, as the runner does.
-                        reply = self.market(
-                            "cleanup plain close", side, abs(amount), reduce_only=False
-                        )
+                        # Nothing rests to account for the refusal. A plain order closes
+                        # the exact amount, once, as the runner does -- and only where
+                        # the fills since the run began add up to the position read: a
+                        # read that lags a stop the venue triggered would have it open
+                        # the other side.
+                        skipped = self._plain_close_refused_by(amount)
+                        if skipped is None:
+                            self._plain_close_used = True
+                            reply = self.market(
+                                "cleanup plain close", side, abs(amount), reduce_only=False
+                            )
+                        else:
+                            report["plain_close_skipped"] = skipped
                     report["close"] = _reply_fact(reply)
                     self.wait_for_position(Decimal(0))
                 remaining_stops = self.open_algo_orders()
@@ -1144,6 +1163,35 @@ class Probe:
             self._sleep(2.0)
         report["ok"] = False
         return report
+
+    def _plain_close_refused_by(self, amount: Decimal) -> str | None:
+        """Why the cleanup may not close ``amount`` with a plain order; None where it may.
+
+        Once per probe, whatever happens to that order. And only where the position read
+        is borne out by the fills since the run began, which started flat: the read lags
+        the venue, and a plain order sized by a stale read reverses the position."""
+        if self._plain_close_used:
+            return "the plain close was used once already"
+        try:
+            fills = self.venue.call(
+                "cleanup fills",
+                "GET",
+                "/fapi/v1/userTrades",
+                {"symbol": self._rules.symbol, "startTime": str(self.started_ms - 60_000)},
+            )
+        except TransportFailure:
+            return "the fills could not be read"
+        if not fills.ok or not isinstance(fills.data, list):
+            return "the fills could not be read"
+        from_fills = Decimal(0)
+        for row in fills.data:
+            if not isinstance(row, dict):
+                return "the fills could not be read"
+            quantity = _dec(row["qty"])
+            from_fills += quantity if row.get("side") == "BUY" else -quantity
+        if from_fills != amount:
+            return f"the position read {amount} differs from the fills' {from_fills}"
+        return None
 
 
 def _record_cleanup_cancel(report: dict[str, Any], reply: Reply, name: str) -> None:

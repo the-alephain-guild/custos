@@ -483,6 +483,54 @@ def test_a_cleanup_that_cannot_cancel_says_so() -> None:
     assert _open_stops(venue)
 
 
+def _sales(venue: SimulatedVenue) -> list[dict[str, str]]:
+    return [
+        params
+        for method, path, params in venue.sent
+        if (method, path) == ("POST", "/fapi/v1/order") and params["side"] == "SELL"
+    ]
+
+
+def test_a_cleanup_sends_no_plain_close_on_a_position_read_the_fills_do_not_bear_out() -> None:
+    """A stop closed the position; the position read still shows the long. The reduce-only
+    close is refused for there being nothing to reduce, nothing rests, and a plain sale
+    would open a short. The fills say the probe is flat, so none is sent."""
+    venue = SimulatedVenue()
+    probe = _probe(venue)
+    probe.preflight(None)
+    probe.open_long("entry")
+    held = venue.position
+    venue._fill("SELL", held)  # a stop the venue triggered
+    venue._position_shown, venue._position_lag_left = held, 1_000
+    report = probe.clean_up()
+    assert venue.position == 0, "no short opened"
+    assert all(sale.get("reduceOnly") == "true" for sale in _sales(venue))
+    assert report["ok"] is False and "plain_close_skipped" in report
+
+
+class _ClosesOnlyPlainlyAndNeverFills(SimulatedVenue):
+    """Refuses every reduce-only close; takes a plain one and never fills it."""
+
+    def _post_fapi_v1_order(self, params: dict[str, str]) -> Reply:
+        if params.get("reduceOnly") == "true":
+            return self._reply({"code": -2022, "msg": "ReduceOnly Order is rejected."}, 400)
+        if params["side"] == "BUY":
+            return super()._post_fapi_v1_order(params)
+        return self._reply({"orderId": self._next_id(), "status": "NEW", "executedQty": "0"})
+
+
+def test_a_cleanup_sends_its_plain_close_once_however_many_times_it_tries() -> None:
+    venue = _ClosesOnlyPlainlyAndNeverFills()
+    probe = _probe(venue)
+    probe.preflight(None)
+    probe.open_long("entry")
+    probe.clean_up()
+    probe.clean_up()
+    sales = _sales(venue)
+    assert len([sale for sale in sales if sale.get("reduceOnly") == "true"]) >= 2
+    assert len([sale for sale in sales if sale.get("reduceOnly") != "true"]) == 1
+
+
 def test_a_refused_preflight_sends_nothing_and_touches_nothing() -> None:
     venue = SimulatedVenue()
     venue.position = Decimal("0.5")
