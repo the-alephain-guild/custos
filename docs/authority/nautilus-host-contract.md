@@ -407,7 +407,15 @@ strategy that cannot answer is held to the promise. Each poll, in this order:
    the runner's own rule on a venue that counts dust as flat, and on any venue where the
    strategy answers `needs_protection(instrument_id)` false, which the toolkit does for a
    holding too small for any order to sell, priced at its newest bar, for which it places
-   no stop. That is logged once per stop as `nt_shutdown_preserve_dust_left_unprotected`.
+   no stop -- but only where the runner, at its own price (mark, then mid, then last
+   trade) and against the venue's minimum quantity and notional, finds that holding too
+   small as well; without a price only the minimum quantity can show it. A bar may be
+   old, and the strategy's word alone would let a holding that could still be sold go
+   without a stop. What is left is logged once per stop as
+   `nt_shutdown_preserve_dust_left_unprotected`, with the `instrument_ids`; a holding the
+   strategy called too small that the runner does not is waited for like any other, and
+   logged once per stop as `nt_shutdown_preserve_dust_not_confirmed` at WARNING, with the
+   `instrument_ids`.
    An instrument no strategy answers for, or whose answer raises
    (`nt_position_protection_need_unjudged`), is judged as any other;
 4. withdraws the orders that could add risk. On an instrument that is not covered, every

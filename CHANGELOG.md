@@ -186,7 +186,9 @@ become stricter for every strategy. Read these before upgrading:
     lane reports such a stop unhealthy with the outcome `position_unprotected`, and no
     longer reports a stop that failed as stopped because its node is gone. A holding
     the strategy finds too small for any order to sell gets no stop and is not waited
-    for. The stop does
+    for, where the runner, at its own price and against the venue's minimums, finds it
+    too small as well; otherwise it is waited for and
+    `nt_shutdown_preserve_dust_not_confirmed` says so. The stop does
     not wait where the instance can send no order at all (never released, or waiting
     for its release), and logs `nt_shutdown_preserve_unprotected` at ERROR. A strategy
     that promises no stop at the exchange is not waited for and gets a WARNING,

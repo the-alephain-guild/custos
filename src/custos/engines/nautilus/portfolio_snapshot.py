@@ -272,10 +272,23 @@ class NautilusPortfolioSnapshotProvider:
         holdings = self._position_dust(cache, tuple(cache.positions_open()))
         return {holding.instrument_id: holding for holding in holdings}
 
+    def positions_too_small(self, runtime: Any) -> frozenset[str]:
+        """The instruments whose one open position no order could close, by the runner's
+        own price and the venue's minimums, on every venue.
+
+        Not what counts as flat: a venue that does not exempt dust may still close it. It
+        is what a strategy's word that a holding is too small for a stop is checked
+        against. Without a price only the minimum quantity can show it."""
+        cache = runtime.cache
+        holdings = self._position_dust(cache, tuple(cache.positions_open()), every_venue=True)
+        return frozenset(holding.instrument_id for holding in holdings)
+
     def _dust_exempt(self, venue: object) -> bool:
         return self._dust_counts_as_flat is not None and self._dust_counts_as_flat(str(venue))
 
-    def _position_dust(self, cache: Any, positions: tuple[Any, ...]) -> list[DustHolding]:
+    def _position_dust(
+        self, cache: Any, positions: tuple[Any, ...], *, every_venue: bool = False
+    ) -> list[DustHolding]:
         """Each position no order could close, judged by the toolkit's rule.
 
         On a cash account the base balance is read as well as the position, which
@@ -287,7 +300,7 @@ class NautilusPortfolioSnapshotProvider:
         found = []
         for position in positions:
             instrument_id = position.instrument_id
-            if not self._dust_exempt(getattr(instrument_id, "venue", None)):
+            if not every_venue and not self._dust_exempt(getattr(instrument_id, "venue", None)):
                 continue
             instrument = _cached_instrument(cache, instrument_id)
             if instrument is None:

@@ -775,9 +775,10 @@ class NtTradingNodeHost:
         # it that finds nothing held, or by a new run that is ready. While it is unsettled
         # and no run is on, the stop counts as unprotected.
         self._uncovered_preserves: set[str] = set()
-        # The dust a preserving stop last said it does not wait for, per instance, so a
-        # poll says it once.
-        self._dust_left_said: dict[str, set[str]] = {}
+        # The dust a preserving stop last said it does not wait for, and the holdings a
+        # strategy called dust that the runner did not find too small, per instance, so a
+        # poll says each once.
+        self._dust_left_said: dict[str, tuple[frozenset[str], frozenset[str]]] = {}
         # Instances whose last run was stopped before it had read anything of the venue.
         self._stopped_unread: set[str] = set()
         self._stop_timeout_secs = _STOP_TIMEOUT_SECS
@@ -3482,18 +3483,21 @@ class NtTradingNodeHost:
         flat, and prices it as the runner does; the strategy prices it at its newest bar,
         on every venue, and places no stop for a holding it finds too small for any order.
         Waiting for that stop would never end, so an instrument its strategy says it holds
-        dust on (``needs_protection`` false) is not waited for, and that is said. One a
-        strategy does not answer for, or cannot, is."""
+        dust on (``needs_protection`` false) is not waited for, and that is said -- but only
+        where the runner, by its own price and the venue's minimums, finds that holding too
+        small for any order as well. A bar the strategy priced it at may be old: where the
+        runner finds the holding tradable, or cannot tell, it is waited for, and that is
+        said. One a strategy does not answer for, or cannot, is waited for too."""
         unprotected = self._unprotected_instruments(deployment_instance_id, runtime, held)
-        left: set[str] = set()
+        said_small: set[str] = set()
         for strategy in strategies:
             needs = getattr(strategy, "needs_protection", None)
             if not callable(needs):
                 continue
-            for instrument_id in unprotected - left:
+            for instrument_id in unprotected - said_small:
                 try:
                     if needs(instrument_id) is False:
-                        left.add(instrument_id)
+                        said_small.add(instrument_id)
                 except Exception as exc:  # noqa: BLE001 - not told is to be protected
                     _log.error(
                         "nt_position_protection_need_unjudged",
@@ -3501,14 +3505,43 @@ class NtTradingNodeHost:
                         instrument_id=instrument_id,
                         error_type=type(exc).__name__,
                     )
-        if left and self._dust_left_said.get(deployment_instance_id) != left:
-            self._dust_left_said[deployment_instance_id] = set(left)
-            _log.warning(
-                "nt_shutdown_preserve_dust_left_unprotected",
-                deployment_instance_id=deployment_instance_id,
-                instrument_count=len(left),
-            )
+        left = frozenset(said_small) & self._too_small_for_an_order(deployment_instance_id, runtime)
+        disputed = frozenset(said_small) - left
+        if (left, disputed) != self._dust_left_said.get(deployment_instance_id):
+            self._dust_left_said[deployment_instance_id] = (left, disputed)
+            if left:
+                _log.warning(
+                    "nt_shutdown_preserve_dust_left_unprotected",
+                    deployment_instance_id=deployment_instance_id,
+                    instrument_count=len(left),
+                    instrument_ids=sorted(left),
+                )
+            if disputed:
+                _log.warning(
+                    "nt_shutdown_preserve_dust_not_confirmed",
+                    deployment_instance_id=deployment_instance_id,
+                    instrument_count=len(disputed),
+                    instrument_ids=sorted(disputed),
+                )
         return frozenset(unprotected - left)
+
+    def _too_small_for_an_order(
+        self, deployment_instance_id: str, runtime: _NodeRuntime
+    ) -> frozenset[str]:
+        """The instruments whose holding the runner itself finds too small for any order, on
+        any venue. One it cannot judge is not among them."""
+        judge = getattr(self._portfolio_snapshot_provider, "positions_too_small", None)
+        if not callable(judge):
+            return frozenset()
+        try:
+            return frozenset(judge(runtime))
+        except Exception as exc:  # noqa: BLE001 - unjudged is not too small
+            _log.error(
+                "nt_position_dust_unjudged",
+                deployment_instance_id=deployment_instance_id,
+                error_type=type(exc).__name__,
+            )
+            return frozenset()
 
     @staticmethod
     def _declares_venue_protection(strategies: tuple) -> bool:

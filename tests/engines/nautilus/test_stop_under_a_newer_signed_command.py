@@ -626,11 +626,60 @@ async def test_a_flatten_that_closes_everything_settles_an_earlier_preserve_left
     assert boundary.stopped_gracefully
 
 
-@pytest.mark.parametrize("needs", [False, True], ids=["too small to protect", "to protect"])
-async def test_a_holding_its_strategy_places_no_stop_for_is_not_waited_for(runs, needs) -> None:
-    """The runner's own dust rule exempts a holding only on venues that count dust as flat,
-    and prices it its own way; the strategy, which places the stops, may find the same
-    holding too small for any order and place none. The stop does not wait for that one."""
+@pytest.mark.parametrize(
+    "price", ["100", "200"], ids=["too small at the runner's price", "tradable at it"]
+)
+async def test_a_holding_the_strategy_finds_too_small_is_left_only_where_the_runner_agrees(
+    runs, price
+) -> None:
+    """On a venue that does not count dust as flat, 0.06 is held without a stop. The
+    strategy prices it at its newest bar, 100: worth 6, under the minimum order of 10, so it
+    places no stop and says the holding needs none. At the runner's own price of 100 it is
+    too small as well, and the stop does not wait for it. Where the price has moved to 200
+    since that bar, it is worth 12 and could be sold: the stop waits for its stop."""
+    host = runs.host
+    host._portfolio_snapshot_provider._dust_counts_as_flat = lambda _venue: False
+    strategy = await _entered(runs, policy=_policy("preserve", timeout=1))
+    sale = strategy.order_factory.market(
+        instrument_id=_INSTRUMENT.id,
+        order_side=OrderSide.SELL,
+        quantity=_INSTRUMENT.make_qty(D("5.94")),
+        reduce_only=True,
+    )
+    Strategy.submit_order(strategy, sale)
+    runs.venue.tick()
+    for stop in _open(runs):
+        Strategy.cancel_order(strategy, stop)
+    runs.venue.tick(price)
+    assert (runs.held, runs.resting) == ([pytest.approx(0.06)], [])
+    _declares(strategy)
+    assert strategy.needs_protection(_INSTRUMENT.id) is False, "priced at the bar, it is dust"
+
+    with capture_logs() as events:
+        if price == "100":
+            await asyncio.wait_for(runs.stop(), timeout=10)
+        else:
+            with pytest.raises(EngineStopUnprotected):
+                await asyncio.wait_for(runs.stop(), timeout=10)
+
+    names = [e["event"] for e in events]
+    if price == "100":
+        assert "nt_shutdown_preserve_confirmed" in names
+        (said,) = [e for e in events if e["event"] == "nt_shutdown_preserve_dust_left_unprotected"]
+        assert said["instrument_ids"] == [str(_INSTRUMENT.id)]
+        assert not host.preserve_unprotected(runs.instance)
+    else:
+        assert "nt_shutdown_preserve_confirmed" not in names
+        assert "nt_shutdown_preserve_dust_left_unprotected" not in names
+        (said,) = [e for e in events if e["event"] == "nt_shutdown_preserve_dust_not_confirmed"]
+        assert (said["log_level"], said["instrument_ids"]) == ("warning", [str(_INSTRUMENT.id)])
+    assert runs.held == [pytest.approx(0.06)]
+
+
+@pytest.mark.parametrize("needs", [False, True], ids=["said too small", "to protect"])
+async def test_a_tradable_holding_is_waited_for_whatever_its_strategy_says(runs, needs) -> None:
+    """Six held and worth 600: whether the strategy says it needs a stop or not, the
+    runner finds it tradable and waits for its stop."""
     strategy = await _entered(runs, policy=_policy("preserve", timeout=1))
     _uncovered(runs, strategy)
     _declares(strategy)
@@ -638,19 +687,14 @@ async def test_a_holding_its_strategy_places_no_stop_for_is_not_waited_for(runs,
     strategy.needs_protection = lambda instrument_id: asked.append(str(instrument_id)) or needs
 
     with capture_logs() as events:
-        if needs:
-            with pytest.raises(EngineStopUnprotected):
-                await asyncio.wait_for(runs.stop(), timeout=10)
-        else:
+        with pytest.raises(EngineStopUnprotected):
             await asyncio.wait_for(runs.stop(), timeout=10)
 
     assert asked and set(asked) == {str(_INSTRUMENT.id)}
     names = [e["event"] for e in events]
-    assert ("nt_shutdown_preserve_confirmed" in names) is not needs
-    assert ("nt_shutdown_preserve_dust_left_unprotected" in names) is not needs
-    assert names.count("nt_shutdown_preserve_dust_left_unprotected") <= 1
-    if not needs:
-        assert not runs.host.preserve_unprotected(runs.instance)
+    assert "nt_shutdown_preserve_confirmed" not in names
+    assert "nt_shutdown_preserve_dust_left_unprotected" not in names
+    assert names.count("nt_shutdown_preserve_dust_not_confirmed") == (0 if needs else 1)
 
 
 async def test_a_covered_position_is_confirmed_at_once_even_where_the_repair_fails(
