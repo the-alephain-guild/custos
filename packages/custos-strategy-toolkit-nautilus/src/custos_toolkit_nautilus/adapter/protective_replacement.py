@@ -98,6 +98,26 @@ _REGISTERED: dict[VenueKey, VenueCapabilities] = {
         environment=RunEnvironment.BACKTEST,
         use_reduce_only=True,
     ): VenueCapabilities(place_then_cancel=True, oversize_stop_closes_to_position=True),
+    # Binance USD-M futures, cross margin, one-way: measured on 2026-12-22 by
+    # scripts/binance_demo_stop_probe.py on the Binance USD-M demo venue
+    # (demo-fapi.binance.com). A second reduce-only stop was accepted while the first
+    # rested, the replacing stop rested and the old one was cancelled, a stop for more
+    # than the position closed it to flat, a reduce-only close was accepted with both
+    # stops resting, and every client id read back unchanged.
+    #
+    # Custos's testnet mode sends orders to testnet.binancefuture.com, not to the demo
+    # host the evidence came from. The two accept the same API key and report the same
+    # account state; a full probe run against the testnet host did not complete because
+    # the connection kept dropping, so this row rests on the demo measurement.
+    #
+    # Live is not registered: nothing has been measured on the production venue, and
+    # there a replacement is refused and the stop stays where it was first placed.
+    VenueKey(
+        connector="binance_perpetual",
+        margin_account=True,
+        hedging=False,
+        environment=RunEnvironment.TESTNET,
+    ): VenueCapabilities(place_then_cancel=True, oversize_stop_closes_to_position=True),
 }
 
 

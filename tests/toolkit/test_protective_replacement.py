@@ -49,12 +49,22 @@ def test_the_simulated_venue_with_reduce_only_enforced_is_registered() -> None:
     assert capabilities.oversize_stop_closes_to_position
 
 
+def test_the_testnet_is_registered_and_live_is_not() -> None:
+    testnet = capabilities_for(VenueKey("binance_perpetual", True, False, RunEnvironment.TESTNET))
+    assert testnet is not None
+    assert testnet.place_then_cancel
+    assert testnet.oversize_stop_closes_to_position
+    assert capabilities_for(VenueKey("binance_perpetual", True, False, RunEnvironment.LIVE)) is None
+
+
 @pytest.mark.parametrize(
     "key",
     [
         VenueKey("binance_perpetual", True, False, RunEnvironment.BACKTEST, False),
-        VenueKey("binance_perpetual", True, False, RunEnvironment.TESTNET),
         VenueKey("binance_perpetual", True, False, RunEnvironment.LIVE),
+        VenueKey("binance_perpetual", True, True, RunEnvironment.TESTNET),
+        VenueKey("binance_perpetual", False, False, RunEnvironment.TESTNET),
+        VenueKey("okx_perpetual", True, False, RunEnvironment.TESTNET),
         VenueKey("binance_perpetual", True, False, RunEnvironment.SANDBOX),
         VenueKey("binance_perpetual", True, True, RunEnvironment.BACKTEST, True),
         VenueKey("binance_perpetual", False, False, RunEnvironment.BACKTEST, True),

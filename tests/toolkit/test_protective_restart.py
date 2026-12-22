@@ -1387,19 +1387,22 @@ def test_a_backtest_or_sandbox_goes_by_the_ids_alone(tmp_path, environment) -> N
 
 
 @pytest.mark.parametrize("directory", [True, False])
-def test_a_testnet_replaces_stops_only_with_a_directory(tmp_path, monkeypatch, directory) -> None:
-    from custos_toolkit_nautilus.adapter import protective_replacement as table
-
+def test_a_testnet_replaces_stops_only_with_a_directory(tmp_path, directory) -> None:
     h, path, _stop = _long_of_two(tmp_path, run=RunDeclaration(RunEnvironment.TESTNET))
-    known = next(iter(table._REGISTERED))
-    monkeypatch.setitem(
-        table._REGISTERED,
-        replace(known, environment=RunEnvironment.TESTNET, use_reduce_only=None),
-        table._REGISTERED[known],
-    )
     h.checkpoint_directory = path if directory else None
     decision = h._protective_stops.protect(h.ctx, D("95"))
     assert decision.action is (StopAction.REPLACE if directory else StopAction.REFUSED)
+
+
+def test_live_does_not_replace_a_resting_stop_even_with_a_directory(tmp_path) -> None:
+    h, path, stop = _long_of_two(tmp_path, run=RunDeclaration(RunEnvironment.LIVE))
+    h.checkpoint_directory = path
+    sent = len(h.sent)
+    decision = h._protective_stops.protect(h.ctx, D("95"))
+    assert decision.action is StopAction.REFUSED
+    assert "run=live" in decision.reason
+    assert len(h.sent) == sent and h.cancelled == []
+    assert stop.trigger_price.as_decimal() == D("90.00"), "the stop stays where it was placed"
 
 
 # ---- which instruments are walked ----------------------------------------------------------------------
