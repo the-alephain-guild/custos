@@ -202,6 +202,34 @@ async def test_a_stop_the_capacity_rule_cannot_prove_is_asked_about_before_it_go
     assert runs.held == [6.0]
 
 
+async def test_a_stop_that_cannot_be_judged_is_asked_about_as_one_that_guards(
+    runs, monkeypatch
+) -> None:
+    """Judged as one that could add risk, and whether it guards the position cannot be told:
+    it may, so it is not withdrawn while no close would go out."""
+    await _entered(runs, policy=_FLATTEN)
+    (stop,) = _open(runs)
+    judged = runs.host._risk_increasing_orders
+    runs.host._risk_increasing_orders = lambda *args: (
+        [order for order in args[2] if order.client_order_id == stop] or judged(*args)
+    )
+
+    def unjudged(_semantics, _order) -> bool:
+        raise RuntimeError("the cache could not be read")
+
+    monkeypatch.setattr(NautilusCachedOrderSemantics, "order_is_protective_stop", unjudged)
+    _gated(runs, "awaiting release")
+    asked: list = []
+    cancel = runs.strategy.cancel_order
+    runs.strategy.cancel_order = lambda order_id, *args, **options: (
+        asked.append(order_id) or cancel(order_id, *args, **options)
+    )
+    refused = await _stop_refused(runs)
+    assert asked == [] and _open(runs) == {stop}
+    assert refused.protection_withdrawn is False
+    assert runs.held == [6.0]
+
+
 @pytest.mark.parametrize("ready", [True, False], ids=["ready", "never ready"])
 @pytest.mark.parametrize("adds_risk", [True, False], ids=["entries", "what only reduces"])
 async def test_with_nothing_held_a_shut_gate_does_not_keep_the_stop_from_ending(
