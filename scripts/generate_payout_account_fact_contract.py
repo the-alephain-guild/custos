@@ -5,9 +5,13 @@ A payout observer signs one batch of window facts about one payout account: the
 reserve sub-account in full and the master account's payout flows. This script
 publishes the schema, a golden batch, the signing-preimage vector, the
 conformance vectors and sequences a consumer runs, and the asset index, each with
-its ``.sha256`` sidecar. The contract is a first revision and revisable: the
-asset index lists the fields that wait on venue verifications, alignment or
-venue documentation.
+its ``.sha256`` sidecar. It also publishes the collection list the consumer hands
+the observer each window, under the companion contract id
+``alephain.custos.payout_account_collection_list.v1``: its schema, a golden list
+that is its own canonical JSON, and the conformance vectors the observer's
+decoder and the consumer's encoder run. The contract is a first revision and
+revisable: the asset index lists the fields that wait on venue verifications,
+alignment or venue documentation; none waits on a decision.
 
 Every input is a fixed literal and the signing seed is test-only; nothing here
 describes a real account. The sequences' expectations are computed by the
@@ -37,6 +41,9 @@ from uuid import UUID
 from custos.core.payout_account_fact import (
     BATCH_RULES,
     CANONICALIZATION,
+    COLLECTION_LIST_CONTRACT_ID,
+    COLLECTION_LIST_CONTRACT_REVISION,
+    COLLECTION_LIST_RULES,
     CONTRACT_ID,
     CONTRACT_REVISION,
     FLOW_KINDS,
@@ -48,24 +55,33 @@ from custos.core.payout_account_fact import (
     SIGNING_HEADER_FIELDS,
     STREAM_KEY_FIELDS,
     SUBJECT_TEMPLATE,
+    CollectionListScope,
     KeyCheck,
+    ListedPassThrough,
+    ListedPayoutFunding,
+    ListedReversalRefund,
     MasterBalanceCheck,
     PayoutAccountBatchScope,
     PayoutAccountFactContractError,
     PayoutAccountFlow,
     PayoutObserverIdentity,
     canonical_json_bytes,
+    check_collection_list_scope,
     check_registration,
+    decode_payout_account_collection_list,
     decode_payout_account_fact_batch,
     key_fingerprint,
     key_restrictions_conform,
     ledger_window_fact,
     parse_timestamp,
     payload_digest,
+    payout_account_collection_list,
+    payout_account_collection_list_schema,
     payout_account_fact_batch_schema,
     payout_account_fact_stream_key,
     payout_account_fact_subject,
     render_decimal,
+    render_timestamp,
     side_content_digest,
     signed_payout_account_fact_batch,
     signing_header,
@@ -81,6 +97,13 @@ SIGNING_PREIMAGE_PATH = Path("docs/authority/payout-account-fact-signing-preimag
 VECTORS_PATH = Path("docs/authority/conformance/payout-account-fact-batch-v1.vectors.json")
 SEQUENCES_PATH = Path("docs/authority/conformance/payout-account-fact-batch-v1.sequences.json")
 INDEX_PATH = Path("docs/authority/payout-account-fact-contract-assets-v1.json")
+LIST_SCHEMA_PATH = Path("docs/gateway-contract/v1/payout_account_collection_list_v1.schema.json")
+# The golden list is its own canonical JSON, byte for byte, so a producer of
+# lists can compare its encoder's output with the file directly.
+LIST_GOLDEN_PATH = Path("docs/authority/payout-account-collection-list-golden-v1.json")
+LIST_VECTORS_PATH = Path(
+    "docs/authority/conformance/payout-account-collection-list-v1.vectors.json"
+)
 
 # A test-only signing seed; it signs nothing outside these assets. It differs from
 # the RunnerFact vectors' seed: one public key is never registered for both.
@@ -1305,6 +1328,59 @@ def _rejected_vectors() -> list[tuple[str, str, dict[str, Any] | str, dict[str, 
         coarse=True,
     )
     mutate(
+        "reject-check-result-without-cap",
+        "an upper-bound result without the cap it used",
+        invariant,
+        _set((*FACT, "master", "balance_check", "idle_cap"), None),
+        coarse=True,
+    )
+    mutate(
+        "reject-check-without-cutoff",
+        "an evaluated check without its pass-through cutoff",
+        invariant,
+        _set((*FACT, "master", "balance_check", "pass_through_cutoff"), None),
+        coarse=True,
+    )
+    mutate(
+        "reject-check-without-lower-bound",
+        "an evaluated check without the lower-bound result",
+        invariant,
+        _set((*FACT, "master", "balance_check", "balance_not_below_pass_through"), None),
+        coarse=True,
+    )
+    for name in (
+        "pass_through_cutoff",
+        "balance_not_below_pass_through",
+        "balance_within_idle_cap",
+    ):
+        mutate(
+            f"reject-unknown-check-with-{name.replace('_', '-')}",
+            f"a check not evaluated that still reports {name}",
+            invariant,
+            _set((*FACT, "master", "balance_check", "status"), "unknown"),
+            *(
+                _set((*FACT, "master", "balance_check", other), None)
+                for other in (
+                    "pass_through_cutoff",
+                    "balance_not_below_pass_through",
+                    "balance_within_idle_cap",
+                    "idle_cap",
+                )
+                if other != name
+            ),
+            coarse=True,
+        )
+    mutate(
+        "reject-unknown-check-with-idle-cap",
+        "a check not evaluated that still reports idle_cap",
+        invariant,
+        _set((*FACT, "master", "balance_check", "status"), "unknown"),
+        _set((*FACT, "master", "balance_check", "pass_through_cutoff"), None),
+        _set((*FACT, "master", "balance_check", "balance_not_below_pass_through"), None),
+        _set((*FACT, "master", "balance_check", "balance_within_idle_cap"), None),
+        coarse=True,
+    )
+    mutate(
         "reject-check-cutoff-later",
         "a pass-through cutoff after the window",
         invariant,
@@ -1929,6 +2005,589 @@ def sequence_document() -> dict[str, Any]:
     }
 
 
+# ---- collection list --------------------------------------------------------
+
+LIST_SCOPE = CollectionListScope(
+    tenant_id=SCOPE.tenant_id, trading_mode=SCOPE.trading_mode, account_id=SCOPE.account_id
+)
+LIVE_LIST_SCOPE = replace(LIST_SCOPE, trading_mode="live")
+LIST_ERROR_CLASSES = (
+    "schema_violation",
+    "binary_float",
+    "non_canonical_decimal",
+    "decimal_out_of_range",
+    "invariant_violation",
+    "registration_mismatch",
+)
+LIST_ERROR_CLASS_DEFINITIONS = {
+    **{name: ERROR_CLASS_DEFINITIONS[name] for name in LIST_ERROR_CLASSES[:-1]},
+    "invariant_violation": "a list the schema admits but a rule across its fields refuses",
+    "registration_mismatch": (
+        "a list for another tenant, trading mode, account or venue than the observer is "
+        "registered for, or for another window than the one it asked for"
+    ),
+}
+LIST_STAGES = {
+    "decode": "refused from the list bytes alone",
+    "admission": (
+        "refused by comparing the list with the observer's registration and the window it asked for"
+    ),
+}
+# The golden list is for the golden batch's second window.
+LIST_WINDOW = (_at(30), _at(60))
+
+
+def _list_id(name: str) -> UUID:
+    digest = hashlib.sha256(f"custos.payout-account.list\0{name}".encode()).digest()
+    return UUID(bytes=digest[:16], version=4)
+
+
+def list_request(
+    scope: CollectionListScope = LIST_SCOPE, window: tuple[datetime, datetime] = LIST_WINDOW
+) -> dict[str, Any]:
+    """What the observer holds when it reads a list: its registration and the window."""
+
+    return {
+        "tenant_id": scope.tenant_id,
+        "trading_mode": scope.trading_mode,
+        "account_id": str(scope.account_id),
+        "venue": scope.venue,
+        "coverage_from": _render(window[0]),
+        "observed_through": _render(window[1]),
+    }
+
+
+def _render(value: datetime) -> str:
+    return render_timestamp(value)
+
+
+LIST_REQUESTS = {
+    "default": list_request(),
+    "live": list_request(LIVE_LIST_SCOPE),
+    "point": list_request(window=(_at(60), _at(60))),
+}
+
+
+def golden_list(
+    name: str = "golden",
+    *,
+    scope: CollectionListScope = LIST_SCOPE,
+    window: tuple[datetime, datetime] = LIST_WINDOW,
+    **overrides: Any,
+) -> dict[str, Any]:
+    """Two listed refunds, the golden batch's UID funding and its pass-through cutoff."""
+
+    values: dict[str, Any] = {
+        "as_of": window[1] + SETTLEMENT_DELAY,
+        "reversal_refunds": (
+            ListedReversalRefund(_deposit(1), _withdraw(9), _at(-24 * 60)),
+            ListedReversalRefund(_pay(2), _pay(9), _at(-12 * 60)),
+        ),
+        "payout_fundings": (ListedPayoutFunding(_sub(3), Decimal("25"), USDT),),
+        "pass_through": ListedPassThrough(
+            cutoff=window[0] - SETTLEMENT_DELAY + WINDOW,
+            amounts={"USDC": Decimal("0"), USDT: Decimal("0")},
+            idle_cap=IDLE_CAP,
+        ),
+    }
+    values.update(overrides)
+    return payout_account_collection_list(
+        scope=scope,
+        list_id=_list_id(name),
+        coverage_from=window[0],
+        observed_through=window[1],
+        **values,
+    )
+
+
+def list_accept(value: Mapping[str, Any]) -> dict[str, Any]:
+    return {"outcome": "accept", "list_digest": _sha256(_canonical(value))}
+
+
+def list_reject(error_class: str, stage: str = "decode", **extra: Any) -> dict[str, Any]:
+    if error_class not in LIST_ERROR_CLASSES or stage not in LIST_STAGES:
+        raise ValueError(f"no list error class {error_class} at stage {stage}")
+    return {"outcome": "reject", "error_class": error_class, "stage": stage, **extra}
+
+
+def list_verdict(raw_text: str, request: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Decode and admit one list as the observer does."""
+
+    request = request or LIST_REQUESTS["default"]
+    scope = CollectionListScope(
+        tenant_id=request["tenant_id"],
+        trading_mode=request["trading_mode"],
+        account_id=UUID(request["account_id"]),
+        venue=request["venue"],
+    )
+    try:
+        value = decode_payout_account_collection_list(raw_text)
+        check_collection_list_scope(
+            value,
+            scope,
+            coverage_from=parse_timestamp(request["coverage_from"], "coverage_from"),
+            observed_through=parse_timestamp(request["observed_through"], "observed_through"),
+        )
+    except PayoutAccountFactContractError as exc:
+        return {"outcome": "reject", "error_class": exc.error_class, "stage": exc.stage}
+    return list_accept(value)
+
+
+def _accepted_lists() -> list[tuple[str, str, dict[str, Any], str]]:
+    """Each accepted list with the request it is admitted against."""
+
+    later = LIST_WINDOW[1] + SETTLEMENT_DELAY
+    return [
+        ("accept-list-golden", "the golden list", golden_list(), "default"),
+        (
+            "accept-list-empty",
+            "nothing to collect and no pass-through amounts yet",
+            golden_list("empty", reversal_refunds=(), payout_fundings=(), pass_through=None),
+            "default",
+        ),
+        (
+            "accept-list-live",
+            "a live list carries no test marker",
+            golden_list("live", scope=LIVE_LIST_SCOPE),
+            "live",
+        ),
+        (
+            "accept-list-point-window",
+            "a window whose coverage_from equals its observed_through",
+            golden_list("point", window=(_at(60), _at(60)), pass_through=None),
+            "point",
+        ),
+        (
+            "accept-list-cutoff-at-window-end",
+            "a cutoff at the window's observed_through and a list read at that instant",
+            golden_list(
+                "cutoff-at-end",
+                as_of=LIST_WINDOW[1],
+                reversal_refunds=(),
+                pass_through=ListedPassThrough(LIST_WINDOW[1], {USDT: Decimal("0")}, IDLE_CAP),
+            ),
+            "default",
+        ),
+        (
+            "accept-list-no-pass-through-currency",
+            "pass-through amounts that list no currency, and a zero idle cap",
+            golden_list(
+                "no-currency",
+                pass_through=ListedPassThrough(_at(-60), {}, Decimal("0")),
+            ),
+            "default",
+        ),
+        (
+            "accept-list-reversed-at-as-of",
+            "a reversed payout at the list's as_of",
+            golden_list(
+                "reversed-at-as-of",
+                reversal_refunds=(ListedReversalRefund(_pay(3), _withdraw(10), later),),
+            ),
+            "default",
+        ),
+        (
+            "accept-list-extreme-decimals",
+            "the largest payout amount and the finest pass-through amount",
+            golden_list(
+                "extreme",
+                payout_fundings=(
+                    ListedPayoutFunding(_sub(4), Decimal(2**96 - 1), "USDC"),
+                    ListedPayoutFunding(_sub(5), Decimal("0.0000000000000000000000000001"), USDT),
+                ),
+                pass_through=ListedPassThrough(
+                    _at(-60),
+                    {USDT: Decimal("0.0000000000000000000000000001")},
+                    Decimal("100.5"),
+                ),
+            ),
+            "default",
+        ),
+        (
+            "accept-list-microsecond-instants",
+            "instants written with three and six fractional digits",
+            golden_list(
+                "fractions",
+                as_of=later + timedelta(microseconds=123456),
+                pass_through=ListedPassThrough(
+                    _at(-60) + timedelta(milliseconds=250), {USDT: Decimal("0")}, IDLE_CAP
+                ),
+            ),
+            "default",
+        ),
+    ]
+
+
+def _rejected_lists() -> list[tuple[str, str, str, dict[str, Any], str]]:
+    base = golden_list()
+    schema = "schema_violation"
+    invariant = "invariant_violation"
+    coarse = {"schema_outcome": "accept"}
+    result: list[tuple[str, str, str, dict[str, Any], str]] = []
+
+    def mutate(vector_id: str, covers: str, error_class: str, *edits, schema_admits=False):
+        value = copy.deepcopy(base)
+        for edit in edits:
+            edit(value)
+        expected = list_reject(error_class, **(coarse if schema_admits else {}))
+        result.append((vector_id, covers, raw(value), expected, "default"))
+
+    def text(vector_id: str, covers: str, old: str, new: str, error_class: str):
+        source = raw(base)
+        if old not in source:
+            raise RuntimeError(f"{vector_id}: {old!r} is not in the golden list")
+        result.append(
+            (vector_id, covers, source.replace(old, new, 1), list_reject(error_class), "default")
+        )
+
+    refund = ("reversal_refunds",)
+    funding = ("untagged_payout_fundings",)
+    passing = ("pass_through",)
+    # Schema.
+    result.append(
+        ("reject-list-not-object", "a list that is an array", "[]", list_reject(schema), "default")
+    )
+    mutate("reject-list-missing-member", "a list without pass_through", schema, _drop(passing))
+    mutate(
+        "reject-list-extra-member",
+        "a member the contract does not define",
+        schema,
+        _set(("signature",), "A" * 86),
+    )
+    mutate(
+        "reject-list-schema-version", "another schema version", schema, _set(("schema_version",), 2)
+    )
+    mutate("reject-list-venue", "another venue", schema, _set(("venue",), "okx"))
+    mutate(
+        "reject-list-sandbox-without-marker",
+        "a sandbox list without the test marker",
+        schema,
+        _set(("test_marker",), False),
+    )
+    mutate(
+        "reject-list-live-with-marker",
+        "a live list with the test marker",
+        schema,
+        _set(("trading_mode",), "live"),
+    )
+    mutate(
+        "reject-list-refund-by-withdrawal",
+        "a refund that names a withdrawal",
+        schema,
+        _set((*refund, 0, "refund_cash_flow_id"), _withdraw(11)),
+    )
+    mutate(
+        "reject-list-reversed-deposit",
+        "a reversed payout that names a deposit",
+        schema,
+        _set((*refund, 0, "reversed_cash_flow_id"), _deposit(12)),
+    )
+    mutate(
+        "reject-list-refund-extra-member",
+        "a refund entry that names its payer",
+        schema,
+        _set((*refund, 1, "payer"), "123456789"),
+    )
+    mutate(
+        "reject-list-funding-by-pay",
+        "a funding transfer that names a Pay record",
+        schema,
+        _set((*funding, 0, "funding_cash_flow_id"), _pay(13)),
+    )
+    mutate(
+        "reject-list-funding-without-currency",
+        "a funding entry without its currency",
+        schema,
+        _drop((*funding, 0, "currency")),
+    )
+    mutate(
+        "reject-list-pass-through-without-cap",
+        "pass-through amounts without the idle cap",
+        schema,
+        _drop((*passing, "idle_cap")),
+    )
+    mutate(
+        "reject-list-currency-lowercase",
+        "a currency code in lower case",
+        schema,
+        _set((*funding, 0, "currency"), "usdt"),
+    )
+    mutate(
+        "reject-list-zero-payout-amount",
+        "a zero payout amount",
+        schema,
+        _set((*funding, 0, "payout_amount"), "0"),
+    )
+    mutate(
+        "reject-list-negative-amount",
+        "a negative pass-through amount",
+        schema,
+        _set((*passing, "amounts", 0, "amount"), "-1"),
+    )
+    mutate(
+        "reject-list-integer-amount",
+        "a payout amount written as a JSON integer",
+        schema,
+        _set((*funding, 0, "payout_amount"), 25),
+    )
+    mutate(
+        "reject-list-scale-29-cap",
+        "an idle cap with 29 fractional digits",
+        "decimal_out_of_range",
+        _set((*passing, "idle_cap"), "0." + "0" * 28 + "1"),
+    )
+    mutate(
+        "reject-list-non-shortest-instant",
+        "an instant with trailing fractional zeros",
+        schema,
+        _set(("as_of",), "2026-12-22T03:00:00.123000Z"),
+    )
+    mutate(
+        "reject-list-impossible-instant",
+        "a calendar day that does not exist",
+        schema,
+        _set(("as_of",), "2026-02-30T03:00:00Z"),
+        schema_admits=True,
+    )
+    mutate(
+        "reject-list-id-trailing-newline",
+        "an identifier followed by a newline",
+        schema,
+        _set((*funding, 0, "funding_cash_flow_id"), _sub(3) + "\n"),
+    )
+    mutate(
+        "reject-list-too-many-currencies",
+        "more pass-through currencies than allowed",
+        schema,
+        _set(
+            (*passing, "amounts"),
+            [{"currency": f"C{index:03d}", "amount": "0"} for index in range(65)],
+        ),
+    )
+    # Decimals.
+    text(
+        "reject-list-binary-float",
+        "a payout amount written as a binary float",
+        '"payout_amount":"25"',
+        '"payout_amount":25.0',
+        "binary_float",
+    )
+    mutate(
+        "reject-list-trailing-zero",
+        "a payout amount with a trailing fractional zero",
+        "non_canonical_decimal",
+        _set((*funding, 0, "payout_amount"), "25.0"),
+    )
+    mutate(
+        "reject-list-exponent",
+        "a payout amount written with an exponent",
+        "non_canonical_decimal",
+        _set((*funding, 0, "payout_amount"), "2.5E+1"),
+    )
+    mutate(
+        "reject-list-leading-zero-cap",
+        "an idle cap with a leading zero",
+        "non_canonical_decimal",
+        _set((*passing, "idle_cap"), "0100"),
+    )
+    mutate(
+        "reject-list-mantissa-above-2-96",
+        "a payout amount above 2**96 - 1",
+        "decimal_out_of_range",
+        _set((*funding, 0, "payout_amount"), str(2**96)),
+        schema_admits=True,
+    )
+    # Rules across fields.
+    mutate(
+        "reject-list-window-reversed",
+        "a window whose coverage_from follows its end",
+        invariant,
+        _set(("window", "coverage_from"), _render(_at(61))),
+        schema_admits=True,
+    )
+    mutate(
+        "reject-list-refunds-unordered",
+        "refunds out of identifier order",
+        invariant,
+        lambda value: value["reversal_refunds"].reverse(),
+        schema_admits=True,
+    )
+    mutate(
+        "reject-list-refund-repeated",
+        "one refund listed twice",
+        invariant,
+        _set((*refund, 1, "refund_cash_flow_id"), _deposit(1)),
+        schema_admits=True,
+    )
+    mutate(
+        "reject-list-reversed-repeated",
+        "one payout reversed by two refunds",
+        invariant,
+        _set((*refund, 1, "reversed_cash_flow_id"), _withdraw(9)),
+        schema_admits=True,
+    )
+    mutate(
+        "reject-list-refund-is-payout",
+        "a refund that is the payout it reverses",
+        invariant,
+        _set((*refund, 1, "reversed_cash_flow_id"), _pay(2)),
+        schema_admits=True,
+    )
+    mutate(
+        "reject-list-reversed-after-as-of",
+        "a reversed payout after the list's as_of",
+        invariant,
+        _set((*refund, 1, "reversed_balance_effective_at"), _render(_at(181))),
+        schema_admits=True,
+    )
+    mutate(
+        "reject-list-fundings-unordered",
+        "funding transfers out of identifier order",
+        invariant,
+        _set(
+            funding,
+            [
+                {"funding_cash_flow_id": _sub(5), "payout_amount": "1", "currency": USDT},
+                {"funding_cash_flow_id": _sub(4), "payout_amount": "1", "currency": USDT},
+            ],
+        ),
+        schema_admits=True,
+    )
+    mutate(
+        "reject-list-funding-repeated",
+        "one funding transfer listed twice",
+        invariant,
+        _set(
+            funding,
+            [
+                {"funding_cash_flow_id": _sub(4), "payout_amount": "1", "currency": USDT},
+                {"funding_cash_flow_id": _sub(4), "payout_amount": "2", "currency": USDT},
+            ],
+        ),
+        schema_admits=True,
+    )
+    mutate(
+        "reject-list-currencies-unordered",
+        "pass-through currencies out of order",
+        invariant,
+        lambda value: value["pass_through"]["amounts"].reverse(),
+        schema_admits=True,
+    )
+    mutate(
+        "reject-list-currency-repeated",
+        "one pass-through currency listed twice",
+        invariant,
+        _set((*passing, "amounts", 0, "currency"), USDT),
+        schema_admits=True,
+    )
+    mutate(
+        "reject-list-cutoff-after-window",
+        "a cutoff after the window's observed_through",
+        invariant,
+        _set((*passing, "cutoff"), _render(_at(61))),
+        schema_admits=True,
+    )
+    mutate(
+        "reject-list-cutoff-after-as-of",
+        "a cutoff after the list's as_of",
+        invariant,
+        _set(("as_of",), _render(_at(60))),
+        _set((*passing, "cutoff"), _render(_at(60) + timedelta(seconds=1))),
+        _set(("window", "observed_through"), _render(_at(61))),
+        schema_admits=True,
+    )
+    # Admission.
+    for vector_id, covers, edit in (
+        ("reject-list-other-tenant", "a list for another tenant", _set(("tenant_id",), "zeta")),
+        (
+            "reject-list-other-account",
+            "a list for another account",
+            _set(("account_id",), "80000000-0000-4000-8000-000000000009"),
+        ),
+        (
+            "reject-list-other-window",
+            "a list for another window",
+            _set(("window", "coverage_from"), _render(_at(0))),
+        ),
+    ):
+        value = copy.deepcopy(base)
+        edit(value)
+        result.append(
+            (
+                vector_id,
+                covers,
+                raw(value),
+                list_reject("registration_mismatch", "admission"),
+                "default",
+            )
+        )
+    result.append(
+        (
+            "reject-list-other-mode",
+            "a live list read by a sandbox observer",
+            raw(golden_list("live", scope=LIVE_LIST_SCOPE)),
+            list_reject("registration_mismatch", "admission"),
+            "default",
+        )
+    )
+    return result
+
+
+def list_vectors() -> list[dict[str, Any]]:
+    result = []
+    for vector_id, covers, value, request in _accepted_lists():
+        text = raw(value)
+        expected = list_accept(value)
+        if list_verdict(text, LIST_REQUESTS[request]) != expected:
+            raise RuntimeError(f"{vector_id}: the observer refuses the producer's list")
+        entry = {"id": vector_id, "origin": "producer-canonical", "covers": [covers]}
+        if request != "default":
+            entry["request"] = request
+        result.append({**entry, "raw": text, "expected": expected})
+    for vector_id, covers, text, expected, request in _rejected_lists():
+        stripped = {key: item for key, item in expected.items() if key != "schema_outcome"}
+        verdict = list_verdict(text, LIST_REQUESTS[request])
+        if verdict != stripped:
+            raise RuntimeError(f"{vector_id}: the observer reaches {verdict}, not {stripped}")
+        result.append(
+            {
+                "id": vector_id,
+                "origin": "mutation",
+                "covers": [covers],
+                "raw": text,
+                "expected": expected,
+            }
+        )
+    ids = [vector["id"] for vector in result]
+    if len(set(ids)) != len(ids):
+        raise RuntimeError("list vector ids repeat")
+    return result
+
+
+def list_vector_document() -> dict[str, Any]:
+    return {
+        "vector_set_version": 1,
+        "contract_id": COLLECTION_LIST_CONTRACT_ID,
+        "contract_revision": COLLECTION_LIST_CONTRACT_REVISION,
+        "companion_contract_id": CONTRACT_ID,
+        "canonicalization": CANONICALIZATION,
+        "digest": "sha256-hex",
+        "signature": "none under this contract",
+        "error_classes": list(LIST_ERROR_CLASSES),
+        "error_class_definitions": LIST_ERROR_CLASS_DEFINITIONS,
+        "stages": LIST_STAGES,
+        "stage_order": list(LIST_STAGES),
+        "schema_outcome": SCHEMA_OUTCOME,
+        "test_only": True,
+        "requests": LIST_REQUESTS,
+        "request_rule": (
+            "each vector is admitted against requests.default unless it names another; an "
+            "accepted vector's raw is the list's canonical JSON, and list_digest is its sha256"
+        ),
+        "vectors": list_vectors(),
+    }
+
+
 # ---- assets -----------------------------------------------------------------
 
 
@@ -1953,6 +2612,16 @@ def build_assets() -> dict[Path, bytes]:
         SEQUENCES_PATH: sequence_document(),
     }
     assets: dict[Path, bytes] = {path: _pretty(value) for path, value in objects.items()}
+    list_assets = {
+        LIST_SCHEMA_PATH: _pretty(payout_account_collection_list_schema()),
+        LIST_GOLDEN_PATH: _canonical(golden_list()),
+        LIST_VECTORS_PATH: _pretty(list_vector_document()),
+    }
+    list_roles = {
+        LIST_SCHEMA_PATH: "payout_account_collection_list_schema",
+        LIST_GOLDEN_PATH: "payout_account_collection_list_golden",
+        LIST_VECTORS_PATH: "payout_account_collection_list_conformance_vectors",
+    }
     roles = {
         SCHEMA_PATH: "payout_account_fact_batch_schema",
         GOLDEN_PATH: "payout_account_fact_batch_golden",
@@ -1987,6 +2656,23 @@ def build_assets() -> dict[Path, bytes]:
         "flow_kinds": {side: list(kinds) for side, kinds in FLOW_KINDS.items()},
         "rules": list(BATCH_RULES),
         "pending_verification": [dict(entry) for entry in PENDING_VERIFICATION],
+        "collection_list": {
+            "contract_id": COLLECTION_LIST_CONTRACT_ID,
+            "contract_revision": COLLECTION_LIST_CONTRACT_REVISION,
+            "direction": "the consumer produces the list; the observer decodes it",
+            "signature": "none under this contract; the consumer's signed read interface "
+            "carries the list",
+            "rules": list(COLLECTION_LIST_RULES),
+            "assets": [
+                {
+                    "role": list_roles[path],
+                    "path": str(path),
+                    "sha256": _sha256(payload),
+                    "size_bytes": len(payload),
+                }
+                for path, payload in list_assets.items()
+            ],
+        },
         "assets": [
             {
                 "role": roles[path],
@@ -1998,6 +2684,7 @@ def build_assets() -> dict[Path, bytes]:
         ],
     }
     assets[INDEX_PATH] = _pretty(index)
+    assets.update(list_assets)
     for path, payload in tuple(assets.items()):
         assets[path.with_name(path.name + ".sha256")] = _sidecar(path, payload)
     return assets

@@ -42,6 +42,7 @@ INTERNAL_SCHEMAS = frozenset(
         # A revisable first revision whose fields wait on venue verification; it
         # joins the public reference once a consumer accepts it.
         "payout_account_fact_batch_v1.schema.json",
+        "payout_account_collection_list_v1.schema.json",
     }
 )
 

@@ -1,0 +1,747 @@
+{
+  "vector_set_version": 1,
+  "contract_id": "alephain.custos.payout_account_collection_list.v1",
+  "contract_revision": 1,
+  "companion_contract_id": "alephain.custos.payout_account_fact_batch.v1",
+  "canonicalization": "utf8-json-sort-keys-compact-v1",
+  "digest": "sha256-hex",
+  "signature": "none under this contract",
+  "error_classes": [
+    "schema_violation",
+    "binary_float",
+    "non_canonical_decimal",
+    "decimal_out_of_range",
+    "invariant_violation",
+    "registration_mismatch"
+  ],
+  "error_class_definitions": {
+    "schema_violation": "a message the published schema refuses: a missing or forbidden member, a wrong type, a value outside its enum or pattern, a bound; also bytes that are not strict UTF-8 JSON, such as a byte order mark, another encoding or a lone surrogate",
+    "binary_float": "a JSON number where the contract carries a decimal string",
+    "non_canonical_decimal": "a decimal string in any spelling other than its one canonical form: no exponent, no leading zero before other digits, no trailing fractional zero, no negative zero",
+    "decimal_out_of_range": "a decimal the consumer cannot hold: a scale above 28 or a mantissa above 2**96 - 1",
+    "invariant_violation": "a list the schema admits but a rule across its fields refuses",
+    "registration_mismatch": "a list for another tenant, trading mode, account or venue than the observer is registered for, or for another window than the one it asked for"
+  },
+  "stages": {
+    "decode": "refused from the list bytes alone",
+    "admission": "refused by comparing the list with the observer's registration and the window it asked for"
+  },
+  "stage_order": [
+    "decode",
+    "admission"
+  ],
+  "schema_outcome": "present only on a vector refused at decode that the published schema admits: the schema states no rule across fields and digests, and a pattern cannot compare a mantissa with 2**96 - 1. Every other vector refused at decode is refused by the schema too; vectors refused at a later stage, and accepted vectors, pass it",
+  "test_only": true,
+  "requests": {
+    "default": {
+      "tenant_id": "acme",
+      "trading_mode": "sandbox",
+      "account_id": "80000000-0000-4000-8000-000000000001",
+      "venue": "binance",
+      "coverage_from": "2026-12-22T00:30:00Z",
+      "observed_through": "2026-12-22T01:00:00Z"
+    },
+    "live": {
+      "tenant_id": "acme",
+      "trading_mode": "live",
+      "account_id": "80000000-0000-4000-8000-000000000001",
+      "venue": "binance",
+      "coverage_from": "2026-12-22T00:30:00Z",
+      "observed_through": "2026-12-22T01:00:00Z"
+    },
+    "point": {
+      "tenant_id": "acme",
+      "trading_mode": "sandbox",
+      "account_id": "80000000-0000-4000-8000-000000000001",
+      "venue": "binance",
+      "coverage_from": "2026-12-22T01:00:00Z",
+      "observed_through": "2026-12-22T01:00:00Z"
+    }
+  },
+  "request_rule": "each vector is admitted against requests.default unless it names another; an accepted vector's raw is the list's canonical JSON, and list_digest is its sha256",
+  "vectors": [
+    {
+      "id": "accept-list-golden",
+      "origin": "producer-canonical",
+      "covers": [
+        "the golden list"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "accept",
+        "list_digest": "0c628e1a7168b47b89eab957f6fcfd8328c0336fe9a30814c9a106ccfc6e137d"
+      }
+    },
+    {
+      "id": "accept-list-empty",
+      "origin": "producer-canonical",
+      "covers": [
+        "nothing to collect and no pass-through amounts yet"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"1fe106be-fe36-4f55-8c3c-68c550ec93d3\",\"pass_through\":null,\"reversal_refunds\":[],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "accept",
+        "list_digest": "b33fb9ea6218047e76e899cf91622d04da5377b0d092da1a388985d391d530e1"
+      }
+    },
+    {
+      "id": "accept-list-live",
+      "origin": "producer-canonical",
+      "covers": [
+        "a live list carries no test marker"
+      ],
+      "request": "live",
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"349d6f96-56bf-43a3-9021-327be5bebe8f\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":false,\"trading_mode\":\"live\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "accept",
+        "list_digest": "c6ac395bc25e598fa5f1374afe52dfa83528be8d4ed2a7ab5dccfaf8f50628da"
+      }
+    },
+    {
+      "id": "accept-list-point-window",
+      "origin": "producer-canonical",
+      "covers": [
+        "a window whose coverage_from equals its observed_through"
+      ],
+      "request": "point",
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"c6d43eb8-5876-48fe-8662-30817e2abba7\",\"pass_through\":null,\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T01:00:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "accept",
+        "list_digest": "a691067e7e39025e725004b5e859af490eddb9d801792de4874adbf7c097bf32"
+      }
+    },
+    {
+      "id": "accept-list-cutoff-at-window-end",
+      "origin": "producer-canonical",
+      "covers": [
+        "a cutoff at the window's observed_through and a list read at that instant"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T01:00:00Z\",\"list_id\":\"4a8597ab-a004-4365-b6ed-27ea1735a046\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-22T01:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "accept",
+        "list_digest": "85327af82c7c4b1b46253f4b1e1c61d0df3d24f428c6ea3fedd06f3b9a75f03b"
+      }
+    },
+    {
+      "id": "accept-list-no-pass-through-currency",
+      "origin": "producer-canonical",
+      "covers": [
+        "pass-through amounts that list no currency, and a zero idle cap"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"cae8c447-0396-427b-ba04-6ea6849782f1\",\"pass_through\":{\"amounts\":[],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"0\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "accept",
+        "list_digest": "04bc889cfa4ebc4c6f7f91bfef9ce9e5c4790defd1eb83009504edf16d2a8ad6"
+      }
+    },
+    {
+      "id": "accept-list-reversed-at-as-of",
+      "origin": "producer-canonical",
+      "covers": [
+        "a reversed payout at the list's as_of"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"7581f901-8124-4e11-8bdc-f20244970f6a\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882883\",\"reversed_balance_effective_at\":\"2026-12-22T03:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:0000000000000000000000000000000a\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "accept",
+        "list_digest": "198726f2048357860e0e89b507b59a9a2e0ede45d45eba60e0a370eda245d3fc"
+      }
+    },
+    {
+      "id": "accept-list-extreme-decimals",
+      "origin": "producer-canonical",
+      "covers": [
+        "the largest payout amount and the finest pass-through amount"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"1b09bdc1-9781-4f33-b5f0-c2664ec2e0e9\",\"pass_through\":{\"amounts\":[{\"amount\":\"0.0000000000000000000000000001\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100.5\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDC\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000004\",\"payout_amount\":\"79228162514264337593543950335\"},{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000005\",\"payout_amount\":\"0.0000000000000000000000000001\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "accept",
+        "list_digest": "466c028b6c0236ed11a39f35719b1cd6aea0fb903274f2102876adab4849c11f"
+      }
+    },
+    {
+      "id": "accept-list-microsecond-instants",
+      "origin": "producer-canonical",
+      "covers": [
+        "instants written with three and six fractional digits"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00.123456Z\",\"list_id\":\"3bc32d4d-1496-4545-bf6b-45bcd4084175\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00.250Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "accept",
+        "list_digest": "fb0ed7fd6588d869975c2afa29d5ada688661e05532c4f4e38557eda6a205f13"
+      }
+    },
+    {
+      "id": "reject-list-not-object",
+      "origin": "mutation",
+      "covers": [
+        "a list that is an array"
+      ],
+      "raw": "[]",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "schema_violation",
+        "stage": "decode"
+      }
+    },
+    {
+      "id": "reject-list-missing-member",
+      "origin": "mutation",
+      "covers": [
+        "a list without pass_through"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "schema_violation",
+        "stage": "decode"
+      }
+    },
+    {
+      "id": "reject-list-extra-member",
+      "origin": "mutation",
+      "covers": [
+        "a member the contract does not define"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"signature\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "schema_violation",
+        "stage": "decode"
+      }
+    },
+    {
+      "id": "reject-list-schema-version",
+      "origin": "mutation",
+      "covers": [
+        "another schema version"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":2,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "schema_violation",
+        "stage": "decode"
+      }
+    },
+    {
+      "id": "reject-list-venue",
+      "origin": "mutation",
+      "covers": [
+        "another venue"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"okx\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "schema_violation",
+        "stage": "decode"
+      }
+    },
+    {
+      "id": "reject-list-sandbox-without-marker",
+      "origin": "mutation",
+      "covers": [
+        "a sandbox list without the test marker"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":false,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "schema_violation",
+        "stage": "decode"
+      }
+    },
+    {
+      "id": "reject-list-live-with-marker",
+      "origin": "mutation",
+      "covers": [
+        "a live list with the test marker"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"live\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "schema_violation",
+        "stage": "decode"
+      }
+    },
+    {
+      "id": "reject-list-refund-by-withdrawal",
+      "origin": "mutation",
+      "covers": [
+        "a refund that names a withdrawal"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:withdraw:0000000000000000000000000000000b\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "schema_violation",
+        "stage": "decode"
+      }
+    },
+    {
+      "id": "reject-list-reversed-deposit",
+      "origin": "mutation",
+      "covers": [
+        "a reversed payout that names a deposit"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:deposit:769800519366885388\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "schema_violation",
+        "stage": "decode"
+      }
+    },
+    {
+      "id": "reject-list-refund-extra-member",
+      "origin": "mutation",
+      "covers": [
+        "a refund entry that names its payer"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"payer\":\"123456789\",\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "schema_violation",
+        "stage": "decode"
+      }
+    },
+    {
+      "id": "reject-list-funding-by-pay",
+      "origin": "mutation",
+      "covers": [
+        "a funding transfer that names a Pay record"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:pay:M_P_715051042677882893\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "schema_violation",
+        "stage": "decode"
+      }
+    },
+    {
+      "id": "reject-list-funding-without-currency",
+      "origin": "mutation",
+      "covers": [
+        "a funding entry without its currency"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "schema_violation",
+        "stage": "decode"
+      }
+    },
+    {
+      "id": "reject-list-pass-through-without-cap",
+      "origin": "mutation",
+      "covers": [
+        "pass-through amounts without the idle cap"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "schema_violation",
+        "stage": "decode"
+      }
+    },
+    {
+      "id": "reject-list-currency-lowercase",
+      "origin": "mutation",
+      "covers": [
+        "a currency code in lower case"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"usdt\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "schema_violation",
+        "stage": "decode"
+      }
+    },
+    {
+      "id": "reject-list-zero-payout-amount",
+      "origin": "mutation",
+      "covers": [
+        "a zero payout amount"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"0\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "schema_violation",
+        "stage": "decode"
+      }
+    },
+    {
+      "id": "reject-list-negative-amount",
+      "origin": "mutation",
+      "covers": [
+        "a negative pass-through amount"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"-1\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "schema_violation",
+        "stage": "decode"
+      }
+    },
+    {
+      "id": "reject-list-integer-amount",
+      "origin": "mutation",
+      "covers": [
+        "a payout amount written as a JSON integer"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":25}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "schema_violation",
+        "stage": "decode"
+      }
+    },
+    {
+      "id": "reject-list-scale-29-cap",
+      "origin": "mutation",
+      "covers": [
+        "an idle cap with 29 fractional digits"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"0.00000000000000000000000000001\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "decimal_out_of_range",
+        "stage": "decode"
+      }
+    },
+    {
+      "id": "reject-list-non-shortest-instant",
+      "origin": "mutation",
+      "covers": [
+        "an instant with trailing fractional zeros"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00.123000Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "schema_violation",
+        "stage": "decode"
+      }
+    },
+    {
+      "id": "reject-list-impossible-instant",
+      "origin": "mutation",
+      "covers": [
+        "a calendar day that does not exist"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-02-30T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "schema_violation",
+        "stage": "decode",
+        "schema_outcome": "accept"
+      }
+    },
+    {
+      "id": "reject-list-id-trailing-newline",
+      "origin": "mutation",
+      "covers": [
+        "an identifier followed by a newline"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\\n\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "schema_violation",
+        "stage": "decode"
+      }
+    },
+    {
+      "id": "reject-list-too-many-currencies",
+      "origin": "mutation",
+      "covers": [
+        "more pass-through currencies than allowed"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"C000\"},{\"amount\":\"0\",\"currency\":\"C001\"},{\"amount\":\"0\",\"currency\":\"C002\"},{\"amount\":\"0\",\"currency\":\"C003\"},{\"amount\":\"0\",\"currency\":\"C004\"},{\"amount\":\"0\",\"currency\":\"C005\"},{\"amount\":\"0\",\"currency\":\"C006\"},{\"amount\":\"0\",\"currency\":\"C007\"},{\"amount\":\"0\",\"currency\":\"C008\"},{\"amount\":\"0\",\"currency\":\"C009\"},{\"amount\":\"0\",\"currency\":\"C010\"},{\"amount\":\"0\",\"currency\":\"C011\"},{\"amount\":\"0\",\"currency\":\"C012\"},{\"amount\":\"0\",\"currency\":\"C013\"},{\"amount\":\"0\",\"currency\":\"C014\"},{\"amount\":\"0\",\"currency\":\"C015\"},{\"amount\":\"0\",\"currency\":\"C016\"},{\"amount\":\"0\",\"currency\":\"C017\"},{\"amount\":\"0\",\"currency\":\"C018\"},{\"amount\":\"0\",\"currency\":\"C019\"},{\"amount\":\"0\",\"currency\":\"C020\"},{\"amount\":\"0\",\"currency\":\"C021\"},{\"amount\":\"0\",\"currency\":\"C022\"},{\"amount\":\"0\",\"currency\":\"C023\"},{\"amount\":\"0\",\"currency\":\"C024\"},{\"amount\":\"0\",\"currency\":\"C025\"},{\"amount\":\"0\",\"currency\":\"C026\"},{\"amount\":\"0\",\"currency\":\"C027\"},{\"amount\":\"0\",\"currency\":\"C028\"},{\"amount\":\"0\",\"currency\":\"C029\"},{\"amount\":\"0\",\"currency\":\"C030\"},{\"amount\":\"0\",\"currency\":\"C031\"},{\"amount\":\"0\",\"currency\":\"C032\"},{\"amount\":\"0\",\"currency\":\"C033\"},{\"amount\":\"0\",\"currency\":\"C034\"},{\"amount\":\"0\",\"currency\":\"C035\"},{\"amount\":\"0\",\"currency\":\"C036\"},{\"amount\":\"0\",\"currency\":\"C037\"},{\"amount\":\"0\",\"currency\":\"C038\"},{\"amount\":\"0\",\"currency\":\"C039\"},{\"amount\":\"0\",\"currency\":\"C040\"},{\"amount\":\"0\",\"currency\":\"C041\"},{\"amount\":\"0\",\"currency\":\"C042\"},{\"amount\":\"0\",\"currency\":\"C043\"},{\"amount\":\"0\",\"currency\":\"C044\"},{\"amount\":\"0\",\"currency\":\"C045\"},{\"amount\":\"0\",\"currency\":\"C046\"},{\"amount\":\"0\",\"currency\":\"C047\"},{\"amount\":\"0\",\"currency\":\"C048\"},{\"amount\":\"0\",\"currency\":\"C049\"},{\"amount\":\"0\",\"currency\":\"C050\"},{\"amount\":\"0\",\"currency\":\"C051\"},{\"amount\":\"0\",\"currency\":\"C052\"},{\"amount\":\"0\",\"currency\":\"C053\"},{\"amount\":\"0\",\"currency\":\"C054\"},{\"amount\":\"0\",\"currency\":\"C055\"},{\"amount\":\"0\",\"currency\":\"C056\"},{\"amount\":\"0\",\"currency\":\"C057\"},{\"amount\":\"0\",\"currency\":\"C058\"},{\"amount\":\"0\",\"currency\":\"C059\"},{\"amount\":\"0\",\"currency\":\"C060\"},{\"amount\":\"0\",\"currency\":\"C061\"},{\"amount\":\"0\",\"currency\":\"C062\"},{\"amount\":\"0\",\"currency\":\"C063\"},{\"amount\":\"0\",\"currency\":\"C064\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "schema_violation",
+        "stage": "decode"
+      }
+    },
+    {
+      "id": "reject-list-binary-float",
+      "origin": "mutation",
+      "covers": [
+        "a payout amount written as a binary float"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":25.0}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "binary_float",
+        "stage": "decode"
+      }
+    },
+    {
+      "id": "reject-list-trailing-zero",
+      "origin": "mutation",
+      "covers": [
+        "a payout amount with a trailing fractional zero"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25.0\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "non_canonical_decimal",
+        "stage": "decode"
+      }
+    },
+    {
+      "id": "reject-list-exponent",
+      "origin": "mutation",
+      "covers": [
+        "a payout amount written with an exponent"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"2.5E+1\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "non_canonical_decimal",
+        "stage": "decode"
+      }
+    },
+    {
+      "id": "reject-list-leading-zero-cap",
+      "origin": "mutation",
+      "covers": [
+        "an idle cap with a leading zero"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"0100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "non_canonical_decimal",
+        "stage": "decode"
+      }
+    },
+    {
+      "id": "reject-list-mantissa-above-2-96",
+      "origin": "mutation",
+      "covers": [
+        "a payout amount above 2**96 - 1"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"79228162514264337593543950336\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "decimal_out_of_range",
+        "stage": "decode",
+        "schema_outcome": "accept"
+      }
+    },
+    {
+      "id": "reject-list-window-reversed",
+      "origin": "mutation",
+      "covers": [
+        "a window whose coverage_from follows its end"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T01:01:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "invariant_violation",
+        "stage": "decode",
+        "schema_outcome": "accept"
+      }
+    },
+    {
+      "id": "reject-list-refunds-unordered",
+      "origin": "mutation",
+      "covers": [
+        "refunds out of identifier order"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"},{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "invariant_violation",
+        "stage": "decode",
+        "schema_outcome": "accept"
+      }
+    },
+    {
+      "id": "reject-list-refund-repeated",
+      "origin": "mutation",
+      "covers": [
+        "one refund listed twice"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "invariant_violation",
+        "stage": "decode",
+        "schema_outcome": "accept"
+      }
+    },
+    {
+      "id": "reject-list-reversed-repeated",
+      "origin": "mutation",
+      "covers": [
+        "one payout reversed by two refunds"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "invariant_violation",
+        "stage": "decode",
+        "schema_outcome": "accept"
+      }
+    },
+    {
+      "id": "reject-list-refund-is-payout",
+      "origin": "mutation",
+      "covers": [
+        "a refund that is the payout it reverses"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882882\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "invariant_violation",
+        "stage": "decode",
+        "schema_outcome": "accept"
+      }
+    },
+    {
+      "id": "reject-list-reversed-after-as-of",
+      "origin": "mutation",
+      "covers": [
+        "a reversed payout after the list's as_of"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-22T03:01:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "invariant_violation",
+        "stage": "decode",
+        "schema_outcome": "accept"
+      }
+    },
+    {
+      "id": "reject-list-fundings-unordered",
+      "origin": "mutation",
+      "covers": [
+        "funding transfers out of identifier order"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000005\",\"payout_amount\":\"1\"},{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000004\",\"payout_amount\":\"1\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "invariant_violation",
+        "stage": "decode",
+        "schema_outcome": "accept"
+      }
+    },
+    {
+      "id": "reject-list-funding-repeated",
+      "origin": "mutation",
+      "covers": [
+        "one funding transfer listed twice"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000004\",\"payout_amount\":\"1\"},{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000004\",\"payout_amount\":\"2\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "invariant_violation",
+        "stage": "decode",
+        "schema_outcome": "accept"
+      }
+    },
+    {
+      "id": "reject-list-currencies-unordered",
+      "origin": "mutation",
+      "covers": [
+        "pass-through currencies out of order"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDT\"},{\"amount\":\"0\",\"currency\":\"USDC\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "invariant_violation",
+        "stage": "decode",
+        "schema_outcome": "accept"
+      }
+    },
+    {
+      "id": "reject-list-currency-repeated",
+      "origin": "mutation",
+      "covers": [
+        "one pass-through currency listed twice"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDT\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "invariant_violation",
+        "stage": "decode",
+        "schema_outcome": "accept"
+      }
+    },
+    {
+      "id": "reject-list-cutoff-after-window",
+      "origin": "mutation",
+      "covers": [
+        "a cutoff after the window's observed_through"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-22T01:01:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "invariant_violation",
+        "stage": "decode",
+        "schema_outcome": "accept"
+      }
+    },
+    {
+      "id": "reject-list-cutoff-after-as-of",
+      "origin": "mutation",
+      "covers": [
+        "a cutoff after the list's as_of"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T01:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-22T01:00:01Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:01:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "invariant_violation",
+        "stage": "decode",
+        "schema_outcome": "accept"
+      }
+    },
+    {
+      "id": "reject-list-other-tenant",
+      "origin": "mutation",
+      "covers": [
+        "a list for another tenant"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"zeta\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "registration_mismatch",
+        "stage": "admission"
+      }
+    },
+    {
+      "id": "reject-list-other-account",
+      "origin": "mutation",
+      "covers": [
+        "a list for another account"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000009\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "registration_mismatch",
+        "stage": "admission"
+      }
+    },
+    {
+      "id": "reject-list-other-window",
+      "origin": "mutation",
+      "covers": [
+        "a list for another window"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"a00c376d-0405-4fc0-b8a1-32b6e357f8ee\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":true,\"trading_mode\":\"sandbox\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:00:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "registration_mismatch",
+        "stage": "admission"
+      }
+    },
+    {
+      "id": "reject-list-other-mode",
+      "origin": "mutation",
+      "covers": [
+        "a live list read by a sandbox observer"
+      ],
+      "raw": "{\"account_id\":\"80000000-0000-4000-8000-000000000001\",\"as_of\":\"2026-12-22T03:00:00Z\",\"list_id\":\"349d6f96-56bf-43a3-9021-327be5bebe8f\",\"pass_through\":{\"amounts\":[{\"amount\":\"0\",\"currency\":\"USDC\"},{\"amount\":\"0\",\"currency\":\"USDT\"}],\"cutoff\":\"2026-12-21T23:00:00Z\",\"idle_cap\":\"100\"},\"reversal_refunds\":[{\"refund_cash_flow_id\":\"binance:deposit:769800519366885377\",\"reversed_balance_effective_at\":\"2026-12-21T00:00:00Z\",\"reversed_cash_flow_id\":\"binance:withdraw:00000000000000000000000000000009\"},{\"refund_cash_flow_id\":\"binance:pay:M_P_715051042677882882\",\"reversed_balance_effective_at\":\"2026-12-21T12:00:00Z\",\"reversed_cash_flow_id\":\"binance:pay:M_P_715051042677882889\"}],\"schema_version\":1,\"tenant_id\":\"acme\",\"test_marker\":false,\"trading_mode\":\"live\",\"untagged_payout_fundings\":[{\"currency\":\"USDT\",\"funding_cash_flow_id\":\"binance:sub_transfer:900000003\",\"payout_amount\":\"25\"}],\"venue\":\"binance\",\"window\":{\"coverage_from\":\"2026-12-22T00:30:00Z\",\"observed_through\":\"2026-12-22T01:00:00Z\"}}",
+      "expected": {
+        "outcome": "reject",
+        "error_class": "registration_mismatch",
+        "stage": "admission"
+      }
+    }
+  ]
+}

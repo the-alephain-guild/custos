@@ -64,6 +64,12 @@ PAYOUT_ACCOUNT_FACT_VECTORS = "docs/authority/conformance/payout-account-fact-ba
 PAYOUT_ACCOUNT_FACT_SEQUENCES = (
     "docs/authority/conformance/payout-account-fact-batch-v1.sequences.json"
 )
+PAYOUT_ACCOUNT_LIST_SCHEMA = (
+    "docs/gateway-contract/v1/payout_account_collection_list_v1.schema.json"
+)
+PAYOUT_ACCOUNT_LIST_VECTORS = (
+    "docs/authority/conformance/payout-account-collection-list-v1.vectors.json"
+)
 
 CONTRACTS = (
     Contract(
@@ -178,6 +184,20 @@ CONTRACTS = (
             PAYOUT_ACCOUNT_FACT_VECTORS + ".sha256",
             PAYOUT_ACCOUNT_FACT_SEQUENCES,
             PAYOUT_ACCOUNT_FACT_SEQUENCES + ".sha256",
+        ),
+    ),
+    # The list the consumer hands the payout observer each window. It belongs to
+    # the payout-account fact contract above; it has its own id because one
+    # contract id carries one schema here.
+    Contract(
+        contract_id="alephain.custos.payout_account_collection_list.v1",
+        schema_path=PAYOUT_ACCOUNT_LIST_SCHEMA,
+        vectors_path=PAYOUT_ACCOUNT_LIST_VECTORS,
+        assets=(
+            PAYOUT_ACCOUNT_LIST_SCHEMA,
+            "docs/authority/payout-account-collection-list-golden-v1.json",
+            PAYOUT_ACCOUNT_LIST_VECTORS,
+            PAYOUT_ACCOUNT_LIST_VECTORS + ".sha256",
         ),
     ),
     Contract(

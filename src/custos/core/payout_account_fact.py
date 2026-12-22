@@ -18,12 +18,24 @@ JSON Schema, the window and batch builders, the signing preimage, the subject an
 stream key, and the decode checks a consumer must also apply. It is not a
 collector; reading the venue is a separate component.
 
+The list the consumer hands the observer each window, what the observer
+collects with it, is part of the same contract and is published here under the
+companion id ``alephain.custos.payout_account_collection_list.v1``: the
+reversal refunds to collect with the payouts they reverse, the intent
+``payout_amount`` of each funding transfer whose payout is an untagged Pay
+outflow, and the per-currency pass-through amounts with their cutoff C and the
+idle cap of the master balance check. The consumer produces the list and the
+observer decodes it as strictly as the consumer decodes a batch. The list is
+not signed under this contract: the consumer's signed read interface carries
+it. The revision tooling carries one schema per contract id, hence the second
+id; both are revision 1 and change together.
+
 The contract is a first revision and is expected to change. Several fields
 depend on live venue verifications that have not run yet (``T2`` to ``T8``: how
 transfer identifiers match across the two sides, whether a withdrawal's balance
 effect is taken at apply or completion time, how a failed withdrawal is
 refunded, what a Pay record carries, how accounts are identified, and what the
-read-only keys can read), and two booleans depend on decisions still pending.
+read-only keys can read). No field waits on a decision any more.
 ``PENDING_VERIFICATION`` lists every such field with the question it waits on;
 the schema descriptions say the same per field. A verification that changes a
 pattern, an enum or a rule raises the contract revision.
@@ -33,11 +45,6 @@ Known limitations of revision 1:
 - A window carries at most ``MAX_FLOWS_PER_WINDOW`` (2000) flows, and a reattest
   batch carries exactly one window, so a reattest across a long revoked span
   that has more flows than that cannot be reported in one window yet.
-- The list the consumer hands the observer each window (the reversal refund
-  ids to collect, the intent ``payout_amount`` of each UID funding transfer, and
-  the pass-through amounts with their cutoff C) is not part of this contract:
-  crucible defines it in its slice 5, and this contract only reports what the
-  observer found with it.
 """
 
 from __future__ import annotations
@@ -272,7 +279,7 @@ FLOW_KIND_RULES: Final[tuple[FlowKindRule, ...]] = (
         ("funding_cash_flow_id",),
         "an untagged master Pay outflow recognised as a payout: the first one after the "
         "named funding transfer, in its currency, whose amount equals the intent payout "
-        "amount the consumer listed for that transfer",
+        "amount the collection list names for that transfer",
     ),
     FlowKindRule(
         "master",
@@ -286,7 +293,7 @@ FLOW_KIND_RULES: Final[tuple[FlowKindRule, ...]] = (
         "reversal_refund_in",
         ("deposit", "pay"),
         ("reversed_cash_flow_id", "refund_source"),
-        "a master inflow the consumer listed as the refund of a reversed payout",
+        "a master inflow the collection list names as the refund of a reversed payout",
     ),
 )
 FLOW_KINDS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
@@ -294,7 +301,8 @@ FLOW_KINDS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
 )
 _RULES: Final = {(rule.side, rule.kind): rule for rule in FLOW_KIND_RULES}
 
-# Fields whose format or meaning waits on a venue verification or a decision.
+# Fields whose format or meaning waits on a venue verification, on alignment
+# with the payout service or on venue documentation.
 # The consumer may rely on the shape today; a verification that changes it raises
 # the contract revision.
 PENDING_VERIFICATION: Final[tuple[Mapping[str, str], ...]] = tuple(
@@ -913,13 +921,13 @@ def _refuse_lone_surrogates(value: Any) -> None:
             stack.extend(item)
 
 
-def decode_payout_account_fact_batch(raw: str | bytes) -> dict[str, Any]:
-    """Parse batch bytes, refusing binary floats and repeated members, then validate.
+def _read_strict_json(raw: str | bytes, what: str) -> Any:
+    """Parse contract bytes, refusing binary floats, repeated members and bad text.
 
     Bytes must be strict UTF-8 without a byte order mark; ``json.loads`` alone
     would also take UTF-16, UTF-32 and a UTF-8 BOM. A lone surrogate, raw or
-    written as an escape, is refused: it has no UTF-8 encoding, so the batch
-    could not be canonicalized or signed.
+    written as an escape, is refused: it has no UTF-8 encoding, so the value
+    could not be canonicalized.
     """
 
     if isinstance(raw, (bytes, bytearray)):
@@ -927,19 +935,19 @@ def decode_payout_account_fact_batch(raw: str | bytes) -> dict[str, Any]:
             text = bytes(raw).decode("utf-8")
         except UnicodeDecodeError as exc:
             raise PayoutAccountFactContractError(
-                "schema_violation", f"batch bytes are not UTF-8: {exc.reason}"
+                "schema_violation", f"{what} bytes are not UTF-8: {exc.reason}"
             ) from exc
     elif isinstance(raw, str):
         text = raw
     else:
-        raise PayoutAccountFactContractError("schema_violation", "a batch is text or bytes")
+        raise PayoutAccountFactContractError("schema_violation", f"a {what} is text or bytes")
     if text.startswith("\ufeff"):
-        raise PayoutAccountFactContractError("schema_violation", "batch starts with a BOM")
+        raise PayoutAccountFactContractError("schema_violation", f"{what} starts with a BOM")
     if _LONE_SURROGATE.search(text):
-        raise PayoutAccountFactContractError("schema_violation", "batch holds a lone surrogate")
+        raise PayoutAccountFactContractError("schema_violation", f"{what} holds a lone surrogate")
 
     def refuse_float(text: str) -> Any:
-        raise PayoutAccountFactContractError("binary_float", f"binary float {text} in batch")
+        raise PayoutAccountFactContractError("binary_float", f"binary float {text} in {what}")
 
     def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
@@ -964,6 +972,13 @@ def decode_payout_account_fact_batch(raw: str | bytes) -> dict[str, Any]:
             raise
         raise PayoutAccountFactContractError("schema_violation", f"not JSON: {exc}") from exc
     _refuse_lone_surrogates(value)
+    return value
+
+
+def decode_payout_account_fact_batch(raw: str | bytes) -> dict[str, Any]:
+    """Parse batch bytes strictly (see ``_read_strict_json``), then validate."""
+
+    value = _read_strict_json(raw, "batch")
     validate_payout_account_fact_batch(value)
     return value
 
@@ -1032,23 +1047,7 @@ def validate_payout_account_fact_batch(batch: Any) -> None:
 
     if not isinstance(batch, dict):
         raise PayoutAccountFactContractError("schema_violation", "a batch is a JSON object")
-    for path, text, positive in _decimal_fields(batch):
-        if isinstance(text, str):
-            try:
-                Decimal(text)
-            except InvalidOperation:
-                continue
-            try:
-                check_decimal(text, path, positive=positive)
-            except PayoutAccountFactContractError as exc:
-                if exc.error_class != "schema_violation":
-                    raise
-    error = best_match(schema_validator().iter_errors(batch))
-    if error is not None:
-        location = "$" + "".join(f"[{part!r}]" for part in error.absolute_path)
-        raise PayoutAccountFactContractError(
-            "schema_violation", f"{location}: {error.message[:300]}"
-        )
+    _check_decimals_then_schema(batch, _decimal_fields(batch), schema_validator())
     if batch["payload_digest"] != payload_digest(batch["facts"]):
         raise PayoutAccountFactContractError(
             "digest_mismatch", "payload_digest differs from the facts"
@@ -1369,14 +1368,15 @@ def payout_account_fact_batch_schema() -> dict[str, Any]:
             "pattern": r"^[A-Za-z0-9_-]{1,64}$",
         },
         "funding_cash_flow_id": {
-            "description": "The funding transfer this untagged payout follows; the consumer "
-            "listed that transfer with the intent payout amount the row's amount equals."
+            "description": "The funding transfer this untagged payout follows; the collection "
+            "list named that transfer with the intent payout amount the row's amount equals."
             + _pending("T5"),
             "type": "string",
             "pattern": ID_SOURCE_PATTERNS["sub_transfer"],
         },
         "reversed_cash_flow_id": {
-            "description": "The payout this listed refund reverses, as the consumer listed it.",
+            "description": "The payout this listed refund reverses, as the collection list "
+            "names it.",
             "type": "string",
             "pattern": rf"^binance:(?:withdraw|pay):{_VENUE_ID}$",
         },
@@ -1595,15 +1595,16 @@ def payout_account_fact_batch_schema() -> dict[str, Any]:
                         "properties": {
                             "status": {
                                 "description": "unknown when the observer lost its reading "
-                                "before it could compare, or could not compare because the "
-                                "master side of the window is incomplete; evaluated only on a "
+                                "before it could compare, could not compare because the "
+                                "master side of the window is incomplete, or the collection "
+                                "list carried no pass-through amounts; evaluated only on a "
                                 "complete master side.",
                                 "enum": list(BALANCE_CHECK_STATUSES),
                             },
                             "pass_through_cutoff": {
                                 "description": "The cutoff of the pass-through amount the "
-                                "consumer supplied, from which the observer carried it forward "
-                                "to observed_through.",
+                                "collection list supplied, from which the observer carried it "
+                                "forward to observed_through.",
                                 **nullable_timestamp,
                             },
                             "balance_not_below_pass_through": {
@@ -1614,12 +1615,13 @@ def payout_account_fact_batch_schema() -> dict[str, Any]:
                             "balance_within_idle_cap": {
                                 "description": "The master's balance is at most the "
                                 "pass-through amount plus idle_cap, USDT and USDC counted one "
-                                "to one; false is an idle-balance excess. Present whenever the check is evaluated.",
+                                "to one; false is an idle-balance excess; present whenever "
+                                "the check is evaluated.",
                                 "type": ["boolean", "null"],
                             },
                             "idle_cap": {
-                                "description": "The cap the upper bound used, as configured "
-                                "for the master account; present whenever the check is "
+                                "description": "The cap the upper bound used, as the "
+                                "collection list supplied it; present whenever the check is "
                                 "evaluated.",
                                 "oneOf": [{"$ref": "#/$defs/unsigned_decimal"}, {"type": "null"}],
                             },
@@ -1823,3 +1825,479 @@ BATCH_RULES: Final[tuple[str, ...]] = (
     "is not later than observed_through, the lower-bound result, the upper-bound result and "
     "idle_cap",
 )
+
+
+# ---- the collection list ----------------------------------------------------
+#
+# Once per observation window the consumer hands the observer a read-only list
+# of what to collect on the master side beyond the tagged payouts: the refunds
+# of reversed payouts, the payout amount of each funding transfer whose payout
+# is an untagged Pay outflow, and the pass-through amounts the master balance
+# check starts from. The consumer produces the list and the observer consumes
+# it, the other way round from the batch, so the observer refuses a malformed
+# list as strictly as the consumer refuses a malformed batch. The list is not
+# signed under this contract: the consumer's signed read interface carries it,
+# and that interface's signature covers the list's canonical bytes.
+
+COLLECTION_LIST_CONTRACT_ID: Final = "alephain.custos.payout_account_collection_list.v1"
+COLLECTION_LIST_CONTRACT_REVISION: Final = 1
+COLLECTION_LIST_SCHEMA_VERSION: Final = 1
+MAX_LIST_ENTRIES: Final = MAX_FLOWS_PER_WINDOW
+MAX_LIST_CURRENCIES: Final = 64
+LISTED_REFUND_PATTERN: Final = rf"^binance:(?:deposit|pay):{_VENUE_ID}$"
+LISTED_REVERSED_PATTERN: Final = rf"^binance:(?:withdraw|pay):{_VENUE_ID}$"
+COLLECTION_LIST_SCOPE_FIELDS: Final = ("tenant_id", "trading_mode", "account_id", "venue")
+
+
+@dataclass(frozen=True, slots=True)
+class ListedReversalRefund:
+    """A refund a reversed receipt named that the consumer has not matched yet."""
+
+    refund_cash_flow_id: str
+    reversed_cash_flow_id: str
+    # The venue instant of the payout it reverses; the observer reads the
+    # master's inflows from there, so a refund made before it was listed is found.
+    reversed_balance_effective_at: datetime
+
+    def wire(self) -> dict[str, Any]:
+        return {
+            "refund_cash_flow_id": self.refund_cash_flow_id,
+            "reversed_cash_flow_id": self.reversed_cash_flow_id,
+            "reversed_balance_effective_at": render_timestamp(self.reversed_balance_effective_at),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ListedPayoutFunding:
+    """A funding transfer whose payout is an untagged Pay outflow of the master."""
+
+    funding_cash_flow_id: str
+    # The intent's payout amount: the observer takes the first master Pay
+    # outflow after the transfer, in this currency, whose amount equals it.
+    payout_amount: Decimal
+    currency: str
+
+    def wire(self) -> dict[str, Any]:
+        return {
+            "funding_cash_flow_id": self.funding_cash_flow_id,
+            "payout_amount": render_decimal(self.payout_amount),
+            "currency": self.currency,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ListedPassThrough:
+    """The pass-through amounts at the consumer's cutoff, and the idle cap."""
+
+    cutoff: datetime
+    amounts: Mapping[str, Decimal]
+    idle_cap: Decimal
+
+    def wire(self) -> dict[str, Any]:
+        return {
+            "cutoff": render_timestamp(self.cutoff),
+            "amounts": _balances(self.amounts),
+            "idle_cap": render_decimal(self.idle_cap),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CollectionListScope:
+    """The payout account a list is for, as the observer is registered for it."""
+
+    tenant_id: str
+    trading_mode: str
+    account_id: UUID
+    venue: str = VENUE
+
+    @property
+    def test_marker(self) -> bool:
+        return self.trading_mode != "live"
+
+
+def payout_account_collection_list(
+    *,
+    scope: CollectionListScope,
+    list_id: UUID,
+    as_of: datetime,
+    coverage_from: datetime,
+    observed_through: datetime,
+    reversal_refunds: Iterable[ListedReversalRefund] = (),
+    payout_fundings: Iterable[ListedPayoutFunding] = (),
+    pass_through: ListedPassThrough | None = None,
+) -> dict[str, Any]:
+    """Build one list; entries are ordered here, and the result passes every decode check."""
+
+    value = {
+        "schema_version": COLLECTION_LIST_SCHEMA_VERSION,
+        "list_id": str(list_id),
+        "tenant_id": scope.tenant_id,
+        "trading_mode": scope.trading_mode,
+        "test_marker": scope.test_marker,
+        "account_id": str(scope.account_id),
+        "venue": scope.venue,
+        "as_of": render_timestamp(as_of),
+        "window": {
+            "coverage_from": render_timestamp(coverage_from),
+            "observed_through": render_timestamp(observed_through),
+        },
+        "reversal_refunds": sorted(
+            (entry.wire() for entry in reversal_refunds),
+            key=lambda entry: entry["refund_cash_flow_id"],
+        ),
+        "untagged_payout_fundings": sorted(
+            (entry.wire() for entry in payout_fundings),
+            key=lambda entry: entry["funding_cash_flow_id"],
+        ),
+        "pass_through": None if pass_through is None else pass_through.wire(),
+    }
+    validate_payout_account_collection_list(value)
+    return value
+
+
+def decode_payout_account_collection_list(raw: str | bytes) -> dict[str, Any]:
+    """Parse list bytes as strictly as a batch's, then validate."""
+
+    value = _read_strict_json(raw, "list")
+    validate_payout_account_collection_list(value)
+    return value
+
+
+@lru_cache(maxsize=1)
+def collection_list_schema_validator() -> Any:
+    """The published list schema checked with ECMA-262 pattern semantics."""
+
+    return _EcmaPatternValidator(payout_account_collection_list_schema())
+
+
+def _list_decimal_fields(value: Mapping[str, Any]) -> Iterable[tuple[str, object, bool]]:
+    fundings = value.get("untagged_payout_fundings")
+    for index, entry in enumerate(fundings if isinstance(fundings, list) else []):
+        if isinstance(entry, dict) and "payout_amount" in entry:
+            yield f"$.untagged_payout_fundings[{index}].payout_amount", entry["payout_amount"], True
+    pass_through = value.get("pass_through")
+    if isinstance(pass_through, dict):
+        amounts = pass_through.get("amounts")
+        for index, item in enumerate(amounts if isinstance(amounts, list) else []):
+            if isinstance(item, dict) and "amount" in item:
+                yield f"$.pass_through.amounts[{index}].amount", item["amount"], False
+        if "idle_cap" in pass_through:
+            yield "$.pass_through.idle_cap", pass_through["idle_cap"], False
+
+
+def _check_decimals_then_schema(
+    value: Any, fields: Iterable[tuple[str, object, bool]], validator: Any
+) -> None:
+    for path, text, positive in fields:
+        if isinstance(text, str):
+            try:
+                Decimal(text)
+            except InvalidOperation:
+                continue
+            try:
+                check_decimal(text, path, positive=positive)
+            except PayoutAccountFactContractError as exc:
+                if exc.error_class != "schema_violation":
+                    raise
+    error = best_match(validator.iter_errors(value))
+    if error is not None:
+        location = "$" + "".join(f"[{part!r}]" for part in error.absolute_path)
+        raise PayoutAccountFactContractError(
+            "schema_violation", f"{location}: {error.message[:300]}"
+        )
+
+
+def validate_payout_account_collection_list(value: Any) -> None:
+    """Every decode check of a list: decimals, schema, then the cross-field rules."""
+
+    if not isinstance(value, dict):
+        raise PayoutAccountFactContractError("schema_violation", "a list is a JSON object")
+    _check_decimals_then_schema(
+        value, _list_decimal_fields(value), collection_list_schema_validator()
+    )
+    as_of = parse_timestamp(value["as_of"], "$.as_of")
+    window = value["window"]
+    coverage_from = parse_timestamp(window["coverage_from"], "$.window.coverage_from")
+    through = parse_timestamp(window["observed_through"], "$.window.observed_through")
+    _invariant(coverage_from <= through, "window.coverage_from must not follow observed_through")
+    refunds = value["reversal_refunds"]
+    refund_ids = [entry["refund_cash_flow_id"] for entry in refunds]
+    _invariant(
+        refund_ids == sorted(set(refund_ids)),
+        "reversal_refunds must be ordered by refund_cash_flow_id without repeats",
+    )
+    reversed_ids = [entry["reversed_cash_flow_id"] for entry in refunds]
+    _invariant(
+        len(set(reversed_ids)) == len(reversed_ids),
+        "a reversed payout is listed with one refund",
+    )
+    for index, entry in enumerate(refunds):
+        path = f"reversal_refunds[{index}]"
+        _invariant(
+            entry["refund_cash_flow_id"] != entry["reversed_cash_flow_id"],
+            f"{path}: a refund is not the payout it reverses",
+        )
+        reversed_at = parse_timestamp(entry["reversed_balance_effective_at"], path)
+        _invariant(reversed_at <= as_of, f"{path}: the reversed payout follows the list's as_of")
+    funding_ids = [entry["funding_cash_flow_id"] for entry in value["untagged_payout_fundings"]]
+    _invariant(
+        funding_ids == sorted(set(funding_ids)),
+        "untagged_payout_fundings must be ordered by funding_cash_flow_id without repeats",
+    )
+    pass_through = value["pass_through"]
+    if pass_through is not None:
+        currencies = [item["currency"] for item in pass_through["amounts"]]
+        _invariant(
+            currencies == sorted(set(currencies)),
+            "pass_through.amounts must be ordered by currency without repeats",
+        )
+        cutoff = parse_timestamp(pass_through["cutoff"], "$.pass_through.cutoff")
+        _invariant(cutoff <= through, "pass_through.cutoff follows the window's observed_through")
+        _invariant(cutoff <= as_of, "pass_through.cutoff follows the list's as_of")
+
+
+def check_collection_list_scope(
+    value: Mapping[str, Any],
+    scope: CollectionListScope,
+    *,
+    coverage_from: datetime,
+    observed_through: datetime,
+) -> None:
+    """Admission: the list names the observer's own account and the window it asked for."""
+
+    expected = {
+        "tenant_id": scope.tenant_id,
+        "trading_mode": scope.trading_mode,
+        "account_id": str(scope.account_id),
+        "venue": scope.venue,
+    }
+    for field in COLLECTION_LIST_SCOPE_FIELDS:
+        if value[field] != expected[field]:
+            raise PayoutAccountFactContractError(
+                "registration_mismatch",
+                f"{field} differs from the observer's registration",
+                stage="admission",
+            )
+    window = value["window"]
+    if window != {
+        "coverage_from": render_timestamp(coverage_from),
+        "observed_through": render_timestamp(observed_through),
+    }:
+        raise PayoutAccountFactContractError(
+            "registration_mismatch",
+            "the list is for another window than the one asked for",
+            stage="admission",
+        )
+
+
+COLLECTION_LIST_RULES: Final[tuple[str, ...]] = (
+    "window.coverage_from is not later than window.observed_through",
+    "reversal_refunds are ordered by refund_cash_flow_id without repeats; a reversed payout "
+    "is listed once; a refund differs from the payout it reverses; a reversed payout's "
+    "reversed_balance_effective_at is not later than as_of",
+    "untagged_payout_fundings are ordered by funding_cash_flow_id without repeats",
+    "pass_through.amounts are ordered by currency without repeats; pass_through.cutoff is "
+    "not later than window.observed_through nor than as_of",
+)
+
+
+def payout_account_collection_list_schema() -> dict[str, Any]:
+    """The published JSON Schema (draft 2020-12) of a collection list."""
+
+    uuid = {"$ref": "#/$defs/uuid"}
+    timestamp = {"$ref": "#/$defs/timestamp"}
+    currency = {"$ref": "#/$defs/currency"}
+    batch_defs = payout_account_fact_batch_schema()["$defs"]
+    refund = {
+        "description": "A refund a reversed receipt named that the consumer has not matched "
+        "yet. The observer collects the master inflow of this id, and no other unlisted "
+        "inflow.",
+        "type": "object",
+        "additionalProperties": False,
+        "required": [
+            "refund_cash_flow_id",
+            "reversed_cash_flow_id",
+            "reversed_balance_effective_at",
+        ],
+        "properties": {
+            "refund_cash_flow_id": {
+                "description": "The refund's own record, a deposit or a Pay inflow of the "
+                "master, as the reversed receipt names it." + _pending("T5", "T6"),
+                "type": "string",
+                "pattern": LISTED_REFUND_PATTERN,
+            },
+            "reversed_cash_flow_id": {
+                "description": "The payout the refund reverses; the observer reports it on "
+                "the refund's reversal_refund_in row.",
+                "type": "string",
+                "pattern": LISTED_REVERSED_PATTERN,
+            },
+            "reversed_balance_effective_at": {
+                "description": "The balance_effective_at of the reversed payout's row. The "
+                "observer reads the master's inflows from this instant, not only the current "
+                "window, so a refund made before it was listed is found; a refund outside the "
+                "venue's history stays unfound.",
+                **timestamp,
+            },
+        },
+    }
+    funding = {
+        "description": "A funding transfer whose payout is an untagged Pay outflow of the "
+        "master: the first one after the transfer, in its currency, whose amount equals "
+        "payout_amount. The observer reports it as a payout_uid_transfer row naming this "
+        "transfer." + _pending("T5"),
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["funding_cash_flow_id", "payout_amount", "currency"],
+        "properties": {
+            "funding_cash_flow_id": {
+                "description": "The funding transfer from the reserve to the master.",
+                "type": "string",
+                "pattern": ID_SOURCE_PATTERNS["sub_transfer"],
+            },
+            "payout_amount": {
+                "description": "The payout amount of the funding intent, without the fee: "
+                "a Pay record carries no fee field, so the transfer amount less a fee cannot "
+                "be matched.",
+                "$ref": "#/$defs/positive_decimal",
+            },
+            "currency": currency,
+        },
+    }
+    pass_through = {
+        "description": "What the master balance check starts from; null when the consumer "
+        "holds no window complete on both sides yet, and the observer then reports the "
+        "check as unknown for the window.",
+        "oneOf": [
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["cutoff", "amounts", "idle_cap"],
+                "properties": {
+                    "cutoff": {
+                        "description": "The cutoff C: the observed_through of the consumer's "
+                        "latest window complete on both sides. The observer carries the "
+                        "amounts forward from C to the window's observed_through with the "
+                        "flows it collected in between, counting every master transfer to "
+                        "the reserve as a return; it reports C as the balance check's "
+                        "pass_through_cutoff.",
+                        **timestamp,
+                    },
+                    "amounts": {
+                        "description": "Per currency, the pass-through amount at the cutoff; "
+                        "a currency not listed is zero.",
+                        "type": "array",
+                        "maxItems": MAX_LIST_CURRENCIES,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["currency", "amount"],
+                            "properties": {
+                                "currency": currency,
+                                "amount": {"$ref": "#/$defs/unsigned_decimal"},
+                            },
+                        },
+                    },
+                    "idle_cap": {
+                        "description": "The cap of the upper bound: the master's balance is "
+                        "at most the pass-through amount plus this, USDT and USDC counted one "
+                        "to one. The observer reports it as the balance check's idle_cap.",
+                        "$ref": "#/$defs/unsigned_decimal",
+                    },
+                },
+            },
+            {"type": "null"},
+        ],
+    }
+    return {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "custos://gateway-contract/v1/payout_account_collection_list_v1.schema.json",
+        "x-contract-id": COLLECTION_LIST_CONTRACT_ID,
+        "x-contract-revision": COLLECTION_LIST_CONTRACT_REVISION,
+        "title": "Custos PayoutAccountCollectionListV1",
+        "description": "The read-only list a consumer of the payout-account fact batch hands "
+        "the payout observer once per observation window: the refunds of reversed payouts "
+        "to collect, the payout amount of each funding transfer whose payout is an untagged "
+        "Pay outflow, and the pass-through amounts the master balance check starts from. "
+        "This contract does not sign the list; the consumer's signed read interface carries "
+        "it. Revision 1 is revisable with the batch contract "
+        f"{CONTRACT_ID}: fields marked pending wait on venue verifications.",
+        "type": "object",
+        "additionalProperties": False,
+        "required": [
+            "schema_version",
+            "list_id",
+            "tenant_id",
+            "trading_mode",
+            "test_marker",
+            "account_id",
+            "venue",
+            "as_of",
+            "window",
+            "reversal_refunds",
+            "untagged_payout_fundings",
+            "pass_through",
+        ],
+        "properties": {
+            "schema_version": {"const": COLLECTION_LIST_SCHEMA_VERSION},
+            "list_id": uuid,
+            "tenant_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[A-Za-z0-9_-]+$",
+            },
+            "trading_mode": {"enum": list(TRADING_MODES)},
+            "test_marker": {"type": "boolean"},
+            "account_id": {"description": "The registered payout account.", **uuid},
+            "venue": {"const": VENUE},
+            "as_of": {
+                "description": "The instant the consumer read what the list holds.",
+                **timestamp,
+            },
+            "window": {
+                "description": "The observation window the list is for, as the observer "
+                "asked for it: the window's coverage_from and observed_through.",
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["coverage_from", "observed_through"],
+                "properties": {"coverage_from": timestamp, "observed_through": timestamp},
+            },
+            "reversal_refunds": {
+                "type": "array",
+                "maxItems": MAX_LIST_ENTRIES,
+                "items": refund,
+            },
+            "untagged_payout_fundings": {
+                "type": "array",
+                "maxItems": MAX_LIST_ENTRIES,
+                "items": funding,
+            },
+            "pass_through": pass_through,
+        },
+        "allOf": [
+            {
+                "if": {"properties": {"trading_mode": {"const": "live"}}},
+                "then": {"properties": {"test_marker": {"const": False}}},
+                "else": {"properties": {"test_marker": {"const": True}}},
+            }
+        ],
+        "$defs": {
+            name: batch_defs[name]
+            for name in (
+                "uuid",
+                "timestamp",
+                "currency",
+                "positive_decimal",
+                "unsigned_decimal",
+            )
+        },
+        "x-custos-invariants": {
+            "canonicalization": CANONICALIZATION,
+            "signature": "none under this contract; the consumer's signed read interface "
+            "signs the list's canonical bytes",
+            "companion_contract": CONTRACT_ID,
+            "scope_fields": list(COLLECTION_LIST_SCOPE_FIELDS),
+            "rules": list(COLLECTION_LIST_RULES),
+        },
+    }

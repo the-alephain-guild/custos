@@ -396,7 +396,7 @@
               ],
               "properties": {
                 "status": {
-                  "description": "unknown when the observer lost its reading before it could compare, or could not compare because the master side of the window is incomplete; evaluated only on a complete master side.",
+                  "description": "unknown when the observer lost its reading before it could compare, could not compare because the master side of the window is incomplete, or the collection list carried no pass-through amounts; evaluated only on a complete master side.",
                   "enum": [
                     "evaluated",
                     "unknown",
@@ -404,7 +404,7 @@
                   ]
                 },
                 "pass_through_cutoff": {
-                  "description": "The cutoff of the pass-through amount the consumer supplied, from which the observer carried it forward to observed_through.",
+                  "description": "The cutoff of the pass-through amount the collection list supplied, from which the observer carried it forward to observed_through.",
                   "oneOf": [
                     {
                       "$ref": "#/$defs/timestamp"
@@ -422,14 +422,14 @@
                   ]
                 },
                 "balance_within_idle_cap": {
-                  "description": "The master's balance is at most the pass-through amount plus idle_cap, USDT and USDC counted one to one; false is an idle-balance excess. Present whenever the check is evaluated.",
+                  "description": "The master's balance is at most the pass-through amount plus idle_cap, USDT and USDC counted one to one; false is an idle-balance excess; present whenever the check is evaluated.",
                   "type": [
                     "boolean",
                     "null"
                   ]
                 },
                 "idle_cap": {
-                  "description": "The cap the upper bound used, as configured for the master account; present whenever the check is evaluated.",
+                  "description": "The cap the upper bound used, as the collection list supplied it; present whenever the check is evaluated.",
                   "oneOf": [
                     {
                       "$ref": "#/$defs/unsigned_decimal"
@@ -1552,7 +1552,7 @@
       }
     },
     "flow_master_payout_uid_transfer": {
-      "description": "an untagged master Pay outflow recognised as a payout: the first one after the named funding transfer, in its currency, whose amount equals the intent payout amount the consumer listed for that transfer.",
+      "description": "an untagged master Pay outflow recognised as a payout: the first one after the named funding transfer, in its currency, whose amount equals the intent payout amount the collection list names for that transfer.",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -1611,7 +1611,7 @@
           "type": "boolean"
         },
         "funding_cash_flow_id": {
-          "description": "The funding transfer this untagged payout follows; the consumer listed that transfer with the intent payout amount the row's amount equals. Revisable: waits on venue verification T5.",
+          "description": "The funding transfer this untagged payout follows; the collection list named that transfer with the intent payout amount the row's amount equals. Revisable: waits on venue verification T5.",
           "type": "string",
           "pattern": "^binance:sub_transfer:[A-Za-z0-9_-]{1,64}$"
         }
@@ -1675,7 +1675,7 @@
       }
     },
     "flow_master_reversal_refund_in_deposit": {
-      "description": "a master inflow the consumer listed as the refund of a reversed payout.",
+      "description": "a master inflow the collection list names as the refund of a reversed payout.",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -1767,7 +1767,7 @@
           "type": "boolean"
         },
         "reversed_cash_flow_id": {
-          "description": "The payout this listed refund reverses, as the consumer listed it.",
+          "description": "The payout this listed refund reverses, as the collection list names it.",
           "type": "string",
           "pattern": "^binance:(?:withdraw|pay):[A-Za-z0-9_-]{1,64}$"
         },
@@ -1780,7 +1780,7 @@
       }
     },
     "flow_master_reversal_refund_in_pay": {
-      "description": "a master inflow the consumer listed as the refund of a reversed payout.",
+      "description": "a master inflow the collection list names as the refund of a reversed payout.",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -1840,7 +1840,7 @@
           "type": "boolean"
         },
         "reversed_cash_flow_id": {
-          "description": "The payout this listed refund reverses, as the consumer listed it.",
+          "description": "The payout this listed refund reverses, as the collection list names it.",
           "type": "string",
           "pattern": "^binance:(?:withdraw|pay):[A-Za-z0-9_-]{1,64}$"
         },

@@ -36,7 +36,16 @@ sequences.
   the asset index lists the fields that wait on venue verifications, alignment
   with the payout service or venue documentation. The master balance check
   carries both bounds whenever it is evaluated: below the pass-through amount
-  and above it by more than the idle cap.
+  and above it by more than the idle cap. The list the consumer hands the
+  observer each window is part of the contract, published under the companion
+  id `alephain.custos.payout_account_collection_list.v1`, revision 1: the
+  refunds of reversed payouts to collect, each with the payout it reverses and
+  that payout's venue instant; the intent payout amount of each funding
+  transfer whose payout is an untagged Pay outflow; and the pass-through
+  amounts with their cutoff and the idle cap the balance check uses. The
+  observer decodes the list as strictly as a consumer decodes a batch; the list
+  is not signed under this contract, since the consumer's signed read interface
+  carries it. No field of either waits on a decision.
   The runner does not produce these facts and no collector exists yet.
   The decoder checks schema patterns with JSON Schema's own end-of-input `$`
   (Python's `$` also accepts one trailing newline), settles a decimal whose
