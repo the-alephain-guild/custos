@@ -127,10 +127,32 @@ class SLTPCoordinator:
         the cache reports as terminal -- would treat the entry as protection in
         flight forever. Registration happens before dispatch so a report that
         races back finds its owner; a refusal has to undo it.
+
+        A submission that raises is told apart by what the engine holds. NautilusTrader
+        caches an order before it sends it, so one the cache does not have never left:
+        that is a refusal, and is undone like one. One the cache has may have left: its
+        registration stays, its cover is read from the cache, and it is not sent again.
         """
         s = self._strategy
         s._shutdown_repair.before_submit(ctx.instrument_id)
-        dispatched = cast(bool | None, s.submit_order(order))
+        try:
+            dispatched = cast(bool | None, s.submit_order(order))
+        except Exception as exc:
+            try:
+                held = s.cache.order(order.client_order_id) is not None
+            except Exception:  # noqa: BLE001 — what cannot be read may have left
+                held = True
+            s._shutdown_repair.after_submit(ctx.instrument_id, refused=not held)
+            if held:
+                raise
+            ctx.order_tracker.remove_order(order.client_order_id)
+            s.log.error(
+                f"[{ctx.pair}] {kind} failed before the engine held it "
+                f"(id={order.client_order_id}, error_type={type(exc).__name__}); coverage "
+                "released, position is unprotected until the next repair window",
+                color=LogColor.RED,
+            )
+            return False
         s._shutdown_repair.after_submit(ctx.instrument_id, refused=dispatched is False)
         if dispatched is not False:
             return True

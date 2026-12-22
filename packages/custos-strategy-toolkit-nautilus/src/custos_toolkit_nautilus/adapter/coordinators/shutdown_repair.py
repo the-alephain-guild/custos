@@ -13,10 +13,14 @@ times.
 - **When the next repair may submit.** Set ten seconds ahead before any protective order of
   the instrument is submitted while the shutdown preserves it, sent or refused at once, so a
   repair started from inside that submission already finds it ahead. One repair may submit
-  one order per missing stop. A stop the venue refuses does not bring it nearer. Refusals
-  here, before anything left, back off: ten seconds three times, then 20, 40, 80, 160 and
-  300, and 300 after that, until an order leaves, the venue accepts a protective order, the
-  stops cover the position again, or the runner gives up a flatten.
+  one order per missing stop; what one repair submits is one attempt, however the clock
+  moves between its orders. A stop the venue refuses does not bring it nearer. Attempts
+  refused here, before anything left, back off: ten seconds three times, then 20, 40, 80,
+  160 and 300, and 300 after that, until an order leaves, the venue accepts a protective
+  order, the stops cover the position again, or the runner gives up a flatten. A venue that
+  accepts one brings the time back to ten seconds after the last attempt, and the
+  instrument's next look with it. Only ``False`` from ``submit_order`` is seen of a refusal,
+  not its reason, so a refusal for another reason does not shorten the wait.
 - **When the instrument is looked at next.** After every repair, whatever it did, while the
   stops the venue accepted do not cover the position (the runner's own test), a timer of the
   instrument's name is set for the later of that time and ten seconds from now. A timer
@@ -113,8 +117,13 @@ class ShutdownRepair:
         self._strategy = strategy
         self._next_submit_ns: dict[str, int] = {}
         self._refusals: dict[str, int] = {}
-        self._refused_at: dict[str, int] = {}
-        self._sent_at: dict[str, int] = {}
+        # Per instrument: the attempt a repair under way submits in, the last attempt that
+        # had a refusal counted or an order leave, and when the last submission was. An
+        # attempt is one repair, or one submission outside a repair.
+        self._attempts = 0
+        self._open_attempt: dict[str, int] = {}
+        self._last_attempt: dict[str, int] = {}
+        self._last_attempt_ns: dict[str, int] = {}
         self._repairing: set[str] = set()
         # The timers this has set and not seen fire or cancelled.
         self._armed: set[str] = set()
@@ -148,8 +157,9 @@ class ShutdownRepair:
         self._cancel_timers(set(self._armed))
         self._next_submit_ns.clear()
         self._refusals.clear()
-        self._refused_at.clear()
-        self._sent_at.clear()
+        self._open_attempt.clear()
+        self._last_attempt.clear()
+        self._last_attempt_ns.clear()
         self._repairing.clear()
         self._stopped = False
 
@@ -165,7 +175,7 @@ class ShutdownRepair:
         key = str(ctx.instrument_id)
         self._next_submit_ns.pop(key, None)
         self._refusals.pop(key, None)
-        self._refused_at.pop(key, None)
+        self._last_attempt.pop(key, None)
         self._cancel_timers({timer_name(ctx.instrument_id)})
 
     def _cancel_timers(self, names: set[str]) -> None:
@@ -192,19 +202,26 @@ class ShutdownRepair:
         )
 
     def after_submit(self, instrument_id: InstrumentId, *, refused: bool) -> None:
-        """What became of it: ``refused`` before anything left, or sent. Orders submitted
-        in the same instant are one attempt: one that left makes it a sent one."""
+        """What became of it: ``refused`` before anything left, or sent. The orders one
+        repair submits are one attempt, however far the clock moves between them, and a
+        submission outside a repair is an attempt of its own; one order of an attempt that
+        left makes it a sent one."""
         if not self.preserving:
             return
         key = str(instrument_id)
         now_ns = self._strategy.clock.timestamp_ns()
+        attempt = self._open_attempt.get(key)
+        if attempt is None:
+            self._attempts += 1
+            attempt = self._attempts
+        self._last_attempt_ns[key] = now_ns
+        counted = self._last_attempt.get(key) == attempt
+        self._last_attempt[key] = attempt
         if not refused:
             self._refusals.pop(key, None)
-            self._sent_at[key] = now_ns
             return
-        if self._sent_at.get(key) == now_ns or self._refused_at.get(key) == now_ns:
+        if counted:
             return
-        self._refused_at[key] = now_ns
         refusals = self._refusals.get(key, 0) + 1
         self._refusals[key] = refusals
         self._next_submit_ns[key] = max(
@@ -218,8 +235,27 @@ class ShutdownRepair:
             )
 
     def venue_accepted(self, instrument_id: InstrumentId) -> None:
-        """The venue accepted a protective order of ``instrument_id``."""
-        self._refusals.pop(str(instrument_id), None)
+        """The venue accepted a protective order of ``instrument_id``: the refusals end, and
+        what they had pushed out goes back to ten seconds after the last attempt, the time
+        the next repair may submit and the instrument's next look alike. What else of the
+        position is uncovered is then repaired at that pace again, not after the longest
+        wait the refusals had built up."""
+        key = str(instrument_id)
+        self._refusals.pop(key, None)
+        if not self.preserving:
+            return
+        s = self._strategy
+        last_ns = self._last_attempt_ns.get(key, s.clock.timestamp_ns())
+        bound = last_ns + REPAIR_INTERVAL_NS
+        if self._next_submit_ns.get(key, 0) > bound:
+            self._next_submit_ns[key] = bound
+        name = timer_name(instrument_id)
+        if name not in self._armed:
+            return
+        self._cancel_timers({name})
+        ctx = s._contexts.get(instrument_id)
+        if ctx is not None:
+            self._schedule(ctx, EVENT_WAKE_NS)
 
     # ---- repairs ------------------------------------------------------------------------
 
@@ -255,10 +291,13 @@ class ShutdownRepair:
                     ctx.instrument_id
                 ):
                     self._repairing.add(key)
+                    self._attempts += 1
+                    self._open_attempt[key] = self._attempts
                     try:
                         with s._checkpoint.judged(what):
                             (heal or self._heal)(ctx)
                     finally:
+                        self._open_attempt.pop(key, None)
                         self._repairing.discard(key)
             except Exception as exc:  # noqa: BLE001 — one instrument's failure must not stop the others
                 s.log.error(
