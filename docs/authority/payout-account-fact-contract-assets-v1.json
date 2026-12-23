@@ -186,8 +186,8 @@
       {
         "role": "payout_account_collection_list_schema",
         "path": "docs/gateway-contract/v1/payout_account_collection_list_v1.schema.json",
-        "sha256": "dd03306229f5cfc637b61c8486bd241d908bf736a2a7bd3177d339c9864d3186",
-        "size_bytes": 9286
+        "sha256": "22c13a6f12b4a0760a6935fe007a322f63f7815f67ddccf2caa331fdac686da2",
+        "size_bytes": 9551
       },
       {
         "role": "payout_account_collection_list_golden",
@@ -207,8 +207,8 @@
     {
       "role": "payout_account_fact_batch_schema",
       "path": "docs/gateway-contract/v1/payout_account_fact_batch_v1.schema.json",
-      "sha256": "8a84e7aecfe1b188aef4097417c77459a875f05189a6944c49dffb75e6c1feae",
-      "size_bytes": 66858
+      "sha256": "59ac22d690d701dcb9afffb2458d43b43bc9c8af2b77738399382b66712fe449",
+      "size_bytes": 66915
     },
     {
       "role": "payout_account_fact_batch_golden",

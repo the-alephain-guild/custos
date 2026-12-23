@@ -422,7 +422,7 @@
                   ]
                 },
                 "balance_within_idle_cap": {
-                  "description": "The master's balance is at most the pass-through amount plus idle_cap, USDT and USDC counted one to one; false is an idle-balance excess; present whenever the check is evaluated.",
+                  "description": "The master's USDT and USDC balances summed are at most those two currencies' pass-through amounts summed plus idle_cap, one sum for both, not a cap per currency; false is an idle-balance excess; present whenever the check is evaluated.",
                   "type": [
                     "boolean",
                     "null"

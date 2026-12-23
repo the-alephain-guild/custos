@@ -1613,10 +1613,11 @@ def payout_account_fact_batch_schema() -> dict[str, Any]:
                                 "type": ["boolean", "null"],
                             },
                             "balance_within_idle_cap": {
-                                "description": "The master's balance is at most the "
-                                "pass-through amount plus idle_cap, USDT and USDC counted one "
-                                "to one; false is an idle-balance excess; present whenever "
-                                "the check is evaluated.",
+                                "description": "The master's USDT and USDC balances "
+                                "summed are at most those two currencies' pass-through "
+                                "amounts summed plus idle_cap, one sum for both, not a cap "
+                                "per currency; false is an idle-balance excess; present "
+                                "whenever the check is evaluated.",
                                 "type": ["boolean", "null"],
                             },
                             "idle_cap": {
@@ -2184,8 +2185,10 @@ def payout_account_collection_list_schema() -> dict[str, Any]:
                         **timestamp,
                     },
                     "amounts": {
-                        "description": "Per currency, the pass-through amount at the cutoff; "
-                        "a currency not listed is zero.",
+                        "description": "Per currency, the pass-through amount at the cutoff, "
+                        "with every master transfer to the reserve deducted as a return "
+                        "whether or not a return registration claims it; a currency not "
+                        "listed is zero.",
                         "type": "array",
                         "maxItems": MAX_LIST_CURRENCIES,
                         "items": {
@@ -2199,9 +2202,12 @@ def payout_account_collection_list_schema() -> dict[str, Any]:
                         },
                     },
                     "idle_cap": {
-                        "description": "The cap of the upper bound: the master's balance is "
-                        "at most the pass-through amount plus this, USDT and USDC counted one "
-                        "to one. The observer reports it as the balance check's idle_cap.",
+                        "description": "The cap of the upper bound: the master's USDT and "
+                        "USDC balances summed are at most those two currencies' pass-through "
+                        "amounts summed plus this, one sum for both. Two people set it in the "
+                        "consumer and it is only ever lowered; raising it needs the decision "
+                        "maker. The observer uses it as given and reports it as the balance "
+                        "check's idle_cap.",
                         "$ref": "#/$defs/unsigned_decimal",
                     },
                 },
