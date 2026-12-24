@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import json
 import os
@@ -14,7 +13,7 @@ from uuid import UUID, uuid4
 import pytest
 from structlog.testing import capture_logs
 
-from custos.cli.subcommands import control
+from custos.cli.subcommands import _build_parser, control
 from custos.core import runner_control
 from custos.core.runner_control import (
     ControlOutcomeUnknown,
@@ -334,9 +333,9 @@ TARGET = ["--deployment-instance-id", str(INSTANCE), "--generation", "2"]
 
 
 def run(argv, tmp_path):
-    parser = argparse.ArgumentParser()
-    control.register(parser.add_subparsers())
-    args = parser.parse_args(["control", *argv, "--runner-fact-outbox", str(tmp_path / "s.db")])
+    args = _build_parser().parse_args(
+        ["control", *argv, "--runner-fact-outbox", str(tmp_path / "s.db")]
+    )
     return args.handler(args)
 
 
