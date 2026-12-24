@@ -9,8 +9,7 @@ Only what `main` holds is ever signed. The workflow
 [`runtime-admission/revocations.json`](runtime-admission/revocations.json) and takes no
 input of its own.
 
-The released runner does not read this list yet. The workflow is added in a change of its
-own. Until then nothing is published.
+The released runner does not read this list yet.
 
 ## Revoke or restore an admission
 
