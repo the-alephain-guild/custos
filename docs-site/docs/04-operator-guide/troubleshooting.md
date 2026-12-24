@@ -104,9 +104,34 @@ Order refusals carry `custos_runner_new_exposure_held`, the log has `nt_order_ne
 | `unconfirmed` | The engine stopped waiting for an answer, and the venue could not say what became of the order | Look for the order at the venue, then restart the runner |
 | `still_at_venue` | The engine counts the order as rejected or canceled, but the venue still has it | Cancel the order at the venue |
 | `fill_not_booked` | The venue filled more of the order than the engine knows of | Check the position at the venue and its stop, then restart the runner so that it reads the position again |
-| `unowned_at_start` | More than one entry order was resting when the strategy started, and it can follow only one | Cancel the named order at the venue |
+| `unowned_at_start` | When the strategy started, an entry order was resting that it does not follow ([which ones](#entry-orders-found-at-a-start)). Only entries on that instrument wait | Cancel the named order at the venue, or let it fill |
+| `unfollowed_fill` | An order the strategy does not follow filled and added to its position. The strategy protects the larger position already, and nothing is held | Check at the venue that the position has the size you want |
 
-The hold ends by itself once the runner sees that the order is gone. `unconfirmed` and `fill_not_booked` can need a restart, because the engine does not reopen an order it has closed. Only Binance is asked what became of an order; on other venues `unconfirmed` stays until the restart.
+The hold ends by itself once the runner sees that the order is gone. What that takes depends on the venue:
+
+- **Binance.** The runner asks what became of the order. If Binance never had it, new orders go out again about 36 seconds after it was sent. If the order still rests, filled without the engine knowing, or Binance cannot be reached, somebody has to look: `unconfirmed` and `fill_not_booked` can need a restart, because the engine does not reopen an order it has closed.
+- **Other venues.** They cannot be asked. After `unconfirmed` new orders stay held until the runner is restarted.
+
+A refused cancel, like every reason here, is written to the logs and makes the heartbeat `degraded`. The runner sends no message to anybody: watch the heartbeat, or the log, with your own alerting.
+
+When the engine assumes that an order was rejected, the order's share of the runner's total limit is free again although the order may still fill. The hold covers the deployment that sent it, not the others on the same runner. In the worst case each of N deployments on a runner fills the whole limit once: N times the limit.
+
+### Entry orders found at a start
+
+A start follows only an entry order it can prove to be its own. Its orders carry a mark in their id that is made from the deployment, so the mark is the same after a restart.
+
+| Resting order | What the strategy does |
+|---|---|
+| Its own | Follows it: a fill is protected at once, and the next entry withdraws it first. With more than one it follows the newest, and the others count as the next row |
+| From this toolkit, without this deployment's mark: sent by a version before the mark existed, by an earlier deployment, or by another one on the same account | Does not follow it, does not cancel it, and sends no entry on that instrument until it is gone |
+| Any other, for example one you placed by hand | Leaves it alone, and goes on entering beside it |
+
+The second row waits because an exchange account has one position per instrument: if both the old order and a new one filled, the position would be twice the size. The id cannot say whether the deployment that sent it is still running. To end the wait, cancel the order named in the log, or let it fill. No restart is needed. On Binance the runner first asks how much of it filled.
+
+Whoever sent an order, when it fills and adds to the position, the strategy protects the whole position at once, the way its `sl_tp_mode` does (`tick` has no stop loss), and reports `unfollowed_fill`.
+
+- **Run one deployment per account and instrument.** Two of them share one position, and each start of one waits for the entry the other has resting.
+- **Before you upgrade from a version without the mark,** cancel resting entry orders at the venue, or the first start waits for them. Upgrade all deployments of an account together: one that is not upgraded makes the others wait at every start.
 
 ## Vault check
 
