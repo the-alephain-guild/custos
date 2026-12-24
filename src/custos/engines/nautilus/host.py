@@ -1046,13 +1046,10 @@ class NtTradingNodeHost:
             )
 
         def hold(held: bool) -> None:
-            # The gate is what refuses. The strategy is told as well, so that it takes no
-            # stop down for an order the gate would refuse; one built on an earlier toolkit
-            # has no ear for it.
-            for holder in (boundary, strategy):
-                tell = getattr(holder, "hold_new_exposure", None)
-                if callable(tell):
-                    tell(held)
+            tell = getattr(boundary, "hold_new_exposure", None)
+            if callable(tell):
+                tell(held)
+            self._tell_strategy_of_hold(boundary, strategy, held)
 
         return OrderWatch(
             deployment_instance_id=deployment_instance_id,
@@ -2058,6 +2055,14 @@ class NtTradingNodeHost:
                 self._opening_inventory_providers[deployment_instance_id] = opening_provider
             if runner_safety_boundary is not None:
                 self._runner_safety_boundaries[deployment_instance_id] = runner_safety_boundary
+                if self._state_store is not None:
+                    reduce_only = await asyncio.to_thread(
+                        self._state_store.load_reduce_only_sync,
+                        lifecycle_authority.deployment_instance_id,
+                    )
+                    if reduce_only is not None:
+                        runner_safety_boundary.enter_reduce_only(reduce_only.takeover_id)
+                        self._tell_strategy_of_hold(runner_safety_boundary, strategy, False)
             self._cancel_disciplines[deployment_instance_id] = discipline
             self._dust_at_stop.pop(deployment_instance_id, None)
             self._stopped_unread.discard(deployment_instance_id)
@@ -3457,8 +3462,53 @@ class NtTradingNodeHost:
         return tuple(rows)
 
     def enter_reduce_only(self, deployment_instance_id: str, identity: UUID) -> None:
-        """Let this deployment only reduce, as its store already says."""
-        self._runner_safety_boundaries[deployment_instance_id].enter_reduce_only(identity)
+        """Let this deployment only reduce. A run that starts later reads it from the store."""
+        boundary = self._runner_safety_boundaries.get(deployment_instance_id)
+        if boundary is None or deployment_instance_id not in self._active_nodes:
+            return
+        boundary.enter_reduce_only(identity)
+        self._tell_strategies_of_hold(deployment_instance_id, boundary)
+
+    def leave_reduce_only(self, deployment_instance_id: str, identity: UUID) -> None:
+        """Let this deployment add exposure again, as its store already says."""
+        boundary = self._runner_safety_boundaries.get(deployment_instance_id)
+        if boundary is None or deployment_instance_id not in self._active_nodes:
+            return
+        boundary.leave_reduce_only(identity)
+        self._tell_strategies_of_hold(deployment_instance_id, boundary)
+
+    def _tell_strategies_of_hold(self, deployment_instance_id: str, boundary: Any) -> None:
+        for strategy in self._active_nodes[deployment_instance_id].strategies:
+            self._tell_strategy_of_hold(boundary, strategy, boundary.new_exposure_held)
+
+    @staticmethod
+    def _tell_strategy_of_hold(boundary: object | None, strategy: object, held: bool) -> None:
+        # The gate is what refuses. The strategy is told as well, so that it takes no stop
+        # down for an order the gate would refuse; one built on an earlier toolkit has no
+        # ear for it. It hears of one hold, whichever reason the gate has.
+        tell = getattr(strategy, "hold_new_exposure", None)
+        if callable(tell):
+            tell(held or getattr(boundary, "reduce_only", None) is not None)
+
+    def new_exposure_refusals(self, deployment_instance_id: str) -> tuple[str, ...]:
+        """Every reason the order gate would now refuse an order that adds exposure."""
+        boundary = self._runner_safety_boundaries.get(deployment_instance_id)
+        if boundary is None:
+            return ("not_running",)
+        refusals = boundary.new_exposure_refusals()
+        if self.takeover_in_progress(deployment_instance_id):
+            refusals = ("takeover_in_progress", *refusals)
+        return refusals
+
+    def withdraw_added_exposure(self, deployment_instance_id: str, reason: str) -> int | None:
+        """Ask for every working order that could add to the position to be cancelled.
+
+        Returns how many there were, or None where the orders could not be read.
+        """
+        runtime = self._active_nodes.get(deployment_instance_id)
+        if runtime is None:
+            return None
+        return self._cancel_risk_increasing_orders(deployment_instance_id, runtime, reason)
 
     def finish_takeover(self, deployment_instance_id: str) -> None:
         """Let the node's orders reach the order gate."""

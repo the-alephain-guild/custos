@@ -57,10 +57,12 @@ from custos.contracts.crucible_runner_safety_policy import (
     CrucibleRunnerSafetyPolicyAuthenticator,
 )
 from custos.core.credential_resolver import VaultRunnerCredentialResolverV1
+from custos.core.deployment_controls import DeploymentControls
 from custos.core.engine_lifecycle import (
     EngineLifecycleSupervisor,
     PositionTakeover,
     VenueCredentialRestrictionsCheck,
+    takes_a_position_over,
 )
 from custos.core.engine_protocol import (
     EngineDependencyUnavailable,
@@ -100,7 +102,15 @@ from custos.core.runner_command_intake import (
     CrucibleRunnerCommandAuthenticator,
     VerifiedRunnerCommand,
 )
-from custos.core.runner_command_runtime import RunnerCommandRuntimeCoordinator
+from custos.core.runner_command_runtime import (
+    RunnerCommandRuntimeCoordinator,
+    RunningDeployment,
+)
+from custos.core.runner_control import (
+    ControlUnavailable,
+    RunnerControlServer,
+    control_address,
+)
 from custos.core.runner_control_consumer import RunnerControlConsumerV1
 from custos.core.runner_fact import (
     OPENING_RELEASE_FACT_KIND,
@@ -611,6 +621,7 @@ def _venue_account_uids(engine: str, venue_proxy: VenueProxy | None) -> BinanceA
     return BinanceAccountUids(proxy=venue_proxy)
 
 
+_CONTROL_CLOSE_SECS: Final = 5.0
 _TAKEOVER_REST_LIMITS: Final = {
     "connect_secs": 5.0,
     "read_secs": 10.0,
@@ -735,6 +746,62 @@ def _compose_host_and_lifecycle(
         ),
     )
     return host, lifecycle
+
+
+async def _start_local_control(
+    *,
+    state_path: Path,
+    command_runtime: RunnerCommandRuntimeCoordinator,
+    host: Any,
+    state_store: RunnerStateStore,
+    capability: RunnerCapabilityReceipt,
+    fact_emitter: RunnerFactEmitter,
+    position_takeover: PositionTakeover | None,
+) -> RunnerControlServer | None:
+    """Answer ``arx-runner control``. Without it the runner trades on and says so.
+
+    What only a command can end then stays as it is, which is the narrower state.
+    """
+
+    async def differences(running: RunningDeployment) -> tuple[str, ...]:
+        mode = str(running.verified.command.trading_mode)
+        if not takes_a_position_over(running.runtime_spec, mode):
+            return ()
+        if position_takeover is None:
+            return ("account_not_readable",)
+        return await position_takeover.differences(
+            verified=running.verified,
+            runtime_spec=running.runtime_spec,
+            credential=running.credential,
+        )
+
+    controls = DeploymentControls(
+        runtime=command_runtime,
+        host=host,
+        store=state_store,
+        authority_for=partial(_runner_fact_authority, capability),
+        compose=RunnerRuntimeLogEmitter(
+            emitter=fact_emitter, capability=capability, redactor=RuntimeLogRedactor()
+        ).compose,
+        differences=differences,
+    )
+    try:
+        server = RunnerControlServer(control_address(state_path), controls.handlers())
+        await server.start()
+    except (ControlUnavailable, OSError) as error:
+        _slog.error("runner_local_control_unavailable", error_type=type(error).__name__)
+        return None
+    return server
+
+
+async def _close_local_control(server: RunnerControlServer | None) -> None:
+    """Take no more commands, and leave one under way a moment to answer."""
+    if server is None:
+        return
+    try:
+        await asyncio.wait_for(server.close(), _CONTROL_CLOSE_SECS)
+    except TimeoutError:
+        _slog.warning("runner_local_control_left_unanswered")
 
 
 async def _settle_refusal_pending_stops(state_store, command_runtime) -> dict[str, str]:
@@ -1649,6 +1716,7 @@ async def run_daemon(args: argparse.Namespace) -> int:
     host: object | None = None
     command_runtime: RunnerCommandRuntimeCoordinator | None = None
     platform_registry: PlatformProcessRegistry | None = None
+    local_control: RunnerControlServer | None = None
     try:
         tasks.append(
             asyncio.create_task(
@@ -1856,6 +1924,15 @@ async def run_daemon(args: argparse.Namespace) -> int:
                     ),
                 )
             )
+            local_control = await _start_local_control(
+                state_path=args.runner_fact_outbox,
+                command_runtime=command_runtime,
+                host=host,
+                state_store=state_store,
+                capability=capability,
+                fact_emitter=fact_emitter,
+                position_takeover=lifecycle.position_takeover,
+            )
             control_consumer = RunnerControlConsumerV1(
                 command_runtime=command_runtime,
                 policy_authenticator=policy_authenticator,
@@ -1916,6 +1993,7 @@ async def run_daemon(args: argparse.Namespace) -> int:
         await _supervise_long_running_tasks(tasks, stop)
     finally:
         readiness.clear()
+        await _close_local_control(local_control)
         await _shutdown_in_order(
             stop=stop,
             tasks=tasks,

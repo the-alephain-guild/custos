@@ -1253,6 +1253,29 @@ class RunnerReservationBoundary:
         if self._reduce_only is not None:
             raise ReduceOnlyUntilReleased(REDUCE_ONLY_REFUSAL)
 
+    def new_exposure_refusals(self) -> tuple[str, ...]:
+        """Every reason an order that adds exposure would be refused now, not the first.
+
+        About this moment only; nothing is reserved and nothing is changed by asking.
+        """
+        refusals = []
+        if self.platform_opening_gate is not None:
+            try:
+                with self.dispatch_control() as verdict:
+                    if verdict == "released":
+                        self.assert_opening_released()
+                    else:
+                        refusals.append("opening_not_released")
+            except Exception:  # noqa: BLE001 - what cannot be told is a reason too
+                refusals.append("opening_not_released")
+        if not self._fallback_breaker.allows_new_orders():
+            refusals.append("breaker_frozen")
+        if self._new_exposure_held:
+            refusals.append("new_exposure_held")
+        if self._reduce_only is not None:
+            refusals.append("reduce_only")
+        return tuple(refusals)
+
     @property
     def reduce_only(self) -> UUID | None:
         """The takeover, or the request, this deployment may only reduce under; or None."""
@@ -1266,6 +1289,10 @@ class RunnerReservationBoundary:
         """Let orders add exposure again, unless something else was entered since."""
         if self._reduce_only == identity:
             self._reduce_only = None
+
+    @property
+    def new_exposure_held(self) -> bool:
+        return self._new_exposure_held
 
     def hold_new_exposure(self, held: bool) -> None:
         """Refuse, or stop refusing, every order that adds exposure; reductions still pass.

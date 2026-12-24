@@ -179,6 +179,32 @@ class BinancePositionTakeover:
             raise _books_unusable(verified, error) from error
         return account
 
+    async def differences(
+        self, *, verified: Any, runtime_spec: Mapping[str, Any], credential: Mapping[str, Any]
+    ) -> tuple[str, ...]:
+        """What the running node, the account and the books disagree on now.
+
+        A fill on its way to the engine shows as a difference too, so a reading that does not
+        agree is taken again, and one that does is enough. Fills the books missed are booked,
+        as before a start.
+        """
+        found: tuple[str, ...] = ()
+        for attempt in range(1, _POST_START_READINGS + 1):
+            try:
+                account = await self.settle(
+                    verified=verified, runtime_spec=runtime_spec, credential=credential
+                )
+                found = await self._compare_with_engine(
+                    verified.command.deployment_instance_id, runtime_spec, account
+                )
+            except (LiveTakeoverRefused, LiveTakeoverUnavailable) as error:
+                found = (str(error),)
+            if not found:
+                break
+            if attempt < _POST_START_READINGS:
+                await self._sleep(_POST_START_WAIT_SECS)
+        return found
+
     async def begin(self, *, verified: Any, restart_count: int) -> None:
         """Say that the engine starts on a position this runner did not see it open."""
         await asyncio.to_thread(

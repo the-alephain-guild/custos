@@ -675,6 +675,25 @@ async def test_an_engine_that_keeps_differing_ends_the_takeover(tmp_path, positi
 
 
 @pytest.mark.asyncio
+async def test_what_differs_now_is_asked_again_and_then_named(tmp_path) -> None:
+    books, venue = long_with_its_stop(tmp_path)
+    node = Node(held("0.01"), held("0.03"))
+    assert await on_node(books, venue, node).differences(**RUNNING) == ()
+    assert node.calls == ["positions", "wait:3", "positions"]
+
+    node = Node(held("0.01"))
+    (named,) = await on_node(books, venue, node).differences(**RUNNING)
+    assert SYMBOL in named
+    assert node.calls.count("positions") == 3
+    # It only reads: nothing is let through, and nothing is entered or signed.
+    assert set(node.calls) == {"positions", "wait:3"}
+
+    node, venue.error = Node(held("0.03")), BinanceUnavailable("down", may_have_arrived=False)
+    (named,) = await on_node(books, venue, node).differences(**RUNNING)
+    assert "position" not in named and node.calls == ["wait:3", "wait:3"]
+
+
+@pytest.mark.asyncio
 async def test_a_short_is_compared_as_a_short(tmp_path) -> None:
     books, venue = long_with_its_stop(tmp_path)
     account = Venue("-0.03").account((SYMBOL,)).value

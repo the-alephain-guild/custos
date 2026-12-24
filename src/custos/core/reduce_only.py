@@ -8,15 +8,19 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
-from uuid import UUID, uuid5
+from typing import TYPE_CHECKING, Any, Literal
+from uuid import UUID, uuid4, uuid5
 
 if TYPE_CHECKING:
     from custos.core.platform_process_fence import PlatformProcessLease
+    from custos.core.runner_fact import RunnerFactAuthority, RunnerStateStore
 
 REDUCE_ONLY_REFUSAL = "custos_runner_reduce_only"
 _SUPERSEDED = "superseded"
+# The signed record of a change, made for the id it is recorded under.
+SignedChange = Callable[[UUID], Mapping[str, Any]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,6 +29,14 @@ class ReduceOnly:
     generation: int
     cause: Literal["takeover", "operator"]
     entered_at_ns: int
+
+
+class ReduceOnlyRefused(RuntimeError):
+    """The request does not fit the state the deployment is in; nothing was changed."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 def takeover_id(lease: PlatformProcessLease) -> UUID:
@@ -72,4 +84,108 @@ def current(connection: sqlite3.Connection, instance: UUID) -> ReduceOnly | None
     )
 
 
-__all__ = ["REDUCE_ONLY_REFUSAL", "ReduceOnly", "current", "enter", "takeover_id"]
+def _sign(
+    store: RunnerStateStore,
+    connection: sqlite3.Connection,
+    authority: RunnerFactAuthority,
+    fact: Mapping[str, Any],
+) -> None:
+    store._outbox._enqueue_in_transaction(connection, authority, store._identity, (fact,))
+
+
+def enter_on_request(
+    store: RunnerStateStore,
+    authority: RunnerFactAuthority,
+    *,
+    operator: str,
+    reason: str,
+    signed: SignedChange,
+) -> tuple[ReduceOnly, bool]:
+    """Enter because a person asks for it; one already in force stands. Second value: changed."""
+    instance = authority.deployment_instance_id
+    with store._outbox.scoped_connection(instance=instance, write=True) as connection:
+        entered = current(connection, instance)
+        if entered is not None:
+            return entered, False
+        identity = uuid4()
+        enter(
+            connection,
+            instance,
+            authority.generation,
+            identity,
+            "operator",
+            operator=operator,
+            reason=reason,
+        )
+        _sign(store, connection, authority, signed(identity))
+        entered = current(connection, instance)
+        assert entered is not None
+        return entered, True
+
+
+def release(
+    store: RunnerStateStore,
+    authority: RunnerFactAuthority,
+    identity: UUID,
+    *,
+    operator: str,
+    reason: str,
+    signed: SignedChange,
+) -> bool:
+    """Let the deployment add exposure again, on the record; False if that was already done.
+
+    ``identity`` names what is being released. One that has ended since, or that a later
+    takeover replaced, releases nothing, whether or not it was released in its time.
+    """
+    instance = authority.deployment_instance_id
+    with store._outbox.scoped_connection(instance=instance, write=True) as connection:
+        entered = current(connection, instance)
+        if entered is None:
+            earlier = connection.execute(
+                "SELECT released_by FROM runner_reduce_only "
+                "WHERE takeover_id=? AND deployment_instance_id=? "
+                "AND entered_at_ns=(SELECT max(entered_at_ns) FROM runner_reduce_only "
+                "WHERE deployment_instance_id=?)",
+                (str(identity), str(instance), str(instance)),
+            ).fetchone()
+            if earlier is not None:
+                return False
+            raise ReduceOnlyRefused(
+                "reduce_only_not_in_force", "this deployment is not reduce-only"
+            )
+        if entered.takeover_id != identity:
+            raise ReduceOnlyRefused(
+                "takeover_id_not_current",
+                f"the deployment is reduce-only under another id: {entered.takeover_id}",
+            )
+        # A crash found but not yet recovered from leaves this at another status, and the
+        # takeover that follows enters again under its own id.
+        applied = connection.execute(
+            "SELECT generation, observed_status FROM applied_deployments "
+            "WHERE deployment_instance_id=?",
+            (str(instance),),
+        ).fetchone()
+        if applied is None or tuple(applied) != (authority.generation, "ready"):
+            raise ReduceOnlyRefused(
+                "deployment_not_ready", "the deployment is not recorded as running"
+            )
+        connection.execute(
+            "UPDATE runner_reduce_only SET released_at_ns=?, released_by=?, release_reason=? "
+            "WHERE takeover_id=?",
+            (time.time_ns(), operator, reason, str(identity)),
+        )
+        _sign(store, connection, authority, signed(identity))
+        return True
+
+
+__all__ = [
+    "REDUCE_ONLY_REFUSAL",
+    "ReduceOnly",
+    "ReduceOnlyRefused",
+    "SignedChange",
+    "current",
+    "enter",
+    "enter_on_request",
+    "release",
+    "takeover_id",
+]

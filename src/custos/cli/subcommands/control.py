@@ -28,9 +28,10 @@ from custos.core.runner_control import (
 # name: (what it does, the event it answers to, that event's help)
 _EVENT_COMMANDS = {
     "release-reduce-only": (
-        "Allow new exposure again after a takeover.",
+        "Allow new exposure again after a takeover. Look first whether the position's stop is "
+        "at the venue: once released, the strategy may add to the position.",
         "takeover_id",
-        "The takeover being confirmed, as `health` shows it.",
+        "The takeover being confirmed, as `control show` names it.",
     ),
     "clear-drawdown-hold": (
         "Allow new entries again after the strategy's drawdown limit stopped them.",
@@ -40,9 +41,10 @@ _EVENT_COMMANDS = {
     "clear-entry-hold": (
         "Allow new entries again after a protective stop could not be placed.",
         "hold_id",
-        "The hold being cleared, as `health` shows it.",
+        "The hold being cleared, as `control show` names it.",
     ),
 }
+_ENTER = "enter-reduce-only"
 RESTART_REASONS = ("host_maintenance", "promotion_receipt_renewed")
 
 
@@ -53,8 +55,16 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     actions = parser.add_subparsers(
         dest="action",
         required=True,
-        metavar="{" + ",".join((*_EVENT_COMMANDS, "plan-restart")) + "}",
+        metavar="{" + ",".join(("show", _ENTER, *_EVENT_COMMANDS, "plan-restart")) + "}",
     )
+    summary = "Show the running deployments and what keeps each from adding to its position."
+    show = actions.add_parser("show", help=summary, description=summary)
+    show.add_argument("--runner-fact-outbox", type=Path, default=DEFAULT_RUNNER_FACT_OUTBOX)
+    show.set_defaults(handler=_send, command="show", fields=())
+    summary = "Stop a deployment from adding to its position. Closing and stops go on."
+    enter = actions.add_parser(_ENTER, help=summary, description=summary)
+    enter.add_argument("--deployment-instance-id", required=True, type=UUID)
+    _add_common(enter, _ENTER, ("deployment_instance_id",))
     for name, (summary, event, event_help) in _EVENT_COMMANDS.items():
         action = actions.add_parser(name, help=summary, description=summary)
         action.add_argument("--deployment-instance-id", required=True, type=UUID)
@@ -100,7 +110,7 @@ def _send(args: argparse.Namespace) -> int:
         print(f"refused, nothing was changed: {exc} ({exc.code})", file=sys.stderr)
         return 1
     except ControlOutcomeUnknown as exc:
-        print(f"{exc}; it may have taken effect, so check `health` first", file=sys.stderr)
+        print(f"{exc}; it may have taken effect, so look at `control show` first", file=sys.stderr)
         return 2
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0

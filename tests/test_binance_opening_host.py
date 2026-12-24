@@ -571,10 +571,53 @@ async def test_nothing_leaves_the_node_until_the_takeover_is_over(released_accou
     second._stopping.discard(instance)
 
     second.enter_reduce_only(instance, identity)
+    assert second.new_exposure_refusals(instance) == ("takeover_in_progress", "reduce_only")
     second.finish_takeover(instance)
+    assert second.new_exposure_refusals(instance) == ("reduce_only",)
     strategy.cancel_order(ClientOrderId("stop"))
     assert left == ["cancel_order", "cancel_order"]
     await second.stop(instance)
+
+
+async def test_a_node_follows_the_commands_and_a_later_one_starts_as_they_left_it(
+    released_account,
+):
+    subject = released_account
+    instance = subject.spec["deployment_instance_id"]
+    host = await subject.host()
+    (strategy,) = host._active_nodes[instance].strategies
+    told, asked = [], []
+    strategy.hold_new_exposure = told.append
+    subject.monkeypatch.setattr(
+        host, "_cancel_risk_increasing_orders", lambda *call: asked.append(call[::2]) or 2
+    )
+    assert host.new_exposure_refusals(instance) == ("opening_not_released",)
+
+    identity = uuid4()
+    host.enter_reduce_only(instance, identity)
+    assert host.new_exposure_refusals(instance) == ("opening_not_released", "reduce_only")
+    assert host.withdraw_added_exposure(instance, "reduce_only_requested") == 2
+    assert asked == [(instance, "reduce_only_requested")]
+    # An order that was never answered is settled meanwhile. The strategy still must not take
+    # its stop down for an order the gate refuses.
+    boundary = host._runner_safety_boundaries[instance]
+    boundary.hold_new_exposure(True)
+    boundary.hold_new_exposure(False)
+    host._tell_strategy_of_hold(boundary, strategy, False)
+    host.leave_reduce_only(instance, uuid4())
+    host.leave_reduce_only(instance, identity)
+    assert told == [True, True, True, False]
+    await host.stop(instance)
+
+    # With no node there is nothing to tell; the store says it to the next one.
+    host.enter_reduce_only(instance, identity)
+    host.leave_reduce_only(instance, identity)
+    assert host.withdraw_added_exposure(instance, "reduce_only_requested") is None
+    with subject.runtime.store._outbox.scoped_connection(write=True) as connection:
+        reduce_only.enter(connection, UUID(instance), 1, identity, "operator")
+    later = await subject.host()
+    assert "reduce_only" in later.new_exposure_refusals(instance)
+    await later.stop(instance)
 
 
 async def test_the_engines_positions_are_read_with_their_sign_and_name(released_account):

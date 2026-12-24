@@ -376,6 +376,19 @@ def test_each_command_sends_what_it_names(argv, command, sent, tmp_path, monkeyp
     assert json.loads(capsys.readouterr().out) == {"state": "x"}
 
 
+def test_entering_needs_no_generation_and_showing_needs_nothing(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(control, "control_address", lambda path: path.name)
+    monkeypatch.setattr(control, "send_command", lambda *call: calls.append(call[1:]) or {})
+    assert run(["enter-reduce-only", *TARGET[:2], *WHO], tmp_path) == 0
+    assert run(["show"], tmp_path) == 0
+    who = {"operator": "ops", "reason": "checked"}
+    assert calls == [
+        ("enter_reduce_only", {"deployment_instance_id": str(INSTANCE), **who}),
+        ("show", {}),
+    ]
+
+
 @pytest.mark.parametrize(
     "argv",
     [
@@ -385,6 +398,7 @@ def test_each_command_sends_what_it_names(argv, command, sent, tmp_path, monkeyp
         ["release-reduce-only", *TARGET[:2], "--takeover-id", "t-1", *WHO],
         ["release-reduce-only", *TARGET[:3], "0", "--takeover-id", "t-1", *WHO],
         ["plan-restart", "--cause", "because", *WHO],
+        ["enter-reduce-only", *TARGET[:2]],
         [],
     ],
 )

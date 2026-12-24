@@ -167,6 +167,10 @@ class PositionTakeover(Protocol):
 
     async def finish(self, *, verified: Any) -> None: ...
 
+    async def differences(
+        self, *, verified: Any, runtime_spec: Mapping[str, Any], credential: Mapping[str, Any]
+    ) -> tuple[str, ...]: ...
+
 
 @dataclass(frozen=True, slots=True)
 class VenueCredentialRestrictions:
@@ -1265,6 +1269,10 @@ class EngineLifecycleSupervisor:
         )
         if released is not None and verified.command.generation > released:
             raise LiveTakeoverRefused("new_generation_unsupported")
+
+    @property
+    def position_takeover(self) -> PositionTakeover | None:
+        return self._position_takeover
 
     async def _settle_position(
         self,

@@ -332,6 +332,10 @@ class RunnerRuntimeLogEmitter:
         )
         return self._emitter.emit_sync(authority, (fact,))
 
+    def compose(self, authority: RunnerFactAuthority, **event: Any) -> dict[str, Any]:
+        """The fact :meth:`emit_sync` would commit, for a caller with its own transaction."""
+        return self._fact(authority, causation_id=None, **event)
+
     def _fact(
         self,
         authority: RunnerFactAuthority,
