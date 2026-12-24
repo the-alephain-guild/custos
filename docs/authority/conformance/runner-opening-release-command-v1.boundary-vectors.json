@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "contract_id": "alephain.crucible.runner_opening_release_command.v1",
-  "contract_revision": 2,
+  "contract_revision": 3,
   "scope": "command acceptance; signed event identity and byte checks are separate",
   "vectors": [
     {
@@ -106,6 +106,60 @@
         "credential_scope_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "credential_scope_id": "00000000-0000-0000-0000-000000000006",
         "currency": "USDC",
+        "deployment_instance_id": "00000000-0000-0000-0000-000000000004",
+        "deployment_spec_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "deployment_spec_id": "00000000-0000-0000-0000-000000000005",
+        "generation": 17,
+        "issued_at": "2026-11-11T05:00:00.123456789Z",
+        "opening_valuation_event_id": "00000000-0000-0000-0000-000000000008",
+        "release_id": "00000000-0000-0000-0000-000000000001",
+        "runner_id": "00000000-0000-0000-0000-000000000003",
+        "schema_version": 1,
+        "tenant_id": "tenant-a",
+        "trading_mode": "live"
+      }
+    },
+    {
+      "name": "binance_testnet",
+      "accept": true,
+      "command": {
+        "account_identity": {
+          "account_uid": 123456789,
+          "kind": "binance_account",
+          "network": "testnet"
+        },
+        "basis_amount": "40000.00000001",
+        "basis_version_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "credential_scope_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "credential_scope_id": "00000000-0000-0000-0000-000000000006",
+        "currency": "USDT",
+        "deployment_instance_id": "00000000-0000-0000-0000-000000000004",
+        "deployment_spec_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "deployment_spec_id": "00000000-0000-0000-0000-000000000005",
+        "generation": 17,
+        "issued_at": "2026-11-11T05:00:00.123456789Z",
+        "opening_valuation_event_id": "00000000-0000-0000-0000-000000000008",
+        "release_id": "00000000-0000-0000-0000-000000000001",
+        "runner_id": "00000000-0000-0000-0000-000000000003",
+        "schema_version": 1,
+        "tenant_id": "tenant-a",
+        "trading_mode": "testnet"
+      }
+    },
+    {
+      "name": "binance_live",
+      "accept": true,
+      "command": {
+        "account_identity": {
+          "account_uid": 123456789,
+          "kind": "binance_account",
+          "network": "mainnet"
+        },
+        "basis_amount": "40000.00000001",
+        "basis_version_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "credential_scope_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "credential_scope_id": "00000000-0000-0000-0000-000000000006",
+        "currency": "USDT",
         "deployment_instance_id": "00000000-0000-0000-0000-000000000004",
         "deployment_spec_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "deployment_spec_id": "00000000-0000-0000-0000-000000000005",
@@ -2609,6 +2663,413 @@
         "credential_scope_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "credential_scope_id": "00000000-0000-0000-0000-000000000006",
         "currency": "USDC",
+        "deployment_instance_id": "00000000-0000-0000-0000-000000000004",
+        "deployment_spec_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "deployment_spec_id": "00000000-0000-0000-0000-000000000005",
+        "generation": 17,
+        "issued_at": "2026-11-11T05:00:00.123456789Z",
+        "opening_valuation_event_id": "00000000-0000-0000-0000-000000000008",
+        "release_id": "00000000-0000-0000-0000-000000000001",
+        "runner_id": "00000000-0000-0000-0000-000000000003",
+        "schema_version": 1,
+        "tenant_id": "tenant-a",
+        "trading_mode": "live"
+      }
+    },
+    {
+      "name": "binance_testnet_identity_in_live",
+      "accept": false,
+      "command": {
+        "account_identity": {
+          "account_uid": 123456789,
+          "kind": "binance_account",
+          "network": "testnet"
+        },
+        "basis_amount": "40000.00000001",
+        "basis_version_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "credential_scope_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "credential_scope_id": "00000000-0000-0000-0000-000000000006",
+        "currency": "USDT",
+        "deployment_instance_id": "00000000-0000-0000-0000-000000000004",
+        "deployment_spec_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "deployment_spec_id": "00000000-0000-0000-0000-000000000005",
+        "generation": 17,
+        "issued_at": "2026-11-11T05:00:00.123456789Z",
+        "opening_valuation_event_id": "00000000-0000-0000-0000-000000000008",
+        "release_id": "00000000-0000-0000-0000-000000000001",
+        "runner_id": "00000000-0000-0000-0000-000000000003",
+        "schema_version": 1,
+        "tenant_id": "tenant-a",
+        "trading_mode": "live"
+      }
+    },
+    {
+      "name": "binance_mainnet_identity_in_testnet",
+      "accept": false,
+      "command": {
+        "account_identity": {
+          "account_uid": 123456789,
+          "kind": "binance_account",
+          "network": "mainnet"
+        },
+        "basis_amount": "40000.00000001",
+        "basis_version_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "credential_scope_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "credential_scope_id": "00000000-0000-0000-0000-000000000006",
+        "currency": "USDT",
+        "deployment_instance_id": "00000000-0000-0000-0000-000000000004",
+        "deployment_spec_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "deployment_spec_id": "00000000-0000-0000-0000-000000000005",
+        "generation": 17,
+        "issued_at": "2026-11-11T05:00:00.123456789Z",
+        "opening_valuation_event_id": "00000000-0000-0000-0000-000000000008",
+        "release_id": "00000000-0000-0000-0000-000000000001",
+        "runner_id": "00000000-0000-0000-0000-000000000003",
+        "schema_version": 1,
+        "tenant_id": "tenant-a",
+        "trading_mode": "testnet"
+      }
+    },
+    {
+      "name": "binance_identity_in_sandbox",
+      "accept": false,
+      "command": {
+        "account_identity": {
+          "account_uid": 123456789,
+          "kind": "binance_account",
+          "network": "testnet"
+        },
+        "basis_amount": "40000.00000001",
+        "basis_version_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "credential_scope_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "credential_scope_id": "00000000-0000-0000-0000-000000000006",
+        "currency": "USDT",
+        "deployment_instance_id": "00000000-0000-0000-0000-000000000004",
+        "deployment_spec_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "deployment_spec_id": "00000000-0000-0000-0000-000000000005",
+        "generation": 17,
+        "issued_at": "2026-11-11T05:00:00.123456789Z",
+        "opening_valuation_event_id": "00000000-0000-0000-0000-000000000008",
+        "release_id": "00000000-0000-0000-0000-000000000001",
+        "runner_id": "00000000-0000-0000-0000-000000000003",
+        "schema_version": 1,
+        "tenant_id": "tenant-a",
+        "trading_mode": "sandbox"
+      }
+    },
+    {
+      "name": "binance_non_usdt",
+      "accept": false,
+      "command": {
+        "account_identity": {
+          "account_uid": 123456789,
+          "kind": "binance_account",
+          "network": "mainnet"
+        },
+        "basis_amount": "40000.00000001",
+        "basis_version_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "credential_scope_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "credential_scope_id": "00000000-0000-0000-0000-000000000006",
+        "currency": "USDC",
+        "deployment_instance_id": "00000000-0000-0000-0000-000000000004",
+        "deployment_spec_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "deployment_spec_id": "00000000-0000-0000-0000-000000000005",
+        "generation": 17,
+        "issued_at": "2026-11-11T05:00:00.123456789Z",
+        "opening_valuation_event_id": "00000000-0000-0000-0000-000000000008",
+        "release_id": "00000000-0000-0000-0000-000000000001",
+        "runner_id": "00000000-0000-0000-0000-000000000003",
+        "schema_version": 1,
+        "tenant_id": "tenant-a",
+        "trading_mode": "live"
+      }
+    },
+    {
+      "name": "valid_binance_account_uid_1",
+      "accept": true,
+      "command": {
+        "account_identity": {
+          "account_uid": 1,
+          "kind": "binance_account",
+          "network": "mainnet"
+        },
+        "basis_amount": "40000.00000001",
+        "basis_version_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "credential_scope_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "credential_scope_id": "00000000-0000-0000-0000-000000000006",
+        "currency": "USDT",
+        "deployment_instance_id": "00000000-0000-0000-0000-000000000004",
+        "deployment_spec_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "deployment_spec_id": "00000000-0000-0000-0000-000000000005",
+        "generation": 17,
+        "issued_at": "2026-11-11T05:00:00.123456789Z",
+        "opening_valuation_event_id": "00000000-0000-0000-0000-000000000008",
+        "release_id": "00000000-0000-0000-0000-000000000001",
+        "runner_id": "00000000-0000-0000-0000-000000000003",
+        "schema_version": 1,
+        "tenant_id": "tenant-a",
+        "trading_mode": "live"
+      }
+    },
+    {
+      "name": "valid_binance_account_uid_9007199254740991",
+      "accept": true,
+      "command": {
+        "account_identity": {
+          "account_uid": 9007199254740991,
+          "kind": "binance_account",
+          "network": "mainnet"
+        },
+        "basis_amount": "40000.00000001",
+        "basis_version_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "credential_scope_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "credential_scope_id": "00000000-0000-0000-0000-000000000006",
+        "currency": "USDT",
+        "deployment_instance_id": "00000000-0000-0000-0000-000000000004",
+        "deployment_spec_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "deployment_spec_id": "00000000-0000-0000-0000-000000000005",
+        "generation": 17,
+        "issued_at": "2026-11-11T05:00:00.123456789Z",
+        "opening_valuation_event_id": "00000000-0000-0000-0000-000000000008",
+        "release_id": "00000000-0000-0000-0000-000000000001",
+        "runner_id": "00000000-0000-0000-0000-000000000003",
+        "schema_version": 1,
+        "tenant_id": "tenant-a",
+        "trading_mode": "live"
+      }
+    },
+    {
+      "name": "invalid_binance_account_uid_0",
+      "accept": false,
+      "command": {
+        "account_identity": {
+          "account_uid": 0,
+          "kind": "binance_account",
+          "network": "mainnet"
+        },
+        "basis_amount": "40000.00000001",
+        "basis_version_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "credential_scope_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "credential_scope_id": "00000000-0000-0000-0000-000000000006",
+        "currency": "USDT",
+        "deployment_instance_id": "00000000-0000-0000-0000-000000000004",
+        "deployment_spec_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "deployment_spec_id": "00000000-0000-0000-0000-000000000005",
+        "generation": 17,
+        "issued_at": "2026-11-11T05:00:00.123456789Z",
+        "opening_valuation_event_id": "00000000-0000-0000-0000-000000000008",
+        "release_id": "00000000-0000-0000-0000-000000000001",
+        "runner_id": "00000000-0000-0000-0000-000000000003",
+        "schema_version": 1,
+        "tenant_id": "tenant-a",
+        "trading_mode": "live"
+      }
+    },
+    {
+      "name": "invalid_binance_account_uid_-1",
+      "accept": false,
+      "command": {
+        "account_identity": {
+          "account_uid": -1,
+          "kind": "binance_account",
+          "network": "mainnet"
+        },
+        "basis_amount": "40000.00000001",
+        "basis_version_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "credential_scope_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "credential_scope_id": "00000000-0000-0000-0000-000000000006",
+        "currency": "USDT",
+        "deployment_instance_id": "00000000-0000-0000-0000-000000000004",
+        "deployment_spec_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "deployment_spec_id": "00000000-0000-0000-0000-000000000005",
+        "generation": 17,
+        "issued_at": "2026-11-11T05:00:00.123456789Z",
+        "opening_valuation_event_id": "00000000-0000-0000-0000-000000000008",
+        "release_id": "00000000-0000-0000-0000-000000000001",
+        "runner_id": "00000000-0000-0000-0000-000000000003",
+        "schema_version": 1,
+        "tenant_id": "tenant-a",
+        "trading_mode": "live"
+      }
+    },
+    {
+      "name": "invalid_binance_account_uid_9007199254740992",
+      "accept": false,
+      "command": {
+        "account_identity": {
+          "account_uid": 9007199254740992,
+          "kind": "binance_account",
+          "network": "mainnet"
+        },
+        "basis_amount": "40000.00000001",
+        "basis_version_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "credential_scope_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "credential_scope_id": "00000000-0000-0000-0000-000000000006",
+        "currency": "USDT",
+        "deployment_instance_id": "00000000-0000-0000-0000-000000000004",
+        "deployment_spec_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "deployment_spec_id": "00000000-0000-0000-0000-000000000005",
+        "generation": 17,
+        "issued_at": "2026-11-11T05:00:00.123456789Z",
+        "opening_valuation_event_id": "00000000-0000-0000-0000-000000000008",
+        "release_id": "00000000-0000-0000-0000-000000000001",
+        "runner_id": "00000000-0000-0000-0000-000000000003",
+        "schema_version": 1,
+        "tenant_id": "tenant-a",
+        "trading_mode": "live"
+      }
+    },
+    {
+      "name": "invalid_binance_account_uid_1.0",
+      "accept": false,
+      "command": {
+        "account_identity": {
+          "account_uid": 1.0,
+          "kind": "binance_account",
+          "network": "mainnet"
+        },
+        "basis_amount": "40000.00000001",
+        "basis_version_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "credential_scope_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "credential_scope_id": "00000000-0000-0000-0000-000000000006",
+        "currency": "USDT",
+        "deployment_instance_id": "00000000-0000-0000-0000-000000000004",
+        "deployment_spec_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "deployment_spec_id": "00000000-0000-0000-0000-000000000005",
+        "generation": 17,
+        "issued_at": "2026-11-11T05:00:00.123456789Z",
+        "opening_valuation_event_id": "00000000-0000-0000-0000-000000000008",
+        "release_id": "00000000-0000-0000-0000-000000000001",
+        "runner_id": "00000000-0000-0000-0000-000000000003",
+        "schema_version": 1,
+        "tenant_id": "tenant-a",
+        "trading_mode": "live"
+      },
+      "schema_accept": true
+    },
+    {
+      "name": "invalid_binance_account_uid_'123456789'",
+      "accept": false,
+      "command": {
+        "account_identity": {
+          "account_uid": "123456789",
+          "kind": "binance_account",
+          "network": "mainnet"
+        },
+        "basis_amount": "40000.00000001",
+        "basis_version_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "credential_scope_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "credential_scope_id": "00000000-0000-0000-0000-000000000006",
+        "currency": "USDT",
+        "deployment_instance_id": "00000000-0000-0000-0000-000000000004",
+        "deployment_spec_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "deployment_spec_id": "00000000-0000-0000-0000-000000000005",
+        "generation": 17,
+        "issued_at": "2026-11-11T05:00:00.123456789Z",
+        "opening_valuation_event_id": "00000000-0000-0000-0000-000000000008",
+        "release_id": "00000000-0000-0000-0000-000000000001",
+        "runner_id": "00000000-0000-0000-0000-000000000003",
+        "schema_version": 1,
+        "tenant_id": "tenant-a",
+        "trading_mode": "live"
+      }
+    },
+    {
+      "name": "invalid_binance_account_uid_True",
+      "accept": false,
+      "command": {
+        "account_identity": {
+          "account_uid": true,
+          "kind": "binance_account",
+          "network": "mainnet"
+        },
+        "basis_amount": "40000.00000001",
+        "basis_version_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "credential_scope_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "credential_scope_id": "00000000-0000-0000-0000-000000000006",
+        "currency": "USDT",
+        "deployment_instance_id": "00000000-0000-0000-0000-000000000004",
+        "deployment_spec_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "deployment_spec_id": "00000000-0000-0000-0000-000000000005",
+        "generation": 17,
+        "issued_at": "2026-11-11T05:00:00.123456789Z",
+        "opening_valuation_event_id": "00000000-0000-0000-0000-000000000008",
+        "release_id": "00000000-0000-0000-0000-000000000001",
+        "runner_id": "00000000-0000-0000-0000-000000000003",
+        "schema_version": 1,
+        "tenant_id": "tenant-a",
+        "trading_mode": "live"
+      }
+    },
+    {
+      "name": "invalid_binance_account_uid_None",
+      "accept": false,
+      "command": {
+        "account_identity": {
+          "account_uid": null,
+          "kind": "binance_account",
+          "network": "mainnet"
+        },
+        "basis_amount": "40000.00000001",
+        "basis_version_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "credential_scope_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "credential_scope_id": "00000000-0000-0000-0000-000000000006",
+        "currency": "USDT",
+        "deployment_instance_id": "00000000-0000-0000-0000-000000000004",
+        "deployment_spec_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "deployment_spec_id": "00000000-0000-0000-0000-000000000005",
+        "generation": 17,
+        "issued_at": "2026-11-11T05:00:00.123456789Z",
+        "opening_valuation_event_id": "00000000-0000-0000-0000-000000000008",
+        "release_id": "00000000-0000-0000-0000-000000000001",
+        "runner_id": "00000000-0000-0000-0000-000000000003",
+        "schema_version": 1,
+        "tenant_id": "tenant-a",
+        "trading_mode": "live"
+      }
+    },
+    {
+      "name": "invalid_binance_network",
+      "accept": false,
+      "command": {
+        "account_identity": {
+          "account_uid": 123456789,
+          "kind": "binance_account",
+          "network": "demo"
+        },
+        "basis_amount": "40000.00000001",
+        "basis_version_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "credential_scope_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "credential_scope_id": "00000000-0000-0000-0000-000000000006",
+        "currency": "USDT",
+        "deployment_instance_id": "00000000-0000-0000-0000-000000000004",
+        "deployment_spec_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "deployment_spec_id": "00000000-0000-0000-0000-000000000005",
+        "generation": 17,
+        "issued_at": "2026-11-11T05:00:00.123456789Z",
+        "opening_valuation_event_id": "00000000-0000-0000-0000-000000000008",
+        "release_id": "00000000-0000-0000-0000-000000000001",
+        "runner_id": "00000000-0000-0000-0000-000000000003",
+        "schema_version": 1,
+        "tenant_id": "tenant-a",
+        "trading_mode": "live"
+      }
+    },
+    {
+      "name": "invalid_binance_sub_account",
+      "accept": false,
+      "command": {
+        "account_identity": {
+          "account_uid": 123456789,
+          "kind": "binance_account",
+          "network": "mainnet",
+          "sub_account": "main"
+        },
+        "basis_amount": "40000.00000001",
+        "basis_version_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "credential_scope_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "credential_scope_id": "00000000-0000-0000-0000-000000000006",
+        "currency": "USDT",
         "deployment_instance_id": "00000000-0000-0000-0000-000000000004",
         "deployment_spec_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "deployment_spec_id": "00000000-0000-0000-0000-000000000005",

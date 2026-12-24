@@ -55,6 +55,22 @@ Before a live Binance USDT-perpetual engine starts, before a new generation repl
 | `binance_key_field_missing`, `binance_key_field_invalid`, `binance_key_unknown_field` | The answer does not match what the runner judges | Keep the key out of live and report the runtime log |
 | `binance_rate_limited`, `binance_ip_banned`, `binance_clock_skew`, `binance_unreachable`, `binance_http_error`, `binance_read_deadline_exceeded`, `binance_response_unreadable`, `binance_response_unrecognised` | The reading could not be taken | Retried: five attempts, 10, 30, 60 and 120 seconds apart. Check the route, the host clock and the request weight |
 
+### Binance account check
+
+On testnet and live, spot and perpetual, the runner also compares the account the key belongs to with the `binance_uid` of the deployment ([Binance connector](/engines/binance#name-the-account)). It does so at the same three points: before a start, before a replacement, and before a crashed engine restarts. The runtime log events are `venue_account_identity_refused` and `venue_account_identity_unread`. The local refusal reason is again `venue_credential_rejected:<reason>`.
+
+| Reason | Meaning | Action |
+|---|---|---|
+| `binance_account_uid_differs` | The key belongs to another account | Seal the right account's key, or correct the UID in the deployment |
+| `binance_account_uid_unspecified` | The deployment names no valid UID | Issue a deployment that names it |
+| `binance_account_uid_unread` | Binance answered without a UID, or did not answer in time | Retried. If it stays, check the route to Binance and report the runtime log |
+
+The key, signature and transport reasons of the table above can also appear here.
+
+A deployment that is started again, after a runner restart or a crash, may still have a position. When its account cannot be read, the attempts end after about four minutes. Each retry line (`durable_command_recovery_retry_scheduled`, or `engine_restart_credential_reading_retry_scheduled` after a crash) says when the last attempt is due and that nothing watches the positions after it. When the runner gives up, at once for the reasons that are not retried, it logs the error `deployment_given_up_positions_unwatched`. Go to the exchange then and handle open positions and orders there. A deployment without a UID meets this at the first start after an upgrade; see [upgrade paths](/release-governance/upgrade-paths#binance-deployments-that-name-no-account).
+
+### What a refusal does
+
 A refusal for good is final: the command is refused, a crashed engine is quarantined instead of restarted, and a replacement stops the generation it was to replace before the refusal is signed, with the same key or a new one.
 
 Every refusal that reports the instance as stopped is signed only once the engine reports that no node of the instance runs: a refused replacement, a stop, pause or archive whose deliveries ran out, a command that conflicts with the one already received for its generation, and a command refused when the runner starts again. If the stop before it fails, nothing is signed:

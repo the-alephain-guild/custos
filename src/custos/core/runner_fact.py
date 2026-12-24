@@ -293,11 +293,17 @@ RUNNER_FACT_PROJECTOR_CONTRACTS: Final[Mapping[str, Mapping[str, object]]] = Map
                 "opening_release": "v1",
                 "opening_inventory": {
                     "schema_revision": 1,
-                    "source_models": ["unavailable", "sodex_public_account_v1"],
-                    "capture_apis": ["sodex_public_get_v1"],
-                    "mapping_revisions": [],
+                    "source_models": [
+                        "unavailable",
+                        "sodex_public_account_v1",
+                        "binance-usdm-single-asset-one-way-v1",
+                    ],
+                    "capture_apis": ["sodex_public_get_v1", "binance-usdm-rest-bracket-v1"],
+                    "mapping_revisions": ["binance_usdm_asset_codes_v1"],
+                    # Engine wheels of the native models. A Binance observation is
+                    # compared with the image of the manifest's own runtime instead.
                     "runtime_artifact_digests": [],
-                    "complete_models": [],
+                    "complete_models": ["binance-usdm-single-asset-one-way-v1"],
                 },
                 "position_snapshot": "v1",
                 "heartbeat": "v1",
@@ -627,6 +633,22 @@ QUALIFIED_PAPERTRADE_CASH_INVENTORY: Final[Mapping[str, object]] = {
     "mapping_revisions": ["papertrade_usdc_raw18_v1"],
     "complete_models": ["papertrade-account-state-v1"],
 }
+
+
+def declared_runtime_image_digest(manifest: Mapping[str, Any]) -> str | None:
+    """The image a capability declares as its runtime, in lowercase hexadecimal.
+
+    The deployment states this digest and the runner compares the declaration with its
+    own at startup; the image cannot measure itself. A development runtime has none.
+    """
+
+    runtime = manifest.get("runtime")
+    if not isinstance(runtime, Mapping) or runtime.get("distribution") != "oci_image":
+        return None
+    image = runtime.get("image_digest")
+    if not isinstance(image, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", image) is None:
+        return None
+    return image.removeprefix("sha256:")
 
 
 def _known_qualified_opening_contract(manifest: Mapping[str, Any]) -> bool:
@@ -3237,6 +3259,38 @@ class FrozenLedgerCapture:
         return value
 
 
+@dataclass(frozen=True, slots=True)
+class StartEquity:
+    """The first equity of a started instance, committed together with its start."""
+
+    authority: RunnerFactAuthority
+    plan: ObservabilityFactPlan
+
+
+def _require_binance_capture_emitted(facts: Sequence[Mapping[str, Any]], emitted_at: str) -> None:
+    """A batch cannot carry an exchange time later than its own emission."""
+
+    from custos.core.utc_time import utc_timestamp_key
+
+    for fact in facts:
+        inventory = fact.get("account_inventory")
+        capture = inventory.get("native_capture") if isinstance(inventory, Mapping) else None
+        if (
+            isinstance(capture, Mapping)
+            and capture.get("kind") == "binance_usdm_bracket"
+            and utc_timestamp_key(inventory["observations"]["identity"]["source_time"])
+            > utc_timestamp_key(emitted_at)
+        ):
+            raise RunnerFactContractError("the exchange time follows the batch emission")
+
+
+@dataclass(frozen=True, slots=True)
+class _HeldStartFacts:
+    authority: RunnerFactAuthority
+    identity: RunnerFactIdentity
+    facts: tuple[Mapping[str, Any], ...]
+
+
 class RunnerFactOutbox:
     """SQLite-backed sequence allocator, event deduper, and durable outbox."""
 
@@ -3247,6 +3301,9 @@ class RunnerFactOutbox:
             raise PlatformFenceError("platform_storage_identity_invalid")
         self.path = path.expanduser().resolve()
         self._opening_control = _OpeningControlContext()
+        # stream_key -> facts signed for an instance whose start is not recorded yet.
+        # Read and changed only inside a write transaction, which serialises them.
+        self._start_held: dict[str, list[_HeldStartFacts]] = {}
         self.read_only = read_only
         if read_only:
             self.platform_storage_snapshot()
@@ -4004,8 +4061,6 @@ class RunnerFactOutbox:
         if not isinstance(facts, ObservabilityFactPlan):
             raise RunnerFactContractError("observability requires complete primary/fallback plans")
         plan = facts
-        facts = plan.primary
-
         if not isinstance(command_fingerprint, str) or not _LOWER_HEX_64.fullmatch(
             command_fingerprint
         ):
@@ -4114,21 +4169,7 @@ class RunnerFactOutbox:
                             currency=fact["currency"],
                             observed_at=fact["observed_at"],
                         )
-            connection.execute("SAVEPOINT opening_observation_payload")
-            try:
-                batch_id = self._enqueue_in_transaction(connection, authority, identity, facts)
-            except RunnerFactPayloadTooLarge:
-                connection.execute("ROLLBACK TO opening_observation_payload")
-                if plan.fallback is None:
-                    raise
-                batch_id = self._enqueue_in_transaction(
-                    connection, authority, identity, plan.fallback
-                )
-                _log.warning(
-                    "runner_fact_opening_inventory_budget_exceeded",
-                    deployment_instance_id=str(authority.deployment_instance_id),
-                )
-            connection.execute("RELEASE opening_observation_payload")
+            batch_id = self._enqueue_plan_in_transaction(connection, authority, identity, plan)
             if opening_owner is not None:
                 opening_owner.assert_current()
             connection.commit()
@@ -4157,6 +4198,8 @@ class RunnerFactOutbox:
     ) -> tuple[UUID, ...]:
         if not batches or any(not batch for batch in batches):
             raise RunnerFactContractError("atomic group requires nonempty batches")
+        if self.holds_start_facts(authority):
+            raise RunnerFactContractError("atomic group waits for the instance's recorded start")
         group_id = _uuid(batches[-1][-1].get("event_id"), "group_id")
         digest = _sha256_hex(_canonical_json_bytes(batches))
         connection = self._connect()
@@ -4306,6 +4349,74 @@ class RunnerFactOutbox:
                 "signed native callback differs from its current control scope"
             )
 
+    def hold_start_facts(self, authority: RunnerFactAuthority) -> None:
+        """Keep back everything signed for this instance until its start is recorded.
+
+        A consumer counts an instance as reporting from its first fact of any kind and
+        then requires a recent equity from it. The hold lets the start transaction put
+        that equity first. It lives in this process: a crash before the start is
+        recorded starts the instance over, and nothing held had been acknowledged.
+        """
+
+        self._start_held.setdefault(authority.stream_key, [])
+
+    def holds_start_facts(self, authority: RunnerFactAuthority) -> bool:
+        return authority.stream_key in self._start_held
+
+    def _release_start_facts(
+        self,
+        connection: sqlite3.Connection,
+        held: Sequence[_HeldStartFacts],
+    ) -> None:
+        """Sign what was held, in its order, inside the transaction that ends the hold."""
+
+        for batch in held:
+            connection.execute("SAVEPOINT held_start_facts")
+            try:
+                self._enqueue_in_transaction(
+                    connection, batch.authority, batch.identity, batch.facts, start=True
+                )
+            except RunnerFactContractError as error:
+                # One fact that cannot be signed must not cost the instance its outcome.
+                connection.execute("ROLLBACK TO held_start_facts")
+                _log.error(
+                    "runner_fact_held_batch_refused",
+                    deployment_instance_id=str(batch.authority.deployment_instance_id),
+                    kinds=sorted({str(fact.get("kind")) for fact in batch.facts}),
+                    error=str(error),
+                )
+            connection.execute("RELEASE held_start_facts")
+
+    def _enqueue_plan_in_transaction(
+        self,
+        connection: sqlite3.Connection,
+        authority: RunnerFactAuthority,
+        identity: RunnerFactIdentity,
+        plan: ObservabilityFactPlan,
+        *,
+        start: bool = False,
+    ) -> UUID | None:
+        """Enqueue a plan, or its complete alternative when the plan is too large."""
+
+        connection.execute("SAVEPOINT opening_observation_payload")
+        try:
+            batch_id = self._enqueue_in_transaction(
+                connection, authority, identity, plan.primary, start=start
+            )
+        except RunnerFactPayloadTooLarge:
+            connection.execute("ROLLBACK TO opening_observation_payload")
+            if plan.fallback is None:
+                raise
+            batch_id = self._enqueue_in_transaction(
+                connection, authority, identity, plan.fallback, start=start
+            )
+            _log.warning(
+                "runner_fact_opening_inventory_budget_exceeded",
+                deployment_instance_id=str(authority.deployment_instance_id),
+            )
+        connection.execute("RELEASE opening_observation_payload")
+        return batch_id
+
     def _enqueue_in_transaction(
         self,
         connection: sqlite3.Connection,
@@ -4314,6 +4425,7 @@ class RunnerFactOutbox:
         facts: Sequence[Mapping[str, Any]],
         *,
         opening_release_id: str | None = None,
+        start: bool = False,
     ) -> UUID | None:
         if not facts:
             return None
@@ -4377,6 +4489,10 @@ class RunnerFactOutbox:
             fact["event_id"] = event_id
             candidates.append(fact)
         _require_terminal_valuation_batch(authority, identity, candidates)
+        held = self._start_held.get(authority.stream_key)
+        if held is not None and not start:
+            held.append(_HeldStartFacts(authority, identity, tuple(candidates)))
+            return None
         placeholders = ",".join("?" for _ in event_ids)
         seen = {
             row[0]
@@ -4410,6 +4526,7 @@ class RunnerFactOutbox:
         source_seq_end = source_seq_start + len(sequenced) - 1
         batch_id = uuid4()
         emitted_at = _utc_now()
+        _require_binance_capture_emitted(sequenced, emitted_at)
         payload_digest = _sha256_hex(_canonical_json_bytes(sequenced))
         signing_header = runner_fact_signing_header(
             {
@@ -6779,8 +6896,9 @@ class RunnerStateStore:
         observed_status: str,
         artifact_activation_id: str | None = None,
         artifact_policy_id: str | None = None,
+        start_equity: StartEquity | None = None,
     ) -> CommandOutcomeCommitResult:
-        return await self.commit_verified_command_outcome_and_enqueue_fact(
+        return await self._commit_outcome(
             delivery_id=delivery_id,
             verified=verified,
             outcome="applied",
@@ -6790,7 +6908,15 @@ class RunnerStateStore:
             lifecycle_state=verified.command.lifecycle_state,
             artifact_activation_id=artifact_activation_id,
             artifact_policy_id=artifact_policy_id,
+            reject_if_applied=False,
+            stop_terminal=None,
+            start_equity=start_equity,
         )
+
+    def hold_start_facts(self, verified: VerifiedRunnerCommand) -> None:
+        """Keep back this instance's facts until its start, or its refusal, is recorded."""
+
+        self._outbox.hold_start_facts(self._authority_for_verified(verified))
 
     async def commit_recovered_engine_ready(
         self,
@@ -6992,6 +7118,7 @@ class RunnerStateStore:
         artifact_policy_id: str | None,
         reject_if_applied: bool,
         stop_terminal: _StopTerminalRequest | None,
+        start_equity: StartEquity | None = None,
     ) -> CommandOutcomeCommitResult:
         authority = self._authority_for_verified(verified)
         lifecycle_fact = _command_lifecycle_fact(
@@ -7014,6 +7141,7 @@ class RunnerStateStore:
             artifact_policy_id,
             reject_if_applied,
             stop_terminal,
+            start_equity,
         )
 
     def _commit_verified_command_outcome_and_enqueue_fact(
@@ -7030,6 +7158,7 @@ class RunnerStateStore:
         artifact_policy_id: str | None,
         reject_if_applied: bool,
         stop_terminal: _StopTerminalRequest | None = None,
+        start_equity: StartEquity | None = None,
     ) -> CommandOutcomeCommitResult:
         if outcome not in {"applied", "conflict", "stale", "retry_exhausted"}:
             raise RunnerStateDurabilityError("verified command outcome is invalid")
@@ -7075,6 +7204,7 @@ class RunnerStateStore:
             )
         )
         connection = self._outbox._connect()
+        held: list[_HeldStartFacts] | None = None
         try:
             connection.execute("BEGIN IMMEDIATE")
             if reject_if_applied and outcome == "retry_exhausted":
@@ -7300,12 +7430,23 @@ class RunnerStateStore:
                         time.time_ns(),
                     ),
                 )
+            # An outcome of an older command says nothing about the start still running.
+            if outcome != "stale":
+                held = self._outbox._start_held.pop(authority.stream_key, None)
+            if held is not None:
+                if outcome == "applied" and str(command.lifecycle_state) == "running":
+                    self._enqueue_start_equity(connection, authority, start_equity)
+                elif stop_terminal is not None:
+                    # A stop seals the stream behind its own fact.
+                    self._outbox._release_start_facts(connection, held)
             lifecycle_batch_id = self._outbox._enqueue_in_transaction(
                 connection,
                 authority,
                 self._identity,
                 batch_facts,
             )
+            if held is not None and stop_terminal is None:
+                self._outbox._release_start_facts(connection, held)
             connection.execute(
                 """
                 INSERT INTO command_outcomes (
@@ -7354,10 +7495,39 @@ class RunnerStateStore:
                 committed=True,
             )
         except Exception:
+            if held is not None:
+                # Still inside the write transaction: nobody else can have changed it.
+                self._outbox._start_held[authority.stream_key] = held
             connection.rollback()
             raise
         finally:
             connection.close()
+
+    def _enqueue_start_equity(
+        self,
+        connection: sqlite3.Connection,
+        authority: RunnerFactAuthority,
+        start_equity: StartEquity | None,
+    ) -> None:
+        """The instance's first equity, ahead of the outcome that says it started."""
+
+        if start_equity is None or start_equity.authority != authority:
+            raise RunnerStateDurabilityError("this start requires its own first equity")
+        for alternative in (start_equity.plan.primary, start_equity.plan.fallback or ()):
+            equities = [fact for fact in alternative if fact.get("kind") == "equity_snapshot"]
+            if alternative and (
+                len(equities) != 1 or equities[0].get("trading_gate") != "awaiting_release"
+            ):
+                raise RunnerStateDurabilityError(
+                    "a first equity is one amount observed before any release"
+                )
+        if (
+            self._outbox._enqueue_plan_in_transaction(
+                connection, authority, self._identity, start_equity.plan, start=True
+            )
+            is None
+        ):
+            raise RunnerStateDurabilityError("a first equity must be newly observed")
 
     @staticmethod
     def _claim_stop_outcome(
@@ -11815,6 +11985,11 @@ class RunnerFactEmitter:
             deployment_instance_id=deployment_instance_id,
             released_before_ns=released_before_ns,
         )
+
+    def awaits_start(self, authority: RunnerFactAuthority) -> bool:
+        """This instance's start is not recorded yet, so its facts are still held."""
+
+        return self._outbox.holds_start_facts(authority)
 
     async def emit(
         self,

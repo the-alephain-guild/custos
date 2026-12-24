@@ -12,12 +12,12 @@
     "strategy_id": "40000000-0000-4000-8000-000000000004",
     "capability_version_id": "50000000-0000-4000-8000-000000000005",
     "capability_version": 1,
-    "capability_manifest_digest": "6c20633e215b43e39dc3fedc458c42df3f3b3cb9b208eeb680b2fc7b14e6e173",
+    "capability_manifest_digest": "c20093e2fa5bb356ca7d93a6c4b38cbf646f1b2806ce4d180db80fc915b4b315",
     "key_id": "ed25519-65b60673d6ed884bf01c2c222d82ada0",
     "emitted_at": "2026-08-14T10:00:00Z",
     "source_seq_start": 15,
     "source_seq_end": 15,
-    "payload_digest": "03aa6ed7bf33f657ae15e107377ffa3feffd762cedd6e984ddf8e1f1d55b471d",
+    "payload_digest": "3f92714bc30e334ca3bc141415f088f9d5efb8431102b369db8f74911ecc4552",
     "facts": [
       {
         "kind": "equity_snapshot",
@@ -42,7 +42,7 @@
           "capability_binding": {
             "capability_version_id": "50000000-0000-4000-8000-000000000005",
             "capability_version": 1,
-            "capability_manifest_digest": "6c20633e215b43e39dc3fedc458c42df3f3b3cb9b208eeb680b2fc7b14e6e173",
+            "capability_manifest_digest": "c20093e2fa5bb356ca7d93a6c4b38cbf646f1b2806ce4d180db80fc915b4b315",
             "inventory_schema_revision": 1,
             "capture_api_revision": null,
             "model_revision": null,
@@ -139,7 +139,7 @@
         "seq": 15
       }
     ],
-    "signature": "oo5ykAPZ8bUpjH4yUGUEKYb1ZEgVyZy2TDunH2cpWXrRliltudMaFLQqm8Z1Muo9Sk3Kxd92y2H0xUjkhfcxCg"
+    "signature": "4woOKeitGwLy71CI1J1QbEWcrPUrb9n8xyJN6PNil0ZoNk_RHP1wHdaE0a5BuJEwSzCpuOtoF680IZeLGbBTBQ"
   },
   {
     "schema_version": 1,
@@ -154,7 +154,7 @@
     "strategy_id": "40000000-0000-4000-8000-000000000004",
     "capability_version_id": "50000000-0000-4000-8000-000000000005",
     "capability_version": 1,
-    "capability_manifest_digest": "6c20633e215b43e39dc3fedc458c42df3f3b3cb9b208eeb680b2fc7b14e6e173",
+    "capability_manifest_digest": "c20093e2fa5bb356ca7d93a6c4b38cbf646f1b2806ce4d180db80fc915b4b315",
     "key_id": "ed25519-65b60673d6ed884bf01c2c222d82ada0",
     "emitted_at": "2026-08-14T10:05:02Z",
     "source_seq_start": 16,
@@ -223,6 +223,6 @@
         "seq": 17
       }
     ],
-    "signature": "cMsMwGFx7VEEvMjHQHIm8CKZvrcw1pjcZSLL-G86fTfIUfeRn3WUhDAX7dSWPhIUIToiEAk-NGFDSsEKCpTADA"
+    "signature": "L89SaPx06wV0SWoG0VwNc0cZcGvojDCQu7VE1UKPtF3scX-_cXx-gxzFXJE3e0ZL1m34OWtXGzwTyUOHbr97CQ"
   }
 ]

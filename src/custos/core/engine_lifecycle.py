@@ -20,6 +20,7 @@ from custos.core.engine_protocol import (
     EngineLifecycleAuthority,
     EngineNodeCapacity,
     EngineReadyReceipt,
+    EngineStartEquity,
     EngineStopBoundary,
     EngineStopUnprotected,
     EngineTerminalEvent,
@@ -36,6 +37,28 @@ from custos.core.runner_fact import (
 from custos.core.runtime_log_fact import RuntimeLogFactError, RuntimeLogRedactor
 
 log = get_logger("custos.engine-lifecycle")
+
+
+# Said with every failed attempt to start a kept or crashed deployment again.
+UNWATCHED_AFTER_LAST_ATTEMPT = (
+    "if the last attempt fails, this deployment is not started again and nothing on this "
+    "runner watches any position or order it has at the venue"
+)
+
+
+def report_left_unwatched(logger: Any, verified: Any, reason_code: str) -> None:
+    """Say that a deployment is given up: what it has at the venue is on its own now."""
+
+    logger.error(
+        "deployment_given_up_positions_unwatched",
+        deployment_instance_id=str(verified.command.deployment_instance_id),
+        generation=verified.command.generation,
+        reason_code=reason_code,
+        action=(
+            "check the venue now for open positions and orders of this deployment and handle "
+            "them there: nothing on this runner watches them, and it is not started again"
+        ),
+    )
 
 
 class EngineLifecycleError(RuntimeError):
@@ -124,6 +147,13 @@ class VenueCredentialRestrictionsError(RuntimeError):
 VenueCredentialRestrictionsCheck = Callable[
     [str, str, Mapping[str, Any]], Awaitable[VenueCredentialRestrictions]
 ]
+
+
+# Compares the account the credential belongs to, as the venue names it, with the one
+# the signed specification names. It returns when they are the same or the venue has
+# no such reading, and raises VenueCredentialRestrictionsError otherwise.
+VenueAccountIdentityCheck = Callable[[Mapping[str, Any], Mapping[str, Any]], Awaitable[None]]
+_ACCOUNT_IDENTITY_CONNECTORS = frozenset({"binance", "binance_perpetual"})
 
 
 class EngineLifecycleCredentialRejected(EngineLifecycleRefused):
@@ -308,6 +338,7 @@ class EngineLifecycleSupervisor:
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock_ns: Callable[[], int] = time.time_ns,
         venue_credential_restrictions: VenueCredentialRestrictionsCheck | None = None,
+        venue_account_identity: VenueAccountIdentityCheck | None = None,
     ) -> None:
         self._engine = engine
         self._store = state_store
@@ -317,6 +348,7 @@ class EngineLifecycleSupervisor:
         # Without it a live start is refused: the operator's declared scope alone
         # does not admit live.
         self._venue_credential_restrictions = venue_credential_restrictions
+        self._venue_account_identity = venue_account_identity
         self._sleep = sleep
         self._clock_ns = clock_ns
         # (instance, generation, fingerprint) -> a stop whose node already stopped
@@ -767,6 +799,15 @@ class EngineLifecycleSupervisor:
         restart_count: int,
         recovered_applied: bool = False,
     ) -> EngineReadyReceipt:
+        # Once a start is recorded its instance has reported an equity, and a recovery may
+        # find a position whose fills cannot wait for another one.
+        first_equity = (
+            not recovered_applied
+            and isinstance(self._engine, EngineStartEquity)
+            and self._engine.requires_start_equity(runtime_spec)
+        )
+        if first_equity:
+            self._store.hold_start_facts(verified)
         while True:
             await self._store.record_in_progress_lease(
                 delivery_id=delivery_id,
@@ -779,6 +820,11 @@ class EngineLifecycleSupervisor:
                 handle = await self._engine.deploy(runtime_spec, credential, artifact)
                 receipt = await self._await_ready(authority)
                 self._require_ready_identity(receipt, authority)
+                start_equity = (
+                    {"start_equity": await self._engine.observe_start_equity(authority)}
+                    if first_equity
+                    else {}
+                )
                 # Recording the engine is the last thing that can fail while it is
                 # already running, so it belongs in the same cleanup scope. Outside it,
                 # a failed commit left an engine nobody had a handle for: the retry's
@@ -792,6 +838,7 @@ class EngineLifecycleSupervisor:
                     recovered_applied=recovered_applied,
                     artifact_activation_id=artifact_activation_id,
                     artifact_policy_id=artifact_policy_id,
+                    **start_equity,
                 )
             except EngineDependencyUnavailable as exc:
                 raise EngineLifecycleBlocked(str(exc)) from exc
@@ -889,6 +936,7 @@ class EngineLifecycleSupervisor:
         recovered_applied: bool,
         artifact_activation_id: str,
         artifact_policy_id: str | None,
+        **start_equity: Any,
     ) -> None:
         """Record a started engine. Both exits are the same step, so both are guarded."""
         if recovered_applied:
@@ -907,6 +955,7 @@ class EngineLifecycleSupervisor:
             observed_status="ready",
             artifact_activation_id=artifact_activation_id,
             artifact_policy_id=artifact_policy_id,
+            **start_equity,
         )
 
     async def _quarantine(
@@ -938,6 +987,15 @@ class EngineLifecycleSupervisor:
             artifact_policy_id=artifact_policy_id,
         )
         raise EngineLifecycleQuarantined(reason_code)
+
+    async def _give_up_restart(self, *, verified: Any, reason_code: str, **outcome: Any) -> None:
+        """Quarantine a crashed engine that is not started again, and say what that leaves."""
+
+        try:
+            await self._quarantine(verified=verified, reason_code=reason_code, **outcome)
+        except EngineLifecycleQuarantined:
+            report_left_unwatched(log, verified, reason_code)
+            raise
 
     async def refuse_before_activation(
         self,
@@ -1140,6 +1198,53 @@ class EngineLifecycleSupervisor:
             )
             raise EngineLifecycleCredentialRejected(reason_code)
         log.info(f"venue_credential_restrictions_{status}", reason_code=reason_code, **context)
+        await self._require_venue_account_identity(runtime_spec, credential, context)
+
+    async def _require_venue_account_identity(
+        self,
+        runtime_spec: dict[str, Any],
+        credential: dict[str, Any],
+        context: dict[str, Any],
+    ) -> None:
+        """Start only on the account the specification names, in testnet as in live.
+
+        A sealed credential can be replaced by another account's under the same
+        reference. Everything a started engine reports is recorded against the named
+        account, so an account that could not be read refuses the start as well: the
+        first failed reading is already an error, because after the attempts run out
+        nothing here watches the positions the account may hold.
+        """
+
+        if context["connector"] not in _ACCOUNT_IDENTITY_CONNECTORS:
+            return
+        if self._venue_account_identity is None:
+            reason_code = _closed_reason("venue_account_identity_check_not_composed")
+            log.error("venue_account_identity_refused", reason_code=reason_code, **context)
+            raise EngineLifecycleCredentialRejected(reason_code)
+        try:
+            await self._venue_account_identity(runtime_spec, credential)
+        except VenueCredentialRestrictionsError as error:
+            reason_code = _closed_reason(error.reason_code)
+            log.error(
+                "venue_account_identity_refused"
+                if error.violation
+                else "venue_account_identity_unread",
+                reason_code=reason_code,
+                final=error.violation,
+                **context,
+            )
+            if error.violation:
+                raise EngineLifecycleCredentialRejected(reason_code) from None
+            raise EngineLifecycleCredentialUnavailable(reason_code) from None
+        except Exception as error:
+            log.error(
+                "venue_account_identity_check_failed",
+                error_type=type(error).__name__,
+                **context,
+            )
+            raise EngineLifecycleCredentialUnavailable(
+                "venue_account_identity_check_failed"
+            ) from None
 
     async def _read_before_supervised_restart(
         self,
@@ -1174,7 +1279,7 @@ class EngineLifecycleSupervisor:
                 )
                 return restart_count
             except EngineLifecycleRefused as refusal:
-                await self._quarantine(
+                await self._give_up_restart(
                     delivery_id=delivery_id,
                     verified=verified,
                     reason_code=refusal.reason_code,
@@ -1184,7 +1289,7 @@ class EngineLifecycleSupervisor:
             except EngineLifecycleBlocked as unavailable:
                 code = getattr(getattr(unavailable, "code", None), "value", "unavailable")
                 if attempt >= policy.max_deliver:
-                    await self._quarantine(
+                    await self._give_up_restart(
                         delivery_id=delivery_id,
                         verified=verified,
                         reason_code=f"venue_credential_unavailable:{code}",
@@ -1200,6 +1305,8 @@ class EngineLifecycleSupervisor:
                     attempt=attempt,
                     max_attempts=policy.max_deliver,
                     retry_in_seconds=delay,
+                    last_attempt_in_seconds=policy.waits_before_last(attempt),
+                    consequence=UNWATCHED_AFTER_LAST_ATTEMPT,
                 )
                 # Renewed before the wait, and for the wait as well as the reading
                 # after it, so the lease never lapses while the restart is pending. A

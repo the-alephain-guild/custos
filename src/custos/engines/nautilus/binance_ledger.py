@@ -78,6 +78,22 @@ def _error_code(body: str) -> int | None:
     return code if isinstance(code, int) else None
 
 
+def sign_request(key_type: str, secret: str, payload: bytes) -> str:
+    """The signature Binance expects of a signed request, by the kind of key."""
+
+    if key_type == "HMAC":
+        return hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+    try:
+        private_key = serialization.load_pem_private_key(secret.encode("utf-8"), password=None)
+        if key_type == "ED25519":
+            signature = private_key.sign(payload)
+        else:
+            signature = private_key.sign(payload, padding.PKCS1v15(), hashes.SHA256())
+    except (TypeError, ValueError) as exc:
+        raise BinanceVenueLedgerError("Binance private signing key is invalid") from exc
+    return base64.b64encode(signature).decode("ascii")
+
+
 class BinanceVenueLedgerSource:
     """Queries account/trade ledgers separately from Nautilus cache state."""
 
@@ -93,6 +109,7 @@ class BinanceVenueLedgerSource:
         "_symbols",
         "_currencies",
         "_settlement_currencies",
+        "_used_weight",
     )
 
     def __init__(
@@ -116,6 +133,7 @@ class BinanceVenueLedgerSource:
         # direct connection; never the proxy the process inherited. That is the
         # route the engine's own clients to this venue take.
         self._opener = venue_opener(proxy)
+        self._used_weight: int | None = None
         self._base_url = (
             (_FUTURES_DEMO if self._futures else _SPOT_DEMO)
             if mode == "testnet"
@@ -153,6 +171,28 @@ class BinanceVenueLedgerSource:
         ):
             raise BinanceVenueLedgerError("Binance flat observation differs from ledger scope")
         return await asyncio.to_thread(self._observe_flat, pair)
+
+    @property
+    def used_weight(self) -> int | None:
+        """The request weight this address had used this minute, as last answered."""
+
+        return self._used_weight
+
+    def opening_account(self) -> Any:
+        return self._signed_get("/fapi/v3/account", {})
+
+    def opening_account_config(self) -> Any:
+        return self._signed_get("/fapi/v1/accountConfig", {})
+
+    # Without a symbol both answer every open order of the account and have no pages.
+    def opening_orders(self) -> list[dict[str, Any]]:
+        return self._expect_list(self._signed_get("/fapi/v1/openOrders", {}))
+
+    def opening_algo_orders(self) -> list[dict[str, Any]]:
+        return self._expect_list(self._signed_get("/fapi/v1/openAlgoOrders", {}))
+
+    def server_time_ms(self) -> int:
+        return self._server_time_ms()
 
     @property
     def recovery_connector(self) -> str:
@@ -741,21 +781,7 @@ class BinanceVenueLedgerSource:
         return self._request_json(url, headers={"X-MBX-APIKEY": self._api_key})
 
     def _sign(self, payload: bytes) -> str:
-        if self._key_type == "HMAC":
-            return hmac.new(
-                self._credential_secret.encode("utf-8"), payload, hashlib.sha256
-            ).hexdigest()
-        try:
-            private_key = serialization.load_pem_private_key(
-                self._credential_secret.encode("utf-8"), password=None
-            )
-            if self._key_type == "ED25519":
-                signature = private_key.sign(payload)
-            else:
-                signature = private_key.sign(payload, padding.PKCS1v15(), hashes.SHA256())
-        except (TypeError, ValueError) as exc:
-            raise BinanceVenueLedgerError("Binance private signing key is invalid") from exc
-        return base64.b64encode(signature).decode("ascii")
+        return sign_request(self._key_type, self._credential_secret, payload)
 
     def _request_json(self, url: str, *, headers: Mapping[str, str]) -> Any:
         request = urllib.request.Request(
@@ -766,6 +792,12 @@ class BinanceVenueLedgerSource:
         try:
             with self._opener.open(request, timeout=10) as response:
                 payload = response.read(_MAX_RESPONSE_BYTES + 1)
+                weight = str(
+                    (getattr(response, "headers", None) or {}).get("X-MBX-USED-WEIGHT-1M") or ""
+                )
+                self._used_weight = (
+                    int(weight) if weight.isascii() and weight.isdecimal() else self._used_weight
+                )
         except HTTPError as exc:
             body = exc.read(512).decode("utf-8", errors="replace")
             error = BinanceVenueLedgerError(f"Binance HTTP {exc.code}: {body}")

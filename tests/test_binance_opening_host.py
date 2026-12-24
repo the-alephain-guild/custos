@@ -1,0 +1,581 @@
+"""The host reads one Binance account for one signed deployment, and only that one."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+from dataclasses import replace
+from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+import pytest
+
+pytest.importorskip("nautilus_trader")
+
+from custos.core.engine_protocol import EngineLifecycleAuthority
+from custos.core.platform_process_fence import PlatformProcessRegistry
+from custos.core.runner_fact import (
+    RunnerFactContractError,
+    RunnerFactEmitter,
+    RunnerStateAuthorityError,
+    _canonical_json_bytes,
+    heartbeat,
+    runner_fact_capability_shape,
+)
+from custos.core.runner_fact_producer import (
+    RunnerFactProductionLoop,
+    observe_pending_opening_release,
+)
+from custos.engines.nautilus import host as host_module
+from custos.engines.nautilus.binance_account_uid import BinanceAccountUids
+from custos.engines.nautilus.binance_ledger import BinanceVenueLedgerSource
+from custos.engines.nautilus.opening_inventory import InventoryUnavailable
+from custos.engines.nautilus.platform_account_identity import PlatformExecutionProcessFence
+from tests.engines.nautilus.test_runner_safety_execution_boundary import _GatedStrategy
+from tests.fixtures.fake_live_node import FakeLiveNodeType
+from tests.fixtures.platform_opening import closed_platform_runtime
+from tests.test_binance_account_uid import Opener
+from tests.test_binance_opening_inventory import ORDER, Venue, account
+from tests.test_nt_trading_node_host import (
+    _Artifact,
+    _credential,
+    _fact_spec,
+    _FactCapabilityReceipt,
+    _FactEmitterStub,
+    _StrategyDouble,
+)
+from tests.test_runner_fact_production_loop import _CapturingEmitter
+from tests.test_runner_fact_store import _runner_authority
+from tests.test_runner_opening_release_command import local_release, signed
+
+UID = 34567890
+
+
+def manifest():
+    projectors, contracts = runner_fact_capability_shape(opening_release=True)
+    value = {
+        "fact_kind_projectors": projectors,
+        "runner_fact_contracts": contracts,
+        "runtime": {
+            "distribution": "oci_image",
+            "image_digest": "sha256:" + "c" * 64,
+            "source_revision": "d" * 40,
+            "engine": "nautilus",
+            "engine_version": "2.0.0rc5+sodex.3",
+        },
+    }
+    return value
+
+
+MANIFEST_DIGEST = hashlib.sha256(_canonical_json_bytes(manifest())).hexdigest()
+
+
+async def deployed(monkeypatch, runtime, spec, uids, venue, fence=None):
+    """A host of its own process: nothing but the stored state outlives another one."""
+
+    capability = _FactCapabilityReceipt()
+    capability.runner_id = runtime.verified.command.runner_id
+    capability.capability_manifest = manifest()
+    capability.manifest_digest = MANIFEST_DIGEST
+    host = host_module.NtTradingNodeHost(
+        tenant_id="tenant-a",
+        runner_id=str(runtime.verified.command.runner_id),
+        runner_fact_emitter=_FactEmitterStub(),
+        capability_receipt=capability,
+        runner_safety_boundary_factory=runtime.factory,
+        venue_account_uids=uids,
+        platform_process_fence=fence,
+        state_store=runtime.store if fence is not None else None,
+    )
+
+    class Strategy(_StrategyDouble, _GatedStrategy):
+        pass
+
+    strategy = Strategy(spec)
+    strategy.submitted = []
+    await host.deploy(spec, _credential(), _Artifact(strategy=strategy))
+    provider = host._opening_inventory_providers[spec["deployment_instance_id"]]
+    if not isinstance(provider, InventoryUnavailable):
+        provider._clock_ns = provider._monotonic_ns = venue.clock
+        provider._sleep = venue.sleep
+    monkeypatch.setattr(
+        host, "runner_fact_risk_snapshot", AsyncMock(return_value=(Decimal("1234.5"), ()))
+    )
+    monkeypatch.setattr(host, "get_engine_status", AsyncMock(return_value=None))
+    monkeypatch.setattr(host, "deployment_ready", AsyncMock(return_value=True))
+    return host
+
+
+@pytest.fixture
+def venue(monkeypatch):
+    monkeypatch.setattr(host_module, "LiveNode", FakeLiveNodeType)
+    value = Venue()
+    for name in (
+        "opening_account",
+        "opening_account_config",
+        "opening_orders",
+        "opening_algo_orders",
+        "server_time_ms",
+    ):
+        monkeypatch.setattr(
+            BinanceVenueLedgerSource, name, lambda _self, _name=name: getattr(value, _name)()
+        )
+    return value
+
+
+def binance_spec():
+    spec = _fact_spec("binance-opening", "binance_perpetual", trading_mode="testnet")
+    spec["nautilus_config"] = {"venue": {"binance_uid": str(UID)}}
+    return spec
+
+
+@pytest.fixture
+async def binance_host(tmp_path, monkeypatch, request, venue):
+    options = getattr(request, "param", {})
+    spec = binance_spec()
+    runtime = await closed_platform_runtime(tmp_path / "runner.sqlite3", spec)
+    uids = BinanceAccountUids(opener=Opener({"uid": UID}))
+    if options.get("read", True):
+        await uids.require(spec, _credential())
+    host = await deployed(monkeypatch, runtime, spec, uids, venue)
+    try:
+        yield SimpleNamespace(
+            host=host,
+            venue=venue,
+            instance=spec["deployment_instance_id"],
+            authority=EngineLifecycleAuthority.from_verified_command(runtime.verified),
+            deployment=host.runner_fact_deployments()[0],
+        )
+    finally:
+        await host.stop(spec["deployment_instance_id"])
+
+
+def production_loop(host, **options):
+    emitter = _CapturingEmitter()
+    loop = RunnerFactProductionLoop(
+        host=host,
+        emitter=emitter,
+        snapshot_interval_secs=10,
+        period_secs=60,
+        period_retry_secs=1,
+        **options,
+    )
+    return loop, emitter
+
+
+def equity(emission):
+    return next((fact for fact in emission[1] if fact["kind"] == "equity_snapshot"), None)
+
+
+async def test_the_equity_of_the_same_cycle_is_bound_to_the_flat_account(binance_host):
+    loop, emitter = production_loop(binance_host.host)
+    await loop._emit_observability(binance_host.deployment)
+    fact = equity(emitter.emissions[0])
+    inventory = fact["account_inventory"]
+    assert inventory["inventory_complete"] is True
+    assert inventory["scope"]["source"]["account_uid"] == UID
+    assert inventory["capability_binding"]["runtime_artifact_digest"] == "c" * 64
+    # The amount is the settlement cash of the capture, at the capture's own time.
+    assert fact["amount"] == "1000.5"
+    assert fact["observed_at"] == inventory["equity_binding"]["observed_at"]
+
+
+async def test_an_open_order_keeps_the_portfolio_equity_and_an_unproven_binding(binance_host):
+    binance_host.venue.states = [{"orders": [ORDER]}]
+    loop, emitter = production_loop(binance_host.host)
+    await loop._emit_observability(binance_host.deployment)
+    fact = equity(emitter.emissions[0])
+    assert fact["amount"] == "1234.5"
+    assert fact["account_inventory"]["equity_binding"]["status"] == "unproven"
+    assert all(fact["account_inventory"]["completeness"].values())
+
+
+async def test_unreliable_clocks_leave_the_heartbeat_and_sign_no_equity(binance_host):
+    binance_host.venue.skew_ms = 5_000
+    loop, emitter = production_loop(binance_host.host)
+    await loop._emit_observability(binance_host.deployment)
+    assert [fact["kind"] for fact in emitter.emissions[0][1]] == ["heartbeat"]
+
+
+@pytest.mark.parametrize("binance_host", [{"read": False}], indirect=True)
+async def test_an_account_this_process_did_not_read_has_no_inventory(binance_host):
+    result = await binance_host.host.read_opening_account_inventory(binance_host.authority)
+    assert isinstance(result, InventoryUnavailable)
+    assert result.reason == "opening_account_uid_unread"
+
+
+async def test_a_venue_that_does_not_answer_in_time_keeps_the_risk_facts(binance_host, monkeypatch):
+    import threading
+
+    release = threading.Event()
+    monkeypatch.setattr(host_module, "_BINANCE_OPENING_READ_SECS", 0.05)
+    original = binance_host.venue.opening_account
+
+    def slow():
+        release.wait(timeout=5)
+        return original()
+
+    monkeypatch.setattr(binance_host.venue, "opening_account", slow)
+    loop, emitter = production_loop(binance_host.host)
+    await loop._emit_observability(binance_host.deployment)
+    fact = equity(emitter.emissions[0])
+    assert (fact["amount"], fact["account_inventory"]["status"]) == ("1234.5", "unavailable")
+    (entry,) = binance_host.host._opening_fact_reads.values()
+    release.set()
+    await entry[1]
+    # The late capture is not used; the next cycle takes its own.
+    passes = binance_host.venue.passes
+    monkeypatch.setattr(host_module, "_BINANCE_OPENING_READ_SECS", 5)
+    await loop._emit_observability(binance_host.deployment)
+    assert binance_host.venue.passes == passes + 2
+    assert equity(emitter.emissions[1])["account_inventory"]["inventory_complete"] is True
+
+
+async def test_equity_is_read_every_twenty_seconds_and_the_heartbeat_every_ten(
+    binance_host, monkeypatch
+):
+    from custos.core import runner_fact_producer
+
+    now = [1000.0]
+    monkeypatch.setattr(runner_fact_producer.time, "monotonic", lambda: now[0], raising=True)
+    loop, emitter = production_loop(binance_host.host)
+    stop = asyncio.Event()
+
+    async def wait(_stop, seconds):
+        now[0] += seconds
+        if now[0] >= 1050:
+            stop.set()
+
+    monkeypatch.setattr(loop, "_wait", wait)
+    await loop.run_observability(stop)
+    assert [equity(emission) is not None for emission in emitter.emissions] == [
+        True,
+        False,
+        True,
+        False,
+        True,
+    ]
+    assert all(
+        any(fact["kind"] == "heartbeat" for fact in emission[1]) for emission in emitter.emissions
+    )
+
+
+async def test_a_moving_account_is_read_once_more_after_five_seconds(binance_host, monkeypatch):
+    from custos.core import runner_fact_producer
+
+    binance_host.venue.states = [{"account": account(usdt=str(n))} for n in range(1, 40)]
+    now = [1000.0]
+    waits = []
+    monkeypatch.setattr(runner_fact_producer.time, "monotonic", lambda: now[0])
+    loop, emitter = production_loop(binance_host.host)
+    stop = asyncio.Event()
+
+    async def wait(_stop, seconds):
+        waits.append(seconds)
+        now[0] += seconds
+        if now[0] >= 1010:
+            stop.set()
+
+    monkeypatch.setattr(loop, "_wait", wait)
+    await loop.run_observability(stop)
+    assert waits == [5.0, 5.0]
+    assert [equity(emission)["amount"] for emission in emitter.emissions] == ["1234.5", "1234.5"]
+
+
+@pytest.mark.parametrize(
+    ("change", "registered"),
+    [
+        (lambda _m: None, True),
+        (lambda m: m["runtime"].update(image_digest="sha256:" + "e" * 64), False),
+        (lambda m: m["runtime"].update(image_digest="c" * 64), False),
+        (lambda m: m["runtime"].update(distribution="development", image_digest=None), False),
+        (
+            lambda m: (
+                m["runtime"].update(distribution="development", image_digest=None),
+                m["runner_fact_contracts"]["risk"]["opening_inventory"].update(
+                    runtime_artifact_digests=["c" * 64]
+                ),
+            ),
+            False,
+        ),
+    ],
+)
+async def test_a_binance_inventory_names_the_image_its_own_capability_declares(
+    binance_host, change, registered
+):
+    from custos.core.opening_inventory_contract import require_opening_inventory_support
+
+    result = await binance_host.host.read_opening_account_inventory(binance_host.authority)
+    value = manifest()
+    change(value)
+    if registered:
+        require_opening_inventory_support(result.inventory, value)
+    else:
+        with pytest.raises(RunnerFactContractError, match="not the runtime"):
+            require_opening_inventory_support(result.inventory, value)
+
+
+class ReleasedAccount:
+    """One signed Binance deployment with its own registry, across host processes."""
+
+    def __init__(self, tmp_path, monkeypatch, venue):
+        self.monkeypatch, self.venue = monkeypatch, venue
+        self.path = tmp_path
+
+    async def start(self):
+        self.spec = binance_spec()
+        self.runtime = await closed_platform_runtime(self.path / "runner.sqlite3", self.spec)
+        receipt = _FactCapabilityReceipt()
+        store = self.runtime.store
+        store._authority_resolver = lambda command: replace(
+            _runner_authority(command),
+            capability_version_id=receipt.capability_version_id,
+            capability_version=receipt.capability_version,
+            capability_manifest_digest=MANIFEST_DIGEST,
+            strategy_id=command.command.strategy_id,
+        )
+        self.registry = PlatformProcessRegistry.initialize(
+            self.path / "authority", host_scope_id=uuid4()
+        )
+        self.registry.register_store(store)
+        self.fence = PlatformExecutionProcessFence(self.registry, store)
+        desired = await store.load_durable_desired_command(
+            self.runtime.verified.command.deployment_instance_id
+        )
+        self.authenticator, self.subject, self.event = local_release(desired)
+        self.event["occurred_at"] = self.event["payload"]["issued_at"] = "2026-11-04T00:00:00Z"
+        self.event["payload"].update(
+            basis_amount="1000.5",
+            currency="USDT",
+            account_identity={
+                "kind": "binance_account",
+                "network": "testnet",
+                "account_uid": UID,
+            },
+        )
+        return self
+
+    async def command_release(self):
+        await self.runtime.store.record_opening_release(
+            self.authenticator,
+            subject=self.subject,
+            signed_envelope=signed(self.subject, self.event),
+        )
+
+    async def host(self):
+        uids = BinanceAccountUids(opener=Opener({"uid": UID}))
+        await uids.require(self.spec, _credential())
+        host = await deployed(
+            self.monkeypatch, self.runtime, self.spec, uids, self.venue, self.fence
+        )
+        return host
+
+    async def cycle(self, host):
+        """One observation of the account, seven seconds after the last."""
+
+        self.venue.now_ns += 7 * 10**9
+        deployment = host.runner_fact_deployments()[0]
+        bundle = await host.runner_fact_opening_bundle(
+            deployment.deployment_instance_id, deployment.currency
+        )
+        await observe_pending_opening_release(
+            deployment,
+            bundle,
+            host=host,
+            state_store=self.runtime.store,
+            authenticator=self.authenticator,
+            manifest=manifest(),
+        )
+        lease = host._platform_process_leases[deployment.deployment_instance_id]
+        return self.runtime.store.load_opening_gate_state_sync(lease.authority, lease)
+
+
+@pytest.fixture
+async def released_account(tmp_path, monkeypatch, venue):
+    subject = await ReleasedAccount(tmp_path, monkeypatch, venue).start()
+    try:
+        yield subject
+    finally:
+        subject.registry.close()
+
+
+async def test_a_release_waits_for_two_captures_and_survives_a_restart_with_a_position(
+    released_account,
+):
+    subject = released_account
+    instance = subject.spec["deployment_instance_id"]
+    await subject.command_release()
+    first = await subject.host()
+    assert await subject.cycle(first) == "awaiting_release"
+    assert await subject.cycle(first) == "released"
+    await first.stop(instance)
+
+    # The position belongs to the account, not to the process that opened it.
+    subject.venue.states = [{"account": account(positions=[("BTCUSDT", "BOTH", "0.01")])}]
+    second = await subject.host()
+    lease = second._platform_process_leases[instance]
+    assert (
+        subject.runtime.store.load_opening_gate_state_sync(lease.authority, lease)
+        == "awaiting_release"
+    )
+    assert await subject.cycle(second) == "released"
+    await second.stop(instance)
+
+
+async def test_a_release_that_names_another_account_is_refused_and_opens_nothing(
+    released_account,
+):
+    subject = released_account
+    named = subject.event["payload"]["account_identity"]
+    named["account_uid"] = UID + 1
+    with pytest.raises(RunnerStateAuthorityError, match="differs from the signed account"):
+        await subject.command_release()
+    host = await subject.host()
+    assert await subject.cycle(host) == "awaiting_release"
+    assert await subject.cycle(host) == "awaiting_release"
+
+    # The same release for the signed account is still taken.
+    named["account_uid"] = UID
+    await subject.command_release()
+    assert await subject.cycle(host) == "released"
+    await host.stop(subject.spec["deployment_instance_id"])
+
+
+async def test_a_moving_account_neither_answers_nor_refuses_its_release(released_account):
+    subject = released_account
+    await subject.command_release()
+    host = await subject.host()
+    subject.venue.states = [{"account": account(usdt=str(n))} for n in range(1, 40)]
+    assert await subject.cycle(host) == "awaiting_release"
+    subject.venue.states = [{}]
+    assert await subject.cycle(host) == "awaiting_release"
+    assert await subject.cycle(host) == "released"
+    await host.stop(subject.spec["deployment_instance_id"])
+
+
+async def test_a_replacement_process_must_prove_every_dimension(released_account):
+    subject = released_account
+    instance = subject.spec["deployment_instance_id"]
+    await subject.command_release()
+    first = await subject.host()
+    await subject.cycle(first)
+    assert await subject.cycle(first) == "released"
+    await first.stop(instance)
+    second = await subject.host()
+    # A reading no later than the released one says nothing about the account since.
+    subject.venue.now_ns -= 60 * 10**9
+    assert await subject.cycle(second) == "awaiting_release"
+    subject.venue.now_ns += 60 * 10**9
+    subject.venue.states = [{"account": account(usdt="-1")}]
+    assert await subject.cycle(second) == "awaiting_release"
+    subject.venue.states = [{}]
+    assert await subject.cycle(second) == "released"
+    await second.stop(instance)
+
+
+async def test_the_first_equity_precedes_the_start_and_everything_held_behind_it(
+    released_account,
+):
+    subject = released_account
+    outbox, store, verified = (
+        subject.runtime.outbox,
+        subject.runtime.store,
+        subject.runtime.verified,
+    )
+    host = await subject.host()
+    instance = subject.spec["deployment_instance_id"]
+    authority = host.runner_fact_deployments()[0].authority
+    store.hold_start_facts(verified)
+    emitter = RunnerFactEmitter(outbox, store._identity, lambda: None)
+    assert emitter.awaits_start(authority)
+    early = heartbeat(event_id=uuid4(), status="online", observed_at="2026-12-24T01:00:00Z")
+    assert await emitter.emit(authority, [early]) is None
+    assert await outbox.pending() == []
+
+    # The loop leaves an instance alone until its start is recorded.
+    loop, captured = production_loop(host)
+    captured.awaits_start = emitter.awaits_start
+    stop = asyncio.Event()
+
+    async def end(_stop, _seconds):
+        stop.set()
+
+    loop._wait = end
+    await loop.run_observability(stop)
+    assert captured.emissions == []
+
+    lifecycle = host._lifecycle_authorities[instance]
+    assert host.requires_start_equity(subject.spec)
+    with pytest.raises(Exception, match="requires its own first equity"):
+        await commit_start(store, verified, None)
+    assert await outbox.pending() == [] and emitter.awaits_start(authority)
+
+    await commit_start(store, verified, await host.observe_start_equity(lifecycle))
+    batches = [json.loads(row.payload) for row in await outbox.pending()]
+    assert [[fact["kind"] for fact in batch["facts"]] for batch in batches] == [
+        ["equity_snapshot", "position_snapshot"],
+        ["RunnerDeploymentLifecycleFact.v1"],
+        ["heartbeat"],
+    ]
+    assert [batch["source_seq_start"] for batch in batches] == [1, 3, 4]
+    assert batches[2]["facts"][0]["event_id"] == str(early["event_id"])
+    assert not emitter.awaits_start(authority)
+    await host.stop(instance)
+
+
+async def commit_start(store, verified, start_equity):
+    return await store.commit_applied_and_enqueue_lifecycle(
+        delivery_id="start",
+        verified=verified,
+        engine_handle="engine",
+        observed_status="ready",
+        start_equity=start_equity,
+    )
+
+
+async def test_a_refused_start_is_said_before_what_was_held_and_carries_no_equity(
+    released_account,
+):
+    subject = released_account
+    outbox, store, verified = (
+        subject.runtime.outbox,
+        subject.runtime.store,
+        subject.runtime.verified,
+    )
+    store.hold_start_facts(verified)
+    emitter = RunnerFactEmitter(outbox, store._identity, lambda: None)
+    authority = store._authority_resolver(verified)
+    held = heartbeat(event_id=uuid4(), status="degraded", observed_at="2026-12-24T01:00:00Z")
+    await emitter.emit(authority, [held])
+    await store.commit_verified_command_outcome_and_enqueue_fact(
+        delivery_id="start",
+        verified=verified,
+        outcome="retry_exhausted",
+        reason_code="engine_start_failed",
+        engine_handle=None,
+        observed_status="quarantined",
+        lifecycle_state="stopped",
+    )
+    kinds = [
+        fact["kind"] for row in await outbox.pending() for fact in json.loads(row.payload)["facts"]
+    ]
+    assert kinds == ["RunnerDeploymentLifecycleFact.v1", "heartbeat"]
+
+
+async def test_a_capture_after_the_emission_time_is_never_signed(released_account, monkeypatch):
+    from custos.core import runner_fact
+
+    subject = released_account
+    store, verified = subject.runtime.store, subject.runtime.verified
+    host = await subject.host()
+    instance = subject.spec["deployment_instance_id"]
+    store.hold_start_facts(verified)
+    equity_now = await host.observe_start_equity(host._lifecycle_authorities[instance])
+    monkeypatch.setattr(runner_fact, "_utc_now", lambda: "2026-12-24T01:00:00Z")
+    with pytest.raises(Exception, match="follows the batch emission"):
+        await commit_start(store, verified, equity_now)
+    assert await subject.runtime.outbox.pending() == []
+    await host.stop(instance)

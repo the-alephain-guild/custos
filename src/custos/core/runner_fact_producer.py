@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 from uuid import UUID
 
 from custos.core.log import get_logger
@@ -993,6 +993,11 @@ class RunnerFactEventBridge:
         }
 
 
+def _opening_release_ready(host: RunnerFactHost, instance: str) -> bool:
+    ready = getattr(host, "runner_fact_opening_release_ready", None)
+    return not callable(ready) or bool(ready(instance))
+
+
 async def observe_pending_opening_release(
     deployment: RunnerFactDeployment,
     observation: OpeningObservationBundle | None = None,
@@ -1047,6 +1052,13 @@ async def observe_pending_opening_release(
             or bundle.trading_gate != "awaiting_release"
             or inventory["scope"]["connector"] != deployment.connector
             or await host.runner_fact_observation_token(authority) != token
+        ):
+            return
+        # A Binance account that moved between its two readings, or was read only once
+        # since, neither answers nor refuses a release, and continues none.
+        if deployment.connector == "binance_perpetual" and (
+            inventory["native_capture"] is None
+            or (pending is not None and not _opening_release_ready(host, instance))
         ):
             return
         # An in-flight Papertrade census is not evidence to refuse a signed release.
@@ -1111,6 +1123,72 @@ async def observe_pending_opening_release(
         )
 
 
+# One Binance account observation costs 181 of the 2,400 request weight its address
+# has each minute. Its equity is read this often instead of at every heartbeat. A
+# consumer refuses to trade on equity older than 60 seconds, so one may be missed.
+VENUE_EQUITY_INTERVAL_SECS: Final[Mapping[str, float]] = {"binance_perpetual": 20.0}
+# How soon an observation that found the account changing is taken again, once.
+VENUE_EQUITY_REPEAT_SECS: Final = 5.0
+
+
+def equity_and_position_facts(
+    authority: RunnerFactAuthority,
+    bundle: OpeningObservationBundle,
+    sample: Any,
+    inventory: Mapping[str, Any],
+) -> tuple[dict[str, Any], ...]:
+    """One observation's equity and positions, at the time and amount of its own sample."""
+
+    if isinstance(sample, RiskSampleUnavailable):
+        return ()
+    if sample.currency != bundle.currency:
+        raise RunnerFactContractError("risk sample currency differs from deployment")
+    return (
+        equity_snapshot(
+            event_id=_scoped_event_id(authority, "equity", sample.source, sample.sample_id),
+            amount=sample.equity,
+            currency=sample.currency,
+            observed_at=sample.observed_at,
+            trading_gate=bundle.trading_gate,
+            account_inventory=inventory,
+        ),
+        position_snapshot(
+            event_id=_scoped_event_id(authority, "positions", sample.source, sample.sample_id),
+            positions=sample.positions,
+            observed_at=sample.observed_at,
+        ),
+    )
+
+
+def opening_fact_plan(
+    authority: RunnerFactAuthority,
+    connector: str,
+    bundle: OpeningObservationBundle,
+    auxiliary: tuple[dict[str, Any], ...] = (),
+) -> ObservabilityFactPlan:
+    """The observation's facts, and the same without an inventory that does not fit."""
+
+    from custos.core.opening_inventory_contract import unavailable_opening_inventory
+
+    return ObservabilityFactPlan.from_facts(
+        equity_and_position_facts(
+            authority, bundle, bundle.native or bundle.independent, bundle.inventory
+        )
+        + auxiliary,
+        (
+            equity_and_position_facts(
+                authority,
+                bundle,
+                bundle.independent,
+                unavailable_opening_inventory(authority, connector, "wire_budget_exceeded"),
+            )
+            + auxiliary
+            if isinstance(bundle.independent, IndependentRiskSample)
+            else None
+        ),
+    )
+
+
 class RunnerFactProductionLoop:
     def __init__(
         self,
@@ -1133,6 +1211,10 @@ class RunnerFactProductionLoop:
         self._period_secs = period_secs
         self._period_retry_secs = period_retry_secs
         self._opening_release_observer = opening_release_observer
+        # deployment_instance_id -> monotonic second from which its equity is read again.
+        self._equity_due: dict[str, float] = {}
+        # Deployments whose last observation is taken once more, and from when.
+        self._equity_repeats: dict[str, float] = {}
         self._period_starts: dict[str, datetime] = {}
         # Calendar months whose settlement close is owed or already emitted,
         # per stream: the daemon is the only automatic producer of the close
@@ -1143,15 +1225,78 @@ class RunnerFactProductionLoop:
 
     async def run_observability(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
+            deployments = tuple(self._host.runner_fact_deployments())
+            active = {deployment.deployment_instance_id for deployment in deployments}
+            for pending in (self._equity_due, self._equity_repeats):
+                for instance in set(pending) - active:
+                    del pending[instance]
+            for deployment in deployments:
+                if self._awaits_start(deployment):
+                    continue
+                await self._observe(deployment, stop, equity=self._equity_is_due(deployment))
+            await self._wait_with_repeats(stop)
+
+    def _awaits_start(self, deployment: RunnerFactDeployment) -> bool:
+        """The start itself observes this deployment; until it is recorded nothing else does."""
+
+        awaits = getattr(self._emitter, "awaits_start", None)
+        return callable(awaits) and awaits(deployment.authority)
+
+    def _equity_is_due(self, deployment: RunnerFactDeployment) -> bool:
+        interval = self._equity_interval(deployment)
+        due = self._equity_due.get(deployment.deployment_instance_id)
+        return interval is None or due is None or time.monotonic() >= due
+
+    @staticmethod
+    def _equity_interval(deployment: RunnerFactDeployment) -> float | None:
+        if deployment.authority.trading_mode == "sandbox":
+            return None
+        return VENUE_EQUITY_INTERVAL_SECS.get(deployment.connector)
+
+    async def _observe(
+        self,
+        deployment: RunnerFactDeployment,
+        stop: asyncio.Event,
+        *,
+        equity: bool,
+        repeat: bool = False,
+    ) -> None:
+        instance = deployment.deployment_instance_id
+        interval = self._equity_interval(deployment)
+        if equity and interval is not None:
+            self._equity_due[instance] = time.monotonic() + interval
+            self._equity_repeats.pop(instance, None)
+        observation = await self._emit_observability(deployment, equity=equity)
+        if equity and interval is not None and not repeat:
+            wanted = getattr(self._host, "runner_fact_opening_repeat_wanted", None)
+            if callable(wanted) and wanted(instance):
+                self._equity_repeats[instance] = time.monotonic() + VENUE_EQUITY_REPEAT_SECS
+        if (
+            observation is not None
+            and not stop.is_set()
+            and self._opening_release_observer is not None
+        ):
+            await self._opening_release_observer(deployment, observation)
+
+    async def _wait_with_repeats(self, stop: asyncio.Event) -> None:
+        """Wait out one interval, taking a changed account's observation again within it."""
+
+        until = time.monotonic() + self._snapshot_interval_secs
+        while not stop.is_set():
+            instance, due = min(
+                self._equity_repeats.items(), key=lambda item: item[1], default=(None, until)
+            )
+            if instance is None or due >= until:
+                break
+            await self._wait(stop, max(0.0, due - time.monotonic()))
+            if stop.is_set():
+                return
+            self._equity_repeats.pop(instance, None)
             for deployment in tuple(self._host.runner_fact_deployments()):
-                observation = await self._emit_observability(deployment)
-                if (
-                    observation is not None
-                    and not stop.is_set()
-                    and self._opening_release_observer is not None
-                ):
-                    await self._opening_release_observer(deployment, observation)
-            await self._wait(stop, self._snapshot_interval_secs)
+                if deployment.deployment_instance_id == instance:
+                    await self._observe(deployment, stop, equity=True, repeat=True)
+        if not stop.is_set():
+            await self._wait(stop, max(0.0, until - time.monotonic()))
 
     def _orders_need_attention(self, deployment_instance_id: str) -> bool:
         """Whether the host holds new exposure back for an order it cannot account for."""
@@ -1159,7 +1304,7 @@ class RunnerFactProductionLoop:
         return callable(asked) and bool(asked(deployment_instance_id))
 
     async def _emit_observability(
-        self, deployment: RunnerFactDeployment
+        self, deployment: RunnerFactDeployment, *, equity: bool = True
     ) -> OpeningObservationBundle | None:
         observed_at = datetime.now(UTC)
         authority = deployment.authority
@@ -1200,17 +1345,6 @@ class RunnerFactProductionLoop:
                     deployment_instance_id=deployment.deployment_instance_id,
                     error_type=type(exc).__name__,
                 )
-            bundle = await self._host.runner_fact_opening_bundle(
-                deployment.deployment_instance_id, deployment.currency
-            )
-            if (
-                bundle.authority != authority
-                or bundle.token != observation_token
-                or bundle.inventory["scope"]["connector"] != deployment.connector
-            ):
-                raise RunnerFactObservationRetired("opening bundle differs from its source")
-            from custos.core.opening_inventory_contract import unavailable_opening_inventory
-
             auxiliary: tuple[dict[str, Any], ...] = (
                 heartbeat(
                     event_id=_scoped_event_id(authority, "heartbeat", observed_at.isoformat()),
@@ -1225,6 +1359,23 @@ class RunnerFactProductionLoop:
                     observed_at=observed_at,
                 ),
             )
+            if not equity:
+                await self._emit_plan(
+                    authority,
+                    ObservabilityFactPlan.from_facts(auxiliary, None),
+                    observation_token,
+                    None,
+                )
+                return None
+            bundle = await self._host.runner_fact_opening_bundle(
+                deployment.deployment_instance_id, deployment.currency
+            )
+            if (
+                bundle.authority != authority
+                or bundle.token != observation_token
+                or bundle.inventory["scope"]["connector"] != deployment.connector
+            ):
+                raise RunnerFactObservationRetired("opening bundle differs from its source")
             if isinstance(bundle.independent, IndependentRiskSample):
                 try:
                     capital = await self._host.runner_fact_capital_snapshot(
@@ -1246,45 +1397,7 @@ class RunnerFactProductionLoop:
                         error_type=type(exc).__name__,
                     )
 
-            def risk_facts(sample, inventory):
-                if isinstance(sample, RiskSampleUnavailable):
-                    return ()
-                if sample.currency != deployment.currency:
-                    raise RunnerFactContractError("risk sample currency differs from deployment")
-                return (
-                    equity_snapshot(
-                        event_id=_scoped_event_id(
-                            authority, "equity", sample.source, sample.sample_id
-                        ),
-                        amount=sample.equity,
-                        currency=sample.currency,
-                        observed_at=sample.observed_at,
-                        trading_gate=bundle.trading_gate,
-                        account_inventory=inventory,
-                    ),
-                    position_snapshot(
-                        event_id=_scoped_event_id(
-                            authority, "positions", sample.source, sample.sample_id
-                        ),
-                        positions=sample.positions,
-                        observed_at=sample.observed_at,
-                    ),
-                )
-
-            plan = ObservabilityFactPlan.from_facts(
-                risk_facts(bundle.native or bundle.independent, bundle.inventory) + auxiliary,
-                (
-                    risk_facts(
-                        bundle.independent,
-                        unavailable_opening_inventory(
-                            authority, deployment.connector, "wire_budget_exceeded"
-                        ),
-                    )
-                    + auxiliary
-                    if isinstance(bundle.independent, IndependentRiskSample)
-                    else None
-                ),
-            )
+            plan = opening_fact_plan(authority, deployment.connector, bundle, auxiliary)
         except RunnerFactObservationRetired:
             return None
         except Exception as exc:
@@ -1303,10 +1416,21 @@ class RunnerFactProductionLoop:
                 ),
             )
             plan = ObservabilityFactPlan.from_facts(facts, None)
+        if not await self._emit_plan(authority, plan, observation_token, bundle):
+            return None
+        return bundle
+
+    async def _emit_plan(
+        self,
+        authority: RunnerFactAuthority,
+        plan: ObservabilityFactPlan,
+        observation_token: RunnerFactObservationToken | None,
+        bundle: OpeningObservationBundle | None,
+    ) -> bool:
         try:
             current_token = await self._host.runner_fact_observation_token(authority)
             if observation_token is None or current_token != observation_token:
-                return None
+                return False
             if observation_token.source_kind == "platform":
                 if bundle is not None and bundle.trading_gate == "released":
                     owner = await self._host.runner_fact_opening_observation_owner(
@@ -1337,11 +1461,11 @@ class RunnerFactProductionLoop:
                     )
                 await self._emitter.emit(authority, plan.primary)
         except RunnerFactObservationRetired:
-            return None
+            return False
         except Exception as exc:
             _log.error("runner_fact_observability_enqueue_failed", error=str(exc))
-            return None
-        return bundle
+            return False
+        return True
 
     async def run_periods(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
@@ -1362,6 +1486,8 @@ class RunnerFactProductionLoop:
                 if key in active_keys
             }
             for deployment in active:
+                if self._awaits_start(deployment):
+                    continue
                 key = deployment.authority.stream_key
                 start = self._period_starts.setdefault(key, self._floor_period(now))
                 coverage_from = self._period_coverage_starts.setdefault(

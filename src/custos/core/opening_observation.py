@@ -17,6 +17,10 @@ if TYPE_CHECKING:
     from custos.core.runner_fact_producer import RunnerFactObservationToken
 
 
+class ObservationClockUnreliable(RuntimeError):
+    """This host's clock and the venue's disagree, so nothing observed now may be signed."""
+
+
 @dataclass(frozen=True, slots=True, init=False)
 class IndependentRiskSample:
     equity: Decimal
@@ -91,6 +95,7 @@ class AdmittedNativeCashSample:
         manifest: Mapping[str, Any],
     ) -> AdmittedNativeCashSample:
         from custos.core.opening_inventory_contract import (
+            BinanceBracketCapture,
             OpeningInventory,
             PapertradeCashCapture,
             normalize_opening_inventory,
@@ -105,7 +110,9 @@ class AdmittedNativeCashSample:
             or binding.status != "coherent"
             or (
                 parsed.scope.source.kind != "sandbox_engine"
-                and not isinstance(parsed.native_capture, PapertradeCashCapture)
+                and not isinstance(
+                    parsed.native_capture, (PapertradeCashCapture, BinanceBracketCapture)
+                )
             )
             or parsed.observations.ordinary_orders.rows
         ):
@@ -303,6 +310,11 @@ async def collect_opening_observation(
         require_opening_inventory_support(inventory, manifest)
     except RunnerFactObservationRetired:
         raise
+    except ObservationClockUnreliable:
+        # An equity signed now would carry a time its consumer cannot trust either.
+        gate = "awaiting_release"
+        independent = RiskSampleUnavailable(independent.observed_at, "clock_unreliable", source)
+        inventory = unavailable_opening_inventory(authority, connector, "source_unavailable")
     except Exception:
         gate = "awaiting_release"
         native = None

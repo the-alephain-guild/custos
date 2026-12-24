@@ -59,9 +59,24 @@ A refusal includes a closed reason. An acknowledgement has a null reason and a
 complete, coherent cash inventory with no positions or ordinary orders. Its
 signed stream sequence must precede trading facts; a consumer must independently
 check the retained command, basis, account and lifecycle. The published
-acknowledgement parser fixture does not enable a successful release transaction
-or declare a complete runtime model. Current consumer and runtime readiness
-remain false.
+acknowledgement parser fixture does not enable a successful release transaction.
+Current consumer and runtime readiness remain false.
+
+Contract revision 11 adds the Binance USDⓈ-M account to that inventory. Its
+source is `binance_usdm_account`, its identity `binance_account`, both with the
+network and the account UID, and its capture `binance_usdm_bracket`: two equal
+readings of the account around one exchange time. The capture names no process,
+so after a restart a later capture of the same account can continue a release.
+Its `runtime_artifact_digest` is the image digest that the same batch's
+capability declares in `runtime.image_digest`, without the `sha256:` prefix.
+Compare the two; `runtime_artifact_digests` lists engine wheels and does not
+apply to this model. The deployment states that digest and the runner does not
+measure it.
+
+A Binance perpetual deployment on testnet or live signs its first equity in the
+transaction that records its start, ahead of every other fact of that start. If
+no equity can be read, the start fails and is tried again. A consumer therefore
+never sees such an instance reporting without an equity.
 
 A `heartbeat` reports `online` only while the deployment's engine is ready and its state is reliable. A deployment that is still starting, including one retrying because its venue cannot be reached, reports `degraded`.
 

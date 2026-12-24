@@ -21,6 +21,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -31,6 +32,12 @@ from custos_toolkit.contracts.strategy_execution import canonical_json_bytes
 from custos.core import runner_deployment_lifecycle_fact as lifecycle_module
 from custos.core import runtime_log_fact as runtime_log_module
 from custos.core.opening_inventory_contract import (
+    BINANCE_ACCOUNT_UID_MAX,
+    BINANCE_CAPTURE_API,
+    BINANCE_CAPTURE_MODEL,
+    BINANCE_CASH_MAPPING,
+    BINANCE_READ_WINDOW_MAX_MS,
+    MAX_INVENTORY_ROWS,
     NATIVE_CAPTURE_CHANNELS,
     PAPERTRADE_CAPTURE_API,
     PAPERTRADE_CAPTURE_MODEL,
@@ -69,7 +76,7 @@ RUNNER_FACT_VECTORS_PATH = Path("docs/authority/conformance/runner-fact-batch-v1
 RUNNER_FACT_SEQUENCES_PATH = Path("docs/authority/conformance/runner-fact-batch-v1.sequences.json")
 LINEAGE_GOLDEN_PATH = Path("docs/authority/runner-fact-lineage-golden-v1.json")
 STRATEGY_VECTORS_PATH = Path("docs/authority/conformance/strategy-canonical-json-v1.vectors.json")
-RUNNER_FACT_CONTRACT = ("alephain.custos.runner_fact_batch.v1", 10)
+RUNNER_FACT_CONTRACT = ("alephain.custos.runner_fact_batch.v1", 11)
 STRATEGY_CANONICAL_CONTRACT = ("alephain.custos.strategy_canonical_json.v1", 1)
 CAPABILITY_MANIFEST_PATH = Path("docs/authority/runner-fact-capability-manifest-v1.json")
 
@@ -900,6 +907,380 @@ def _decimal_range_vectors() -> list[dict[str, Any]]:
     return vectors
 
 
+BINANCE_ACCOUNT_UID = 401234567
+BINANCE_SERVER_TIME_MS = 1793750400120
+
+
+# The runtime image of the capability at CAPABILITY_MANIFEST_PATH, as an inventory names it.
+DECLARED_IMAGE_DIGEST = "7" * 64
+
+
+def _registered_manifest() -> dict[str, Any]:
+    """The capability a consumer uses for a vector that brings none of its own."""
+
+    return json.loads(CAPABILITY_MANIFEST_PATH.read_text(encoding="utf-8"))
+
+
+def _binance_inventory(
+    auth: RunnerFactAuthority,
+    *,
+    network: str,
+    uid: int = BINANCE_ACCOUNT_UID,
+    server_time_ms: int = BINANCE_SERVER_TIME_MS,
+    balances: Sequence[tuple[str, str]] = (("USDT", "1234.5"),),
+    positions: Sequence[Mapping[str, Any]] = (),
+    orders: Sequence[Mapping[str, Any]] = (),
+    coherent: bool = True,
+) -> dict[str, Any]:
+    """One complete Binance USD-M inventory; opened positions leave its equity unproven."""
+
+    inventory = unavailable_opening_inventory(auth, "binance_perpetual")
+    source = {"kind": "binance_usdm_account", "network": network, "account_uid": uid}
+    capture = {
+        "kind": "binance_usdm_bracket",
+        "server_time_ms": server_time_ms,
+        "read_window_ms": 640,
+        "state_digest": "5" * 64,
+        "multi_assets_margin": False,
+        "dual_side_position": False,
+    }
+    inventory["status"] = "observed"
+    inventory["scope"]["source"] = source
+    inventory["native_capture"] = capture
+    inventory["capability_binding"].update(
+        capture_api_revision=BINANCE_CAPTURE_API,
+        model_revision=BINANCE_CAPTURE_MODEL,
+        mapping_revision=BINANCE_CASH_MAPPING,
+        runtime_artifact_digest=DECLARED_IMAGE_DIGEST,
+    )
+    rows = {
+        "identity": [{"kind": "binance_account", "network": network, "account_uid": uid}],
+        "balances": [
+            {
+                "raw_asset_id": None,
+                "raw_asset_code": code,
+                "native_currency": None,
+                "namespace": "binance.usdm",
+                "denomination": "USDT" if code == "USDT" else None,
+                "mapping_revision": BINANCE_CASH_MAPPING if code == "USDT" else None,
+                "total": total,
+                "locked": None,
+                "collateral": None,
+                "available": None,
+            }
+            for code, total in balances
+        ],
+        "liabilities": [],
+        "positions": [dict(row) for row in positions],
+        "ordinary_orders": [dict(row) for row in orders],
+    }
+    for name, dimension in rows.items():
+        inventory["observations"][name].update(
+            status="observed", rows=dimension, pagination="owner_full", reason=None
+        )
+    inventory["completeness"] = dict.fromkeys(inventory["completeness"], True)
+    inventory["inventory_complete"] = coherent
+    inventory["reasons"] = [] if coherent else ["independent_risk_observation"]
+    inventory["equity_binding"] = {
+        "status": "coherent" if coherent else "unproven",
+        "capture_token": None,
+        "currency": "USDT" if coherent else None,
+        "amount": dict(balances).get("USDT", "0") if coherent else None,
+        "observed_at": None,
+        "valuation_rule": "settlement_cash_total_v1" if coherent else None,
+        "reason": None if coherent else "independent_risk_observation",
+    }
+    return _bind_binance_boundary(inventory)
+
+
+def _bind_binance_boundary(inventory: dict[str, Any]) -> dict[str, Any]:
+    """Recompute the token and time every dimension carries from the capture."""
+
+    token = native_capture_token(inventory["scope"]["source"], inventory["native_capture"])
+    at = render_utc_nanos(inventory["native_capture"]["server_time_ms"] * 10**6)
+    for read in inventory["observations"].values():
+        if read["status"] == "observed":
+            read.update(capture_token=token, source_time=at)
+    if inventory["equity_binding"]["status"] == "coherent":
+        inventory["equity_binding"].update(capture_token=token, observed_at=at)
+    return inventory
+
+
+def _binance_position(instrument: str = "ETHUSDT", quantity: str = "-0.05") -> dict[str, Any]:
+    return {
+        "position_id": f"{instrument}:BOTH",
+        "instrument": instrument,
+        "quantity": quantity,
+        "active": True,
+        "position_side": "BOTH",
+        "average_entry_price": None,
+        "settlement_currency": "USDT",
+    }
+
+
+def _binance_order(order_id: str, **overrides: Any) -> dict[str, Any]:
+    algo = order_id.startswith("algo:")
+    return {
+        "order_id": order_id,
+        "instrument": "ETHUSDT",
+        "side": "BUY",
+        "order_type": "STOP_MARKET" if algo else "LIMIT",
+        "status": "NEW",
+        "original_quantity": "0.05",
+        "executed_quantity": "0",
+        "price": None if algo else "2500.1",
+        "client_order_id": None,
+        "venue_order_id": order_id.partition(":")[2],
+        "trigger_price": "4100" if algo else None,
+        "in_matching_engine": None,
+        "pending": None,
+        **overrides,
+    }
+
+
+def _binance_inventory_vectors(vector: Callable[..., None]) -> None:
+    auth = replace(authority(), trading_mode="testnet")
+    vector = partial(vector, auth=auth)
+    flat = _binance_inventory(auth, network="testnet")
+    held = _binance_inventory(
+        auth,
+        network="testnet",
+        balances=(("USDT", "1230.25"), ("BNB", "0.4")),
+        positions=(_binance_position(),),
+        orders=(_binance_order("order:1"), _binance_order("algo:1")),
+        coherent=False,
+    )
+    held_time = render_utc_nanos(BINANCE_SERVER_TIME_MS * 10**6)
+
+    vector("opening-binance-flat-cash", flat, "accept")
+    live = replace(auth, trading_mode="live")
+    vector(
+        "opening-binance-live-flat-cash",
+        _binance_inventory(live, network="mainnet"),
+        "accept",
+        auth=live,
+    )
+    vector("opening-binance-open-account", held, "accept", observed_at=held_time)
+    # The Binance model names the capability's own runtime image and no registered wheel.
+    wheel = "e" * 64
+    registered = _registered_manifest()
+    listed = copy.deepcopy(registered)
+    listed["runner_fact_contracts"]["risk"]["opening_inventory"]["runtime_artifact_digests"] = [
+        wheel
+    ]
+    development = copy.deepcopy(registered)
+    development["runtime"].update(
+        distribution="development", image_digest=None, source_revision=None
+    )
+    for name, digest, manifest in (
+        ("another-image", DECLARED_IMAGE_DIGEST[:-1] + "6", None),
+        ("registered-wheel", wheel, listed),
+        ("development-runtime", DECLARED_IMAGE_DIGEST, development),
+    ):
+        other = copy.deepcopy(flat)
+        other["capability_binding"]["runtime_artifact_digest"] = digest
+        vector(f"opening-binance-{name}", other, "unregistered", capability_manifest=manifest)
+    prefixed = copy.deepcopy(flat)
+    prefixed["capability_binding"]["runtime_artifact_digest"] = "sha256:" + DECLARED_IMAGE_DIGEST
+    vector("opening-binance-prefixed-image", prefixed, "reject")
+    vector(
+        "opening-binance-no-settlement-balance",
+        _binance_inventory(auth, network="testnet", balances=()),
+        "accept",
+        risk_amount="0",
+    )
+    vector(
+        "opening-binance-largest-uid",
+        _binance_inventory(auth, network="testnet", uid=BINANCE_ACCOUNT_UID_MAX),
+        "accept",
+    )
+    # The boundary time keeps no fraction on a whole second and three digits otherwise.
+    for name, server_time_ms in (("whole-second", 1793750400000), ("millisecond", 1793750400194)):
+        vector(
+            f"opening-binance-time-{name}",
+            _binance_inventory(auth, network="testnet", server_time_ms=server_time_ms),
+            "accept",
+        )
+    vector(
+        "opening-binance-time-at-emission",
+        _binance_inventory(auth, network="testnet", server_time_ms=1793750401000),
+        "accept",
+    )
+    # The rule crosses the envelope and the fact, so the schema cannot state it.
+    vector(
+        "opening-binance-time-after-emission",
+        _binance_inventory(auth, network="testnet", server_time_ms=1793750401001),
+        "reject",
+        coarse=True,
+        error="invariant_violation",
+    )
+    rows_limit = [_binance_order(f"order:{i + 1}") for i in range(MAX_INVENTORY_ROWS)]
+    vector(
+        "opening-binance-most-rows",
+        _binance_inventory(auth, network="testnet", orders=rows_limit, coherent=False),
+        "accept",
+        observed_at=held_time,
+    )
+    unreadable = unavailable_opening_inventory(auth, "binance_perpetual", "source_unavailable")
+    vector("opening-binance-unreadable", unreadable, "accept")
+    moved = copy.deepcopy(held)
+    moved["native_capture"] = None
+    moved["completeness"] = {**dict.fromkeys(moved["completeness"]), "common_boundary": False}
+    moved["reasons"] = ["common_boundary_unverified"]
+    for read in moved["observations"].values():
+        read.update(capture_token=None, source_time=None)
+    vector("opening-binance-state-moved", moved, "accept", observed_at=held_time)
+
+    def source(**fields: Any) -> Callable[[dict[str, Any]], None]:
+        return lambda i: (
+            i["scope"]["source"].update(fields),
+            i["observations"]["identity"]["rows"][0].update(fields),
+        )
+
+    def capture(**fields: Any) -> Callable[[dict[str, Any]], None]:
+        return lambda i: i["native_capture"].update(fields)
+
+    def row(dimension: str, **fields: Any) -> Callable[[dict[str, Any]], None]:
+        return lambda i: i["observations"][dimension]["rows"][0].update(fields)
+
+    refused = (
+        ("no-source", flat, lambda i: i["scope"].update(source=None), True),
+        ("network-differs-from-mode", flat, source(network="mainnet"), True),
+        ("spot-connector", flat, lambda i: i["scope"].update(connector="binance"), True),
+        ("uid-zero", flat, source(account_uid=0), False),
+        ("uid-too-large", flat, source(account_uid=BINANCE_ACCOUNT_UID_MAX + 1), False),
+        ("uid-text", flat, source(account_uid=str(BINANCE_ACCOUNT_UID)), False),
+        ("identity-differs", flat, row("identity", account_uid=BINANCE_ACCOUNT_UID + 1), True),
+        (
+            "capture-names-a-node",
+            flat,
+            capture(node_instance_id="90000000-0000-4000-8000-000000000002"),
+            False,
+        ),
+        ("multi-assets-margin", flat, capture(multi_assets_margin=True), False),
+        ("hedge-mode", flat, capture(dual_side_position=True), False),
+        (
+            "read-window-too-long",
+            flat,
+            capture(read_window_ms=BINANCE_READ_WINDOW_MAX_MS + 1),
+            False,
+        ),
+        (
+            "wrong-model",
+            flat,
+            lambda i: i["capability_binding"].update(model_revision=PAPERTRADE_CAPTURE_MODEL),
+            True,
+        ),
+        (
+            "undeclared-image",
+            flat,
+            lambda i: i["capability_binding"].update(runtime_artifact_digest=None),
+            True,
+        ),
+        (
+            "pagination-not-exhausted",
+            flat,
+            lambda i: i["observations"]["ordinary_orders"].update(pagination="unknown"),
+            True,
+        ),
+        (
+            "liabilities-not-applicable",
+            flat,
+            lambda i: i["observations"]["liabilities"].update(
+                status="not_applicable", rows=None, reason="model_not_applicable"
+            ),
+            True,
+        ),
+        ("negative-balance-owes-nothing", held, row("balances", total="-1"), True),
+        ("native-currency-row", flat, row("balances", namespace="native.currency"), True),
+        (
+            "native-currency-metadata",
+            flat,
+            row(
+                "balances",
+                native_currency={"precision": 8, "currency_type": "CRYPTO", "iso4217": 0},
+            ),
+            True,
+        ),
+        (
+            "open-account-claims-complete",
+            held,
+            lambda i: i.update(inventory_complete=True),
+            True,
+        ),
+        ("hedge-position", held, row("positions", position_side="SHORT"), True),
+        ("closed-position", held, row("positions", quantity="0"), True),
+        ("position-entry-price", held, row("positions", average_entry_price="4000"), True),
+        ("order-without-prefix", held, row("ordinary_orders", order_id="1"), True),
+        ("order-number-differs", held, row("ordinary_orders", venue_order_id="2"), True),
+        (
+            "repeated-order",
+            held,
+            lambda i: i["observations"]["ordinary_orders"].update(
+                rows=[_binance_order("order:1"), _binance_order("order:1")]
+            ),
+            True,
+        ),
+        (
+            "too-many-rows",
+            held,
+            lambda i: i["observations"]["ordinary_orders"].update(
+                rows=[*rows_limit, _binance_order("order:193")]
+            ),
+            False,
+        ),
+    )
+    for name, base, mutate, coarse in refused:
+        inventory = copy.deepcopy(base)
+        mutate(inventory)
+        if inventory["scope"]["source"] is not None:
+            _bind_binance_boundary(inventory)
+        vector(
+            f"opening-binance-{name}",
+            inventory,
+            "reject",
+            coarse=coarse,
+            observed_at=held_time,
+        )
+    # These keep the original token, or value an account the rule does not cover.
+    vector(
+        "opening-binance-window-at-limit",
+        _bind_binance_boundary(
+            {
+                **copy.deepcopy(flat),
+                "native_capture": {
+                    **flat["native_capture"],
+                    "read_window_ms": BINANCE_READ_WINDOW_MAX_MS,
+                },
+            }
+        ),
+        "accept",
+    )
+    stale = copy.deepcopy(flat)
+    stale["observations"]["positions"]["capture_token"] = "4" * 64
+    vector("opening-binance-token-differs", stale, "reject", coarse=True)
+    for name, spelling in (("two", "00.12Z"), ("six", "00.120000Z")):
+        respelled = copy.deepcopy(flat)
+        for read in respelled["observations"].values():
+            read["source_time"] = f"2026-11-04T00:00:{spelling}"
+        respelled["equity_binding"]["observed_at"] = f"2026-11-04T00:00:{spelling}"
+        vector(f"opening-binance-time-{name}-digits", respelled, "reject", coarse=name == "six")
+    for name, change in (
+        ("other-asset", {"balances": (("USDT", "1234.5"), ("BNB", "0.4"))}),
+        ("position", {"positions": (_binance_position(),)}),
+        ("resting-order", {"orders": (_binance_order("order:1"),)}),
+    ):
+        vector(
+            f"opening-binance-coherent-with-{name}",
+            _binance_inventory(auth, network="testnet", **change),
+            "reject",
+            coarse=True,
+        )
+    disagreeing = copy.deepcopy(flat)
+    disagreeing["equity_binding"]["amount"] = "1234"
+    vector("opening-binance-cash-differs", disagreeing, "reject", coarse=True, risk_amount="1234")
+
+
 def _opening_inventory_vectors() -> list[dict[str, Any]]:
     vectors = []
 
@@ -913,6 +1294,9 @@ def _opening_inventory_vectors() -> list[dict[str, Any]]:
         mutate_fact=None,
         auth=None,
         risk_amount="1234.5",
+        observed_at=None,
+        emitted_at="2026-11-04T00:00:01Z",
+        capability_manifest=None,
     ):
         fact = _equity(risk_amount)
         if inventory["scope"]["connector"] == "papertrade":
@@ -922,7 +1306,9 @@ def _opening_inventory_vectors() -> list[dict[str, Any]]:
             and inventory["equity_binding"]["observed_at"] is not None
         ):
             fact["observed_at"] = inventory["equity_binding"]["observed_at"]
-        if outcome == "accept":
+        if observed_at is not None:
+            fact["observed_at"] = observed_at
+        if outcome != "reject":
             fact = equity_snapshot(
                 event_id=fact["event_id"],
                 amount=fact["amount"],
@@ -943,10 +1329,12 @@ def _opening_inventory_vectors() -> list[dict[str, Any]]:
                 "total"
             ] = 0.1
         else:
-            batch = signed_batch(name, [fact], emitted_at="2026-11-04T00:00:01Z", auth=auth)
+            batch = signed_batch(name, [fact], emitted_at=emitted_at, auth=auth)
         expected = (
             accept(batch, typed_roundtrip_equal=True)
             if outcome == "accept"
+            else reject("capability_mismatch", "admission")
+            if outcome == "unregistered"
             else reject(error, "decode")
         )
         if (
@@ -960,12 +1348,14 @@ def _opening_inventory_vectors() -> list[dict[str, Any]]:
             expected.update(SCHEMA_COARSE)
         result = {
             "id": name,
-            "origin": "producer-canonical" if outcome == "accept" else "tolerance",
+            "origin": "producer-canonical" if outcome != "reject" else "tolerance",
             "covers": ["closed opening inventory acceptance domain and preserved risk equity"],
             "raw": raw(batch),
             "expected": expected,
         }
-        if outcome == "accept":
+        if capability_manifest is not None:
+            result["capability_manifest"] = capability_manifest
+        if outcome != "reject":
             result["producer_input"] = {"opening_inventory": inventory}
         vectors.append(result)
 
@@ -1055,6 +1445,7 @@ def _opening_inventory_vectors() -> list[dict[str, Any]]:
     vector(
         "opening-papertrade-cash-behind-finality", wrong_boundary, "reject", coarse=True, auth=live
     )
+    _binance_inventory_vectors(vector)
     partial = unavailable_opening_inventory(authority(), "binance")
     partial["scope"]["source"] = {
         "kind": "sandbox_engine",

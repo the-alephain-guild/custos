@@ -514,6 +514,7 @@ def commit_acknowledged(store, authenticator, release_id, lease, manifest, obser
 
 def inventory_identity(inventory):
     from custos.core.opening_inventory_contract import (
+        BinanceIdentity,
         NativeIdentity,
         PapertradeIdentity,
         ReportedIdentity,
@@ -525,6 +526,8 @@ def inventory_identity(inventory):
         return NativeIdentity.model_validate(identity)
     if kind == "papertrade_account":
         return PapertradeIdentity.model_validate(identity)
+    if kind == "binance_account":
+        return BinanceIdentity.model_validate(identity)
     return ReportedIdentity.model_validate(identity)
 
 
@@ -611,6 +614,32 @@ def node_permission_is_valid(identity, connection, authority, lease, fingerprint
     return True
 
 
+def _require_binance_continuity(prior, command, inventory, captures) -> None:
+    """The account is the exchange's own, so a later complete reading of it continues a release.
+
+    The capture names no process: a new one proves the account again instead of the
+    node. ``inventory_complete`` is not required, because a released account may hold a
+    position; every dimension must still be proven.
+    """
+    from custos.core.opening_inventory_contract import BinanceBracketCapture
+    from custos.core.runner_fact import RunnerStateAuthorityError
+    from custos.core.utc_time import utc_timestamp_key
+
+    capture = BinanceBracketCapture.model_validate(inventory["native_capture"])
+    if (
+        inventory["status"] != "observed"
+        or not all(value is True for value in inventory["completeness"].values())
+        or inventory["observations"]["identity"]["rows"] != [json.loads(prior["account_identity"])]
+        or utc_timestamp_key(capture.observed_at) < utc_timestamp_key(command.issued_at)
+        or any(
+            previous.get("kind") != "binance_usdm_bracket"
+            or capture.server_time_ms <= previous["server_time_ms"]
+            for previous in captures
+        )
+    ):
+        raise RunnerStateAuthorityError("opening account continuity is unproven or reset")
+
+
 def rebind(store, lease, manifest, observation, owner=None):
     from custos.core.runner_fact import RunnerStateAuthorityError
     from custos.core.utc_time import render_utc_nanos, utc_timestamp_key
@@ -689,6 +718,12 @@ def rebind(store, lease, manifest, observation, owner=None):
             raise RunnerStateAuthorityError(
                 "Papertrade release continuity requires its own recovery proof"
             )
+        if isinstance(capture, dict) and capture.get("kind") == "binance_usdm_bracket":
+            _require_binance_continuity(prior, command, inventory, captures)
+            lease.require_observed_account(inventory)
+            _insert_permission(connection, lease, desired, prior["release_id"], inventory)
+            require_permission(store._identity, connection, lease.authority, lease)
+            return prior["release_id"]
         if (
             inventory["status"] != "observed"
             or inventory["native_capture"] is None
