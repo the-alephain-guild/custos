@@ -19,13 +19,15 @@ import hashlib
 import logging
 import os
 import signal
+import sys
 import time
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Protocol
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
@@ -56,7 +58,6 @@ from custos.contracts.crucible_runner_safety_policy import (
 )
 from custos.core.credential_resolver import VaultRunnerCredentialResolverV1
 from custos.core.engine_lifecycle import (
-    EngineLifecycleConfig,
     EngineLifecycleSupervisor,
     VenueCredentialRestrictionsCheck,
 )
@@ -69,6 +70,7 @@ from custos.core.engine_protocol import (
 from custos.core.engine_safety import EngineSafetySupervisor
 from custos.core.execution_reservation_store import PlatformOpeningGate, PlatformReservationStore
 from custos.core.fallback_breaker import FallbackBreaker
+from custos.core.live_admission import LiveAdmission
 from custos.core.log import get_logger
 from custos.core.machine_credential_vault import (
     MachineCredentialError,
@@ -127,7 +129,14 @@ from custos.core.runner_safety_policy import (
 )
 from custos.core.runner_safety_policy_authority import RunnerSafetyPolicyAuthorityClient
 from custos.core.runner_toml import RunnerToml
-from custos.core.runtime_identity import observe_runtime_identity, require_declared_runtime
+from custos.core.runtime_admission import Admission, AdmissionInputs, evaluate
+from custos.core.runtime_identity import (
+    NOT_ADMITTED,
+    RuntimeIdentityError,
+    observe_runtime_identity,
+    require_declared_runtime,
+)
+from custos.core.runtime_log_fact import RunnerRuntimeLogEmitter, RuntimeLogRedactor
 from custos.core.venue_proxy import (
     VenueProxy,
     VenueProxyError,
@@ -275,6 +284,66 @@ def _runner_fact_authority(
         capability_version=capability.capability_version,
         capability_manifest_digest=capability.manifest_digest,
     )
+
+
+def _bind_live_admission(
+    args: argparse.Namespace,
+    admission: Admission,
+    capability: RunnerCapabilityReceipt,
+    observed_runtime: Mapping[str, Any],
+) -> LiveAdmission:
+    """Check the declared runtime, and hold an admission against it.
+
+    A capability of another runtime ends the start, in every mode. One that declares the
+    running runtime but not the admitted image only keeps live closed.
+    """
+    decision = admission.decision
+    try:
+        require_declared_runtime(
+            capability.capability_manifest,
+            observed_runtime,
+            admission=decision if decision.accepted else None,
+        )
+    except RuntimeIdentityError as error:
+        if error.code not in NOT_ADMITTED:
+            raise
+        decision = decision.refuse(error.code)
+        print(decision.line("binding"), file=sys.stderr, flush=True)
+    if decision.outcome != "absent":
+        event = f"runtime_admission_{decision.outcome}"
+        level = "info" if decision.accepted else "error"
+        getattr(_slog, level)(
+            event, reason_code=decision.reason_code, reason_class=decision.reason_class
+        )
+    return LiveAdmission(
+        replace(admission, decision=decision),
+        state_root=getattr(args, "production_state_root", None),
+        capability=args.runner_capability,
+    )
+
+
+def _sign_admission_event(
+    logs: RunnerRuntimeLogEmitter,
+    authority_for: Callable[[Any], RunnerFactAuthority],
+    live_commands: Callable[[], Sequence[Any]],
+    level: str,
+    event: str,
+    fields: Mapping[str, Any],
+    verified: Any,
+) -> bool:
+    """Sign one admission event for its deployment, or for every live one that runs."""
+
+    commands = live_commands() if verified is None else (verified,)
+    for row in commands:
+        logs.emit_sync(
+            authority_for(row),
+            level={"info": "INFO", "warning": "WARN", "error": "ERROR"}[level],
+            component="custos.live_admission",
+            message=event,
+            structured_fields=dict(fields),
+            correlation_id=uuid4(),
+        )
+    return bool(commands)
 
 
 async def _watch_machine_authority(
@@ -545,7 +614,7 @@ def _build_engine_lifecycle(
     engine: str,
     host: object,
     state_store: object,
-    live_enabled: bool,
+    live_admission: LiveAdmission,
     venue_proxy: VenueProxy | None,
     venue_account_uids: BinanceAccountUids | None = None,
 ) -> EngineLifecycleSupervisor:
@@ -553,7 +622,7 @@ def _build_engine_lifecycle(
         engine=host,
         state_store=state_store,
         artifact_capability=ArtifactRuntimeCapabilityV1.production_ready(),
-        config=EngineLifecycleConfig(live_execution_enabled=live_enabled),
+        live_admission=live_admission,
         venue_credential_restrictions=_venue_credential_restrictions(engine, venue_proxy),
         venue_account_identity=(
             venue_account_uids.require if venue_account_uids is not None else None
@@ -565,21 +634,22 @@ def _compose_host_and_lifecycle(
     args: argparse.Namespace,
     *,
     environ: Mapping[str, str],
-    runtime_admission: object | None,
+    live_admission: LiveAdmission,
     state_store: object,
     **host_options: Any,
 ) -> tuple[RunnerExecutionHost, EngineLifecycleSupervisor]:
     """Build the engine host and its lifecycle around the one venue proxy read here.
 
-    Live is enabled exactly when a runtime admission was loaded. The proxy is read
+    Live is enabled exactly when the runtime was admitted at startup. The proxy is read
     once and handed to both the host's clients and the credential reading, so the
     venue sees the key from the address its IP restriction names; a runner that may
     start live first refuses process-wide proxy variables.
     """
 
     engine = getattr(args, "engine", "nautilus")
-    live_enabled = runtime_admission is not None
-    venue_proxy = _daemon_venue_proxy(environ, engine=engine, live_enabled=live_enabled)
+    venue_proxy = _daemon_venue_proxy(
+        environ, engine=engine, live_enabled=live_admission.decision.accepted
+    )
     venue_account_uids = _venue_account_uids(engine, venue_proxy)
     host = _build_host(
         args,
@@ -592,7 +662,7 @@ def _compose_host_and_lifecycle(
         engine=engine,
         host=host,
         state_store=state_store,
-        live_enabled=live_enabled,
+        live_admission=live_admission,
         venue_proxy=venue_proxy,
         venue_account_uids=venue_account_uids,
     )
@@ -1196,6 +1266,7 @@ async def _publish_runtime_readiness(
     stop: asyncio.Event,
     *,
     readiness: ReadinessFile,
+    live_admission: LiveAdmission,
     fact_outbox: RunnerFactOutbox,
     clients: dict[str, CrucibleNatsClient],
     transport_profiles: Mapping[str, RunnerNatsConnectionProfile],
@@ -1227,6 +1298,7 @@ async def _publish_runtime_readiness(
             deployment_subscription=deployment_subscription,
             transport_modes=transport_modes,
             runtime_metrics=metrics.to_dict(),
+            **live_admission.health(),
         )
         try:
             await asyncio.wait_for(stop.wait(), timeout=interval_seconds)
@@ -1387,9 +1459,7 @@ async def run_daemon(args: argparse.Namespace) -> int:
     _require_source_runner_lane(args)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     args.ready_file.expanduser().resolve().unlink(missing_ok=True)
-    from custos.core.runtime_admission import load_runtime_admission
-
-    runtime_admission = await asyncio.to_thread(load_runtime_admission, args)
+    admission = getattr(args, "runtime_admission", None) or evaluate(AdmissionInputs(), None)
     metadata = RunnerToml.read(args.runner_toml_path)
     machine_credential = MachineCredentialVault(args.machine_vault).load()
     machine_credential.assert_binding(metadata)
@@ -1453,9 +1523,7 @@ async def run_daemon(args: argparse.Namespace) -> int:
         )
     _require_opening_release_transport(capability, transport_profiles)
     observed_runtime = await asyncio.to_thread(observe_runtime_identity, os.environ)
-    require_declared_runtime(
-        capability.capability_manifest, observed_runtime, admission=runtime_admission
-    )
+    live_admission = _bind_live_admission(args, admission, capability, observed_runtime)
     from custos.core.native_runtime_bundle import (
         NativeRuntimeBundleError,
         measure_candidate_native_bundle,
@@ -1605,7 +1673,7 @@ async def run_daemon(args: argparse.Namespace) -> int:
             host, lifecycle = _compose_host_and_lifecycle(
                 args,
                 environ=os.environ,
-                runtime_admission=runtime_admission,
+                live_admission=live_admission,
                 state_store=state_store,
                 native_runtime_artifact_identity=native_runtime_artifact_identity,
                 fact_emitter=fact_emitter,
@@ -1665,6 +1733,17 @@ async def run_daemon(args: argparse.Namespace) -> int:
                 papertrade_opening_verifier=partial(
                     verify_production_papertrade_opening, state_store
                 ),
+            )
+            live_admission.alarms.sign = partial(
+                _sign_admission_event,
+                RunnerRuntimeLogEmitter(
+                    emitter=fact_emitter, capability=capability, redactor=RuntimeLogRedactor()
+                ),
+                partial(_runner_fact_authority, capability),
+                command_runtime.supervised_live_commands,
+            )
+            tasks.append(
+                asyncio.create_task(live_admission.watch(stop), name="runner-live-admission-watch")
             )
             manifest = capability.capability_manifest
             opening_release_observer = None
@@ -1752,6 +1831,7 @@ async def run_daemon(args: argparse.Namespace) -> int:
                 _publish_runtime_readiness(
                     stop,
                     readiness=readiness,
+                    live_admission=live_admission,
                     fact_outbox=fact_outbox,
                     clients=clients,
                     transport_profiles=transport_profiles,

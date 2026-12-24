@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,8 +19,17 @@ from custos.core.runner_fact import (
     _canonical_json_bytes,
     _sha256_hex,
 )
-from custos.core.runtime_admission import RuntimeAdmission
-from custos.core.runtime_identity import RUNTIME_IMAGE_DIGEST_ENV, RuntimeIdentityError
+from custos.core.runtime_admission import (
+    LINE_PREFIX,
+    Admission,
+    AdmissionDecision,
+    AdmissionInputs,
+)
+from custos.core.runtime_identity import (
+    RUNTIME_IMAGE_DIGEST_ENV,
+    RuntimeIdentityError,
+    capability_contract_digest,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 CAPABILITY_RECEIPT_PATH = ROOT / "docs/authority/runner-fact-capability-receipt-golden-v1.json"
@@ -57,6 +67,7 @@ def development_runtime(**changes: object) -> dict[str, object]:
 
 @pytest.fixture
 def startup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Run a start up to its outbox, and hold what it decided about live."""
     import custos.core.runtime_admission as admission
 
     revision = tmp_path / "source-revision"
@@ -92,7 +103,15 @@ def startup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(daemon, "RunnerFactOutbox", outbox)
     assert identity.key_id == golden["key_id"]
 
-    def run(runtime: object, *, admission_result: RuntimeAdmission | None = None) -> None:
+    bind = daemon._bind_live_admission
+
+    def held(*arguments: object) -> object:
+        run.live = bind(*arguments)
+        return run.live
+
+    monkeypatch.setattr(daemon, "_bind_live_admission", held)
+
+    def run(runtime: object, *, contract: str | None = None, admitted: bool = False) -> None:
         document = copy.deepcopy(golden)
         manifest = document["capability_manifest"]
         if runtime is None:
@@ -102,7 +121,15 @@ def startup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         document["manifest_digest"] = _sha256_hex(_canonical_json_bytes(manifest))
         receipt = tmp_path / "runner-capability.json"
         receipt.write_text(json.dumps(document), encoding="utf-8")
-        monkeypatch.setattr(admission, "load_runtime_admission", lambda args: admission_result)
+        decision = AdmissionDecision(
+            "accepted",
+            None,
+            "none",
+            datetime.now(UTC),
+            candidate_digest=IMAGE_DIGEST,
+            source_revision=SOURCE_REVISION,
+            contract_digest=contract or capability_contract_digest(manifest),
+        )
         args = argparse.Namespace(
             ready_file=tmp_path / "ready.json",
             runner_toml_path=tmp_path / "runner.toml",
@@ -114,6 +141,8 @@ def startup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             runner_capability=receipt,
             runner_fact_outbox=tmp_path / "outbox.db",
         )
+        if admitted:
+            args.runtime_admission = Admission(decision, AdmissionInputs())
         daemon.asyncio.run(daemon.run_daemon(args))
 
     return run
@@ -154,22 +183,57 @@ def test_runtime_other_than_the_running_one_refuses_the_signed_lane(
     assert "publish the capability again" in str(raised.value)
 
 
-def test_live_admission_starts_only_with_the_admitted_image(startup, monkeypatch) -> None:
-    monkeypatch.setenv(RUNTIME_IMAGE_DIGEST_ENV, IMAGE_DIGEST)
-    admitted = RuntimeAdmission(IMAGE_DIGEST, SOURCE_REVISION, "d" * 64)
+def test_a_start_without_an_admission_keeps_live_closed(startup, capsys) -> None:
     with pytest.raises(ReachedFactOutbox):
-        startup(image_runtime(), admission_result=admitted)
+        startup(development_runtime())
+    assert startup.live.decision.summary() == "absent"
+    assert LINE_PREFIX not in capsys.readouterr().err
 
 
-def test_live_admission_refuses_a_capability_for_another_image(startup, monkeypatch) -> None:
-    other = "sha256:" + "c" * 64
-    monkeypatch.setenv(RUNTIME_IMAGE_DIGEST_ENV, other)
-    admitted = RuntimeAdmission(IMAGE_DIGEST, SOURCE_REVISION, "d" * 64)
-    with pytest.raises(RuntimeIdentityError, match="runtime_identity_not_admitted"):
-        startup(image_runtime(image_digest=other), admission_result=admitted)
+def test_live_admission_holds_for_the_admitted_image(startup, monkeypatch, capsys) -> None:
+    monkeypatch.setenv(RUNTIME_IMAGE_DIGEST_ENV, IMAGE_DIGEST)
+    with pytest.raises(ReachedFactOutbox):
+        startup(image_runtime(), admitted=True)
+    assert startup.live.decision.accepted
+    assert LINE_PREFIX not in capsys.readouterr().err
 
 
-def test_live_admission_refuses_a_development_capability(startup) -> None:
-    admitted = RuntimeAdmission(IMAGE_DIGEST, SOURCE_REVISION, "d" * 64)
-    with pytest.raises(RuntimeIdentityError, match="runtime_identity_not_admitted"):
-        startup(development_runtime(), admission_result=admitted)
+OTHER_IMAGE = "sha256:" + "c" * 64
+
+
+@pytest.mark.parametrize(
+    ("running", "declared", "contract", "code"),
+    [
+        (
+            OTHER_IMAGE,
+            image_runtime(image_digest=OTHER_IMAGE),
+            None,
+            "runtime_identity_not_admitted",
+        ),
+        (None, development_runtime(), None, "runtime_identity_not_admitted"),
+        (IMAGE_DIGEST, image_runtime(), "3" * 64, "target_runtime_mismatch"),
+    ],
+    ids=["another image", "a development build", "other promises"],
+)
+def test_a_capability_of_another_runtime_closes_only_live(
+    startup, monkeypatch, capsys, running, declared, contract, code
+) -> None:
+    if running is not None:
+        monkeypatch.setenv(RUNTIME_IMAGE_DIGEST_ENV, running)
+    with pytest.raises(ReachedFactOutbox):
+        startup(declared, contract=contract, admitted=True)
+    assert startup.live.decision.summary() == f"refused({code})"
+    (line,) = [
+        row for row in capsys.readouterr().err.splitlines() if row.startswith(LINE_PREFIX.strip())
+    ]
+    said = json.loads(line.removeprefix(LINE_PREFIX))
+    assert (said["stage"], said["outcome"]) == ("binding", "refused")
+    assert (said["reason_code"], said["reason_class"]) == (code, "invalid")
+
+
+def test_an_admission_does_not_excuse_a_runtime_other_than_the_running_one(
+    startup, monkeypatch
+) -> None:
+    monkeypatch.setenv(RUNTIME_IMAGE_DIGEST_ENV, OTHER_IMAGE)
+    with pytest.raises(RuntimeIdentityError, match="runtime_identity_mismatch"):
+        startup(image_runtime(), admitted=True)

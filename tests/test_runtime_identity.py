@@ -5,16 +5,19 @@ from __future__ import annotations
 import copy
 import importlib.metadata
 import json
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from custos.core import runtime_identity
 from custos.core.runner_fact import RunnerCapabilityReceipt, RunnerFactContractError
-from custos.core.runtime_admission import RuntimeAdmission
+from custos.core.runtime_admission import AdmissionDecision
 from custos.core.runtime_identity import (
     RUNTIME_IMAGE_DIGEST_ENV,
     RuntimeIdentityError,
+    capability_contract_digest,
     declare_runtime,
     observe_runtime_identity,
     require_declared_runtime,
@@ -263,16 +266,57 @@ def test_startup_accepts_the_observed_runtime_without_live_admission() -> None:
     require_declared_runtime({"runtime": image_runtime()}, image_runtime(), admission=None)
 
 
+def admitted(manifest: dict[str, object]) -> AdmissionDecision:
+    return AdmissionDecision(
+        "accepted",
+        None,
+        "none",
+        datetime.now(UTC),
+        candidate_digest=IMAGE_DIGEST,
+        source_revision=SOURCE_REVISION,
+        contract_digest=capability_contract_digest(manifest),
+    )
+
+
 def test_live_admission_requires_the_admitted_image() -> None:
-    admitted = RuntimeAdmission(IMAGE_DIGEST, SOURCE_REVISION, "d" * 64)
-    require_declared_runtime({"runtime": image_runtime()}, image_runtime(), admission=admitted)
-    other = image_runtime(image_digest="sha256:" + "c" * 64)
-    with pytest.raises(RuntimeIdentityError, match="runtime_identity_not_admitted"):
-        require_declared_runtime({"runtime": other}, other, admission=admitted)
-    with pytest.raises(RuntimeIdentityError, match="runtime_identity_not_admitted"):
-        require_declared_runtime(
-            {"runtime": development_runtime()}, development_runtime(), admission=admitted
-        )
+    admission = admitted({})
+    require_declared_runtime({"runtime": image_runtime()}, image_runtime(), admission=admission)
+    for other in (
+        image_runtime(image_digest="sha256:" + "c" * 64),
+        image_runtime(source_revision="c" * 40),
+        development_runtime(),
+    ):
+        with pytest.raises(RuntimeIdentityError, match="runtime_identity_not_admitted"):
+            require_declared_runtime({"runtime": other}, other, admission=admission)
+
+
+def _published_manifest() -> dict[str, Any]:
+    receipt = json.loads(CAPABILITY_RECEIPT_PATH.read_text(encoding="utf-8"))
+    return {**receipt["capability_manifest"], "runtime": image_runtime()}
+
+
+def test_live_admission_requires_the_admitted_promises() -> None:
+    manifest = _published_manifest()
+    admission = admitted(manifest)
+    # Who runs it, and for which deployments, is no part of what was admitted.
+    bound = {**manifest, "agent_version": "9.9.9", "health_scope_bindings": []}
+    assert bound != manifest
+    require_declared_runtime(bound, image_runtime(), admission=admission)
+    promised = [name for name in manifest if not name.endswith("_scope_bindings")]
+    for name in set(promised) - {"agent_version", "runtime"}:
+        with pytest.raises(RuntimeIdentityError, match="target_runtime_mismatch"):
+            require_declared_runtime(
+                {**manifest, name: "changed"}, image_runtime(), admission=admission
+            )
+        require_declared_runtime({**manifest, name: "changed"}, image_runtime(), admission=None)
+
+
+def test_the_acceptance_computes_the_same_promises() -> None:
+    """The acceptance writes the digest the runner compares, with code of its own."""
+    wire = pytest.importorskip("acceptance.runtime.wire")
+    manifest = _published_manifest()
+    for value in (manifest, {**manifest, "agent_version": "\u7248", "contract": {"\u7ea6": 1.5}}):
+        assert wire.capability_contract_digest(value) == capability_contract_digest(value)
 
 
 def _receipt_with_manifest(tmp_path: Path, mutate) -> Path:

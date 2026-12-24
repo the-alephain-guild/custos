@@ -41,6 +41,7 @@ from custos.core.engine_lifecycle import (
     report_left_unwatched,
 )
 from custos.core.engine_protocol import EngineNodeCapacity, EngineNodeHolder, EngineReadyReceipt
+from custos.core.live_admission import Entry
 from custos.core.log import get_logger
 from custos.core.runner_command_intake import (
     CommandDeliveryPolicy,
@@ -712,6 +713,7 @@ class RunnerCommandRuntimeCoordinator:
             _recovery_delivery_id(verified),
             verified,
             initial_reconciliation_backfill=False,
+            entry="startup_recovery",
         )
         return ready
 
@@ -721,6 +723,7 @@ class RunnerCommandRuntimeCoordinator:
         verified: VerifiedRunnerCommand,
         *,
         initial_reconciliation_backfill: bool = True,
+        entry: Entry = "delivery",
     ) -> tuple[
         PreparedStrategyArtifact | PreparedDevelopmentStrategyArtifact,
         ActivatedStrategyArtifact | ActivatedDevelopmentStrategyArtifact,
@@ -789,6 +792,7 @@ class RunnerCommandRuntimeCoordinator:
                 credential=credential,
                 artifact=activated,
                 artifact_policy_id=artifact_policy_id,
+                entry=entry,
             )
         except Exception:
             # Whatever failed, an earlier generation whose node still runs goes back
@@ -913,6 +917,15 @@ class RunnerCommandRuntimeCoordinator:
                 instance,
                 completed,
             )
+        )
+
+    def supervised_live_commands(self) -> tuple[VerifiedRunnerCommand, ...]:
+        """The live deployments that run in this process now."""
+
+        return tuple(
+            context["verified"]
+            for context in self._engine_supervision_contexts.values()
+            if context["verified"].command.trading_mode == "live"
         )
 
     async def _supervise_running_engine(self, **context: Any) -> None:

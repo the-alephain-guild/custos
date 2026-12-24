@@ -49,7 +49,7 @@ become stricter for every strategy. Read these before upgrading:
   account; a position is allowed then. The RunnerFact batch contract moves to revision 11
   and the opening release command to revision 3 for it. This was tested against simulated
   answers, not yet against a real account. Binance spot has no such reading.
-- **Contracts for admitting a runtime image to live, not used by the runner yet.**
+- **Contracts for admitting a runtime image to live.**
   Five documents under `docs/gateway-contract/v1/`: the candidate declaration and
   the revocation list, both at version 1, and version 2 of the two runtime
   acceptances and of the promotion that joins them. An acceptance now states when
@@ -62,18 +62,22 @@ become stricter for every strategy. Read these before upgrading:
   come from a machine hosted by GitHub. These contracts verify no signature and look for
   no file; the code that loads the documents has to.
   `runtime-admission-vectors-v1.json` holds 168 shared cases, 1011 single changes that
-  must each be refused, and every reason code. The runner still reads the version 1
-  promotion.
-- **Promotion from two signed acceptances, not used by the runner yet.** The promotion
+  must each be refused, and every reason code.
+- **Promotion from two signed acceptances.** The promotion
   workflow takes one input, the image digest. It verifies the deployed acceptance and the
   runtime's own acceptance, waits for an approval, observes the published image before and
   after it, and signs a promotion that carries both acceptances. The approval policy is a
-  file on main that only grows, and a looser version waits for a cooling period. The
-  runner still reads the version 1 promotion.
-- **Signed list of revoked runtime admissions, not used by the runner yet.**
+  file on main that only grows, and a looser version waits for a cooling period.
+- **Signed list of revoked runtime admissions.**
   `docs/authority/runtime-admission/revocations.json` holds the entries, and none is
   revoked today. A script writes the list with a validity of 72 hours, checks a signed
   one and publishes it. See `docs/authority/runtime-revocation-list.md`.
+- **The runner says what it decided about live.** `start` writes one line to standard
+  error before it reads any key, with the outcome, the reason code and the expiry dates.
+  The readiness file has three new fields, `live_admission`, `promotion_expires_at` and
+  `runtime_admission`. While it runs, the runner judges the mounted files every five
+  minutes and reports an approval with less than 72 hours left, a list with less than 24
+  hours left, files that a restart would refuse, and a runtime that was revoked.
 - **Payout-account fact contract, `alephain.custos.payout_account_fact_batch.v1`,
   revision 1.** A separate signed contract for a payout observer that belongs to
   no deployment: one batch per payout account, one window fact per observation
@@ -198,6 +202,28 @@ become stricter for every strategy. Read these before upgrading:
 
 ### Changed
 
+- **Breaking: live needs seven signed inputs, checked again before every start.** The
+  runner reads the promotion of version 2 with both acceptances, and the signed revocation
+  list with its bundle, which come only from the environment. The other five inputs have
+  environment variables too. `--production-state-root` is required with them. The version 1
+  promotion is no longer read, and its schema is removed; none was ever issued. What to
+  expect:
+  - An approval that does not hold no longer ends the start. Live is closed, and sandbox and
+    testnet run. A runner that serves live alone reports unready.
+  - A new live deployment, a new generation, and the recovery after a restart of the runner
+    are refused when the approval or the list has expired, is unreadable or names this
+    runtime. The deployment is quarantined with `live_admission_refused:<code>` and is not
+    tried again. **So restarting a runner without valid files leaves its live deployments
+    down.** Check the files before every planned restart.
+  - A live deployment that runs goes on through all of this. After a crash the runner
+    restarts it unless its runtime was revoked. The exception is a new generation that is
+    refused: the running one is stopped first, by its shutdown policy.
+  - The list lasts 72 hours, so the host has to replace it daily. Mount the directory of the
+    list, not the single file.
+  - `toolkit-identity check` also requires `--runtime-revocation-list`,
+    `--runtime-revocation-bundle` and `--production-state-root`.
+  - The capability has to promise what was approved, next to declaring the approved image.
+  See [production preparation](https://custos.alephain.com/operator-guide/production-preparation#runtime-approval).
 - **Breaking: a reversal is two orders.** When a toolkit strategy signals an entry against its
   open position, that position is closed first with a reduce-only market order, and the entry
   goes out as soon as the close has filled, not at the next bar. One order used to do both. When

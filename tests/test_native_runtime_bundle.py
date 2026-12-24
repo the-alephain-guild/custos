@@ -505,7 +505,6 @@ async def test_daemon_refuses_bad_measurement_before_creating_outbox_or_tasks(
 
     from custos.cli import _daemon as daemon
     from custos.core import native_runtime_bundle as subject
-    from custos.core import runtime_admission
     from custos.core.runner_fact import RunnerFactIdentity
 
     runner = UUID(int=4)
@@ -543,7 +542,6 @@ async def test_daemon_refuses_bad_measurement_before_creating_outbox_or_tasks(
         native_runtime_bundle=tmp_path / "bundle",
         runner_fact_outbox=tmp_path / "outbox.sqlite3",
     )
-    monkeypatch.setattr(runtime_admission, "load_runtime_admission", lambda _args: None)
     monkeypatch.setattr(
         daemon.RunnerToml, "read", lambda _path: SimpleNamespace(backend_url="http://unused")
     )

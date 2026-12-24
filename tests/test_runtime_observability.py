@@ -306,6 +306,50 @@ async def test_readiness_json_exposes_exact_mode_and_runtime_health(
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("admission", ["absent", "refused(promotion_receipt_expired)", "accepted"])
+@pytest.mark.parametrize("modes", [("live",), ("live", "sandbox"), ("sandbox",)])
+async def test_only_a_runner_for_live_alone_is_unready_while_live_is_closed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], admission: str, modes: tuple[str, ...]
+) -> None:
+    ready_path = tmp_path / "runner-ready.json"
+    metrics = await RunnerFactOutbox(tmp_path / "runner-state.sqlite3").runtime_metrics()
+    readiness = ReadinessFile(
+        ready_path,
+        tenant_id="tenant-a",
+        runner_id="runner-a",
+        credential_id="00000000-0000-4000-8000-000000000001",
+        credential_version=1,
+        credential_valid_until="2099-01-01T00:00:00Z",
+        machine_key_id="machine-key-a",
+    )
+    readiness.mark_ready(
+        strategy_id=None,
+        nats_connected=True,
+        deployment_subscription=True,
+        transport_modes={mode: True for mode in modes},
+        runtime_metrics=metrics.to_dict(),
+        live_admission=admission,
+        promotion_expires_at="2026-12-31T00:00:00Z",
+        runtime_admission={"candidate_digest": "sha256:" + "a" * 64},
+    )
+
+    ready = modes != ("live",) or admission == "accepted"
+    assert _health(argparse.Namespace(ready_file=ready_path, json=True)) == (0 if ready else 1)
+    output = json.loads(capsys.readouterr().out)
+    assert output["ready"] is ready
+    assert output["live_admission"] == admission
+    assert output["promotion_expires_at"] == "2026-12-31T00:00:00Z"
+    assert output["runtime_admission"] == {"candidate_digest": "sha256:" + "a" * 64}
+
+    # Decided again by the reader, and a file of an earlier runner is not read at all.
+    ready_path.write_text(json.dumps({**output, "ready": True}))
+    assert is_ready_file(ready_path) is ready
+    for field in ("live_admission", "promotion_expires_at", "runtime_admission"):
+        ready_path.write_text(json.dumps({k: v for k, v in output.items() if k != field}))
+        assert read_health_file(ready_path) is None
+
+
 def test_readiness_rejects_a_hidden_failed_transport_mode(tmp_path: Path) -> None:
     ready_path = tmp_path / "runner-ready.json"
     readiness = ReadinessFile(

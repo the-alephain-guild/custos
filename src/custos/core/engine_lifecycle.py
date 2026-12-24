@@ -26,6 +26,7 @@ from custos.core.engine_protocol import (
     EngineTerminalEvent,
     ExecutionEngineProtocol,
 )
+from custos.core.live_admission import Entry, LiveAdmission, not_admitted
 from custos.core.log import get_logger
 from custos.core.runner_command_intake import CommandDeliveryPolicy, VerifiedRunnerCommand
 from custos.core.runner_fact import (
@@ -111,6 +112,13 @@ class EngineLifecycleRefused(EngineLifecycleError):
     @property
     def reason_code(self) -> str:
         return f"{self.refusal_kind}:{self.code.value}"
+
+
+class LiveAdmissionRefused(EngineLifecycleRefused):
+    """The runtime is not admitted for live, or not any more. Nothing was started."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__("live_admission_refused", code)
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,7 +225,6 @@ class EngineLifecycleConfig:
     restart_budget: int = 3
     restart_backoff_initial_secs: float = 1.0
     restart_backoff_max_secs: float = 30.0
-    live_execution_enabled: bool = False
     # How often, and how far apart, a crashed engine's restart retries a venue
     # credential reading that could not be taken: the attempts and back-off a
     # command delivery gets, so a restart tolerates a venue outage as long as a
@@ -339,6 +346,7 @@ class EngineLifecycleSupervisor:
         clock_ns: Callable[[], int] = time.time_ns,
         venue_credential_restrictions: VenueCredentialRestrictionsCheck | None = None,
         venue_account_identity: VenueAccountIdentityCheck | None = None,
+        live_admission: LiveAdmission | None = None,
     ) -> None:
         self._engine = engine
         self._store = state_store
@@ -349,6 +357,8 @@ class EngineLifecycleSupervisor:
         # does not admit live.
         self._venue_credential_restrictions = venue_credential_restrictions
         self._venue_account_identity = venue_account_identity
+        # Without an admission every start of a live deployment is refused.
+        self._live_admission = live_admission or not_admitted()
         self._sleep = sleep
         self._clock_ns = clock_ns
         # (instance, generation, fingerprint) -> a stop whose node already stopped
@@ -379,6 +389,7 @@ class EngineLifecycleSupervisor:
         credential: dict[str, Any],
         artifact: ActivatedEngineArtifactV1,
         artifact_policy_id: str | None = None,
+        entry: Entry = "delivery",
     ) -> EngineReadyReceipt:
         authority = self._require_authorized_runtime(verified, runtime_spec, credential)
         artifact_activation_id = artifact.activation_id
@@ -393,22 +404,35 @@ class EngineLifecycleSupervisor:
             raise EngineLifecycleQuarantined(
                 state.quarantine_reason or "deployment lifecycle is durably quarantined"
             )
-        if self._matches_ready_applied(state, verified):
+        was_ready = self._matches_ready_applied(state, verified)
+        if was_ready:
             try:
+                # Asks the engine of this process. After a restart of the runner the record
+                # still says ready, while nothing runs.
                 receipt = await self._await_ready(authority)
-            except Exception:  # noqa: BLE001 - a lost prior engine enters bounded restart
-                await self._engine.stop(str(authority.deployment_instance_id))
-                restart_count = await self._record_restart(
-                    delivery_id=delivery_id,
-                    verified=verified,
-                    reason_code="engine_missing_after_restart",
+            except Exception as error:  # noqa: BLE001 - a lost prior engine enters bounded restart
+                log.info(
+                    "applied_engine_not_running",
+                    deployment_instance_id=str(authority.deployment_instance_id),
+                    generation=authority.generation,
+                    error_type=type(error).__name__,
                 )
-                recovered_applied = True
             else:
                 # A running instance's redelivery starts nothing and reads nothing,
-                # so a transient read can never refuse it.
+                # so a transient read can never refuse it. Neither can an admission that
+                # has meanwhile expired: nothing here stops a deployment that runs.
                 self._require_ready_identity(receipt, authority)
                 return receipt
+        # From here on something is stopped, counted, read with the key or started.
+        await self._require_live_admission(verified, entry)
+        if was_ready:
+            await self._engine.stop(str(authority.deployment_instance_id))
+            restart_count = await self._record_restart(
+                delivery_id=delivery_id,
+                verified=verified,
+                reason_code="engine_missing_after_restart",
+            )
+            recovered_applied = True
             # The prior engine is already gone; the reading follows the budget check
             # below and precedes the restart.
             read_before_start = True
@@ -762,6 +786,23 @@ class EngineLifecycleSupervisor:
                 artifact_policy_id=artifact_policy_id,
             )
         await self._sleep(self._backoff(restart_count))
+        if authority.trading_mode == "live":
+            # Renewed first: a newer command that owns the instance ends the restart here,
+            # and the lease has to outlast the check.
+            await self._store.record_in_progress_lease(
+                delivery_id=delivery_id,
+                verified=verified,
+                lease_until_ns=self._lease_deadline_ns(),
+            )
+            withdrawn = await self._live_admission.withdrawn(verified=verified)
+            if withdrawn is not None:
+                await self._give_up_restart(
+                    delivery_id=delivery_id,
+                    verified=verified,
+                    reason_code=LiveAdmissionRefused(withdrawn).reason_code,
+                    artifact_activation_id=artifact_activation_id,
+                    artifact_policy_id=artifact_policy_id,
+                )
         restart_count = await self._read_before_supervised_restart(
             delivery_id=delivery_id,
             verified=verified,
@@ -1110,10 +1151,6 @@ class EngineLifecycleSupervisor:
                 "real-venue credential must be scoped to trade_no_withdraw"
             )
         if mode == "live":
-            if not self._config.live_execution_enabled:
-                raise EngineLifecycleBlocked(
-                    "live execution is disabled until the immutable runtime receipt is accepted"
-                )
             if not runtime_spec.get("promotion_id") or not runtime_spec.get(
                 "promotion_evidence_digest"
             ):
@@ -1121,6 +1158,15 @@ class EngineLifecycleSupervisor:
                     "live execution lacks signed control-plane promotion evidence"
                 )
         return authority
+
+    async def _require_live_admission(self, verified: Any, entry: Entry) -> None:
+        """Refuse a live start for good unless the runtime is admitted at this moment."""
+
+        if str(verified.command.trading_mode) != "live":
+            return
+        code = await self._live_admission.refusal(entry=entry, verified=verified)
+        if code is not None:
+            raise LiveAdmissionRefused(code)
 
     async def _require_venue_credential_restrictions(
         self,
