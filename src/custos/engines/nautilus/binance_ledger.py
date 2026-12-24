@@ -23,10 +23,11 @@ from cryptography.hazmat.primitives.asymmetric import padding
 from custos.core.runner_fact import SUPPORTED_CURRENCIES
 from custos.core.runner_fact_producer import VenueLedgerEvidence, VenueWalletLedgerWindow
 from custos.core.venue_proxy import VenueProxy
+from custos.engines.nautilus.binance_income_window import read_income
 from custos.engines.nautilus.cash_inventory import book_mid, cash_inventory, scoped_balances
 from custos.engines.nautilus.cex_recovery import CexTerminalOrder, recovery_credential_digest
 from custos.engines.nautilus.external_target_flat_observation import VenueFlatObservation
-from custos.engines.nautilus.ledger_http import USER_AGENT, venue_opener
+from custos.engines.nautilus.ledger_http import USER_AGENT, VenueLedgerError, venue_opener
 from custos.engines.nautilus.order_watch import VenueOrderStanding
 
 _SPOT_LIVE = "https://api.binance.com"
@@ -513,38 +514,18 @@ class BinanceVenueLedgerSource:
         return int(text)
 
     def _income_history(self, coverage_from: datetime, closed_at: datetime) -> list[dict[str, Any]]:
-        start_ms = int(coverage_from.timestamp() * 1000)
-        end_ms = self._closed_interval_end_ms(closed_at)
-        unique: dict[tuple[str, int], dict[str, Any]] = {}
-        for page_number in range(1, 4097):
-            page = self._expect_list(
-                self._signed_get(
-                    "/fapi/v1/income",
-                    {
-                        "startTime": start_ms,
-                        "endTime": end_ms,
-                        "page": page_number,
-                        "limit": _PAGE_SIZE,
-                    },
-                )
+        def page(query: Mapping[str, int]) -> list[dict[str, Any]]:
+            return self._expect_list(self._signed_get("/fapi/v1/income", query))
+
+        try:
+            rows = read_income(
+                page,
+                int(coverage_from.timestamp() * 1000),
+                self._closed_interval_end_ms(closed_at),
             )
-            if len(page) > _PAGE_SIZE:
-                raise BinanceVenueLedgerError("Binance income history exceeded its page size")
-            previous_count = len(unique)
-            for row in page:
-                timestamp = self._history_integer(row.get("time"), "income time")
-                if not start_ms <= timestamp <= end_ms:
-                    raise BinanceVenueLedgerError("Binance income escaped the time window")
-                kind = self._required(row.get("incomeType"), "income type")
-                key = (kind, self._history_integer(row.get("tranId"), "income id"))
-                if key in unique and unique[key] != row:
-                    raise BinanceVenueLedgerError("Binance income changed within one collection")
-                unique[key] = row
-            if len(page) < _PAGE_SIZE:
-                return list(unique.values())
-            if len(unique) == previous_count:
-                raise BinanceVenueLedgerError("Binance income pagination did not advance")
-        raise BinanceVenueLedgerError("Binance income pagination exceeded 4096 pages")
+        except VenueLedgerError as exc:
+            raise BinanceVenueLedgerError(str(exc)) from exc
+        return [dict(row) for row in rows]
 
     def _account_rows(
         self,

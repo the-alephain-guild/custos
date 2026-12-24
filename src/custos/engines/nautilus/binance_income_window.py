@@ -107,13 +107,21 @@ def _name(value: object, field: str) -> str:
     return value
 
 
+def _label(value: object, field: str) -> str:
+    """A symbol or an asset. The venue lists some whose names are not ASCII."""
+
+    if not isinstance(value, str) or not 0 < len(value) <= 64 or not value.isprintable():
+        raise VenueLedgerError(f"Binance income has an invalid {field}")
+    return value
+
+
 def income_row(row: Mapping[str, Any]) -> IncomeRow:
     symbol = row.get("symbol")
     return IncomeRow(
         kind=_name(row.get("incomeType"), "type"),
         tran_id=_integer(row.get("tranId"), "id"),
-        symbol="" if symbol in {None, ""} else _name(symbol, "symbol"),
-        currency=_name(row.get("asset"), "asset"),
+        symbol="" if symbol is None or symbol == "" else _label(symbol, "symbol"),
+        currency=_label(row.get("asset"), "asset"),
         amount=_amount(row.get("income")),
         occurred_ms=_integer(row.get("time"), "time"),
     )
@@ -132,42 +140,53 @@ def income_rows(rows: Iterable[Mapping[str, Any]]) -> tuple[IncomeRow, ...]:
 
 def read_income(
     get: Callable[[Mapping[str, int]], Sequence[Mapping[str, Any]]], from_ms: int, to_ms: int
-) -> tuple[IncomeRow, ...]:
-    """Every row in ``[from_ms, to_ms]``, both ends included, walked forward by time.
+) -> tuple[Mapping[str, Any], ...]:
+    """Every row in ``[from_ms, to_ms]`` as the venue wrote it, both ends included.
 
-    The documentation names no page parameter and no order, so neither is relied on: a
-    full page that is not in time order is refused rather than guessed around. The next
-    page starts at the last time seen, not after it, so rows sharing that millisecond
-    are read again and none is skipped. More rows in one millisecond than a page holds
-    cannot be told apart from the end and are refused too.
+    The documentation names no page parameter, no order, and not which rows a span that
+    holds too many is answered with. So the span is walked forward by time and a full page
+    has to prove itself: it must be in time order, and asking again for everything up to
+    its first row must bring nothing the page did not hold. Otherwise the answer was not
+    the earliest rows, some are missing, and the read is refused.
 
-    Had the venue answered a too long span with its latest rows instead of its earliest,
-    the earlier ones would be missing here without a sign; the balance then differs.
+    The next page starts at the last time seen, not after it, so rows sharing that
+    millisecond are read again and none is skipped. More rows in one millisecond than a
+    page holds cannot be told apart from the end and are refused too.
     """
 
     if not 0 <= from_ms <= to_ms:
         raise VenueLedgerError("Binance income requires an ordered interval")
-    found: dict[tuple[str, int], IncomeRow] = {}
+    found: dict[tuple[str, int], tuple[int, Mapping[str, Any]]] = {}
+
+    def page_of(start: int, end: int) -> list[tuple[tuple[str, int], int]]:
+        rows = get({"startTime": start, "endTime": end, "limit": INCOME_PAGE_SIZE})
+        if len(rows) > INCOME_PAGE_SIZE:
+            raise VenueLedgerError("Binance income exceeded its page size")
+        page = []
+        for raw in rows:
+            row = income_row(raw)
+            if not start <= row.occurred_ms <= end:
+                raise VenueLedgerError("Binance income escaped the time window")
+            if found.setdefault(row.key, (row.occurred_ms, raw)) != (row.occurred_ms, raw):
+                raise VenueLedgerError("Binance income changed within one collection")
+            page.append((row.key, row.occurred_ms))
+        return page
+
     cursor = from_ms
     for _ in range(MAX_INCOME_PAGES):
-        page = [
-            income_row(row)
-            for row in get({"startTime": cursor, "endTime": to_ms, "limit": INCOME_PAGE_SIZE})
-        ]
-        if len(page) > INCOME_PAGE_SIZE:
-            raise VenueLedgerError("Binance income exceeded its page size")
-        for row in page:
-            if not cursor <= row.occurred_ms <= to_ms:
-                raise VenueLedgerError("Binance income escaped the time window")
-            if found.setdefault(row.key, row) != row:
-                raise VenueLedgerError("Binance income changed within one collection")
+        page = page_of(cursor, to_ms)
         if len(page) < INCOME_PAGE_SIZE:
-            return tuple(sorted(found.values(), key=lambda row: (row.occurred_ms, row.key)))
-        if any(a.occurred_ms > b.occurred_ms for a, b in zip(page, page[1:], strict=False)):
+            return tuple(raw for _at, raw in sorted(found.values(), key=lambda item: item[0]))
+        times = [at for _key, at in page]
+        if times != sorted(times):
             raise VenueLedgerError("Binance income page is not in time order")
-        if page[-1].occurred_ms == cursor:
+        if times[-1] == cursor:
             raise VenueLedgerError("Binance income holds more rows in one instant than a page")
-        cursor = page[-1].occurred_ms
+        known = len(found)
+        page_of(cursor, times[0])
+        if len(found) != known:
+            raise VenueLedgerError("Binance income page did not start at its earliest row")
+        cursor = times[-1]
     raise VenueLedgerError("Binance income exceeded bounded pagination")
 
 

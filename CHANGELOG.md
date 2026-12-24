@@ -609,6 +609,12 @@ become stricter for every strategy. Read these before upgrading:
 
 ### Fixed
 
+- **Futures income on `binance_perpetual` is read by time, not by page number.** Binance's
+  documentation of the income history no longer names the page parameter the runner used.
+  The runner now walks the period forward by time. When an answer is full it asks once more
+  for everything up to the first row of that answer, and stops the collection with an error
+  if a row had been left out. A period with fewer than 1,000 rows costs one request, as
+  before.
 - **An entry is not sent a second time while the exchange has not answered the first.**
   A strategy built on the toolkit that entered while flat sent the same entry again on
   every signal until the exchange answered: two orders when the answer came after one

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -19,7 +20,7 @@ from custos.engines.nautilus.binance_income_window import (
     read_income,
     rows_within,
 )
-from custos.engines.nautilus.binance_ledger import BinanceVenueLedgerSource
+from custos.engines.nautilus.binance_ledger import BinanceVenueLedgerError, BinanceVenueLedgerSource
 from custos.engines.nautilus.ledger_http import VenueLedgerError
 
 SYMBOLS = frozenset({"BTCUSDT"})
@@ -65,12 +66,21 @@ def rows(*values):
         ("incomeType", "transfer"),
         ("incomeType", "TRANS FER"),
         ("asset", None),
+        ("asset", ""),
+        ("asset", "U\nS"),
         ("symbol", 7),
+        ("symbol", ["BTCUSDT"]),
     ],
 )
 def test_a_malformed_row_is_refused(field, value) -> None:
     with pytest.raises(VenueLedgerError):
         income_row({**raw("TRANSFER", 1, "5", 10), field: value})
+
+
+def test_a_symbol_need_not_be_ascii() -> None:
+    row = income_row(raw("FUNDING_FEE", 1, "5", 10, symbol="\u5e01USDT"))
+    found = partition_income([row], symbols=SYMBOLS, currencies=USDT)
+    assert found.unexplained == ((Shortfall.OTHER_SYMBOL, row),)
 
 
 def test_a_repeated_row_counts_once_and_one_id_with_two_contents_is_refused() -> None:
@@ -86,60 +96,106 @@ def test_a_repeated_row_counts_once_and_one_id_with_two_contents_is_refused() ->
 
 
 class Venue:
-    """Answers like the documentation says: a span, at most a page, oldest first."""
+    """Answers a span with at most a page; which rows and in what order is the case."""
 
-    def __init__(self, stored, *, order=1) -> None:
-        self.stored = sorted(stored, key=lambda row: row["time"] * order)
+    def __init__(self, times, *, latest=False, reverse=False) -> None:
+        self.stored = [raw("FUNDING_FEE", i, "1", at) for i, at in enumerate(times)]
+        self.latest, self.reverse = latest, reverse
         self.asked = []
 
     def __call__(self, query):
-        self.asked.append(dict(query))
+        self.asked.append((query["startTime"], query["endTime"]))
         found = [r for r in self.stored if query["startTime"] <= r["time"] <= query["endTime"]]
-        return found[: query["limit"]]
+        if self.reverse:
+            found.reverse()
+        return found[-query["limit"] :] if self.latest else found[: query["limit"]]
 
 
 def test_reading_walks_past_a_full_page_and_skips_nothing_at_its_edge(monkeypatch) -> None:
     monkeypatch.setattr(window_module, "INCOME_PAGE_SIZE", 4)
     # Three rows share the instant the first page ends in, and it holds two of them.
-    times = [10, 11, 12, 12, 12, 13, 14]
-    venue = Venue([raw("FUNDING_FEE", i, "1", at) for i, at in enumerate(times)])
+    venue = Venue([10, 11, 12, 12, 12, 13, 14])
 
-    found = read_income(venue, 10, 14)
-
-    assert [row.occurred_ms for row in found] == times
-    assert [query["startTime"] for query in venue.asked] == [10, 12, 13]
+    assert list(read_income(venue, 9, 14)) == venue.stored
+    # Each full page is followed by a question about everything up to its first row.
+    assert venue.asked == [(9, 14), (9, 10), (12, 14), (12, 12), (13, 14)]
 
 
-def test_reading_asks_for_the_whole_span_and_keeps_both_ends() -> None:
-    venue = Venue([raw("FUNDING_FEE", i, "1", at) for i, at in enumerate([9, 10, 20, 21])])
-    assert [row.occurred_ms for row in read_income(venue, 10, 20)] == [10, 20]
-    assert venue.asked == [{"startTime": 10, "endTime": 20, "limit": 1000}]
+def test_reading_asks_once_for_a_span_that_fits_and_keeps_both_ends() -> None:
+    venue = Venue([9, 10, 20, 21])
+    assert [row["time"] for row in read_income(venue, 10, 20)] == [10, 20]
+    assert venue.asked == [(10, 20)]
 
 
-def test_reading_refuses_what_it_cannot_walk(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("times", "case", "why"),
+    [
+        ([12, 12, 12, 12], {}, "one instant"),
+        ([10, 11, 12, 13], {"reverse": True}, "time order"),
+        # Answered with the latest rows: one earlier is missing from the page.
+        ([10, 11, 12, 13], {"latest": True}, "earliest"),
+        # The page was cut inside its first instant.
+        ([11, 11, 12, 13], {"latest": True}, "earliest"),
+    ],
+)
+def test_reading_refuses_a_full_page_that_cannot_be_walked(monkeypatch, times, case, why) -> None:
     monkeypatch.setattr(window_module, "INCOME_PAGE_SIZE", 3)
-    crowd = Venue([raw("FUNDING_FEE", i, "1", 12) for i in range(4)])
-    with pytest.raises(VenueLedgerError, match="one instant"):
-        read_income(crowd, 10, 14)
-    newest_first = Venue([raw("FUNDING_FEE", i, "1", 10 + i) for i in range(4)], order=-1)
-    with pytest.raises(VenueLedgerError, match="time order"):
-        read_income(newest_first, 10, 14)
-    with pytest.raises(VenueLedgerError, match="escaped"):
-        read_income(lambda query: [raw("FUNDING_FEE", 1, "1", 9)], 10, 14)
+    start = times[0] if why == "one instant" else 10
+    with pytest.raises(VenueLedgerError, match=why):
+        read_income(Venue(times, **case), start, 14)
+
+
+def test_reading_refuses_answers_that_break_the_question(monkeypatch) -> None:
+    monkeypatch.setattr(window_module, "INCOME_PAGE_SIZE", 3)
+    for wrong in (9, 15):
+        with pytest.raises(VenueLedgerError, match="escaped"):
+            read_income(lambda query, at=wrong: [raw("FUNDING_FEE", 1, "1", at)], 10, 14)
     with pytest.raises(VenueLedgerError, match="page size"):
         read_income(lambda query: [raw("FUNDING_FEE", i, "1", 11) for i in range(4)], 10, 14)
+    with pytest.raises(VenueLedgerError, match="ordered"):
+        read_income(Venue([]), 14, 10)
+
     answers = iter(["1", "2"])
 
     def changing(query):
         value = next(answers)
-        return [raw("FUNDING_FEE", i, value, 10 + i) for i in range(3)]
+        rows_ = [raw("FUNDING_FEE", i, value, 10 + i) for i in range(3)]
+        return [row for row in rows_ if row["time"] <= query["endTime"]]
 
-    with pytest.raises(VenueLedgerError, match="changed|escaped"):
+    with pytest.raises(VenueLedgerError, match="changed"):
         read_income(changing, 10, 14)
     monkeypatch.setattr(window_module, "MAX_INCOME_PAGES", 2)
-    many = Venue([raw("FUNDING_FEE", i, "1", 10 + i) for i in range(12)])
     with pytest.raises(VenueLedgerError, match="bounded"):
-        read_income(many, 10, 30)
+        read_income(Venue(range(10, 22)), 10, 30)
+
+
+def ledger_source() -> BinanceVenueLedgerSource:
+    return BinanceVenueLedgerSource(
+        spec={"trading_mode": "live", "connector": "binance_perpetual", "pairs": ["BTC-USDT"]},
+        credential={"api_key": "k", "api_secret": "s"},
+    )
+
+
+def test_the_ledger_reads_its_income_this_way(monkeypatch) -> None:
+    """More rows than a page, no page parameter, and the last millisecond left to the next."""
+    monkeypatch.setattr(window_module, "INCOME_PAGE_SIZE", 4)
+    start = datetime(2026, 10, 1, tzinfo=UTC)
+    first = int(start.timestamp() * 1000)
+    venue = Venue([first - 1, first, first + 1, first + 2, first + 3, first + 999, first + 1000])
+    source = ledger_source()
+
+    def signed_get(path, query):
+        assert (path, set(query)) == ("/fapi/v1/income", {"startTime", "endTime", "limit"})
+        return venue(query)
+
+    monkeypatch.setattr(
+        BinanceVenueLedgerSource, "_signed_get", lambda self, path, query: signed_get(path, query)
+    )
+    assert source._income_history(start, start + timedelta(seconds=1)) == venue.stored[1:-1]
+
+    venue.latest = True
+    with pytest.raises(BinanceVenueLedgerError, match="earliest"):
+        source._income_history(start, start + timedelta(seconds=1))
 
 
 # ---- partition -----------------------------------------------------------------------
@@ -210,10 +266,7 @@ def test_the_ledger_reports_each_economic_row_once_and_no_transfer() -> None:
         raw("TRANSFER", 5, "100", 14),
         raw("REFERRAL_KICKBACK", 6, "1", 15),
     ]
-    source = BinanceVenueLedgerSource(
-        spec={"trading_mode": "live", "connector": "binance_perpetual", "pairs": ["BTC-USDT"]},
-        credential={"api_key": "k", "api_secret": "s"},
-    )
+    source = ledger_source()
     partition = partition_income(income_rows(raws), symbols=SYMBOLS, currencies=USDT)
     assert {row["fee_id"] for row in source._income_fee_rows(raws)} == {
         f"income:{row.tran_id}:{row.kind}" for row in partition.economic if row.kind != "COMMISSION"
