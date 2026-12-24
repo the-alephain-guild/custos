@@ -52,3 +52,17 @@ sidebar_position: 3
 ## 挂在交易所的止盈
 
 `exchange` 方式下，每根 K 线检查一次止盈，启动时也检查一次。被拒绝或被撤掉的，按原来的价格补挂，每分钟一次，连续被拒 5 次就停。本部署在重启前挂着的止盈会接着跟踪。分批止盈只接着跟踪，不补挂。现货账户不补挂，因为币被止损锁着。
+
+## 逐笔行情上的止盈
+
+`tick` 和 `hybrid` 方式下，策略自己盯价格，按市价平仓。在哪里平，由 `risk.trade.take_profit.method` 决定：
+
+| 方式 | 什么时候平仓 |
+|---|---|
+| `none` | 不为止盈平仓 |
+| `fixed` | 比入场价高 `fixed.value` |
+| `atr` | 高出入场时 ATR 的 `atr.multiplier` 倍 |
+| `scaled`、`trailing` | 按各自的设置 |
+| 没有写，也没有写 `atr.multiplier` | 涨 4%。启动日志写 `fixed(4.0%, risk.trade.take_profit.method is not set)` |
+
+写了不存在的方式，策略不会启动。没有 ATR 时（例如启动时接手的持仓，指标还在预热），ATR 止盈等有了 ATR 再算。做空时，价格在入场价下方。

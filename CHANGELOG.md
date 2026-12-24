@@ -217,6 +217,16 @@ become stricter for every strategy. Read these before upgrading:
   refused or that was cancelled never came back, and one that rested over a restart was not
   followed. Now it is placed at the price it had, once a minute, until five refusals in a row. A
   scaled take-profit, and one on a spot account, is not placed again.
+- **Breaking: in `tick` and `hybrid` mode a take-profit is taken where the configuration says.**
+  `hybrid` is the default mode. `risk.trade.take_profit.method: none` and `atr` both closed the
+  position at a gain of 4%, and so did a misspelt method, while the start logged `atr(6.0x)`.
+  `none` now takes no profit, `atr` takes it at the multiplier times the ATR of the entry, and a
+  method that does not exist refuses the start. **Check your configuration before upgrading:
+  the take-profit of a running strategy moves.** With `none` a winning position is closed only
+  by your exit signal or a stop. With `atr` the distance is no longer 4%, and can be smaller or
+  larger. A configuration that sets neither a method nor `atr.multiplier` stays at 4%, and the
+  start now says so. `exchange` mode already did what was written and does not change. A
+  backtest on bars alone never took this profit; one with ticks changes as live does.
 - **Breaking: a reversal is two orders.** When a toolkit strategy signals an entry against its
   open position, that position is closed first with a reduce-only market order, and the entry
   goes out as soon as the close has filled, not at the next bar. One order used to do both. When

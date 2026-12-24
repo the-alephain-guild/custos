@@ -539,7 +539,10 @@ risk:
         type: string
         title: "Take-profit method"
         enum: ["atr", "fixed", "trailing", "scaled", "none"]
-        description: "How the take profit is computed (scaled: exit in tranches)"
+        description: |
+          How the take profit is computed (scaled: exit in tranches; none: no take profit).
+          The default counts in exchange mode. In tick and hybrid mode a method nobody sets,
+          nor an ATR multiplier, means a fixed 4%.
       atr:
         multiplier:
           value: 6.0

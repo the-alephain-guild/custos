@@ -87,14 +87,28 @@ class ScaledTakeProfitConfig(msgspec.Struct, frozen=True):
     )
 
 
+# Valid take-profit methods, in every sl_tp_mode that takes profits.
+TAKE_PROFIT_METHODS: tuple[str, ...] = ("atr", "fixed", "trailing", "scaled", "none")
+
+
 class TakeProfitConfig(msgspec.Struct, frozen=True):
     """Take profit configuration."""
 
     method: str = "atr"
+    # Whether somebody asked for that method, or for an ATR multiplier: on ticks the default
+    # is something else (``TickMonitorManager.from_config``).
+    method_written: bool = False
     atr: TakeProfitAtrConfig = TakeProfitAtrConfig()
     fixed: TakeProfitFixedConfig = TakeProfitFixedConfig()
     trailing: TakeProfitTrailingConfig = TakeProfitTrailingConfig()
     scaled: ScaledTakeProfitConfig = ScaledTakeProfitConfig()
+
+    def __post_init__(self) -> None:
+        if self.method not in TAKE_PROFIT_METHODS:
+            raise ValueError(
+                f"risk.trade.take_profit.method={self.method!r} is invalid; "
+                f"valid values: {TAKE_PROFIT_METHODS}"
+            )
 
 
 class StopLossAtrConfig(msgspec.Struct, frozen=True):
@@ -235,12 +249,16 @@ class RiskConfig(msgspec.Struct, frozen=True):
     raw: dict[str, object] | None = None
 
 
-def _written(trade: dict[str, object], raw: dict[str, object] | None, name: str) -> bool:
+def _written(trade: dict[str, object], raw: dict[str, object] | None, *path: str) -> bool:
     """Whether a per-trade item was given by somebody, not by the base config. Without the
     item as it was read, one that is there was given."""
-    item = section(raw or {}, "trade").get(name)
+    *sections, name = path
+    given, read = trade, section(raw or {}, "trade")
+    for each in sections:
+        given, read = section(given, each), section(read, each)
+    item = read.get(name)
     from_base = isinstance(item, dict) and "type" in item and "_written" not in item
-    return name in trade and not from_base
+    return name in given and not from_base
 
 
 def build_risk_config(
@@ -301,6 +319,8 @@ def build_risk_config(
 
             take_profit = TakeProfitConfig(
                 method=value(tp_data, "method", "atr"),
+                method_written=_written(trade_data, raw_dict, "take_profit", "method")
+                or _written(trade_data, raw_dict, "take_profit", "atr", "multiplier"),
                 atr=TakeProfitAtrConfig(
                     multiplier=value(section(tp_data, "atr"), "multiplier", 6.0)
                 ),
