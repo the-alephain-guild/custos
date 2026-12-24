@@ -250,13 +250,13 @@ async def test_failed_stop_attempt_also_retires_an_inflight_account_read(signed_
 
 
 @pytest.mark.parametrize("signed_host", ["binance_perpetual"], indirect=True)
-async def test_unsupported_venue_is_explicit_and_does_not_use_the_nt_cache(signed_host):
+async def test_an_unmeasured_runtime_reads_no_binance_account_and_not_the_nt_cache(signed_host):
     from custos.engines.nautilus.opening_inventory import InventoryUnavailable
 
     result = await signed_host.host.read_opening_account_inventory(signed_host.authority)
     assert isinstance(result, InventoryUnavailable)
     assert result.connector == "binance_perpetual"
-    assert result.reason == "connector_inventory_unsupported"
+    assert result.reason == "runtime_artifact_unmeasured"
     assert result.inventory_complete is False
     assert signed_host.requested == []
 

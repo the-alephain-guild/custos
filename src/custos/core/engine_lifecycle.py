@@ -126,6 +126,13 @@ VenueCredentialRestrictionsCheck = Callable[
 ]
 
 
+# Compares the account the credential belongs to, as the venue names it, with the one
+# the signed specification names. It returns when they are the same or the venue has
+# no such reading, and raises VenueCredentialRestrictionsError otherwise.
+VenueAccountIdentityCheck = Callable[[Mapping[str, Any], Mapping[str, Any]], Awaitable[None]]
+_ACCOUNT_IDENTITY_CONNECTORS = frozenset({"binance", "binance_perpetual"})
+
+
 class EngineLifecycleCredentialRejected(EngineLifecycleRefused):
     """The venue's reading, or its absence in live, refuses the start for good."""
 
@@ -308,6 +315,7 @@ class EngineLifecycleSupervisor:
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock_ns: Callable[[], int] = time.time_ns,
         venue_credential_restrictions: VenueCredentialRestrictionsCheck | None = None,
+        venue_account_identity: VenueAccountIdentityCheck | None = None,
     ) -> None:
         self._engine = engine
         self._store = state_store
@@ -317,6 +325,7 @@ class EngineLifecycleSupervisor:
         # Without it a live start is refused: the operator's declared scope alone
         # does not admit live.
         self._venue_credential_restrictions = venue_credential_restrictions
+        self._venue_account_identity = venue_account_identity
         self._sleep = sleep
         self._clock_ns = clock_ns
         # (instance, generation, fingerprint) -> a stop whose node already stopped
@@ -1140,6 +1149,53 @@ class EngineLifecycleSupervisor:
             )
             raise EngineLifecycleCredentialRejected(reason_code)
         log.info(f"venue_credential_restrictions_{status}", reason_code=reason_code, **context)
+        await self._require_venue_account_identity(runtime_spec, credential, context)
+
+    async def _require_venue_account_identity(
+        self,
+        runtime_spec: dict[str, Any],
+        credential: dict[str, Any],
+        context: dict[str, Any],
+    ) -> None:
+        """Start only on the account the specification names, in testnet as in live.
+
+        A sealed credential can be replaced by another account's under the same
+        reference. Everything a started engine reports is recorded against the named
+        account, so an account that could not be read refuses the start as well: the
+        first failed reading is already an error, because after the attempts run out
+        nothing here watches the positions the account may hold.
+        """
+
+        if context["connector"] not in _ACCOUNT_IDENTITY_CONNECTORS:
+            return
+        if self._venue_account_identity is None:
+            reason_code = _closed_reason("venue_account_identity_check_not_composed")
+            log.error("venue_account_identity_refused", reason_code=reason_code, **context)
+            raise EngineLifecycleCredentialRejected(reason_code)
+        try:
+            await self._venue_account_identity(runtime_spec, credential)
+        except VenueCredentialRestrictionsError as error:
+            reason_code = _closed_reason(error.reason_code)
+            log.error(
+                "venue_account_identity_refused"
+                if error.violation
+                else "venue_account_identity_unread",
+                reason_code=reason_code,
+                final=error.violation,
+                **context,
+            )
+            if error.violation:
+                raise EngineLifecycleCredentialRejected(reason_code) from None
+            raise EngineLifecycleCredentialUnavailable(reason_code) from None
+        except Exception as error:
+            log.error(
+                "venue_account_identity_check_failed",
+                error_type=type(error).__name__,
+                **context,
+            )
+            raise EngineLifecycleCredentialUnavailable(
+                "venue_account_identity_check_failed"
+            ) from None
 
     async def _read_before_supervised_restart(
         self,

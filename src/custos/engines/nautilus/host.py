@@ -18,7 +18,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -58,6 +58,7 @@ from custos.core.okx_ledger_binding import (
     OkxLedgerOwnerSlot,
     ResolvedOkxLedgerOwner,
 )
+from custos.core.opening_observation import ObservationClockUnreliable
 from custos.core.order_reservation_boundary import RunnerReservationBoundary
 from custos.core.platform_opening_observation import PapertradeOpeningRead
 from custos.core.platform_process_fence import PlatformProcessLease
@@ -72,6 +73,7 @@ from custos.core.runner_fact import (
     RunnerStateStore,
     _canonical_json_bytes,
     runner_fact_event_id,
+    runtime_image_artifact_digest,
 )
 from custos.core.runner_fact_producer import (
     OwnedOkxLedgerEvidence,
@@ -93,6 +95,17 @@ from custos.core.toolkit_identity import (
     observe_runtime_toolkit_identity,
 )
 from custos.core.venue_proxy import VenueProxy
+from custos.engines.nautilus.binance_account_uid import (
+    BinanceAccountUidError,
+    BinanceAccountUids,
+    specified_account_uid,
+)
+from custos.engines.nautilus.binance_ledger import BinanceVenueLedgerSource
+from custos.engines.nautilus.binance_opening_inventory import (
+    BinanceInventoryScope,
+    BinanceOpeningAccountInventory,
+    BinanceOpeningInventoryCollector,
+)
 from custos.engines.nautilus.cancel_discipline import CancelDiscipline, PartitionGate
 from custos.engines.nautilus.native_opening_inventory import (
     NativeInventoryScope,
@@ -157,6 +170,8 @@ except ImportError:  # nautilus extra absent (audit / paper install) — deploy 
 
 __all__ = ["SandboxSimulationHost", "NtTradingNodeHost"]
 
+# Three bracketed readings fit well inside it when the venue answers normally.
+_BINANCE_OPENING_READ_SECS = 15.0
 _log = get_logger("custos.nautilus_host")
 
 _DEFAULT_STARTING_BALANCES = ["10_000 USDT"]
@@ -707,6 +722,7 @@ class NtTradingNodeHost:
         portfolio_snapshot_provider: NautilusPortfolioSnapshotProvider | None = None,
         runner_safety_boundary_factory: Callable[[dict], object] | None = None,
         venue_proxy: VenueProxy | None = None,
+        venue_account_uids: BinanceAccountUids | None = None,
         source_inbox_path: Path | None = None,
         native_runtime_artifact_identity: NativeRuntimeArtifactIdentity | None = None,
         platform_process_fence: PlatformExecutionProcessFence | None = None,
@@ -738,7 +754,10 @@ class NtTradingNodeHost:
         self._runner_fact_contexts: dict[str, tuple[RunnerFactDeployment, object | None]] = {}
         self._opening_inventory_providers: dict[
             str,
-            SodexOpeningInventoryCollector | NativeOpeningInventoryCollector | InventoryUnavailable,
+            SodexOpeningInventoryCollector
+            | NativeOpeningInventoryCollector
+            | BinanceOpeningInventoryCollector
+            | InventoryUnavailable,
         ] = {}
         self._native_runtime_artifact_identity = native_runtime_artifact_identity
         self._opening_observation_epochs: dict[str, int] = {}
@@ -841,6 +860,8 @@ class NtTradingNodeHost:
         self._capability_receipt = capability_receipt
         self._runner_safety_boundary_factory = runner_safety_boundary_factory
         self._venue_proxy = venue_proxy
+        # The accounts the start check read in this process, by key.
+        self._venue_account_uids = venue_account_uids
         self._source_inbox_path = Path(source_inbox_path) if source_inbox_path is not None else None
         self._source_order_inbox: object | None = None
         self._source_lineage_faults: set[str] = set()
@@ -1975,6 +1996,8 @@ class NtTradingNodeHost:
                     deployment=fact_context[0],
                     client_name=client_name,
                     exec_config=exec_cfg,
+                    credential=credential,
+                    ledger=fact_context[1],
                 )
                 if fact_context is not None
                 else None
@@ -2477,6 +2500,8 @@ class NtTradingNodeHost:
         deployment: RunnerFactDeployment,
         client_name: str,
         exec_config,
+        credential: Mapping[str, Any] | None = None,
+        ledger: object | None = None,
     ):
         connector = str(spec["connector"])
         if authority.trading_mode == "sandbox":
@@ -2509,6 +2534,10 @@ class NtTradingNodeHost:
                 return collector
             except Exception:
                 return InventoryUnavailable(authority, connector, "native_capture_source_invalid")
+        if connector == "binance_perpetual":
+            return self._binance_opening_inventory_provider(
+                spec, authority, deployment, credential or {}, ledger
+            )
         if connector not in {"sodex", "sodex_perpetual"}:
             return InventoryUnavailable(authority, connector, "connector_inventory_unsupported")
         try:
@@ -2519,16 +2548,75 @@ class NtTradingNodeHost:
             return InventoryUnavailable(authority, connector, "opening_account_scope_unavailable")
         return SodexOpeningInventoryCollector(scope)
 
+    def _binance_opening_inventory_provider(
+        self,
+        spec: Mapping[str, Any],
+        authority: EngineLifecycleAuthority,
+        deployment: RunnerFactDeployment,
+        credential: Mapping[str, Any],
+        ledger: object | None,
+    ) -> BinanceOpeningInventoryCollector | InventoryUnavailable:
+        connector = deployment.connector
+        digest = runtime_image_artifact_digest(self._capability_receipt.capability_manifest)
+        uid = (
+            self._venue_account_uids.known(authority.trading_mode, credential)
+            if self._venue_account_uids is not None
+            else None
+        )
+        try:
+            # The start check compared the two; this observation states what was read.
+            verified = uid is not None and uid == specified_account_uid(spec)
+        except BinanceAccountUidError:
+            verified = False
+        if digest is None:
+            reason = "runtime_artifact_unmeasured"
+        elif not verified:
+            reason = "opening_account_uid_unread"
+        elif not isinstance(ledger, BinanceVenueLedgerSource):
+            reason = "opening_account_source_unavailable"
+        else:
+            return BinanceOpeningInventoryCollector(
+                BinanceInventoryScope(deployment.authority, connector, uid, digest), ledger
+            )
+        _log.warning(
+            "binance_opening_inventory_unavailable",
+            deployment_instance_id=deployment.deployment_instance_id,
+            reason_code=reason,
+        )
+        return InventoryUnavailable(authority, connector, reason)
+
+    def runner_fact_opening_repeat_wanted(self, deployment_instance_id: str) -> bool:
+        """The last opening capture found the account changing and may be taken again soon."""
+
+        provider = self._opening_inventory_providers.get(deployment_instance_id)
+        return isinstance(provider, BinanceOpeningInventoryCollector) and provider.repeat_wanted
+
+    def runner_fact_opening_release_ready(self, deployment_instance_id: str) -> bool:
+        """Whether this venue's observations may answer a release command yet."""
+
+        provider = self._opening_inventory_providers.get(deployment_instance_id)
+        return not isinstance(provider, BinanceOpeningInventoryCollector) or provider.release_ready
+
     async def read_opening_account_inventory(
         self, authority: EngineLifecycleAuthority
-    ) -> OpeningAccountInventory | NativeOpeningAccountInventory | InventoryUnavailable:
+    ) -> (
+        OpeningAccountInventory
+        | NativeOpeningAccountInventory
+        | BinanceOpeningAccountInventory
+        | InventoryUnavailable
+    ):
         """Read independent public account observations without opening or signing anything."""
         instance = str(authority.deployment_instance_id)
         provider = self._opening_inventory_providers.get(instance)
         connector = (
             provider.scope.connector
             if isinstance(
-                provider, (SodexOpeningInventoryCollector, NativeOpeningInventoryCollector)
+                provider,
+                (
+                    SodexOpeningInventoryCollector,
+                    NativeOpeningInventoryCollector,
+                    BinanceOpeningInventoryCollector,
+                ),
             )
             else "unknown"
         )
@@ -2570,6 +2658,17 @@ class NtTradingNodeHost:
                 ):
                     raise RunnerFactObservationRetired("native opening account scope changed")
                 expected_scope = provider.scope
+            elif isinstance(provider, BinanceOpeningInventoryCollector):
+                context = self._runner_fact_contexts.get(instance)
+                runtime_spec = before.command.to_runtime_spec().model_dump(mode="python")
+                if (
+                    context is None
+                    or provider.scope.authority != context[0].authority
+                    or provider.scope.connector != runtime_spec["connector"]
+                    or provider.scope.account_uid != specified_account_uid(runtime_spec)
+                ):
+                    raise RunnerFactObservationRetired("Binance opening account scope changed")
+                expected_scope = provider.scope
             elif isinstance(provider, SodexOpeningInventoryCollector):
                 expected_scope = InventoryAccountScope.from_spec(
                     before.command.to_runtime_spec().model_dump(mode="python"),
@@ -2603,7 +2702,7 @@ class NtTradingNodeHost:
             if result.scope != expected_scope:
                 raise RunnerFactObservationRetired("opening observation scope changed")
             return result
-        except RunnerFactObservationRetired:
+        except (RunnerFactObservationRetired, ObservationClockUnreliable):
             raise
         except Exception:
             # A typed unavailable observation retains uncertainty; it grants no
@@ -4449,6 +4548,13 @@ class NtTradingNodeHost:
         if isinstance(provider, InventoryUnavailable):
             return unavailable("provider_unsupported")
         entry = self._opening_fact_reads.get(deployment_instance_id)
+        inline = isinstance(provider, BinanceOpeningInventoryCollector)
+        if inline and entry is not None and entry[1].done():
+            # A capture that outlived its own cycle is too old to carry an equity now.
+            self._opening_fact_reads.pop(deployment_instance_id, None)
+            if not entry[1].cancelled():
+                entry[1].exception()
+            entry = None
         if entry is None:
             # A host owns one unfinished venue census, including retired workers.
             # Never cancel to_thread work and free its slot before the worker ends.
@@ -4465,7 +4571,18 @@ class NtTradingNodeHost:
             task.add_done_callback(
                 lambda done: self._opening_fact_read_finished(deployment_instance_id, done)
             )
-            return unavailable("observation_pending")
+            if not inline:
+                return unavailable("observation_pending")
+            # The equity of this cycle carries the capture's own time, so the capture is
+            # awaited here. A slow venue must not hold the heartbeats behind it.
+            await asyncio.wait({task}, timeout=_BINANCE_OPENING_READ_SECS)
+            if not task.done():
+                return unavailable("observation_pending")
+            entry = (token, task)
+            if await self.runner_fact_observation_token(deployment.authority) != token:
+                self._opening_fact_reads.pop(deployment_instance_id, None)
+                task.exception()
+                return unavailable("observation_retired")
         captured_token, task = entry
         if not task.done():
             return unavailable("observation_pending")
@@ -4488,7 +4605,9 @@ class NtTradingNodeHost:
         else:
             inventory = (
                 dict(observation.inventory)
-                if isinstance(observation, NativeOpeningAccountInventory)
+                if isinstance(
+                    observation, (NativeOpeningAccountInventory, BinanceOpeningAccountInventory)
+                )
                 else opening_inventory_observation(deployment.authority, connector, observation)
             )
         try:

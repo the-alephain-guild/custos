@@ -629,12 +629,62 @@ QUALIFIED_PAPERTRADE_CASH_INVENTORY: Final[Mapping[str, object]] = {
 }
 
 
+QUALIFIED_BINANCE_PERPETUAL_INVENTORY: Final[Mapping[str, object]] = {
+    "schema_revision": 1,
+    "source_models": [
+        "unavailable",
+        "sodex_public_account_v1",
+        "binance-usdm-single-asset-one-way-v1",
+    ],
+    "capture_apis": ["sodex_public_get_v1", "binance-usdm-rest-bracket-v1"],
+    "mapping_revisions": ["binance_usdm_asset_codes_v1"],
+    "complete_models": ["binance-usdm-single-asset-one-way-v1"],
+}
+
+
+def runtime_image_artifact_digest(manifest: Mapping[str, Any]) -> str | None:
+    """The hexadecimal digest of the image this capability declares, if it declares one.
+
+    The runner compares the declaration with its own process at startup, so this
+    names the running artifact. A development runtime has no artifact digest.
+    """
+
+    runtime = manifest.get("runtime")
+    if not isinstance(runtime, Mapping) or runtime.get("distribution") != "oci_image":
+        return None
+    image = runtime.get("image_digest")
+    if not isinstance(image, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", image) is None:
+        return None
+    return image.removeprefix("sha256:")
+
+
+def binance_opening_inventory_contract(manifest: Mapping[str, Any]) -> dict[str, object] | None:
+    """The only Binance opening inventory contract this manifest's runtime may declare."""
+
+    digest = runtime_image_artifact_digest(manifest)
+    if digest is None:
+        return None
+    return {**QUALIFIED_BINANCE_PERPETUAL_INVENTORY, "runtime_artifact_digests": [digest]}
+
+
 def _known_qualified_opening_contract(manifest: Mapping[str, Any]) -> bool:
     runtime = manifest.get("runtime")
     if not isinstance(runtime, dict):
         return False
     version = runtime.get("engine_version")
-    if version == "2.0.0rc5+papertrade.7":
+    binance = binance_opening_inventory_contract(manifest)
+    declared = (
+        manifest["runner_fact_contracts"].get("risk")
+        if isinstance(manifest.get("runner_fact_contracts"), dict)
+        else None
+    )
+    if (
+        binance is not None
+        and isinstance(declared, dict)
+        and declared.get("opening_inventory") == binance
+    ):
+        qualified, release, route = binance, "v1", "risk"
+    elif version == "2.0.0rc5+papertrade.7":
         qualified, release, route = QUALIFIED_NATIVE_CENSUS_INVENTORY, None, None
     elif isinstance(version, str) and version in PAPERTRADE_HOLD_RUNTIME_DIGESTS:
         qualified = {

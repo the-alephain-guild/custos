@@ -1001,7 +1001,11 @@ def _restriction_supervisor(
     check: object = _NOT_COMPOSED,
     *,
     sleeps: list[float] | None = None,
+    identity: object = None,
 ) -> EngineLifecycleSupervisor:
+    async def same_account(_spec, _credential) -> None:
+        return None
+
     async def no_sleep(delay: float) -> None:
         if sleeps is not None:
             sleeps.append(delay)
@@ -1020,6 +1024,7 @@ def _restriction_supervisor(
         ),
         sleep=no_sleep,
         clock_ns=lambda: 10,
+        venue_account_identity=None if identity is _NOT_COMPOSED else identity or same_account,
         **composed,
     )
 
@@ -1272,6 +1277,73 @@ async def test_a_testnet_start_is_marked_not_read_and_proceeds(composed: bool) -
         "binance_demo_has_no_sapi" if composed else "venue_credential_check_not_composed"
     )
     assert not [e for e in events if e["event"] == "venue_credential_restrictions_verified"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["testnet", "live"])
+@pytest.mark.parametrize("final", [True, False])
+async def test_an_account_that_differs_or_cannot_be_read_starts_no_engine(
+    mode: str, final: bool
+) -> None:
+    from structlog.testing import capture_logs
+
+    from custos.core.engine_lifecycle import (
+        EngineLifecycleCredentialRejected,
+        EngineLifecycleCredentialUnavailable,
+        VenueCredentialRestrictionsError,
+    )
+
+    async def refused(_spec, _credential) -> None:
+        raise VenueCredentialRestrictionsError("binance_account_uid_unread", violation=final)
+
+    verified = _verified(mode=mode)
+    engine = _RealVenueEngine([_ready(verified)])
+    supervisor = _restriction_supervisor(
+        _Store(), engine, _RestrictionCheck(_restrictions("verified")), identity=refused
+    )
+    with (
+        capture_logs() as events,
+        pytest.raises(
+            EngineLifecycleCredentialRejected if final else EngineLifecycleCredentialUnavailable
+        ),
+    ):
+        await supervisor.apply(
+            delivery_id="start",
+            verified=verified,
+            runtime_spec={**_LIVE_PERPETUAL_SPEC, "trading_mode": mode},
+            credential=_SCOPED_CREDENTIAL,
+            artifact=_Artifact(),
+        )
+    assert engine.events == []
+    # The first unread account is already an alert, not only the last attempt.
+    (logged,) = [e for e in events if e["event"].startswith("venue_account_identity_")]
+    assert (logged["log_level"], logged["final"]) == ("error", final)
+
+
+@pytest.mark.asyncio
+async def test_a_binance_start_without_an_account_check_is_refused_and_another_venue_is_not() -> (
+    None
+):
+    from custos.core.engine_lifecycle import EngineLifecycleCredentialRejected
+
+    verified = _verified(mode="testnet")
+    check = _RestrictionCheck(_restrictions("not_applicable"))
+    for connector, starts in (("binance", False), ("sodex_perpetual", True)):
+        engine = _RealVenueEngine([_ready(verified)])
+        supervisor = _restriction_supervisor(_Store(), engine, check, identity=_NOT_COMPOSED)
+        application = supervisor.apply(
+            delivery_id="start",
+            verified=verified,
+            runtime_spec={"trading_mode": "testnet", "connector": connector},
+            credential=_SCOPED_CREDENTIAL,
+            artifact=_Artifact(),
+        )
+        if starts:
+            await application
+        else:
+            with pytest.raises(EngineLifecycleCredentialRejected):
+                await application
+        assert bool(engine.events) is starts
 
 
 @pytest.mark.asyncio
