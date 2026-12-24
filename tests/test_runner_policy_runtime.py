@@ -110,6 +110,8 @@ def _verified_policy(
         "policy_digest": policy_payload["policy_digest"],
         "exact_subject": subject,
     }
+    # Crucible sorts the keys of the payload at every level before it signs.
+    payload = json.loads(json.dumps(payload, sort_keys=True))
     event = {
         "schema_version": 1,
         "event_id": "30000000-0000-4000-8000-000000000001",

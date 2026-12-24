@@ -520,6 +520,11 @@ become stricter for every strategy. Read these before upgrading:
 
 ### Fixed
 
+- **A renewed or revoked runner safety policy is accepted.** Every revision after the
+  first names the one before it, and the runner required the keys of that reference in
+  an order that Crucible does not write. It refused each such revision, a revocation
+  and a lower limit included, and kept the policy it had until that expired. The
+  signature, the digest and the exact set of keys are checked as before.
 - **A strategy hears that a `flatten` stop was given up.** The stop cancels the
   protective orders before it closes, and one that timed out or failed left the strategy
   as one that is being flattened. A strategy in a stop mode that rests stops at the
