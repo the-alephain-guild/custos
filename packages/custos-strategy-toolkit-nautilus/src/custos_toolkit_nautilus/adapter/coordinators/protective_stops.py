@@ -1169,6 +1169,21 @@ class ProtectiveStopCoordinator:
         if missing > 0:
             self._send(ctx, name, missing, slot.stop_price or Decimal("0"), at_market=True)
 
+    def close_uncovered(self, ctx: PairContext, quantity: Decimal, why: str) -> bool:
+        """Close ``quantity`` of the position at the market, as the position-wide stop would
+        have. Whether a close was sent. Not where the stops of the position were found and
+        could not be told apart: they may still rest."""
+        slots = ctx.protective_slots
+        if slots.unreclaimed:
+            return False
+        self._strategy.log.error(
+            f"[{ctx.pair}] {why}: closing {quantity} at the market", color=LogColor.RED
+        )
+        price = slots.position.stop_price or Decimal("0")
+        guard = self._quarantined(ctx)
+        sent = self._send(ctx, POSITION_SLOT, quantity, price, at_market=True, guard=guard)
+        return isinstance(sent, ClientOrderId)
+
     def _refresh_position(self, ctx: PairContext, position: Position) -> None:
         slots = ctx.protective_slots
         previous = slots.position.quantity

@@ -48,6 +48,13 @@ class Unprotected:
     code: str | None = None
     attempts: int = 0
     next_try_ns: int = 0
+    # From when the time after which the position is closed counts: since it is without, or
+    # since the runner's order gate last let nothing through.
+    counted_from_ns: int = 0
+    # The closes sent for that, with nothing gone since the first, and for how much.
+    closes: int = 0
+    close_quantity: Decimal | None = None
+    next_close_ns: int = 0
 
 
 @dataclass(frozen=True)

@@ -46,6 +46,7 @@ def _config(*, pairs=("BTC-USDT",), sl_tp_mode="exchange"):
                 atr_period=14,
                 max_loss_pct=0.02,  # decimal (0.02 = 2%), matches real config convention
                 max_loss_pct_written=False,
+                unprotected_close_after=0,
                 stop_loss=SimpleNamespace(
                     method="atr",
                     close_if_passed=True,
@@ -124,6 +125,7 @@ def test_log_active_config_emits_effective_capital_and_peak():
     assert "peak_equity=5000.00" in msgs
     # #8: max_loss_pct is a decimal (0.02); the summary must render it as a percent.
     assert "max_loss_pct=2.00% (default), close_if_passed=true" in msgs
+    assert "unprotected_close_after=0s (never)" in msgs
 
 
 def test_log_active_config_reports_snapshot_restored_when_snapshot_mode():

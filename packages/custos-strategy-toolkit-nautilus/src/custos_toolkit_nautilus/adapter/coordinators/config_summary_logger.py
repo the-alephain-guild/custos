@@ -187,7 +187,9 @@ class ConfigSummaryLogger:
             f"[ACTIVE] Risk.Trade: sl_tp_mode={s._mode.value}, "
             f"max_loss_pct={tr.max_loss_pct * 100:.2f}%"
             + ("" if tr.max_loss_pct_written else " (default)")
-            + f", close_if_passed={str(tr.stop_loss.close_if_passed).lower()}",
+            + f", close_if_passed={str(tr.stop_loss.close_if_passed).lower()}"
+            + f", unprotected_close_after={tr.unprotected_close_after}s"
+            + ("" if tr.unprotected_close_after else " (never)"),
             color=LogColor.GREEN,
         )
 

@@ -157,12 +157,13 @@ class SlotQuarantine:
             ctx, POSITION_SLOT, needed.quantity, needed.price, at_market=at_market, guard=True
         )
 
-    def uncovered(self, ctx: PairContext) -> Decimal:
-        """How much of the open position nothing covers, a guard on its way counted."""
-        needed = self._needed(ctx)
+    def uncovered(self, ctx: PairContext, *, confirmed: bool = False) -> Decimal:
+        """How much of the open position nothing covers, a guard on its way counted unless
+        only what the venue has ``confirmed`` is asked for."""
+        needed = self._needed(ctx, confirmed=confirmed)
         return Decimal("0") if needed is None else needed.quantity
 
-    def _needed(self, ctx: PairContext) -> GuardOrder | None:
+    def _needed(self, ctx: PairContext, *, confirmed: bool = False) -> GuardOrder | None:
         s = self._strategy
         slots = ctx.protective_slots
         position, tick_size = self._stops.open_position(ctx), self._stops._tick_size(ctx)
@@ -189,6 +190,9 @@ class SlotQuarantine:
             for order_id, guard in slots.guards_sent().items()
             if str(order_id) not in known and s.cache.order(order_id) is None
         ]
+        if confirmed:
+            orders = ((each, s.cache.order(ClientOrderId(each.order_id))) for each in resting)
+            resting = [each for each, order in orders if order is not None and order.is_open]
         covered = coverage(
             resting,
             section,

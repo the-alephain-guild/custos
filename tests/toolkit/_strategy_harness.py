@@ -150,6 +150,7 @@ class Harness:
                     stop_loss=NS(method="atr", close_if_passed=True),
                     max_loss_pct=0.05,
                     max_loss_pct_written=True,
+                    unprotected_close_after=0,
                 ),
                 # tick() feeds trades, so the monitor is configured to read them.
                 tick_monitoring=TickMonitoringConfig(enabled=True, tick_type="trade"),

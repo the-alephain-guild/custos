@@ -15,6 +15,13 @@ An order the venue has not answered counts as on its way for five seconds. Nothi
 from within an event: a runner's order gate learns of a cancelled stop only after the
 strategy does (see ``spot_release``).
 
+**When it stays without.** ``risk.trade.unprotected_close_after`` seconds after the stop went
+missing, what no stop at the venue covers is closed at the market, reduce-only. 0, the
+default, closes nothing. The time the runner's order gate refused the stops does not count: it
+would refuse the close as well. Refused, the close is sent again, five times at most while
+none of the position goes; from then on somebody has to look, which is said once, and placing
+the stop goes on.
+
 **When its price was passed.** A stop can be refused because the market is past its price
 already: the loss it was to end is there. Placed again it is refused again, and the position
 runs on without one. What that stop was for is then closed at the market, as the stop itself
@@ -65,6 +72,8 @@ ANSWER_WAIT_NS = 5 * _SECOND_NS
 # When it is placed again, counted from when it went missing, and how often after that.
 RETRY_AT_NS = tuple(seconds * _SECOND_NS for seconds in (2, 10, 30))
 RETRY_EVERY_NS = 60 * _SECOND_NS
+# How often a position is closed for want of a stop while nothing of it goes.
+_MOST_CLOSES = 5
 # The least there is between two attempts at a venue that is overloaded.
 _OVERLOADED_NS = 10 * _SECOND_NS
 _ERROR_CODE = re.compile(r"-\d{4,5}\b")
@@ -125,7 +134,7 @@ class UnprotectedCoordinator:
         if s._mode.uses_strategy_stops and s._checkpoint.is_quarantined(ctx):
             position = self._held(ctx)
             held = Decimal(0) if position is None else Decimal(str(position.quantity))
-            return held - s._protective_stops.quarantine.uncovered(ctx)
+            return held - s._protective_stops.quarantine.uncovered(ctx, confirmed=True)
         cover = Decimal(0)
         for order in map(self._strategy.cache.order, self._stop_ids(ctx)):
             if order is not None and order.is_open and not order.is_pending_cancel:
@@ -206,6 +215,7 @@ class UnprotectedCoordinator:
             return
         state = self._missing_since(ctx, now_ns, REFUSED_BY_GATE)
         state.reason, state.code = REFUSED_BY_GATE, None
+        state.counted_from_ns = now_ns
         state.next_try_ns = self._next_try_ns(state, now_ns)
         self.wake(ctx)
 
@@ -229,7 +239,7 @@ class UnprotectedCoordinator:
 
     def _missing_since(self, ctx: PairContext, since_ns: int, reason: str) -> Unprotected:
         if ctx.unprotected is None:
-            ctx.unprotected = Unprotected(since_ns, reason)
+            ctx.unprotected = Unprotected(since_ns, reason, counted_from_ns=since_ns)
             self._strategy.log.error(
                 f"[{ctx.pair}] position_unprotected reason={reason}: no new position is "
                 "opened until the venue holds the stop",
@@ -280,8 +290,46 @@ class UnprotectedCoordinator:
             or ctx.order_tracker.close_is_on_its_way(now_ns)
         ):
             self._wake_in(ctx, _SECOND_NS)  # it is being closed, or its stop put back
+        elif self._close_if_overdue(ctx, position, now_ns):
+            self._wake_in(ctx, _SECOND_NS)
         else:
-            self._wake_in(ctx, max(self._restore(ctx, position, now_ns), _AFTER_EVENT_NS))
+            wait_ns = min(self._restore(ctx, position, now_ns), self._overdue_in(ctx, now_ns))
+            self._wake_in(ctx, max(wait_ns, _AFTER_EVENT_NS))
+
+    def _overdue_in(self, ctx: PairContext, now_ns: int) -> int:
+        """How long until the position is closed for want of a stop."""
+        state, after = ctx.unprotected, self._strategy.config.risk.trade.unprotected_close_after
+        if state is None or after == 0 or state.closes >= _MOST_CLOSES:
+            return RETRY_EVERY_NS
+        due_ns = max(state.counted_from_ns + after * _SECOND_NS, state.next_close_ns)
+        if not ctx.order_tracker.can_submit_close(now_ns):
+            due_ns = max(due_ns, now_ns + _SECOND_NS)  # after a refused one
+        return due_ns - now_ns
+
+    def _close_if_overdue(self, ctx: PairContext, position: Position, now_ns: int) -> bool:
+        """Close what no stop covers if that has lasted too long. Whether a close was sent."""
+        s, state = self._strategy, ctx.unprotected
+        if state is None or self._overdue_in(ctx, now_ns) > 0:
+            return False
+        missing = Decimal(str(position.quantity)) - self._confirmed(ctx)
+        if state.close_quantity is not None and missing < state.close_quantity:
+            state.closes = 0  # some of it went
+        state.closes, state.close_quantity = state.closes + 1, missing
+        state.next_close_ns = now_ns + _CLOSE_INFLIGHT_TIMEOUT_NS
+        # What is left of an entry would open it again.
+        s._signal_execution_coordinator._cancel_pending_entry_order(ctx)
+        why = f"unprotected_too_long ({state.reason}, close {state.closes} of {_MOST_CLOSES})"
+        if s._mode.uses_strategy_stops:
+            sent = s._protective_stops.close_uncovered(ctx, missing, why)
+        else:
+            sent = self.close(ctx, position, missing, why)
+        if state.closes == _MOST_CLOSES:
+            s.log.error(
+                f"[{ctx.pair}] unprotected_close_given_up: this was the last close sent for the "
+                "missing stop. If the position is still there somebody has to look at it",
+                color=LogColor.RED,
+            )
+        return sent
 
     def _restore(self, ctx: PairContext, position: Position, now_ns: int) -> int:
         """Place what is missing if it is time to. How long until the next look."""
