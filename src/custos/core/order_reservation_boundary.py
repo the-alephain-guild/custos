@@ -22,6 +22,7 @@ from custos.core.fallback_breaker import FallbackBreaker
 from custos.core.local_runtime_state import RuntimeLease
 from custos.core.log import get_logger
 from custos.core.reduction_claims import DurableReductionPort
+from custos.core.runner_fact import RunnerPostTradeRiskBreach
 from custos.core.runtime_authority import RuntimeAuthorityError
 
 _log = get_logger("custos.order_reservation_boundary")
@@ -1151,6 +1152,16 @@ class RunnerReservationBoundary:
                     side=semantics.event_side(event),
                     leaves_quantity=semantics.fill_leaves_quantity(event),
                 )
+        except RunnerPostTradeRiskBreach as exc:
+            # The fill is on the books and the store refuses new exposure until the books
+            # are back within the cap. Not the breaker: only an operator lifts that one, and
+            # nothing here is unaccounted for.
+            _log.error(
+                "runner_order_fill_over_cap",
+                runtime_id=str(self._runtime_id),
+                client_order_id=client_order_id,
+                reason=str(exc),
+            )
         except Exception as exc:
             # An exchange fill is already authoritative and cannot be rejected after
             # the fact. Never let an accounting mismatch tear down the execution

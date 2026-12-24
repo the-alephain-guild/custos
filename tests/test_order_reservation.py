@@ -432,7 +432,9 @@ async def test_executed_overlimit_fill_is_durable_and_latches_future_risk(
     assert allowed.reserved_notional == Decimal("20")
 
 
-def test_boundary_freezes_after_persisting_an_executed_overlimit_fill(tmp_path: Path) -> None:
+def test_an_executed_overlimit_fill_is_recorded_and_held_by_the_store_not_the_breaker(
+    tmp_path: Path,
+) -> None:
     store = _store(tmp_path / "runner-overlimit-boundary.sqlite3")
     store.reserve_order_notional_sync(
         event_id="reserve-boundary-overlimit",
@@ -496,10 +498,20 @@ def test_boundary_freezes_after_persisting_an_executed_overlimit_fill(tmp_path: 
 
     boundary.on_order_event(OrderFilled())
 
-    assert breaker.frozen is True
+    # Only an operator lifts a breaker; what the store holds ends when the books are back.
+    assert breaker.frozen is False
     recorded = store.load_order_reservation_sync(INSTANCE_A, "boundary-overlimit")
     assert recorded.filled_exposure == Decimal("120")
     assert recorded.filled_quantity == Decimal("1")
+    for instance in (INSTANCE_A, INSTANCE_B):
+        with pytest.raises(RunnerStateAuthorityError, match="per-order_fill_cap_exceeded"):
+            store.reserve_order_notional_sync(
+                event_id=f"reserve-next-{instance}",
+                deployment_instance_id=instance,
+                client_order_id="next",
+                policy_id=POLICY_ID,
+                requested_notional=Decimal("1"),
+            )
 
 
 @pytest.mark.asyncio
