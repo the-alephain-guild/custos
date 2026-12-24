@@ -41,6 +41,7 @@ from tests.engines.nautilus.test_protective_stops_through_the_host import (  # n
 from tests.engines.nautilus.test_runner_safety_execution_boundary import (  # noqa: E402
     DEPLOYMENT_INSTANCE_ID,
 )
+from tests.fixtures.leverage import account_at_the_signed_leverage  # noqa: E402, F401
 from tests.toolkit.test_protective_slots_on_engine import _INSTRUMENT  # noqa: E402
 
 D = Decimal

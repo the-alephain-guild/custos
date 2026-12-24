@@ -37,6 +37,7 @@ from tests.engines.nautilus.test_protective_stops_through_the_host import (  # n
     _Runs,
 )
 from tests.fixtures.fake_live_node import FakeLiveNodeType  # noqa: E402
+from tests.fixtures.leverage import account_at_the_signed_leverage  # noqa: E402, F401
 from tests.test_nt_trading_node_host import _Artifact, _credential, _spec  # noqa: E402
 from tests.test_stop_is_single_flight import _deployed as _deployed_unanswered  # noqa: E402
 

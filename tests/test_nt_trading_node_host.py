@@ -82,8 +82,9 @@ def _credential() -> dict:
 class _StrategyDouble:
     """The least a strategy can be and still be deployable.
 
-    2.0 delivers execution events only to these two callbacks, so the host installs
-    its event forwarding on them and refuses a strategy without them. A bare object
+    2.0 delivers execution events only to the two event callbacks, so the host installs
+    its event forwarding on them and refuses a strategy without them. On Binance
+    perpetuals its leverage check goes around the start and the stop. A bare object
     is therefore no longer a usable stand-in -- which is the point, and is asserted
     directly by ``test_a_strategy_without_the_event_callbacks_is_refused``.
     """
@@ -94,6 +95,12 @@ class _StrategyDouble:
         # The host refuses a strategy that does not declare what it trades; a
         # double stands in for one trading exactly what its deployment authorizes.
         declare_trading_scope_of(self, spec if spec is not None else _spec())
+
+    def on_start(self) -> None:
+        """Every NautilusTrader strategy has one."""
+
+    def on_stop(self) -> None:
+        """Every NautilusTrader strategy has one."""
 
     def on_order_event(self, event) -> None:
         self.order_events.append(event)
