@@ -52,3 +52,17 @@ In `exchange`, `hybrid` and `native_trailing` the toolkit keeps a stop at the ex
 ## Take-profits at the exchange
 
 In `exchange` mode the take-profit is looked at on every bar and once at a start. One that was refused or cancelled is placed again at the price it had, once a minute, until it was refused five times in a row. One of this deployment that rested over a restart is taken up. A scaled take-profit is taken up and not placed again. On a spot account none is placed again, because the stop holds the coins.
+
+## Taking profit on ticks
+
+In `tick` and `hybrid` mode the strategy watches the price itself and closes at the market. `risk.trade.take_profit.method` decides where:
+
+| Method | The position is closed |
+|---|---|
+| `none` | Never for a profit |
+| `fixed` | At `fixed.value` above the entry |
+| `atr` | At `atr.multiplier` times the ATR of the entry |
+| `scaled`, `trailing` | As their own settings say |
+| Not set, and no `atr.multiplier` either | At 4%. The start logs `fixed(4.0%, risk.trade.take_profit.method is not set)` |
+
+A method that does not exist refuses the start. Without an ATR, as for a position found at a start while the indicator warms up, an ATR take-profit waits until there is one. For a short the prices are below the entry.
