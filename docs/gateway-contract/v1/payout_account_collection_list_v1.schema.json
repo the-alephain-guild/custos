@@ -1,0 +1,247 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "custos://gateway-contract/v1/payout_account_collection_list_v1.schema.json",
+  "x-contract-id": "alephain.custos.payout_account_collection_list.v1",
+  "x-contract-revision": 1,
+  "title": "Custos PayoutAccountCollectionListV1",
+  "description": "The read-only list a consumer of the payout-account fact batch hands the payout observer once per observation window: the refunds of reversed payouts to collect, the payout amount of each funding transfer whose payout is an untagged Pay outflow, and the pass-through amounts the master balance check starts from. This contract does not sign the list; the consumer's signed read interface carries it. Revision 1 is revisable with the batch contract alephain.custos.payout_account_fact_batch.v1: fields marked pending wait on venue verifications.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "list_id",
+    "tenant_id",
+    "trading_mode",
+    "test_marker",
+    "account_id",
+    "venue",
+    "as_of",
+    "window",
+    "reversal_refunds",
+    "untagged_payout_fundings",
+    "pass_through"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "list_id": {
+      "$ref": "#/$defs/uuid"
+    },
+    "tenant_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9_-]+$"
+    },
+    "trading_mode": {
+      "enum": [
+        "live",
+        "sandbox",
+        "testnet"
+      ]
+    },
+    "test_marker": {
+      "type": "boolean"
+    },
+    "account_id": {
+      "description": "The registered payout account.",
+      "$ref": "#/$defs/uuid"
+    },
+    "venue": {
+      "const": "binance"
+    },
+    "as_of": {
+      "description": "The instant the consumer read what the list holds.",
+      "$ref": "#/$defs/timestamp"
+    },
+    "window": {
+      "description": "The observation window the list is for, as the observer asked for it: the window's coverage_from and observed_through.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "coverage_from",
+        "observed_through"
+      ],
+      "properties": {
+        "coverage_from": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "observed_through": {
+          "$ref": "#/$defs/timestamp"
+        }
+      }
+    },
+    "reversal_refunds": {
+      "type": "array",
+      "maxItems": 2000,
+      "items": {
+        "description": "A refund a reversed receipt named that the consumer has not matched yet. The observer collects the master inflow of this id, and no other unlisted inflow.",
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "refund_cash_flow_id",
+          "reversed_cash_flow_id",
+          "reversed_balance_effective_at"
+        ],
+        "properties": {
+          "refund_cash_flow_id": {
+            "description": "The refund's own record, a deposit or a Pay inflow of the master, as the reversed receipt names it. Revisable: waits on venue verification T5, T6.",
+            "type": "string",
+            "pattern": "^binance:(?:deposit|pay):[A-Za-z0-9_-]{1,64}$"
+          },
+          "reversed_cash_flow_id": {
+            "description": "The payout the refund reverses; the observer reports it on the refund's reversal_refund_in row.",
+            "type": "string",
+            "pattern": "^binance:(?:withdraw|pay):[A-Za-z0-9_-]{1,64}$"
+          },
+          "reversed_balance_effective_at": {
+            "description": "The balance_effective_at of the reversed payout's row. The observer reads the master's inflows from this instant, not only the current window, so a refund made before it was listed is found; a refund outside the venue's history stays unfound.",
+            "$ref": "#/$defs/timestamp"
+          }
+        }
+      }
+    },
+    "untagged_payout_fundings": {
+      "type": "array",
+      "maxItems": 2000,
+      "items": {
+        "description": "A funding transfer whose payout is an untagged Pay outflow of the master: the first one after the transfer, in its currency, whose amount equals payout_amount. The observer reports it as a payout_uid_transfer row naming this transfer. Revisable: waits on venue verification T5.",
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "funding_cash_flow_id",
+          "payout_amount",
+          "currency"
+        ],
+        "properties": {
+          "funding_cash_flow_id": {
+            "description": "The funding transfer from the reserve to the master.",
+            "type": "string",
+            "pattern": "^binance:sub_transfer:[A-Za-z0-9_-]{1,64}$"
+          },
+          "payout_amount": {
+            "description": "The payout amount of the funding intent, without the fee: a Pay record carries no fee field, so the transfer amount less a fee cannot be matched.",
+            "$ref": "#/$defs/positive_decimal"
+          },
+          "currency": {
+            "$ref": "#/$defs/currency"
+          }
+        }
+      }
+    },
+    "pass_through": {
+      "description": "What the master balance check starts from; null when the consumer holds no window complete on both sides yet, and the observer then reports the check as unknown for the window.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "cutoff",
+            "amounts",
+            "idle_cap"
+          ],
+          "properties": {
+            "cutoff": {
+              "description": "The cutoff C: the observed_through of the consumer's latest window complete on both sides. The observer carries the amounts forward from C to the window's observed_through with the flows it collected in between, counting every master transfer to the reserve as a return; it reports C as the balance check's pass_through_cutoff.",
+              "$ref": "#/$defs/timestamp"
+            },
+            "amounts": {
+              "description": "Per currency, the pass-through amount at the cutoff, with every master transfer to the reserve deducted as a return whether or not a return registration claims it; a currency not listed is zero.",
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "currency",
+                  "amount"
+                ],
+                "properties": {
+                  "currency": {
+                    "$ref": "#/$defs/currency"
+                  },
+                  "amount": {
+                    "$ref": "#/$defs/unsigned_decimal"
+                  }
+                }
+              }
+            },
+            "idle_cap": {
+              "description": "The cap of the upper bound: the master's USDT and USDC balances summed are at most those two currencies' pass-through amounts summed plus this, one sum for both. Two people set it in the consumer and it is only ever lowered; raising it needs the decision maker. The observer uses it as given and reports it as the balance check's idle_cap.",
+              "$ref": "#/$defs/unsigned_decimal"
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "trading_mode": {
+            "const": "live"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "test_marker": {
+            "const": false
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "test_marker": {
+            "const": true
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "uuid": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "timestamp": {
+      "description": "UTC, at most microsecond precision, written with the shortest of no, three or six fractional digits.",
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.(?!000)[0-9]{3}|\\.[0-9]{3}(?!000)[0-9]{3})?Z$"
+    },
+    "currency": {
+      "type": "string",
+      "pattern": "^[A-Z0-9]{2,16}$"
+    },
+    "positive_decimal": {
+      "type": "string",
+      "pattern": "^(?![^.]*\\.[0-9]{29})(?=(?:0\\.0*)?(?:[0-9]\\.?){1,29}$)(?:[1-9][0-9]*(?:\\.[0-9]*[1-9])?|0\\.[0-9]*[1-9])$"
+    },
+    "unsigned_decimal": {
+      "type": "string",
+      "pattern": "^(?![^.]*\\.[0-9]{29})(?=(?:0\\.0*)?(?:[0-9]\\.?){1,29}$)(?:0|[1-9][0-9]*)(?:\\.[0-9]*[1-9])?$"
+    }
+  },
+  "x-custos-invariants": {
+    "canonicalization": "utf8-json-sort-keys-compact-v1",
+    "signature": "none under this contract; the consumer's signed read interface signs the list's canonical bytes",
+    "companion_contract": "alephain.custos.payout_account_fact_batch.v1",
+    "scope_fields": [
+      "tenant_id",
+      "trading_mode",
+      "account_id",
+      "venue"
+    ],
+    "rules": [
+      "window.coverage_from is not later than window.observed_through",
+      "reversal_refunds are ordered by refund_cash_flow_id without repeats; a reversed payout is listed once; a refund differs from the payout it reverses; a reversed payout's reversed_balance_effective_at is not later than as_of",
+      "untagged_payout_fundings are ordered by funding_cash_flow_id without repeats",
+      "pass_through.amounts are ordered by currency without repeats; pass_through.cutoff is not later than window.observed_through nor than as_of"
+    ]
+  }
+}
