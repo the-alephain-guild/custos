@@ -567,6 +567,89 @@ def test_a_history_over_no_span_is_a_mistake_of_the_caller() -> None:
         reader(Venue()).orders_between(BTC, MADE + 1, MADE)
 
 
+def test_the_fills_of_a_symbol_are_found_without_an_order_number() -> None:
+    venue = Venue(
+        userTrades=[
+            trade(1, "0.004"),
+            trade(2, "0.006", MADE + 8 * DAY, orderId=78, side="SELL"),
+            trade(3, "0.001", MADE + 20 * DAY),
+        ]
+    )
+    found = reader(venue).fills_between(BTC, MADE, MADE + 15 * DAY).value
+
+    assert [(fill.trade_id, fill.order_id, fill.side) for fill in found] == [
+        (1, 77, "buy"),
+        (2, 78, "sell"),
+    ]
+    assert len(venue.asked) == 3
+    for path, asked in venue.asked:
+        assert path == "/fapi/v1/userTrades"
+        assert set(asked) == {"symbol", "startTime", "endTime", "limit"}
+
+
+def test_two_orders_that_met_each_other_are_two_fills() -> None:
+    venue = Venue(userTrades=[trade(1, "0.004"), trade(1, "0.004", orderId=78, side="SELL")])
+
+    assert [fill.order_id for fill in reader(venue).fills_between(BTC, MADE, MADE + DAY).value] == [
+        77,
+        78,
+    ]
+
+
+@pytest.mark.parametrize(
+    "row",
+    [trade(1, "0.004", symbol="ETHUSDT"), trade(1, "0.004", orderId=None)],
+    ids=["another symbol", "no order"],
+)
+def test_a_fill_that_cannot_be_placed_is_refused(row) -> None:
+    with pytest.raises(BinanceUnavailable):
+        reader(Venue(userTrades=[row])).fills_between(BTC, MADE, MADE + DAY)
+
+
+class Timed(Venue):
+    """Each answer takes ``each`` seconds; keeps what each request was allowed."""
+
+    def __init__(self, each: float, **answers: Any) -> None:
+        super().__init__(**answers)
+        self.each = each
+        self.now = 100.0
+        self.allowed: list[float] = []
+
+    def get(
+        self, path: str, parameters: Any, *, signed: bool = True, within_secs: float = -1
+    ) -> RestAnswer:
+        self.allowed.append(within_secs)
+        self.now += self.each
+        return super().get(path, parameters, signed=signed)
+
+
+def test_a_reading_of_several_requests_ends_within_its_whole_time() -> None:
+    venue = Timed(3, allOrders=[])
+    timed = BinanceAccountReader(venue, whole_secs=7, monotonic=lambda: venue.now)
+    with pytest.raises(BinanceTimeout) as raised:
+        timed.orders_between(BTC, MADE, MADE + 60 * DAY)
+
+    assert not raised.value.may_have_arrived
+    assert venue.allowed == [7, 4, 1]
+
+    # The next reading has the whole time again.
+    assert timed.orders_between(BTC, MADE, MADE + DAY).value == ()
+    assert venue.allowed == [7, 4, 1, 7]
+
+
+def test_without_a_whole_time_a_reading_is_left_to_the_client() -> None:
+    venue = Timed(1000, allOrders=[])
+    reader(venue).orders_between(BTC, MADE, MADE + 60 * DAY)
+
+    assert set(venue.allowed) == {-1}
+
+
+@pytest.mark.parametrize("whole", [0, -1])
+def test_a_whole_time_that_makes_no_sense_is_refused(whole) -> None:
+    with pytest.raises(ValueError):
+        BinanceAccountReader(Venue(), whole_secs=whole)
+
+
 def test_the_fills_of_a_partly_filled_order() -> None:
     venue = Venue(userTrades=[trade(1, "0.004")])
     (fill,) = reader(venue).order_fills(BTC, 77, from_ms=MADE, to_ms=MADE + 9).value

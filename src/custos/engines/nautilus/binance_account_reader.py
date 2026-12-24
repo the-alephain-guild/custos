@@ -16,6 +16,7 @@ real answers from Demo or live.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -29,6 +30,7 @@ from custos.engines.nautilus.binance_key_restrictions import (
 from custos.engines.nautilus.binance_rest import (
     BinanceNotOffered,
     BinanceRefused,
+    BinanceTimeout,
     BinanceUnavailable,
     RestAnswer,
 )
@@ -69,7 +71,12 @@ class ReadOnlyBinance(Protocol):
     @property
     def trading_mode(self) -> str: ...
     def get(
-        self, path: str, parameters: Mapping[str, Any], *, signed: bool = ...
+        self,
+        path: str,
+        parameters: Mapping[str, Any],
+        *,
+        signed: bool = ...,
+        within_secs: float | None = ...,
     ) -> RestAnswer: ...
 
 
@@ -194,12 +201,25 @@ class KeyPermissions:
 class _Requests:
     """The requests of one reading, and the times that go with them."""
 
-    def __init__(self, reads: ReadOnlyBinance) -> None:
+    def __init__(
+        self,
+        reads: ReadOnlyBinance,
+        whole_secs: float | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._reads = reads
+        self._monotonic = monotonic
+        self._ends = None if whole_secs is None else monotonic() + whole_secs
         self.answers: list[RestAnswer] = []
 
     def ask(self, path: str, parameters: Row, *, signed: bool = True) -> Any:
-        answer = self._reads.get(path, parameters, signed=signed)
+        if self._ends is None:
+            answer = self._reads.get(path, parameters, signed=signed)
+        else:
+            left = self._ends - self._monotonic()
+            if left <= 0:
+                raise BinanceTimeout("the reading ran out of time", may_have_arrived=False)
+            answer = self._reads.get(path, parameters, signed=signed, within_secs=left)
         self.answers.append(answer)
         return answer.payload
 
@@ -377,7 +397,7 @@ def _settings(requests: _Requests, symbol: str) -> SymbolSettings:
 
 
 def _history(
-    requests: _Requests, path: str, parameters: Row, from_ms: int, to_ms: int, key: str
+    requests: _Requests, path: str, parameters: Row, from_ms: int, to_ms: int, *key: str
 ) -> list[Row]:
     """Every row between two moments, both included.
 
@@ -387,7 +407,7 @@ def _history(
     """
     if from_ms > to_ms:
         raise ValueError("the span ends before it starts")
-    found: dict[int, Row] = {}
+    found: dict[tuple[int, ...], Row] = {}
     spans = [
         (start, min(to_ms, start + _WINDOW_MS))
         for start in range(from_ms, to_ms + 1, _WINDOW_MS + 1)
@@ -405,31 +425,27 @@ def _history(
             spans += [(start, middle), (middle + 1, end)]
             continue
         for row in rows:
-            number = _integer(row, key)
+            number = tuple(_integer(row, field) for field in key)
             if number in found:
-                raise _unusable(f"Binance repeated a {key}")
+                raise _unusable(f"Binance repeated a {key[0]}")
             found[number] = row
     return [found[number] for number in sorted(found)]
 
 
 def _fills(
-    requests: _Requests, symbol: str, order_id: int, from_ms: int, to_ms: int
+    requests: _Requests, symbol: str, order_id: int | None, from_ms: int, to_ms: int
 ) -> tuple[VenueFill, ...]:
     fills = []
-    for row in _history(
-        requests,
-        "/fapi/v1/userTrades",
-        {"symbol": symbol, "orderId": order_id},
-        from_ms,
-        to_ms,
-        "id",
-    ):
+    asked = {"symbol": symbol} if order_id is None else {"symbol": symbol, "orderId": order_id}
+    # Two orders of one account that met each other share a trade number.
+    for row in _history(requests, "/fapi/v1/userTrades", asked, from_ms, to_ms, "id", "orderId"):
         _same(row, "symbol", symbol)
-        _same(row, "orderId", order_id)
+        if order_id is not None:
+            _same(row, "orderId", order_id)
         fills.append(
             VenueFill(
                 trade_id=_integer(row, "id"),
-                order_id=order_id,
+                order_id=_integer(row, "orderId"),
                 side=_side(row),
                 price=_positive(row, "price"),
                 quantity=_positive(row, "qty"),
@@ -488,13 +504,27 @@ def _outcome(requests: _Requests, order: VenueOrder) -> OrderOutcome:
 
 
 class BinanceAccountReader:
-    """The account behind one key, on Demo or live alike."""
+    """The account behind one key, on Demo or live alike.
 
-    def __init__(self, reads: ReadOnlyBinance) -> None:
+    One reading can take several requests, a long span of history many. ``whole_secs`` bounds
+    the whole of it; without it each request has only the client's own limits.
+    """
+
+    def __init__(
+        self,
+        reads: ReadOnlyBinance,
+        *,
+        whole_secs: float | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if whole_secs is not None and whole_secs <= 0:
+            raise ValueError("the time for a reading must be positive")
         self._reads = reads
+        self._whole_secs = whole_secs
+        self._monotonic = monotonic
 
     def _read(self, compose: Callable[[_Requests], T]) -> Reading[T]:
-        requests = _Requests(self._reads)
+        requests = _Requests(self._reads, self._whole_secs, self._monotonic)
         return requests.reading(compose(requests))
 
     # ---- the venue ------------------------------------------------------------------
@@ -681,6 +711,8 @@ class BinanceAccountReader:
     ) -> Reading[tuple[VenueOrder, ...]]:
         """Every ordinary order of the symbol in a span, whatever became of it.
 
+        Both ends are milliseconds and included. The span may be of any length: Binance
+        answers for less than seven days at a time, so a longer one takes more requests.
         Binance forgets a cancelled or expired order without a fill after three days, and
         any order after ninety.
         """
@@ -728,6 +760,17 @@ class BinanceAccountReader:
     ) -> Reading[tuple[VenueFill, ...]]:
         """The fills of one order between two moments, both included."""
         return self._read(lambda requests: _fills(requests, symbol, order_id, from_ms, to_ms))
+
+    def fills_between(
+        self, symbol: str, from_ms: int, to_ms: int
+    ) -> Reading[tuple[VenueFill, ...]]:
+        """Every fill of the symbol between two moments, both included, whosever order it was.
+
+        For an order whose sending got no answer, so that no order number is known. Binance
+        names the order's number on a fill, not the id it was placed under. It keeps fills
+        for three months.
+        """
+        return self._read(lambda requests: _fills(requests, symbol, None, from_ms, to_ms))
 
     # ---- orders, as the takeover compares them ----------------------------------------
 

@@ -47,7 +47,14 @@ from custos.engines.nautilus.ledger_http import (
 _MAX_ANSWER_BYTES = 16 * 1024 * 1024
 _CHUNK_BYTES = 64 * 1024
 _KEY_TYPES = frozenset({"HMAC", "RSA", "ED25519"})
-_METHODS = frozenset({"GET", "POST", "PUT", "DELETE"})
+# All that may be sent besides a GET. A key can do more than place an order; this cannot.
+_WRITES = frozenset(
+    {
+        ("POST", "/fapi/v1/order"),
+        ("DELETE", "/fapi/v1/order"),
+        ("POST", "/fapi/v1/countdownCancelAll"),
+    }
+)
 _HOSTS = {
     ("live", "fapi"): _FUTURES_LIVE,
     ("testnet", "fapi"): _FUTURES_DEMO,
@@ -56,8 +63,10 @@ _HOSTS = {
     ("live", "sapi"): _SPOT_LIVE,
 }
 _WEIGHT_HEADERS = ("X-MBX-USED-WEIGHT-1M", "X-SAPI-USED-IP-WEIGHT-1M")
-# "Execution status unknown" and "timeout waiting for a backend": answered, not settled.
-_UNSETTLED_CODES = frozenset({-1006, -1007})
+# Answered, not settled, whatever the HTTP status. Binance says "execution status unknown" of
+# -1006 and -1007. Of -1000 and -1001 it says only that an error occurred while it was
+# processing the request, which leaves open how far it had got.
+_UNSETTLED_CODES = frozenset({-1000, -1001, -1006, -1007})
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,7 +166,8 @@ def _connect_to(proxy: VenueProxy | None) -> Callable[[str, float], http.client.
 class BinanceRestClient:
     """Requests signed with one key, to Demo or to live, never from one to the other.
 
-    It can write as well as read. Hand ``reads()`` to code that has only to look.
+    It can place and cancel an ordinary futures order and set the countdown that cancels
+    them, and no more. Hand ``reads()`` to code that has only to look.
     """
 
     def __init__(
@@ -188,20 +198,35 @@ class BinanceRestClient:
         return BinanceReads(self)
 
     def send(
-        self, method: str, path: str, parameters: Mapping[str, Any], *, signed: bool = True
+        self,
+        method: str,
+        path: str,
+        parameters: Mapping[str, Any],
+        *,
+        signed: bool = True,
+        within_secs: float | None = None,
     ) -> RestAnswer:
-        """Send one request, once. Blocking; call it off the event loop."""
+        """Send one request, once. Blocking; call it off the event loop.
 
-        if method not in _METHODS:
-            raise ValueError("unsupported method")
+        ``within_secs`` is what is left of a time the caller has for several requests; it
+        can only shorten the client's own limits.
+        """
+
+        if method != "GET" and (method, path) not in _WRITES:
+            raise ValueError(f"this client does not send {method} {path}")
+        total_secs = self._limits.total_secs
+        if within_secs is not None:
+            total_secs = min(total_secs, within_secs)
+        if total_secs <= 0:
+            raise BinanceTimeout("no time is left for the request", may_have_arrived=False)
         base = _HOSTS.get((self.trading_mode, path.split("/")[1]))
         if base is None:
             raise BinanceNotOffered(f"{self.trading_mode} has no {path}")
-        ends = time.monotonic() + self._limits.total_secs
+        ends = time.monotonic() + total_secs
         sent_at_ms = self._clock_ms()
         connection = self._connection(
             urllib.parse.urlsplit(base).netloc,
-            min(self._limits.connect_secs, self._limits.total_secs),
+            min(self._limits.connect_secs, total_secs),
         )
         arrived = False
         try:
@@ -308,8 +333,15 @@ class BinanceReads:
     def trading_mode(self) -> str:
         return self._client.trading_mode
 
-    def get(self, path: str, parameters: Mapping[str, Any], *, signed: bool = True) -> RestAnswer:
-        return self._client.send("GET", path, parameters, signed=signed)
+    def get(
+        self,
+        path: str,
+        parameters: Mapping[str, Any],
+        *,
+        signed: bool = True,
+        within_secs: float | None = None,
+    ) -> RestAnswer:
+        return self._client.send("GET", path, parameters, signed=signed, within_secs=within_secs)
 
 
 def _decode(body: bytes) -> tuple[Any, bool]:

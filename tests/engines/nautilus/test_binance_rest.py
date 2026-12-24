@@ -154,13 +154,48 @@ def test_a_public_request_carries_no_key(serve) -> None:
     assert (found.payload, found.used_weight) == ([], None)
 
 
-@pytest.mark.parametrize("method", ["POST", "PUT", "DELETE"])
-def test_an_order_can_be_sent_with_the_same_client(serve, method) -> None:
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("POST", "/fapi/v1/order"),
+        ("DELETE", "/fapi/v1/order"),
+        ("POST", "/fapi/v1/countdownCancelAll"),
+    ],
+)
+def test_an_order_is_placed_and_cancelled_with_the_same_client(serve, method, path) -> None:
     server = serve(answer())
-    client(server).send(method, "/fapi/v1/order", {"side": "BUY"})
+    client(server).send(method, path, {"symbol": "BTCUSDT"})
 
-    assert server.request()[0] == method
-    assert server.request()[2]["side"] == "BUY"
+    assert server.request()[:2] == (method, path)
+    assert server.request()[2]["symbol"] == "BTCUSDT"
+
+
+@pytest.mark.parametrize("mode", ["testnet", "live"])
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("POST", "/sapi/v1/capital/withdraw/apply"),
+        ("POST", "/sapi/v1/asset/transfer"),
+        ("POST", "/api/v3/order"),
+        ("POST", "/fapi/v1/leverage"),
+        ("POST", "/fapi/v1/order/"),
+        ("POST", "/fapi/v1/order?x=1"),
+        ("POST", "/fapi/v1/../../sapi/v1/capital/withdraw/apply"),
+        ("POST", "/fapi/v1/batchOrders"),
+        ("POST", "/fapi/v1/algoOrder"),
+        ("PUT", "/fapi/v1/order"),
+        ("DELETE", "/fapi/v1/allOpenOrders"),
+        ("DELETE", "/fapi/v1/countdownCancelAll"),
+        ("post", "/fapi/v1/order"),
+        ("PATCH", "/fapi/v1/order"),
+    ],
+)
+def test_nothing_else_is_ever_written(serve, mode, method, path) -> None:
+    server = serve(answer())
+    with pytest.raises(ValueError, match="does not send"):
+        client(server, mode).send(method, path, {})
+
+    assert server.hosts == []
 
 
 def test_what_only_reads_cannot_write(serve) -> None:
@@ -228,6 +263,8 @@ def test_a_refusal_keeps_its_number_and_what_it_cost(serve, status, code) -> Non
     [
         ('{"code":-1007,"msg":"unknown"}', "400 Bad Request"),
         ('{"code":-1006,"msg":"unknown"}', "503 Service Unavailable"),
+        ('{"code":-1000,"msg":"unknown"}', "400 Bad Request"),
+        ('{"code":-1001,"msg":"internal"}', "400 Bad Request"),
         ("", "408 Request Timeout"),
     ],
 )
@@ -241,7 +278,7 @@ def test_an_answer_that_settles_nothing_is_a_timeout(serve, body, status) -> Non
 @pytest.mark.parametrize(
     "script",
     [
-        answer('{"code":-1000}', "500 Internal Server Error"),
+        answer('{"code":-1008}', "503 Service Unavailable"),
         answer("", "503 Service Unavailable"),
         answer("", "302 Found", "Location: https://example.com/"),
         answer("not json"),
@@ -253,7 +290,7 @@ def test_an_answer_that_settles_nothing_is_a_timeout(serve, body, status) -> Non
         b"",
     ],
     ids=[
-        "500",
+        "throttled",
         "503",
         "redirect",
         "text",
@@ -334,6 +371,33 @@ def test_connecting_has_its_own_time(serve, limits, allowed) -> None:
     assert not raised.value.may_have_arrived
 
 
+def test_what_is_left_of_a_longer_time_can_only_shorten_the_wait(serve) -> None:
+    server = serve(lambda server, _peer: server.wait())
+    reads = client(server, limits=RestLimits(2, 5, 5, 3000)).reads()
+    started = time.monotonic()
+    with pytest.raises(BinanceTimeout):
+        reads.get("/fapi/v1/time", {}, within_secs=0.2)
+    assert time.monotonic() - started < 2
+    assert server.hosts == [("fapi.binance.com", 0.2)]
+
+    started = time.monotonic()
+    with pytest.raises(BinanceTimeout):
+        client(server, limits=RestLimits(2, 5, 0.2, 3000)).send(
+            "GET", "/fapi/v1/time", {}, within_secs=60
+        )
+    assert time.monotonic() - started < 2
+
+
+@pytest.mark.parametrize("left", [0, -1])
+def test_no_time_left_sends_nothing(serve, left) -> None:
+    server = serve(answer())
+    with pytest.raises(BinanceTimeout) as raised:
+        client(server).send("POST", "/fapi/v1/order", {}, within_secs=left)
+
+    assert not raised.value.may_have_arrived
+    assert server.hosts == []
+
+
 def test_a_time_that_ran_out_while_connecting_sends_nothing(serve) -> None:
     server = serve(answer())
     connect = server.connect
@@ -395,11 +459,6 @@ def test_limits_that_make_no_sense_are_refused(limits) -> None:
 def test_a_client_that_could_not_work_is_not_made(mode, credential) -> None:
     with pytest.raises(ValueError):
         BinanceRestClient(trading_mode=mode, credential=credential, limits=LIMITS)
-
-
-def test_an_unknown_method_is_a_mistake_of_the_caller(serve) -> None:
-    with pytest.raises(ValueError):
-        client(serve(answer())).send("PATCH", "/fapi/v1/order", {})
 
 
 # ---- the way out ---------------------------------------------------------------------
