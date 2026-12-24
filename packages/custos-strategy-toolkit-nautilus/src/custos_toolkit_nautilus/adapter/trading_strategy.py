@@ -1370,6 +1370,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
             if self._spot_shorts.at(ctx.instrument_id) is not None:
                 self._unprotected.clear(ctx)
                 return
+            self._earlier_spot_stops.cancel_resting_entry(ctx)
             self._reconciler.ensure_exchange_sl_protection(ctx)
             self._take_profits.maintain(ctx)
             self._reconciler.ensure_native_trailing_protection(ctx)
