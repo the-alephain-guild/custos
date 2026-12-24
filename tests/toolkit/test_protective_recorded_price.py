@@ -20,7 +20,7 @@ from types import SimpleNamespace as NS
 import pytest
 from custos_toolkit_nautilus.adapter.protective_checkpoint import PositionRecord, SectionRecord
 from custos_toolkit_nautilus.adapter.strategy_core import BlockReasons, NautilusStrategyCore
-from nautilus_trader.model import OrderSide, OrderType, Price
+from nautilus_trader.model import OrderSide, OrderType, Price, QuoteTick
 
 from tests.toolkit._protective_harness import accept, cancel_confirmed, close, fill
 from tests.toolkit._strategy_harness import Harness
@@ -57,6 +57,7 @@ from tests.toolkit.test_protective_restart import (
     _venue_order,
 )
 from tests.toolkit.test_protective_slots_on_engine import (
+    _INSTRUMENT,
     _PRICES,
     _config,
 )
@@ -422,6 +423,10 @@ def test_with_the_price_below_the_recorded_stop_the_position_leaves(tmp_path) ->
         tmp_path, directory, _ENTER_AND_FAIL, {2: lambda s, _ctx: _emergency_that_closes_nothing(s)}
     )
     engine = _engine(strategy, [*_bars(3), *[("88",) * 4] * 2])
+    # The guard is placed 30 seconds after the stops went: the price falls before that.
+    size, price = _INSTRUMENT.make_qty(1_000), _INSTRUMENT.make_price(D("88"))
+    at = 4 * 3_600 * _SECOND + 10 * _SECOND
+    engine.add_data([QuoteTick(_INSTRUMENT.id, price, price, size, size, at, at)])
     try:
         engine.run()
         held = _held(strategy)

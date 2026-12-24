@@ -100,6 +100,7 @@ from custos_toolkit_nautilus.adapter.coordinators.risk_control import PeakResetP
 from custos_toolkit_nautilus.adapter.coordinators.shutdown_repair import ShutdownRepair, is_dust
 from custos_toolkit_nautilus.adapter.coordinators.spot_release import SpotReleaseCoordinator
 from custos_toolkit_nautilus.adapter.coordinators.trade_event_handler import observe_lifecycle
+from custos_toolkit_nautilus.adapter.coordinators.unprotected import UnprotectedPosition
 from custos_toolkit_nautilus.adapter.filter_manager import FilterManager
 from custos_toolkit_nautilus.adapter.orders import (
     NATIVE_TRAILING_MAX_PCT,
@@ -165,6 +166,7 @@ def _after_fill(strategy: "NautilusTradingStrategy", instrument_id: InstrumentId
     observe_lifecycle(strategy, ctx)
     strategy._spot_release.advance(ctx)
     strategy._shutdown_repair.wake(ctx)
+    strategy._unprotected.wake(ctx)
 
 
 def _enter_after_close(strategy: "NautilusTradingStrategy", instrument_id: InstrumentId) -> None:
@@ -176,11 +178,12 @@ def _enter_after_close(strategy: "NautilusTradingStrategy", instrument_id: Instr
 
 
 def _wake_repair(strategy: "NautilusTradingStrategy", instrument_id: InstrumentId) -> None:
-    """An order of ``instrument_id`` changed: while a shutdown preserves its position,
-    whether the stops still cover it is looked at again soon. Nothing is sent here."""
+    """An order of ``instrument_id`` changed: whether the stops still cover its position is
+    looked at again soon. Nothing is sent here."""
     ctx = strategy._get_context_from_instrument(instrument_id)
     if ctx is not None:
         strategy._shutdown_repair.wake(ctx)
+        strategy._unprotected.wake(ctx)
 
 
 def _is_protective_order(ctx: PairContext, client_order_id: ClientOrderId) -> bool:
@@ -724,6 +727,10 @@ class NautilusTradingStrategy(NautilusStrategyCore):
                 self._protective_stops.on_withheld(ctx, order.client_order_id)
             self._reconciler.settle_withheld(ctx, order)
 
+    def _close_position_with_fallback(self, position: Any) -> None:
+        self._unprotected.position_is_being_closed(position.instrument_id)
+        super()._close_position_with_fallback(position)
+
     def _close_order_built(self, order: Any) -> None:
         self._checkpoint.close_built(order)
 
@@ -1191,6 +1198,8 @@ class NautilusTradingStrategy(NautilusStrategyCore):
             policy = "preserve"
         self._shutdown_repair.stop()
         self._spot_release.clear()
+        for ctx in self._contexts.values():
+            self._unprotected.clear(ctx)
         with self._checkpoint.event():
             # snapshot-on-stop has been removed -- state is persisted by the framework via
             # on_save at trader.save() (stop/dispose) time (when save_state is enabled).
@@ -1295,6 +1304,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
             self._reconciler.ensure_native_trailing_protection(ctx)
             if self._mode.uses_strategy_stops:
                 self._protective_stops.maintain(ctx)
+            self._unprotected.wake(ctx)
 
     def _on_bar_in_shutdown(self, bar: Bar) -> None:
         """Keep the stops up while the shutdown lasts, in every mode that rests one on the
@@ -1537,6 +1547,19 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         """Whether the peak, the day's loss and a drawdown stop outlive this run."""
         return self._risk_control_coordinator.keeper.keeps
 
+    def unprotected_positions(self) -> tuple[UnprotectedPosition, ...]:
+        """The open positions, or parts of them, that no stop at the venue covers, since when
+        and why. For whoever runs the strategy to ask at any time: it reads only, sends
+        nothing, and never raises.
+
+        A stop just sent is not missing yet, and one that never was to be (``not_configured``)
+        is told apart. While there is one of the others the strategy opens nothing new."""
+        try:
+            return self._unprotected.report()
+        except Exception as exc:  # noqa: BLE001 — a question must not harm what is asked about
+            self.log.error(f"unprotected_positions failed: error_type={type(exc).__name__}")
+            return ()
+
     def preview_drawdown_reset(self) -> PeakResetPreview:
         """What ``reset_drawdown_peak`` would do now: the peak it replaces, what the account
         is worth, how far that is below the peak, and whether new positions wait for the
@@ -1591,6 +1614,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
                 ctx = self._get_context_from_instrument(event.instrument_id)
                 if ctx is not None and _is_protective_order(ctx, event.client_order_id):
                     self._shutdown_repair.venue_accepted(event.instrument_id)
+                    self._unprotected.wake(ctx)
                 if self._mode.uses_strategy_stops and ctx is not None:
                     self._protective_stops.on_accepted(ctx, event.client_order_id)
         except Exception as exc:  # noqa: BLE001 — engine doesn't guard callbacks; log and continue

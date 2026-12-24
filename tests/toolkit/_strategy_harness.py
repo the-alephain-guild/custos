@@ -89,6 +89,7 @@ class Harness:
             side="LONG",
             instrument_id=self.instrument.id,
             ts_opened=0,
+            ts_last=0,
             strategy_id=StrategyId("Harness-000"),
         )
         self.positions = [self.position]
@@ -123,7 +124,13 @@ class Harness:
             stop_market=lambda **kw: self.order(OrderType.STOP_MARKET, **kw),
             limit=lambda **kw: self.order(OrderType.LIMIT, **kw),
         )
-        self.clock = NS(timestamp_ns=lambda: self.now_ns)
+        self.alerts: dict[str, tuple[int, object]] = {}
+        self.clock = NS(
+            timestamp_ns=lambda: self.now_ns,
+            timer_names=lambda: list(self.alerts),
+            cancel_timer=lambda name: self.alerts.pop(name),
+            set_time_alert_ns=self._set_alert,
+        )
         self.strategy_id = StrategyId("Harness-000")
         self._mode = mode
         # What the runner's prepare_shutdown declared, if anything.
@@ -170,6 +177,9 @@ class Harness:
             stale_cancel_attempts={},
             take_profit=TakeProfitState(),
             last_stop=None,
+            unprotected=None,
+            stop_sent_ns=0,
+            exit_expected_until_ns=0,
             unowned_entry_order_ids=set(),
             exchange_sl_rebuild_deadline_ns=0,
             native_trailing_rebuild_deadline_ns=0,
@@ -245,6 +255,7 @@ class Harness:
             leaves_qty=kw["quantity"],
             filled_qty=Decimal("0"),
             ts_init=0,
+            ts_last=0,
             trigger_price=kw.get("trigger_price"),
             price=kw.get("price"),
             tags=kw.get("tags"),
@@ -284,6 +295,23 @@ class Harness:
         ExecutionCoordinator(self).handle_trade_tick(
             NS(instrument_id=self.instrument.id, price=Decimal(str(price)))
         )
+
+    def _set_alert(self, name: str, at_ns: int, *, callback) -> None:
+        assert name not in self.alerts, "a timer is cancelled before it is set again"
+        assert at_ns > self.now_ns
+        self.alerts[name] = (at_ns, callback)
+
+    def advance(self, seconds: float) -> None:
+        """Let time pass, firing what falls due on the way."""
+        end_ns = self.now_ns + int(seconds * 1_000_000_000)
+        while self.alerts:
+            name, (at_ns, callback) = min(self.alerts.items(), key=lambda each: each[1][0])
+            if at_ns > end_ns:
+                break
+            del self.alerts[name]
+            self.now_ns = at_ns
+            callback(None)
+        self.now_ns = end_ns
 
     def flat(self) -> None:
         """Drop to a no-position, no-entry-history state."""

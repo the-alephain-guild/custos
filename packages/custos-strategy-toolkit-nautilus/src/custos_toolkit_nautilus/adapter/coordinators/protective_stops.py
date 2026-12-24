@@ -34,8 +34,10 @@ unanswered is queried, never answered by a third order.
 
 A refused slot stop is placed again after a cooldown of its own slot. A stop the
 venue refuses because it would trigger at once is not placed again: the slot's
-quantity leaves at the market, where the stop would have filled. A slot refused
-several times in a row pauses new risk.
+quantity leaves at the market, where the stop would have filled. While the position-wide
+stop is missing no new entry goes out and it is placed again by a timer too
+(``coordinators.unprotected``); a part's stop refused several times in a row pauses new
+risk.
 
 An order no slot owns any more but that may still be live -- a stop of a part that is
 gone, or anything open when the position went flat -- is cancelled and kept as
@@ -485,6 +487,8 @@ class ProtectiveStopCoordinator:
                 f"{replacement.price} was refused ({reason}); the resting stop stays",
                 color=LogColor.RED,
             )
+        if owner == POSITION_SLOT and not replacing:
+            s._unprotected.refused(ctx, reason)
         if is_stop_passed(reason):
             self._exit_at_market(ctx, owner, reason)
             return True
@@ -502,7 +506,8 @@ class ProtectiveStopCoordinator:
             f"(refusals in a row: {refusals})",
             color=LogColor.RED,
         )
-        if refusals >= _REFUSALS_BEFORE_PAUSE:
+        # Without the position-wide stop only new entries wait (``coordinators.unprotected``).
+        if owner != POSITION_SLOT and refusals >= _REFUSALS_BEFORE_PAUSE:
             s.pause(BlockReason.REJECTIONS, ctx.instrument_id)
             s.log.error(
                 f"[{ctx.pair}] Slot {owner}'s stops were refused {refusals} times in a row; "
@@ -1306,6 +1311,18 @@ class ProtectiveStopCoordinator:
                 covered += Decimal(str(order.leaves_qty))
         return covered
 
+    def position_stop_ids(self, ctx: PairContext) -> list[ClientOrderId]:
+        """The orders that cover the whole position; a part's stop comes on top of them."""
+        slots = ctx.protective_slots
+        return [oid for oid in slots.order_ids(POSITION_SLOT) if oid not in slots.superseded]
+
+    def uncovered(self, ctx: PairContext, position: Position) -> Decimal:
+        """How much of the position no position-wide stop covers, sent ones counted."""
+        if self._quarantined(ctx):
+            return self.quarantine.uncovered(ctx)
+        held = Decimal(str(position.quantity))
+        return max(held - self._covered(ctx, POSITION_SLOT), Decimal("0"))
+
     def _cover(self, ctx: PairContext, name: str) -> None:
         """Give slot ``name`` a price if it has none, then cover what is missing.
 
@@ -1484,6 +1501,8 @@ class ProtectiveStopCoordinator:
         s._shutdown_repair.before_submit(ctx.instrument_id)
         refused = cast(bool | None, s.submit_order(order)) is False
         s._shutdown_repair.after_submit(ctx.instrument_id, refused=refused)
+        if guard or (name == POSITION_SLOT and replacing is None):
+            s._unprotected.dispatched(ctx, sent=not refused)
         if refused:
             slots.detach_order(order_id)
             if guard:

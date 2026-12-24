@@ -50,7 +50,11 @@ from custos_toolkit_nautilus.adapter.coordinators.trade_event_handler import (
     protection_atr,
 )
 from custos_toolkit_nautilus.adapter.entry_order_ids import EntryOrigin, entry_origin
-from custos_toolkit_nautilus.adapter.orders import STALE_SWEEP_RETRY_COOLDOWN_NS, is_stale_order
+from custos_toolkit_nautilus.adapter.orders import (
+    _CLOSE_INFLIGHT_TIMEOUT_NS,
+    STALE_SWEEP_RETRY_COOLDOWN_NS,
+    is_stale_order,
+)
 from custos_toolkit_nautilus.adapter.runtime_types import Order, Position
 from custos_toolkit_nautilus.adapter.sltp_mode import SLTPMode
 from custos_toolkit_nautilus.adapter.spot_inventory import read_dust
@@ -495,7 +499,7 @@ class OrderReconciler:
             return
         if not in_shutdown:
             now_ns = s.clock.timestamp_ns()
-            if now_ns < ctx.exchange_sl_rebuild_deadline_ns:
+            if ctx.unprotected is not None or now_ns < ctx.exchange_sl_rebuild_deadline_ns:
                 return
             ctx.exchange_sl_rebuild_deadline_ns = now_ns + _NATIVE_TRAILING_REBUILD_COOLDOWN_NS
         if self._holds_dust(ctx, position):
@@ -600,7 +604,10 @@ class OrderReconciler:
 
         if not in_shutdown:
             now_ns = s.clock.timestamp_ns()
-            if now_ns < ctx.native_trailing_rebuild_deadline_ns:
+            if (
+                ctx.unprotected is not None
+                or now_ns < ctx.native_trailing_rebuild_deadline_ns
+            ):
                 return  # rate guard: still cooling down from a recent rebuild attempt
             ctx.native_trailing_rebuild_deadline_ns = now_ns + _NATIVE_TRAILING_REBUILD_COOLDOWN_NS
         if self._holds_dust(ctx, position):
@@ -777,16 +784,16 @@ class OrderReconciler:
         if kind is RejectedOrderKind.TRACKED_STOP:
             # A protective lot is not an active close attempt. Cancel-all/clear here
             # would erase other accepted lots and a still-partially-filling entry.
-            # Remove only the rejected lot, pause new risk, and let the per-bar
-            # quantity reconciler rebuild the exact missing delta under cooldown.
+            # Remove only the rejected lot; what is missing is placed again under a timer
+            # and no entry goes out meanwhile (``coordinators.unprotected``).
             at_loss_bound = ctx.order_tracker.at_loss_bound(event.client_order_id)
             ctx.order_tracker.remove_order(event.client_order_id)
             ctx.native_trailing_rebuild_deadline_ns = 0
             ctx.exchange_sl_rebuild_deadline_ns = 0
-            s.pause(BlockReason.REJECTIONS, ctx.instrument_id)
+            s._unprotected.refused(ctx, reason)
             s.log.error(
                 f"[{ctx.pair}] Protective stop rejected ({reason}); preserving other "
-                "protection and pending entry, pausing new risk until coverage is repaired",
+                "protection and pending entry, holding new entries until it is placed",
                 color=LogColor.RED,
             )
             if is_stop_passed(reason):
@@ -831,15 +838,30 @@ class OrderReconciler:
                 # or on a cash account hold the base the close sells) + short backoff.
                 # Strategy-priced slot stops are this position's protection, not orphans:
                 # they stay while the close is retried.
+                # So do the stops this strategy follows: the position is still there. Only if
+                # the venue refuses reduce-only itself again may they be what takes up the
+                # room, or something the cache does not show: then all of it goes, and a
+                # missing stop is placed again.
+                again = ctx.order_tracker.close_reject_count > 0
                 if s._mode.uses_strategy_stops:
-                    self._cancel_all_but_slot_stops(ctx)
-                else:
+                    self._cancel_all_but_own_stops(ctx)
+                    clear_settled_orders(s, ctx)
+                elif again and is_reduce_only_refusal(reason):
                     s.cancel_all_orders(ctx.instrument_id)
-                clear_settled_orders(s, ctx)
+                    clear_settled_orders(s, ctx)
+                    s._unprotected.withdrawn(
+                        ctx,
+                        exit_until_ns=now_ns
+                        + _CLOSE_REJECT_COOLDOWN_NS
+                        + _CLOSE_INFLIGHT_TIMEOUT_NS,
+                    )
+                else:
+                    self._cancel_all_but_own_stops(ctx)
+                    clear_settled_orders(s, ctx, keep_stops=True)
                 ctx.order_tracker.set_close_cooldown(now_ns, _CLOSE_REJECT_COOLDOWN_NS)
                 s.log.warning(
                     f"[{ctx.pair}] Close order rejected (logic: {reason}); "
-                    f"cancelling all venue orders (clear orphans) and backing off "
+                    f"cancelling what else rests (clear orphans) and backing off "
                     f"{_CLOSE_REJECT_COOLDOWN_NS // 1_000_000_000}s before retry",
                     color=LogColor.RED,
                 )
@@ -914,10 +936,15 @@ class OrderReconciler:
             color=LogColor.YELLOW,
         )
 
-    def _cancel_all_but_slot_stops(self, ctx: PairContext) -> None:
-        """Cancel this strategy's open orders on the pair, except its slot stops."""
+    def _cancel_all_but_own_stops(self, ctx: PairContext) -> None:
+        """Cancel this strategy's open orders on the pair, except the stops it follows."""
         s = self._strategy
-        keep = set(ctx.protective_slots.order_ids())
+        tracker = ctx.order_tracker
+        keep = {
+            *ctx.protective_slots.order_ids(),
+            *tracker.sl_order_ids,
+            *tracker.exchange_sl_order_ids,
+        }
         for order in s.cache.orders_open(instrument_id=ctx.instrument_id):
             if order.strategy_id == s.strategy_id and order.client_order_id not in keep:
                 s.cancel_order(order)
@@ -958,11 +985,11 @@ class OrderReconciler:
             ctx.order_tracker.remove_order(event.client_order_id)
             ctx.native_trailing_rebuild_deadline_ns = 0
             ctx.exchange_sl_rebuild_deadline_ns = 0
-            s.pause(BlockReason.REJECTIONS, ctx.instrument_id)
+            s._unprotected.refused(ctx, reason)
             s.log.error(
                 f"[{ctx.pair}] Protective stop denied before dispatch ({reason}); "
-                "preserving other protection and pending entry, pausing new risk until "
-                "coverage is repaired",
+                "preserving other protection and pending entry, holding new entries until "
+                "it is placed",
                 color=LogColor.RED,
             )
             return

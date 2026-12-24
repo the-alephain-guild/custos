@@ -109,6 +109,7 @@ def _strategy(
     strat._pair_context_coordinator = PairContextCoordinator(strat)
     strat._shutdown_repair = ShutdownRepair(strat)
     strat._spot_release = MagicMock()
+    strat._unprotected = MagicMock()
     return strat
 
 

@@ -192,9 +192,8 @@ def test_an_old_stop_that_fires_first_neither_closes_twice_nor_opens_more(tmp_pa
     script = {0: _enter("600"), 3: _enter_short("300")}
     fills, _, strategy = _run(tmp_path, mode, script, latency=latency, quotes=quotes)
     assert fills[:3] == [("entry", Decimal("6")), ("stop", Decimal("0")), ("entry", Decimal("-3"))]
-    # The bar's own price is far above the short's stop: the venue takes none there, so the
-    # short is closed at once.
-    assert fills[3:] == [("close", Decimal("0"))]
+    # The bar's own price is far above the short's stop, which rests by then.
+    assert fills[3:] == [("stop", Decimal("0"))]
 
 
 # ---- what keeps the entry from following ----------------------------------------------

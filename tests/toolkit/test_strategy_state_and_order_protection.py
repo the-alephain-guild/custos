@@ -1184,16 +1184,16 @@ class TestARefusedProtectionIsNotCoverage:
         assert h.ctx.order_tracker.protected_quantity(exchange_managed=False) == Decimal("0")
 
     def test_the_repairer_tries_again_after_a_refusal(self):
-        """The point of not counting it: the next repair window must act."""
+        """The point of not counting it: the next attempt must act."""
         h = self._refusing(SLTPMode.EXCHANGE)
         reconciler = OrderReconciler(h)
 
         reconciler.ensure_exchange_sl_protection(h.ctx)
         attempts_after_first = len(h.cancelled)  # nothing dispatched; count attempts below
-        h.now_ns += 61_000_000_000
         sent_orders: list = []
         h.submit_order = sent_orders.append  # the gate lets it through this time
-        reconciler.ensure_exchange_sl_protection(h.ctx)
+        h._reconciler = reconciler
+        h.advance(2)
 
         assert attempts_after_first == 0
         assert len(sent_orders) == 1, "a position with no coverage must be repaired"

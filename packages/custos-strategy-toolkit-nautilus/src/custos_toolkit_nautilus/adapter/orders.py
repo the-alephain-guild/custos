@@ -80,6 +80,8 @@ class OrderTracker:
     # protection) and to now+cooldown after a close is rejected (backoff retry). Prevents
     # a reduce-only close order from flooding every tick and triggering -2022.
     _closing_deadline_ns: int = field(default=0, repr=False)
+    # Whether that deadline is a close's that was sent, not a back-off after a refused one.
+    _close_sent: bool = field(default=False, repr=False)
     # Consecutive logical-reject count for reduce-only close orders (-2022 etc.).
     # Incremented per logical reject; reset only on confirmed position close. A position the
     # venue can never reduce accumulates rejects until the halt threshold pauses the strategy
@@ -274,6 +276,14 @@ class OrderTracker:
         self._at_loss_bound = set()
         self._closing_deadline_ns = 0
 
+    def clear_all_but_stops(self) -> None:
+        """Clear the take-profits and the closes, whose cancels or ends are under way."""
+        for order_id in self._tp_order_ids:
+            self._protection_quantities.pop(order_id, None)
+        self._tp_order_ids = []
+        self._close_order_ids = []
+        self._closing_deadline_ns = 0
+
     # Full-close in-flight / cooldown gate.
 
     def can_submit_close(self, now_ns: int) -> bool:
@@ -284,16 +294,22 @@ class OrderTracker:
         """
         return now_ns >= self._closing_deadline_ns
 
+    def close_is_on_its_way(self, now_ns: int) -> bool:
+        """Whether a close was sent and neither ended nor timed out."""
+        return self._close_sent and now_ns < self._closing_deadline_ns
+
     def mark_closing(self, now_ns: int, timeout_ns: int) -> None:
         """Mark a full-close order in-flight; block re-submission until timeout.
 
         The timeout is a safety net: if a close order neither fills nor is rejected (a
         lost order), a retry is allowed after it, so the position can't get stuck unclosed.
         """
+        self._close_sent = True
         self._closing_deadline_ns = now_ns + timeout_ns
 
     def set_close_cooldown(self, now_ns: int, cooldown_ns: int) -> None:
         """Apply a post-rejection backoff before the next close attempt."""
+        self._close_sent = False
         self._closing_deadline_ns = now_ns + cooldown_ns
 
     def clear_closing(self) -> None:

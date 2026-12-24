@@ -176,7 +176,11 @@ class SignalExecutionCoordinator:
                 color=LogColor.YELLOW,
             )
             return
-        if self._entry_is_held(ctx) or not self._has_a_size(ctx, signal, size):
+        if (
+            self._entry_is_held(ctx)
+            or self._a_position_lacks_its_stop(ctx, besides=True)
+            or not self._has_a_size(ctx, signal, size)
+        ):
             return
         wanted = signal.amount if signal.amount is not None else size
         if s._capital_allocator and wanted > (
@@ -307,6 +311,18 @@ class SignalExecutionCoordinator:
             return True
         return False
 
+    def _a_position_lacks_its_stop(self, ctx: PairContext, *, besides: bool = False) -> bool:
+        """Whether a position lacks its stop: until it has one nothing new is opened.
+        ``besides``: other than this pair's own, which is about to be closed."""
+        s = self._strategy
+        if not s._unprotected.any(besides=ctx if besides else None):
+            return False
+        s.log.warning(
+            f"[{ctx.pair}] Holding this entry: a position waits for its stop",
+            color=LogColor.YELLOW,
+        )
+        return True
+
     def _has_a_size(self, ctx: PairContext, signal: Signal, size: Decimal) -> bool:
         """A computed size <= 0 (e.g. fixed_risk with no valid stop-loss, or check_limits
         below min_order_size) must not become an exchange-rejected make_qty(0)."""
@@ -334,7 +350,7 @@ class SignalExecutionCoordinator:
             - signal.order_price_offset: Used for limit order price offset
         """
         s = self._strategy
-        if self._entry_is_held(ctx):
+        if self._entry_is_held(ctx) or self._a_position_lacks_its_stop(ctx):
             return None
 
         # Check position limits

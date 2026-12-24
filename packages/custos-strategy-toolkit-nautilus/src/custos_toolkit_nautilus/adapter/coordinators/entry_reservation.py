@@ -54,14 +54,21 @@ def release_unfilled_entry(strategy: NautilusTradingStrategy, ctx: PairContext) 
         ctx.allocated_capital = Decimal("0")
 
 
-def clear_settled_orders(strategy: NautilusTradingStrategy, ctx: PairContext) -> None:
+def clear_settled_orders(
+    strategy: NautilusTradingStrategy, ctx: PairContext, *, keep_stops: bool = False
+) -> None:
     """Forget the tracked orders after they were cancelled together -- but not an entry the
     venue has not finished with: it may fill before its cancel arrives, and a fill without
-    an owner gets no protection. Its own last event settles it."""
+    an owner gets no protection. Its own last event settles it. ``keep_stops`` is for when
+    the stops were left resting."""
     tracker = ctx.order_tracker
     entry_id = tracker.entry_order_id
     entry = None if entry_id is None else strategy.cache.order(entry_id)
-    if entry is None or entry.is_closed:
+    if keep_stops:
+        tracker.clear_all_but_stops()
+        if entry is None or entry.is_closed:
+            tracker.clear_entry_order()
+    elif entry is None or entry.is_closed:
         tracker.clear()
     else:
         tracker.clear_protection_orders()

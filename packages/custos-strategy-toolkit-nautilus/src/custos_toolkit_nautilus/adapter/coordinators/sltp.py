@@ -195,6 +195,7 @@ class SLTPCoordinator:
                 ctx.order_tracker.mark_submission_unknown(order.client_order_id)
             if stop:
                 s._shutdown_repair.after_submit(ctx.instrument_id, refused=not held)
+                s._unprotected.dispatched(ctx, sent=held)
             if held:
                 raise
             ctx.order_tracker.remove_order(order.client_order_id)
@@ -206,6 +207,7 @@ class SLTPCoordinator:
             return False
         if stop:
             s._shutdown_repair.after_submit(ctx.instrument_id, refused=dispatched is False)
+            s._unprotected.dispatched(ctx, sent=dispatched is not False)
         if dispatched is not False:
             return True
         ctx.order_tracker.remove_order(order.client_order_id)

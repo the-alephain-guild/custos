@@ -415,6 +415,7 @@ class TestSafetySLEndToEndAlignment:
             _mode=SLTPMode.HYBRID,
         )
         stub._shutdown_repair = ShutdownRepair(stub)
+        stub._unprotected = MagicMock()
         SLTPCoordinator(stub).submit_safety_stop_loss(ctx, MagicMock())
 
     def test_long_safety_sl_sell_rounds_down(

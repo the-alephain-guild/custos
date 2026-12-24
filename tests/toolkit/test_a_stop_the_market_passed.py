@@ -39,6 +39,7 @@ def _held(mode: SLTPMode = SLTPMode.EXCHANGE, *, account: str = "MARGIN") -> Har
 def _repair(h: Harness):
     """The stop the per-bar repair sends now."""
     h.now_ns += 61_000_000_000
+    h.ctx.unprotected = None
     h._reconciler.ensure_exchange_sl_protection(h.ctx)
     return h.sent[-1]
 
