@@ -64,8 +64,8 @@ become stricter for every strategy. Read these before upgrading:
   runner still reads the version 1 promotion.
 - **Signed list of revoked runtime admissions, not used by the runner yet.**
   `docs/authority/runtime-admission/revocations.json` holds the entries, and none is
-  revoked today. A script writes the list with a validity of 72 hours, checks a signed
-  one and publishes it. See `docs/authority/runtime-revocation-list.md`.
+  revoked today. A workflow signs and publishes the list every day and whenever it is
+  started by hand. A list is valid for 72 hours. See `docs/authority/runtime-revocation-list.md`.
 - **Payout-account fact contract, `alephain.custos.payout_account_fact_batch.v1`,
   revision 1.** A separate signed contract for a payout observer that belongs to
   no deployment: one batch per payout account, one window fact per observation
