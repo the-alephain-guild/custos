@@ -39,6 +39,28 @@ from custos.core.runtime_log_fact import RuntimeLogFactError, RuntimeLogRedactor
 log = get_logger("custos.engine-lifecycle")
 
 
+# Said with every failed attempt to start a kept or crashed deployment again.
+UNWATCHED_AFTER_LAST_ATTEMPT = (
+    "if the last attempt fails, this deployment is not started again and nothing on this "
+    "runner watches any position or order it has at the venue"
+)
+
+
+def report_left_unwatched(logger: Any, verified: Any, reason_code: str) -> None:
+    """Say that a deployment is given up: what it has at the venue is on its own now."""
+
+    logger.error(
+        "deployment_given_up_positions_unwatched",
+        deployment_instance_id=str(verified.command.deployment_instance_id),
+        generation=verified.command.generation,
+        reason_code=reason_code,
+        action=(
+            "check the venue now for open positions and orders of this deployment and handle "
+            "them there: nothing on this runner watches them, and it is not started again"
+        ),
+    )
+
+
 class EngineLifecycleError(RuntimeError):
     """Base error for the corrected engine lifecycle adapter."""
 
@@ -966,6 +988,15 @@ class EngineLifecycleSupervisor:
         )
         raise EngineLifecycleQuarantined(reason_code)
 
+    async def _give_up_restart(self, *, verified: Any, reason_code: str, **outcome: Any) -> None:
+        """Quarantine a crashed engine that is not started again, and say what that leaves."""
+
+        try:
+            await self._quarantine(verified=verified, reason_code=reason_code, **outcome)
+        except EngineLifecycleQuarantined:
+            report_left_unwatched(log, verified, reason_code)
+            raise
+
     async def refuse_before_activation(
         self,
         *,
@@ -1248,7 +1279,7 @@ class EngineLifecycleSupervisor:
                 )
                 return restart_count
             except EngineLifecycleRefused as refusal:
-                await self._quarantine(
+                await self._give_up_restart(
                     delivery_id=delivery_id,
                     verified=verified,
                     reason_code=refusal.reason_code,
@@ -1258,7 +1289,7 @@ class EngineLifecycleSupervisor:
             except EngineLifecycleBlocked as unavailable:
                 code = getattr(getattr(unavailable, "code", None), "value", "unavailable")
                 if attempt >= policy.max_deliver:
-                    await self._quarantine(
+                    await self._give_up_restart(
                         delivery_id=delivery_id,
                         verified=verified,
                         reason_code=f"venue_credential_unavailable:{code}",
@@ -1274,6 +1305,8 @@ class EngineLifecycleSupervisor:
                     attempt=attempt,
                     max_attempts=policy.max_deliver,
                     retry_in_seconds=delay,
+                    last_attempt_in_seconds=policy.waits_before_last(attempt),
+                    consequence=UNWATCHED_AFTER_LAST_ATTEMPT,
                 )
                 # Renewed before the wait, and for the wait as well as the reading
                 # after it, so the lease never lapses while the restart is pending. A

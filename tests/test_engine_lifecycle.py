@@ -1640,6 +1640,8 @@ async def test_a_crash_restart_whose_reading_fails_backs_off_like_a_delivery_and
 async def test_a_crash_restart_whose_reading_keeps_failing_is_quarantined_after_the_attempts() -> (
     None
 ):
+    from structlog.testing import capture_logs
+
     from custos.core.engine_lifecycle import VenueCredentialRestrictionsError
 
     verified = _verified(mode="live")
@@ -1650,7 +1652,7 @@ async def test_a_crash_restart_whose_reading_keeps_failing_is_quarantined_after_
     )
     sleeps: list[float] = []
 
-    with pytest.raises(EngineLifecycleQuarantined):
+    with capture_logs() as logs, pytest.raises(EngineLifecycleQuarantined):
         await _restriction_supervisor(store, engine, check, sleeps=sleeps).supervise_once(
             delivery_id="live-crash",
             verified=verified,
@@ -1659,6 +1661,14 @@ async def test_a_crash_restart_whose_reading_keeps_failing_is_quarantined_after_
             artifact=_Artifact(),
         )
 
+    retries = [e for e in logs if e["event"] == "engine_restart_credential_reading_retry_scheduled"]
+    assert [e["last_attempt_in_seconds"] for e in retries] == [220.0, 210.0, 180.0, 120.0]
+    assert all("nothing on this runner watches" in e["consequence"] for e in retries)
+    (given_up,) = [e for e in logs if e["event"] == "deployment_given_up_positions_unwatched"]
+    assert (given_up["log_level"], given_up["reason_code"]) == (
+        "error",
+        "venue_credential_unavailable:binance_unreachable",
+    )
     assert len(check.calls) == 5
     assert sleeps == [_ENGINE_RESTART_BACKOFF, *_DELIVERY_BACKOFF]
     assert store.events.count("restart") == 1
