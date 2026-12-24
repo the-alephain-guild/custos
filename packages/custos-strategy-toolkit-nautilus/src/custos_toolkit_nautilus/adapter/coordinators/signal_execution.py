@@ -82,6 +82,9 @@ class EntryPlan:
     reserved_capital: Decimal
 
 
+_SEVERAL_SAID_EVERY_NS = 3_600 * 1_000_000_000
+
+
 class SignalExecutionCoordinator:
     """Bar-driven signal execution path (entry / exit / manage).
 
@@ -153,6 +156,13 @@ class SignalExecutionCoordinator:
             return
         positions = self._strategy.cache.positions_open(instrument_id=ctx.instrument_id)
         if positions and positions[0].is_long != (signal.direction == SignalDirection.ENTER_LONG):
+            if not self._strategy.config.trading.allow_reversal:
+                self._strategy.log.info(
+                    f"[{ctx.pair}] reversal_not_allowed: {signal.direction.name} is ignored, the "
+                    "open position stays (trading.allow_reversal is false)",
+                    color=LogColor.YELLOW,
+                )
+                return
             self._close_before_entering(ctx, signal, size, bar)
             return
         plan = self._plan_entry(ctx, signal, size, bar)
@@ -270,9 +280,39 @@ class SignalExecutionCoordinator:
             return
         self._commit_entry(ctx, waiting.signal, waiting.bar, plan)
 
+    def holds_several_positions(self, ctx: PairContext) -> bool:
+        """Whether this strategy has more than one position open on the instrument, said at
+        once and every hour.
+
+        The toolkit follows one position for each instrument, as a one-way account has. A
+        second one, as on an account in hedge mode, gets no stop, take profit or exit here, so
+        no entry goes out until somebody has closed one of them. Another strategy's position
+        on the same instrument, as in a backtest of both, is none of this one's."""
+        s = self._strategy
+        own = s.cache.positions_open(instrument_id=ctx.instrument_id)
+        if len(own) > 1:
+            own = [position for position in own if position.strategy_id == s.strategy_id]
+        if len(own) < 2:
+            ctx.several_positions_said_ns = None
+            return False
+        now_ns = s.clock.timestamp_ns()
+        said_ns = ctx.several_positions_said_ns
+        if said_ns is None or now_ns - said_ns >= _SEVERAL_SAID_EVERY_NS:
+            ctx.several_positions_said_ns = now_ns
+            held = ", ".join(f"{position.side} {position.quantity}" for position in own)
+            s.log.error(
+                f"[{ctx.pair}] several_positions {held}: the toolkit follows one position for "
+                "each instrument, and the others get no stop and no exit. No entry goes out. "
+                "Close all but one by hand, and set the account to one-way mode",
+                color=LogColor.RED,
+            )
+        return True
+
     def _entry_is_held(self, ctx: PairContext) -> bool:
         """Whether an earlier order, or the runner, keeps any entry back just now."""
         s = self._strategy
+        if self.holds_several_positions(ctx):
+            return True  # said there
         # Cancel any previous pending entry order before submitting new one
         if self._cancel_pending_entry_order(ctx):
             # The order or its cancel is unconfirmed. Entering now would point the single
@@ -304,10 +344,11 @@ class SignalExecutionCoordinator:
             )
             return True
 
-        if s.new_exposure_held:
+        refusals = s.entry_refusals()
+        if refusals:
             s.log.warning(
                 f"[{ctx.pair}] Holding this entry: the runner lets nothing out that adds "
-                "exposure until it knows what became of an earlier order",
+                f"exposure ({', '.join(refusals)})",
                 color=LogColor.YELLOW,
             )
             return True
@@ -664,6 +705,6 @@ class SignalExecutionCoordinator:
         under way. On a cash account the new one is a plain sale, so for that moment it is
         one that adds exposure, and the runner refuses it while it holds those back."""
         s = self._strategy
-        if not s.new_exposure_held:
+        if not s.entry_refusals():
             return False
         return read_cash_account(s.cache, ctx.instrument_id, s.log.warning) is not False

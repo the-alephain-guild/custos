@@ -82,3 +82,9 @@ A spot exchange reports balances, not positions. After a restart the engine has 
 `strategy.false_spot_shorts()` lists them. To end it: stop the strategy, look at the account, sell or keep by hand what is left, and start the strategy again.
 
 A strategy built on `NautilusStrategyCore` alone may count by the account's balance, where buying after a sale is ordinary work. For it only the closes are held: `close_position`, `close_all_positions`, `close_all_positions_with_fallback` and `emergency_close` do not buy.
+
+## What keeps an entry back
+
+- **The runner.** A runner may hand over a question with `declare_entry_admission(ask)`, where `ask()` returns the reasons why an order that adds exposure would be refused now, or an empty tuple. It is asked before an entry, before a reversal closes the open position, again before the entry that follows, and before a break-even move on a spot account. With a reason, the open position and its stop stay as they are. No answer counts as a refusal. Without the question, as in a backtest, entries go ahead. A strategy that sends its own entries can ask `entry_refusals()`.
+- **More than one position on an instrument.** The toolkit follows one, as a one-way account has. With a second one, no entry goes out for that instrument, and `several_positions` is logged at once and every hour. The others have no stop from the toolkit: close all but one by hand, and set the account to one-way mode.
+- **Reversals switched off.** With `trading.allow_reversal: false` an entry signal for the other side is ignored while a position is open. The default is `true`.

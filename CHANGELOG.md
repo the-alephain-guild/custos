@@ -45,6 +45,12 @@ become stricter for every strategy. Read these before upgrading:
   the exchange for that many seconds. It is 0, never, by default, and otherwise at least 60.
 - **`strategy.unprotected_positions()`** lists what no stop at the exchange covers, since when,
   how often it was tried and why.
+- **`trading.allow_reversal`.** `false` ignores an entry signal for the other side while a
+  position is open. The default is `true`, as before.
+- **`declare_entry_admission(ask)`.** A runner can hand a toolkit strategy the question whether an
+  entry would go out now. It is asked before an entry, before a reversal closes the open
+  position, and before a break-even move on a spot account, so that nothing is given up for an
+  order that would be refused. A question that is not answered counts as a refusal.
 - **Contracts for admitting a runtime image to live, not used by the runner yet.**
   Five documents under `docs/gateway-contract/v1/`: the candidate declaration and
   the revocation list, both at version 1, and version 2 of the two runtime
@@ -227,6 +233,11 @@ become stricter for every strategy. Read these before upgrading:
   larger. A configuration that sets neither a method nor `atr.multiplier` stays at 4%, and the
   start now says so. `exchange` mode already did what was written and does not change. A
   backtest on bars alone never took this profit; one with ticks changes as live does.
+- **No entry while an instrument has more than one position.** The toolkit follows one position
+  for each instrument. With a second one, as on an account in hedge mode, it took the first
+  and gave the other no stop and no exit, without saying so. Now it sends no entry for that
+  instrument and logs `several_positions`. `trading.position_mode: HEDGE` is affected: it enters
+  no more once two positions are open.
 - **Breaking: a reversal is two orders.** When a toolkit strategy signals an entry against its
   open position, that position is closed first with a reduce-only market order, and the entry
   goes out as soon as the close has filled, not at the next bar. One order used to do both. When

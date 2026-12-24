@@ -16,6 +16,10 @@ import pytest
 pytest.importorskip("nautilus_trader")
 
 from custos_toolkit.signals.types import Signal, SignalDirection  # noqa: E402
+from custos_toolkit_nautilus.adapter.config.trading import (  # noqa: E402
+    TradingConfig,
+    build_trading_config,
+)
 from custos_toolkit_nautilus.adapter.coordinators import SignalExecutionCoordinator  # noqa: E402
 from custos_toolkit_nautilus.adapter.coordinators.signal_execution import (  # noqa: E402
     ENTRY_AFTER_CLOSE_SECS,
@@ -37,6 +41,7 @@ from tests.toolkit.test_protective_slots_on_engine import (  # noqa: E402
     NautilusTradingStrategyConfig,
     _config,
     _enter,
+    _exit,
     _Scripted,
     build_nautilus_base_config,
     load_config,
@@ -87,13 +92,19 @@ _TAKE_PROFIT = "    take_profit:\n      method:\n        value: fixed\n"
 
 
 def _in_mode(
-    tmp_path, mode: str, script, kind: type[_Gated] = _Gated, *, take_profit: str = _TAKE_PROFIT
+    tmp_path,
+    mode: str,
+    script,
+    kind: type[_Gated] = _Gated,
+    *,
+    take_profit: str = _TAKE_PROFIT,
+    trading: str = "",
 ) -> _Gated:
     _config(tmp_path, max_loss_pct="0.05", direction="both")
     path = tmp_path / "config.yaml"
     text = path.read_text(encoding="utf-8").replace("value: strategy", f"value: {mode}")
     assert _TAKE_PROFIT in text
-    text = text.replace(_TAKE_PROFIT, take_profit)
+    text = text.replace(_TAKE_PROFIT, take_profit).replace("trading:\n", f"trading:\n{trading}")
     path.write_text(text, encoding="utf-8")
     config = NautilusTradingStrategyConfig(**build_nautilus_base_config(load_config(path)))
     return kind(config, script, {})
@@ -110,7 +121,7 @@ def _enter_short(amount: str):
     return act
 
 
-def _run(tmp_path, mode: str, script, *, latency=None, quotes=(), bars: int = 6):
+def _run(tmp_path, mode: str, script, *, latency=None, quotes=(), bars: int = 6, trading: str = ""):
     """What each fill left behind, and every order sent, on the simulated exchange."""
     fills: list[tuple[str, Decimal, Decimal]] = []
 
@@ -132,7 +143,7 @@ def _run(tmp_path, mode: str, script, *, latency=None, quotes=(), bars: int = 6)
                     what = "target"
             fills.append((what, net, self.clock.timestamp_ns() / _HOUR_NS))
 
-    strategy = _in_mode(tmp_path, mode, script, _AtTheFill)
+    strategy = _in_mode(tmp_path, mode, script, _AtTheFill, trading=trading)
     engine = _engine(strategy, _bars(bars), latency=latency)
     size = _INSTRUMENT.make_qty(1_000)
     for hour, at_price in quotes:
@@ -201,6 +212,48 @@ def test_an_old_stop_that_fires_first_neither_closes_twice_nor_opens_more(tmp_pa
     assert fills[:3] == [("entry", Decimal("6")), ("stop", Decimal("0")), ("entry", Decimal("-3"))]
     # The bar's own price is far above the short's stop, which rests by then.
     assert fills[3:] == [("stop", Decimal("0"))]
+
+
+_NO_REVERSAL = "  allow_reversal:\n    value: false\n"
+
+
+@pytest.mark.parametrize("mode", _MODES)
+def test_a_reversal_that_is_not_allowed_changes_nothing(tmp_path, mode) -> None:
+    """Not the position, not its stop. An exit closes it, and the other side may then be
+    entered."""
+    seen: list = []
+
+    def refused(s, ctx, bar):
+        seen.append(s.covered())
+        return _enter_short("300")(s, ctx, bar)
+
+    script = {
+        0: _enter("600"),
+        2: refused,
+        3: lambda s, *_: seen.append(s.covered()),
+        4: _exit(),
+        5: _enter_short("300"),
+    }
+    fills, _, strategy = _run(tmp_path, mode, script, bars=8, trading=_NO_REVERSAL)
+    assert fills == [("entry", Decimal("6")), ("close", Decimal("0")), ("entry", Decimal("-3"))]
+    assert seen == [(Decimal("6"), Decimal("0" if mode == "tick" else "6"))] * 2
+
+
+def test_an_add_is_no_reversal(tmp_path) -> None:
+    script = {0: _enter("600"), 2: _enter("600")}
+    fills, _, _ = _run(tmp_path, "exchange", script, trading=_NO_REVERSAL)
+    assert fills == [("entry", Decimal("6")), ("entry", Decimal("12"))]
+
+
+@pytest.mark.parametrize("wrong", ["'false'", "0", "no thanks"])
+def test_what_is_neither_true_nor_false_is_refused(tmp_path, wrong) -> None:
+    with pytest.raises(ValueError, match="allow_reversal must be true or false"):
+        _in_mode(tmp_path, "exchange", {}, trading=f"  allow_reversal:\n    value: {wrong}\n")
+
+
+def test_a_configuration_that_does_not_say_allows_reversals() -> None:
+    assert TradingConfig().allow_reversal is True
+    assert build_trading_config({"pairs": ["BTC-USDT"]}).allow_reversal is True
 
 
 # ---- what keeps the entry from following ----------------------------------------------

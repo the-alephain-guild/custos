@@ -523,6 +523,7 @@ class NautilusStrategyCore(Strategy, ABC):
         self._block_reasons = BlockReasons()
         self._shutdown_position_policy: str | None = None
         self._new_exposure_held = False
+        self._ask_entry_admission: Callable[[], tuple[str, ...]] | None = None
         self._ready: bool = False
         self._ready_file: str = os.environ.get("STRATEGY_READY_FILE", "/tmp/strategy_ready")
 
@@ -538,6 +539,39 @@ class NautilusStrategyCore(Strategy, ABC):
         protects a position is withdrawn for an order that would not go out. This is not a
         pause: the strategy goes on deciding, and closes go out."""
         self._new_exposure_held = held
+
+    def declare_entry_admission(self, ask: Callable[[], tuple[str, ...]]) -> None:
+        """The runner hands over the question whether an order that adds exposure would go out
+        now. ``ask`` answers with the reasons why not, and with none when it would. A runner
+        that has the question declares it once, before the strategy starts."""
+        if not callable(ask):
+            raise TypeError(f"ask must be callable, got {type(ask).__name__}")
+        self._ask_entry_admission = ask
+
+    def entry_refusals(self) -> tuple[str, ...]:
+        """Why an order that adds exposure would be refused just now; empty when none is known.
+
+        Asked anew each time, and to be asked before anything that protects a position is
+        withdrawn, or a position closed, for an entry that is to follow. Empty is no promise:
+        what is about one order alone, such as its size, is judged when it is sent.
+
+        - The runner never declared the question, as in a backtest or with one that does not
+          have it: only ``hold_new_exposure`` counts.
+        - It did, and there is no answer, or one that is no tuple of reasons: that is a refusal
+          (``entry_admission_unreadable``). Closes, and stops for what is open, ask nothing."""
+        held = ("new_exposure_held",) if self.new_exposure_held else ()
+        if self._ask_entry_admission is None:
+            return held
+        try:
+            answer: object = self._ask_entry_admission()
+        except Exception as exc:  # noqa: BLE001 - no answer is an answer here, not a crash
+            why = type(exc).__name__
+        else:
+            if isinstance(answer, tuple) and all(isinstance(reason, str) for reason in answer):
+                return tuple(dict.fromkeys((*held, *answer)))
+            why = f"answer of type {type(answer).__name__}"
+        self._log_warning(f"entry_admission_unreadable: {why}; no entry goes out meanwhile")
+        return (*held, "entry_admission_unreadable")
 
     @property
     def is_paused(self) -> bool:

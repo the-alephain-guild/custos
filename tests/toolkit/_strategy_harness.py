@@ -136,6 +136,8 @@ class Harness:
         # What the runner's prepare_shutdown declared, if anything.
         self._shutdown_position_policy: str | None = None
         self.new_exposure_held = False
+        self._ask_entry_admission = None
+        self.entry_refusals = lambda: NautilusStrategyCore.entry_refusals(self)
         self._order_signal_map: dict[str, str] = {}
         self._capital_allocator = None
         self._risk_controller = MagicMock()
@@ -143,7 +145,7 @@ class Harness:
         self._risk_manager = MagicMock()
         self.config = NS(
             position=NS(limits=NS(max_total_positions=0), capital_mode="fixed_capital"),
-            trading=NS(order_type="market"),
+            trading=NS(order_type="market", allow_reversal=True),
             risk=NS(
                 trade=NS(
                     take_profit=NS(method="none", scaled=None),
@@ -175,6 +177,7 @@ class Harness:
             break_even_applied=False,
             break_even_due=False,
             unfollowed_fills=[],
+            several_positions_said_ns=None,
             stale_cancel_attempts={},
             take_profit=TakeProfitState(),
             last_stop=None,
