@@ -1,0 +1,360 @@
+{
+  "authority_registered": true,
+  "build_manifest_sha256": "09ae11719bcad907e14b74470c3f0038a76143ea62851fb01ae6ef613fbc3387",
+  "candidate_version": "0.1.0rc11",
+  "contract_version": "alephain.custos.toolkit-rc-authority-receipt.v1",
+  "engine_ready": false,
+  "final_blockers": [],
+  "handoff_ready": true,
+  "handoff_scope": "Custos base and Nautilus toolkit RC only",
+  "loaded": false,
+  "production_credentials_used": true,
+  "production_ready": false,
+  "production_signature_verified": true,
+  "publication_manifest": {
+    "coordinate": "ghcr.io/the-alephain-guild/custos-strategy-toolkit@sha256:81177f87debf7b686a067311d5ce593f20c3b68eb828944aa6a08a985b1a8d2c",
+    "sha256": "81177f87debf7b686a067311d5ce593f20c3b68eb828944aa6a08a985b1a8d2c",
+    "size_bytes": 7611
+  },
+  "publication_receipt": {
+    "artifact_type": "application/vnd.alephain.custos.strategy-toolkit.rc.v1",
+    "authority_registered": false,
+    "candidate_version": "0.1.0rc11",
+    "config": {
+      "digest": "sha256:7ada5bf63e7e28d4843df1225537e3880683aa644d8051fc02227899cc1de031",
+      "media_type": "application/vnd.alephain.custos.strategy-toolkit.rc.config.v1+json",
+      "role": "release_config",
+      "size_bytes": 1008,
+      "source_coordinate": null,
+      "title": "toolkit-rc-config.json"
+    },
+    "contract_version": "alephain.custos.toolkit-rc-oci-publication-receipt.v1",
+    "descriptor_readback_verified": true,
+    "handoff_ready": false,
+    "layers": [
+      {
+        "digest": "sha256:c02b1f9a875a78c97e814cbd2ae3c52350bce8ce530ff7f9fa2b2dd2a6afcb34",
+        "media_type": "application/json",
+        "role": "base_contracts_wheel.sigstore_attestation",
+        "size_bytes": 9792,
+        "source_coordinate": "artifact://custos/toolkit-rc/0.1.0rc11/attestations/toolkit-rc-provenance.sigstore.json@sha256:c02b1f9a875a78c97e814cbd2ae3c52350bce8ce530ff7f9fa2b2dd2a6afcb34",
+        "title": "toolkit-rc-provenance.sigstore.json"
+      },
+      {
+        "digest": "sha256:0bd98edc95c90c4629a824e4d4c364fc14fcb882625be09aa81d3727840c1ad3",
+        "media_type": "application/json",
+        "role": "base_contracts_wheel.contract_asset_index",
+        "size_bytes": 8199,
+        "source_coordinate": "artifact://custos/toolkit-rc/0.1.0rc11/contracts/strategy-contract-assets-v1.json@sha256:0bd98edc95c90c4629a824e4d4c364fc14fcb882625be09aa81d3727840c1ad3",
+        "title": "strategy-contract-assets-v1.json"
+      },
+      {
+        "digest": "sha256:70c6cb46850a048d5f12aaa45b40be51a1b5d59d0afd5e741d9e120cb55b22e6",
+        "media_type": "application/json",
+        "role": "base_contracts_wheel.contract_schema",
+        "size_bytes": 6115,
+        "source_coordinate": "artifact://custos/toolkit-rc/0.1.0rc11/contracts/toolkit_rc_receipt_manifest_v1.schema.json@sha256:70c6cb46850a048d5f12aaa45b40be51a1b5d59d0afd5e741d9e120cb55b22e6",
+        "title": "toolkit_rc_receipt_manifest_v1.schema.json"
+      },
+      {
+        "digest": "sha256:528923f4e7ddf9b394c0b7bf4fd27b0f3e68ac996e72c8cdd1b458918229122f",
+        "media_type": "application/json",
+        "role": "base_contracts_wheel.dependency_lock_evidence",
+        "size_bytes": 5541,
+        "source_coordinate": "artifact://custos/toolkit-rc/0.1.0rc11/dependencies/toolkit-rc-dependency-locks.json@sha256:528923f4e7ddf9b394c0b7bf4fd27b0f3e68ac996e72c8cdd1b458918229122f",
+        "title": "toolkit-rc-dependency-locks.json"
+      },
+      {
+        "digest": "sha256:d98ed18a1e474ea2ade679ecd08fcdf00eef4221c2bcb47cf48fe12c18e070ce",
+        "media_type": "application/json",
+        "role": "base_contracts_wheel.pre_import_verifier_receipt",
+        "size_bytes": 1761,
+        "source_coordinate": "artifact://custos/toolkit-rc/0.1.0rc11/prerequisites/custos-strategy-contract-v1-producer-receipt.json@sha256:d98ed18a1e474ea2ade679ecd08fcdf00eef4221c2bcb47cf48fe12c18e070ce",
+        "title": "custos-strategy-contract-v1-producer-receipt.json"
+      },
+      {
+        "digest": "sha256:0830b8fd6ec5528a61ea65f0545f0bea9b3320af1e054fbf808d16a60851434f",
+        "media_type": "application/json",
+        "role": "base_contracts_wheel.toolkit_extraction_receipt",
+        "size_bytes": 5009,
+        "source_coordinate": "artifact://custos/toolkit-rc/0.1.0rc11/prerequisites/strategy-toolkit-extraction-receipt-v1.json@sha256:0830b8fd6ec5528a61ea65f0545f0bea9b3320af1e054fbf808d16a60851434f",
+        "title": "strategy-toolkit-extraction-receipt-v1.json"
+      },
+      {
+        "digest": "sha256:ef4cdd223f97fb4f92de88cf575ad1794211a32bbc0df0e6f7780b286b999143",
+        "media_type": "application/json",
+        "role": "base_contracts_wheel.toolkit_typing_closure_receipt",
+        "size_bytes": 2098,
+        "source_coordinate": "artifact://custos/toolkit-rc/0.1.0rc11/prerequisites/strategy-toolkit-typing-closure-receipt-v1.json@sha256:ef4cdd223f97fb4f92de88cf575ad1794211a32bbc0df0e6f7780b286b999143",
+        "title": "strategy-toolkit-typing-closure-receipt-v1.json"
+      },
+      {
+        "digest": "sha256:09ae11719bcad907e14b74470c3f0038a76143ea62851fb01ae6ef613fbc3387",
+        "media_type": "application/json",
+        "role": "build_manifest",
+        "size_bytes": 4804,
+        "source_coordinate": "artifact://custos/toolkit-rc/0.1.0rc11/provenance/toolkit-rc-build-manifest-input.json@sha256:09ae11719bcad907e14b74470c3f0038a76143ea62851fb01ae6ef613fbc3387",
+        "title": "toolkit-rc-build-manifest-input.json"
+      },
+      {
+        "digest": "sha256:f724b823848b3da30a8ec482fc7533c683420af5e1a967cc1bed89f0a44cc0b2",
+        "media_type": "application/json",
+        "role": "release_manifest",
+        "size_bytes": 8971,
+        "source_coordinate": "artifact://custos/toolkit-rc/0.1.0rc11/provenance/toolkit-rc-receipt-manifest.json@sha256:f724b823848b3da30a8ec482fc7533c683420af5e1a967cc1bed89f0a44cc0b2",
+        "title": "toolkit-rc-receipt-manifest.json"
+      },
+      {
+        "digest": "sha256:2cdf4709db633b32004b793f277dd4c6b0ff189d0ab8cceb3ca14b97040c7b5a",
+        "media_type": "application/json",
+        "role": "base_contracts_wheel.slsa_provenance",
+        "size_bytes": 3734,
+        "source_coordinate": "artifact://custos/toolkit-rc/0.1.0rc11/provenance/toolkit-rc.intoto.json@sha256:2cdf4709db633b32004b793f277dd4c6b0ff189d0ab8cceb3ca14b97040c7b5a",
+        "title": "toolkit-rc.intoto.json"
+      },
+      {
+        "digest": "sha256:c08a02f7df910027c7fc3e82065fe9dc1c1cf7d4ae13637771323eb905b3d436",
+        "media_type": "application/json",
+        "role": "nautilus_wheel.sbom",
+        "size_bytes": 3752,
+        "source_coordinate": "artifact://custos/toolkit-rc/0.1.0rc11/sbom/custos-strategy-toolkit-nautilus.cdx.json@sha256:c08a02f7df910027c7fc3e82065fe9dc1c1cf7d4ae13637771323eb905b3d436",
+        "title": "custos-strategy-toolkit-nautilus.cdx.json"
+      },
+      {
+        "digest": "sha256:878e647f1d49e78440665224eaf1638adcde521fff0d79170fe144338c9df8aa",
+        "media_type": "application/json",
+        "role": "base_contracts_wheel.sbom",
+        "size_bytes": 1824,
+        "source_coordinate": "artifact://custos/toolkit-rc/0.1.0rc11/sbom/custos-strategy-toolkit.cdx.json@sha256:878e647f1d49e78440665224eaf1638adcde521fff0d79170fe144338c9df8aa",
+        "title": "custos-strategy-toolkit.cdx.json"
+      },
+      {
+        "digest": "sha256:f445499809ed6ce669db3c87768781363ef5cf70967df18bff2e5db8e57e5522",
+        "media_type": "application/vnd.pypa.wheel",
+        "role": "base_contracts_wheel.wheel",
+        "size_bytes": 87345,
+        "source_coordinate": "artifact://custos/toolkit-rc/0.1.0rc11/wheels/custos_strategy_toolkit-0.1.0rc11-py3-none-any.whl@sha256:f445499809ed6ce669db3c87768781363ef5cf70967df18bff2e5db8e57e5522",
+        "title": "custos_strategy_toolkit-0.1.0rc11-py3-none-any.whl"
+      },
+      {
+        "digest": "sha256:fe0a4170e21cfbb34fd46dc20bcdd2d970a06df5f09aaea64bf4d47411a26514",
+        "media_type": "application/vnd.pypa.wheel",
+        "role": "nautilus_wheel.wheel",
+        "size_bytes": 478967,
+        "source_coordinate": "artifact://custos/toolkit-rc/0.1.0rc11/wheels/custos_strategy_toolkit_nautilus-0.1.0rc11-py3-none-any.whl@sha256:fe0a4170e21cfbb34fd46dc20bcdd2d970a06df5f09aaea64bf4d47411a26514",
+        "title": "custos_strategy_toolkit_nautilus-0.1.0rc11-py3-none-any.whl"
+      }
+    ],
+    "manifest_commit_verified": true,
+    "manifest_digest": "sha256:81177f87debf7b686a067311d5ce593f20c3b68eb828944aa6a08a985b1a8d2c",
+    "manifest_media_type": "application/vnd.oci.image.manifest.v1+json",
+    "manifest_size_bytes": 7611,
+    "oci_coordinate": "ghcr.io/the-alephain-guild/custos-strategy-toolkit@sha256:81177f87debf7b686a067311d5ce593f20c3b68eb828944aa6a08a985b1a8d2c",
+    "oidc_issuer": "https://token.actions.githubusercontent.com",
+    "production_credentials_used": true,
+    "production_signature_verified": true,
+    "publication_atomic": true,
+    "ready": false,
+    "registry": "ghcr.io",
+    "release_environment": "toolkit-rc-release",
+    "repository": "the-alephain-guild/custos-strategy-toolkit",
+    "schema_version": 1,
+    "source_commit": "10259ba57d1da6b5416e3288abae2fc80610ab22",
+    "source_date_epoch": 1704067200,
+    "source_repository": "https://github.com/the-alephain-guild/custos",
+    "status": "PENDING_AUTHORITY_REGISTRATION",
+    "tag": "0.1.0rc11",
+    "tag_readback_verified": true,
+    "workflow_identity": "https://github.com/the-alephain-guild/custos/.github/workflows/release-toolkit-rc.yml@refs/heads/main",
+    "workflow_ref": "the-alephain-guild/custos/.github/workflows/release-toolkit-rc.yml@refs/heads/main",
+    "workflow_run_attempt": 1,
+    "workflow_run_id": 51479841016
+  },
+  "ready": true,
+  "receipt_schema_version": 1,
+  "remote_publication_verified": true,
+  "runtime_ready": false,
+  "source_commit": "10259ba57d1da6b5416e3288abae2fc80610ab22",
+  "source_date_epoch": 1704067200,
+  "source_repository": "https://github.com/the-alephain-guild/custos",
+  "status": "READY_TOOLKIT_RC",
+  "strategy_release_bom_created": false,
+  "toolkit_manifest": {
+    "candidate_version": "0.1.0rc11",
+    "contract_version": "alephain.custos.toolkit-rc-receipt-manifest.v1",
+    "immutable": true,
+    "members": [
+      {
+        "contract_asset_index": {
+          "coordinate": "artifact://custos/toolkit-rc/0.1.0rc11/contracts/strategy-contract-assets-v1.json@sha256:0bd98edc95c90c4629a824e4d4c364fc14fcb882625be09aa81d3727840c1ad3",
+          "sha256": "0bd98edc95c90c4629a824e4d4c364fc14fcb882625be09aa81d3727840c1ad3",
+          "size_bytes": 8199
+        },
+        "contract_schema": {
+          "coordinate": "artifact://custos/toolkit-rc/0.1.0rc11/contracts/toolkit_rc_receipt_manifest_v1.schema.json@sha256:70c6cb46850a048d5f12aaa45b40be51a1b5d59d0afd5e741d9e120cb55b22e6",
+          "sha256": "70c6cb46850a048d5f12aaa45b40be51a1b5d59d0afd5e741d9e120cb55b22e6",
+          "size_bytes": 6115
+        },
+        "dependencies": [
+          {
+            "name": "pydantic",
+            "requirement": "pydantic==2.13.4",
+            "version": "2.13.4"
+          },
+          {
+            "name": "pyyaml",
+            "requirement": "pyyaml==6.0.3",
+            "version": "6.0.3"
+          }
+        ],
+        "dependency_lock_evidence": {
+          "coordinate": "artifact://custos/toolkit-rc/0.1.0rc11/dependencies/toolkit-rc-dependency-locks.json@sha256:528923f4e7ddf9b394c0b7bf4fd27b0f3e68ac996e72c8cdd1b458918229122f",
+          "sha256": "528923f4e7ddf9b394c0b7bf4fd27b0f3e68ac996e72c8cdd1b458918229122f",
+          "size_bytes": 5541
+        },
+        "distribution_name": "custos-strategy-toolkit",
+        "nautilus_version": null,
+        "pre_import_verifier_receipt": {
+          "coordinate": "artifact://custos/toolkit-rc/0.1.0rc11/prerequisites/custos-strategy-contract-v1-producer-receipt.json@sha256:d98ed18a1e474ea2ade679ecd08fcdf00eef4221c2bcb47cf48fe12c18e070ce",
+          "sha256": "d98ed18a1e474ea2ade679ecd08fcdf00eef4221c2bcb47cf48fe12c18e070ce",
+          "size_bytes": 1761
+        },
+        "python_requires": ">=3.11",
+        "role": "base_contracts_wheel",
+        "sbom": {
+          "coordinate": "artifact://custos/toolkit-rc/0.1.0rc11/sbom/custos-strategy-toolkit.cdx.json@sha256:878e647f1d49e78440665224eaf1638adcde521fff0d79170fe144338c9df8aa",
+          "sha256": "878e647f1d49e78440665224eaf1638adcde521fff0d79170fe144338c9df8aa",
+          "size_bytes": 1824
+        },
+        "sigstore_attestation": {
+          "coordinate": "artifact://custos/toolkit-rc/0.1.0rc11/attestations/toolkit-rc-provenance.sigstore.json@sha256:c02b1f9a875a78c97e814cbd2ae3c52350bce8ce530ff7f9fa2b2dd2a6afcb34",
+          "sha256": "c02b1f9a875a78c97e814cbd2ae3c52350bce8ce530ff7f9fa2b2dd2a6afcb34",
+          "size_bytes": 9792
+        },
+        "slsa_provenance": {
+          "coordinate": "artifact://custos/toolkit-rc/0.1.0rc11/provenance/toolkit-rc.intoto.json@sha256:2cdf4709db633b32004b793f277dd4c6b0ff189d0ab8cceb3ca14b97040c7b5a",
+          "sha256": "2cdf4709db633b32004b793f277dd4c6b0ff189d0ab8cceb3ca14b97040c7b5a",
+          "size_bytes": 3734
+        },
+        "source_commit": "10259ba57d1da6b5416e3288abae2fc80610ab22",
+        "source_repository": "https://github.com/the-alephain-guild/custos",
+        "toolkit_extraction_receipt": {
+          "coordinate": "artifact://custos/toolkit-rc/0.1.0rc11/prerequisites/strategy-toolkit-extraction-receipt-v1.json@sha256:0830b8fd6ec5528a61ea65f0545f0bea9b3320af1e054fbf808d16a60851434f",
+          "sha256": "0830b8fd6ec5528a61ea65f0545f0bea9b3320af1e054fbf808d16a60851434f",
+          "size_bytes": 5009
+        },
+        "toolkit_typing_closure_receipt": {
+          "coordinate": "artifact://custos/toolkit-rc/0.1.0rc11/prerequisites/strategy-toolkit-typing-closure-receipt-v1.json@sha256:ef4cdd223f97fb4f92de88cf575ad1794211a32bbc0df0e6f7780b286b999143",
+          "sha256": "ef4cdd223f97fb4f92de88cf575ad1794211a32bbc0df0e6f7780b286b999143",
+          "size_bytes": 2098
+        },
+        "top_level_modules": [
+          "custos_toolkit"
+        ],
+        "version": "0.1.0rc11",
+        "wheel": {
+          "coordinate": "artifact://custos/toolkit-rc/0.1.0rc11/wheels/custos_strategy_toolkit-0.1.0rc11-py3-none-any.whl@sha256:f445499809ed6ce669db3c87768781363ef5cf70967df18bff2e5db8e57e5522",
+          "sha256": "f445499809ed6ce669db3c87768781363ef5cf70967df18bff2e5db8e57e5522",
+          "size_bytes": 87345
+        }
+      },
+      {
+        "contract_asset_index": {
+          "coordinate": "artifact://custos/toolkit-rc/0.1.0rc11/contracts/strategy-contract-assets-v1.json@sha256:0bd98edc95c90c4629a824e4d4c364fc14fcb882625be09aa81d3727840c1ad3",
+          "sha256": "0bd98edc95c90c4629a824e4d4c364fc14fcb882625be09aa81d3727840c1ad3",
+          "size_bytes": 8199
+        },
+        "contract_schema": {
+          "coordinate": "artifact://custos/toolkit-rc/0.1.0rc11/contracts/toolkit_rc_receipt_manifest_v1.schema.json@sha256:70c6cb46850a048d5f12aaa45b40be51a1b5d59d0afd5e741d9e120cb55b22e6",
+          "sha256": "70c6cb46850a048d5f12aaa45b40be51a1b5d59d0afd5e741d9e120cb55b22e6",
+          "size_bytes": 6115
+        },
+        "dependencies": [
+          {
+            "name": "custos-strategy-toolkit",
+            "requirement": "custos-strategy-toolkit==0.1.0rc11",
+            "version": "0.1.0rc11"
+          },
+          {
+            "name": "msgspec",
+            "requirement": "msgspec==0.21.1",
+            "version": "0.21.1"
+          },
+          {
+            "name": "nautilus-trader",
+            "requirement": "nautilus-trader==2.0.0rc5+sodex.3",
+            "version": "2.0.0rc5+sodex.3"
+          },
+          {
+            "name": "packaging",
+            "requirement": "packaging==26.2",
+            "version": "26.2"
+          },
+          {
+            "name": "pandas",
+            "requirement": "pandas==3.0.3",
+            "version": "3.0.3"
+          },
+          {
+            "name": "pyyaml",
+            "requirement": "pyyaml==6.0.3",
+            "version": "6.0.3"
+          }
+        ],
+        "dependency_lock_evidence": {
+          "coordinate": "artifact://custos/toolkit-rc/0.1.0rc11/dependencies/toolkit-rc-dependency-locks.json@sha256:528923f4e7ddf9b394c0b7bf4fd27b0f3e68ac996e72c8cdd1b458918229122f",
+          "sha256": "528923f4e7ddf9b394c0b7bf4fd27b0f3e68ac996e72c8cdd1b458918229122f",
+          "size_bytes": 5541
+        },
+        "distribution_name": "custos-strategy-toolkit-nautilus",
+        "nautilus_version": "2.0.0rc5+sodex.3",
+        "pre_import_verifier_receipt": {
+          "coordinate": "artifact://custos/toolkit-rc/0.1.0rc11/prerequisites/custos-strategy-contract-v1-producer-receipt.json@sha256:d98ed18a1e474ea2ade679ecd08fcdf00eef4221c2bcb47cf48fe12c18e070ce",
+          "sha256": "d98ed18a1e474ea2ade679ecd08fcdf00eef4221c2bcb47cf48fe12c18e070ce",
+          "size_bytes": 1761
+        },
+        "python_requires": ">=3.12,<3.13",
+        "role": "nautilus_wheel",
+        "sbom": {
+          "coordinate": "artifact://custos/toolkit-rc/0.1.0rc11/sbom/custos-strategy-toolkit-nautilus.cdx.json@sha256:c08a02f7df910027c7fc3e82065fe9dc1c1cf7d4ae13637771323eb905b3d436",
+          "sha256": "c08a02f7df910027c7fc3e82065fe9dc1c1cf7d4ae13637771323eb905b3d436",
+          "size_bytes": 3752
+        },
+        "sigstore_attestation": {
+          "coordinate": "artifact://custos/toolkit-rc/0.1.0rc11/attestations/toolkit-rc-provenance.sigstore.json@sha256:c02b1f9a875a78c97e814cbd2ae3c52350bce8ce530ff7f9fa2b2dd2a6afcb34",
+          "sha256": "c02b1f9a875a78c97e814cbd2ae3c52350bce8ce530ff7f9fa2b2dd2a6afcb34",
+          "size_bytes": 9792
+        },
+        "slsa_provenance": {
+          "coordinate": "artifact://custos/toolkit-rc/0.1.0rc11/provenance/toolkit-rc.intoto.json@sha256:2cdf4709db633b32004b793f277dd4c6b0ff189d0ab8cceb3ca14b97040c7b5a",
+          "sha256": "2cdf4709db633b32004b793f277dd4c6b0ff189d0ab8cceb3ca14b97040c7b5a",
+          "size_bytes": 3734
+        },
+        "source_commit": "10259ba57d1da6b5416e3288abae2fc80610ab22",
+        "source_repository": "https://github.com/the-alephain-guild/custos",
+        "toolkit_extraction_receipt": {
+          "coordinate": "artifact://custos/toolkit-rc/0.1.0rc11/prerequisites/strategy-toolkit-extraction-receipt-v1.json@sha256:0830b8fd6ec5528a61ea65f0545f0bea9b3320af1e054fbf808d16a60851434f",
+          "sha256": "0830b8fd6ec5528a61ea65f0545f0bea9b3320af1e054fbf808d16a60851434f",
+          "size_bytes": 5009
+        },
+        "toolkit_typing_closure_receipt": {
+          "coordinate": "artifact://custos/toolkit-rc/0.1.0rc11/prerequisites/strategy-toolkit-typing-closure-receipt-v1.json@sha256:ef4cdd223f97fb4f92de88cf575ad1794211a32bbc0df0e6f7780b286b999143",
+          "sha256": "ef4cdd223f97fb4f92de88cf575ad1794211a32bbc0df0e6f7780b286b999143",
+          "size_bytes": 2098
+        },
+        "top_level_modules": [
+          "custos_toolkit_nautilus"
+        ],
+        "version": "0.1.0rc11",
+        "wheel": {
+          "coordinate": "artifact://custos/toolkit-rc/0.1.0rc11/wheels/custos_strategy_toolkit_nautilus-0.1.0rc11-py3-none-any.whl@sha256:fe0a4170e21cfbb34fd46dc20bcdd2d970a06df5f09aaea64bf4d47411a26514",
+          "sha256": "fe0a4170e21cfbb34fd46dc20bcdd2d970a06df5f09aaea64bf4d47411a26514",
+          "size_bytes": 478967
+        }
+      }
+    ],
+    "overwrite_allowed": false,
+    "schema_version": 1
+  },
+  "toolkit_manifest_sha256": "f724b823848b3da30a8ec482fc7533c683420af5e1a967cc1bed89f0a44cc0b2"
+}

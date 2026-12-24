@@ -190,7 +190,8 @@ execution bar from silently trading a 60-second alert on the next bar, but
 does not make execution immediate. A future deployment must use a tested
 execution-bar cadence and latency budget, and its runtime must call the queue
 removal plus independently cancel orders and confirm venue flat. This source
-change is not part of the authorized rc10 wheel. No daemon delivery is wired yet.
+change ships in the authorized rc11 wheel and is absent from rc10. No daemon
+delivery is wired yet.
 
 Neither message shape creates a signed desired-state command. The signed
 deployment and local risk policy remain the authority for venue, account,
