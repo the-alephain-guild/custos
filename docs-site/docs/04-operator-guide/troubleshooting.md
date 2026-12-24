@@ -67,6 +67,8 @@ On testnet and live, spot and perpetual, the runner also compares the account th
 
 The key, signature and transport reasons of the table above can also appear here.
 
+A deployment that is started again, after a runner restart or a crash, may still have a position. When its account cannot be read, the attempts end after about four minutes. Each retry line (`durable_command_recovery_retry_scheduled`, or `engine_restart_credential_reading_retry_scheduled` after a crash) says when the last attempt is due and that nothing watches the positions after it. When the runner gives up, at once for the reasons that are not retried, it logs the error `deployment_given_up_positions_unwatched`. Go to the exchange then and handle open positions and orders there. A deployment without a UID meets this at the first start after an upgrade; see [upgrade paths](/release-governance/upgrade-paths#binance-deployments-that-name-no-account).
+
 ### What a refusal does
 
 A refusal for good is final: the command is refused, a crashed engine is quarantined instead of restarted, and a replacement stops the generation it was to replace before the refusal is signed, with the same key or a new one.

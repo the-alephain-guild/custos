@@ -209,8 +209,15 @@ become stricter for every strategy. Read these before upgrading:
   sub-account, its own UID. Before the engine starts, the runner asks Binance which account
   the key belongs to and refuses the deployment when it is another one. A deployment without
   the UID, or one whose account cannot be read, does not start. Sandbox and the offline lane
-  are not affected. See
-  [the Binance connector](https://custos.alephain.com/engines/binance).
+  are not affected. **Before you upgrade, close the positions of every Binance deployment that
+  names no UID and stop it.** The upgraded runner refuses it for good, and a position it still
+  has is then watched by nothing. See
+  [the Binance connector](https://custos.alephain.com/engines/binance) and
+  [upgrade paths](https://custos.alephain.com/release-governance/upgrade-paths).
+- **The log says when a deployment is given up.** A start after a restart or a crash that keeps
+  failing is tried for about four minutes. Each retry now says when the last attempt is due and
+  that nothing watches the deployment's positions after it. The end is an error of its own,
+  `deployment_given_up_positions_unwatched`.
 - **A Binance deployment reports its first equity together with its start.** The two are
   committed at once, so a deployment is never shown as started without an equity.
 - **Breaking: on Binance, `testnet` trades on Binance Demo Trading.** Orders, prices,

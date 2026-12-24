@@ -67,6 +67,8 @@ live 的 Binance USDT 永续引擎在三个时点之前，runner 会向 Binance 
 
 上表中 key、签名和网络类的原因也可能在这里出现。
 
+runner 重启或引擎崩溃之后重新启动的部署，可能还有持仓。读不到它的账户时，约四分钟后就不再尝试。每条重试日志（`durable_command_recovery_retry_scheduled`，崩溃后是 `engine_restart_credential_reading_retry_scheduled`）都写明最后一次尝试在多久以后，以及在那之后没有程序看着持仓。runner 放弃时会写一条错误日志 `deployment_given_up_positions_unwatched`；不会重试的原因，第一次就写。看到它时，请到交易所处理持仓和挂单。没有写 UID 的部署，在升级后第一次启动时就会遇到，见[升级路径](/release-governance/upgrade-paths#binance-deployments-that-name-no-account)。
+
 ### 被拒绝之后会怎样 {#what-a-refusal-does}
 
 确认拒绝是终局：这条指令被拒绝；崩溃的引擎被隔离而不再重启；替换无论用的是同一把 key 还是新 key，在签出拒绝之前都会先停掉它要替换的那一代。
