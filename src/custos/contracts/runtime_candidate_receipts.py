@@ -13,8 +13,10 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from types import MappingProxyType
 from typing import Any
 
 from custos.contracts.runtime_admission_inputs import (
@@ -354,10 +356,28 @@ class KeySigner:
     public_key_sha256: str
 
 
+# Role to key. Empty on purpose: no team key may sign an acceptance yet.
+NO_TEAM_SIGNERS: Mapping[str, KeySigner] = MappingProxyType({})
+
+
 def issuer_issue(
-    stated: dict[str, Any], signer: CertificateSigner | KeySigner, mismatch: str
+    stated: dict[str, Any],
+    signer: CertificateSigner | KeySigner,
+    mismatch: str,
+    *,
+    trusted_team_signers: Mapping[str, KeySigner] = NO_TEAM_SIGNERS,
 ) -> str | None:
-    """Compare the stated issuer with the proven signer. The statement alone proves nothing."""
+    """Compare the stated issuer with the proven signer. The statement alone proves nothing.
+
+    ``trusted_team_signers`` maps a role to the one reviewed key that may sign for it. It
+    is empty, and only the deployed acceptance can ever have an entry.
+    """
+    if stated["profile"] == "team_kms" and stated["role"] == DEPLOYED.name:
+        trusted = trusted_team_signers.get(DEPLOYED.name)
+        if trusted is None:
+            return "issuer_profile_not_trusted"
+        named = KeySigner(stated["signing_key_id"], stated["signing_public_key_sha256"])
+        return None if signer == trusted == named else mismatch
     if stated["profile"] not in TRUSTED_ISSUER_PROFILES:
         return "issuer_profile_not_trusted"
     if not isinstance(signer, CertificateSigner):

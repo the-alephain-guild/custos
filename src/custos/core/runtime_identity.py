@@ -15,13 +15,15 @@ The variable describes what this Runner is, in every mode. It is not the
 
 from __future__ import annotations
 
+import hashlib
 import importlib.metadata
+import json
 import re
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from custos.core.runtime_admission import RuntimeAdmission
+    from custos.core.runtime_admission import AdmissionDecision
 
 RUNTIME_IMAGE_DIGEST_ENV = "CUSTOS_RUNTIME_IMAGE_DIGEST"
 OCI_IMAGE = "oci_image"
@@ -37,6 +39,7 @@ _IMAGE_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _SOURCE_REVISION = re.compile(r"[0-9a-f]{40}")
 # PEP 440 characters, ASCII only, so its length is the same in characters and bytes.
 _ENGINE_VERSION = re.compile(r"[0-9A-Za-z.+!_-]{1,64}")
+NOT_ADMITTED = frozenset({"runtime_identity_not_admitted", "target_runtime_mismatch"})
 _REPUBLISH = "publish the capability again with this runtime, then restart the runner"
 
 
@@ -174,9 +177,13 @@ def require_declared_runtime(
     manifest: Mapping[str, Any],
     observed: Mapping[str, Any],
     *,
-    admission: RuntimeAdmission | None,
+    admission: AdmissionDecision | None,
 ) -> None:
-    """Refuse to start unless the capability declares the runtime running now."""
+    """Refuse to start unless the capability declares the runtime running now.
+
+    With an admission the capability also has to be the one that was admitted. A refusal with
+    one of ``NOT_ADMITTED`` is about the admission alone, and closes nothing but live.
+    """
 
     if "runtime" not in manifest:
         raise RuntimeIdentityError(
@@ -192,10 +199,27 @@ def require_declared_runtime(
         )
     if admission is not None and (
         declared["distribution"] != OCI_IMAGE
-        or declared["image_digest"] != admission.image_digest
+        or declared["image_digest"] != admission.candidate_digest
         or declared["source_revision"] != admission.source_revision
     ):
         raise RuntimeIdentityError(
             "runtime_identity_not_admitted",
             "live requires the capability to declare the admitted image digest and revision",
         )
+    if admission is not None and capability_contract_digest(manifest) != admission.contract_digest:
+        raise RuntimeIdentityError(
+            "target_runtime_mismatch",
+            "live requires the capability to promise what the admitted one promised",
+        )
+
+
+def capability_contract_digest(manifest: Mapping[str, Any]) -> str:
+    """What a capability promises, without who runs it or which instances it is bound to."""
+
+    contract = {
+        name: value
+        for name, value in manifest.items()
+        if name not in ("agent_version", "runtime") and not name.endswith("_scope_bindings")
+    }
+    canonical = json.dumps(contract, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
