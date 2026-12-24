@@ -362,6 +362,8 @@ class _NodeRuntime:
     reconciliation_enabled: bool
     recovered_opening_fact_bridge: RunnerFactEventBridge | None = None
     seen: _SeenOfRun = field(default_factory=_SeenOfRun)
+    # Orders wait for a signed opening release, and a restart is settled with the account.
+    opens_under_release: bool = False
 
     @property
     def is_running(self) -> bool:
@@ -2179,6 +2181,9 @@ class NtTradingNodeHost:
             portfolio=portfolio,
             strategies=(strategy,),
             reconciliation_enabled=reconciliation,
+            opens_under_release=self._opens_under_release(
+                spec, trading_mode, runner_safety_boundary
+            ),
         )
         self._start_order_watch(deployment_instance_id, order_watch)
         self._start_standing_reports(deployment_instance_id)
@@ -4457,6 +4462,17 @@ class NtTradingNodeHost:
         runtime = self._active_nodes.get(deployment_instance_id)
         return runtime is not None and not runtime.task.done()
 
+    def _opens_under_release(
+        self, spec: Mapping[str, Any], trading_mode: str, boundary: object
+    ) -> bool:
+        """Whether this run sends no order before its signed release, and could be settled
+        with its account and taken over after a restart."""
+        return (
+            takes_a_position_over(spec, trading_mode)
+            and self._state_store is not None
+            and getattr(boundary, "platform_opening_gate", None) is not None
+        )
+
     async def wait_ready(
         self,
         authority: EngineLifecycleAuthority,
@@ -4464,10 +4480,6 @@ class NtTradingNodeHost:
         timeout_secs: float,
     ) -> EngineReadyReceipt:
         instance_id = str(authority.deployment_instance_id)
-        if authority.trading_mode == "live" and instance_id not in self._papertrade_runtimes:
-            raise RuntimeError(
-                "live readiness remains fail closed until engine supervision is complete"
-            )
         deadline = asyncio.get_running_loop().time() + timeout_secs
         while asyncio.get_running_loop().time() < deadline:
             if self._lifecycle_authorities.get(instance_id) != authority:
@@ -4475,6 +4487,15 @@ class NtTradingNodeHost:
             runtime = self._active_nodes.get(instance_id)
             if runtime is None:
                 raise RuntimeError("engine task exited before readiness")
+            if (
+                authority.trading_mode == "live"
+                and instance_id not in self._papertrade_runtimes
+                and not runtime.opens_under_release
+            ):
+                raise RuntimeError(
+                    "live is closed for a deployment that no opening release holds back "
+                    "or that could not take its position over after a restart"
+                )
             checks = await self._readiness_checks(authority, runtime)
             if checks.ready:
                 runtime.seen.ready = True

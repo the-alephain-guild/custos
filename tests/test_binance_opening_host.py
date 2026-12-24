@@ -526,6 +526,28 @@ async def test_a_replacement_process_must_prove_every_dimension(released_account
     await second.stop(instance)
 
 
+async def test_a_run_that_could_be_taken_over_opens_under_a_release(released_account):
+    host = await released_account.host()
+    instance = released_account.spec["deployment_instance_id"]
+
+    assert host._active_nodes[instance].opens_under_release
+    await host.stop(instance)
+
+
+def test_only_a_binance_perpetual_run_with_a_store_and_a_gate_opens_under_a_release():
+    gated = SimpleNamespace(platform_opening_gate=object())
+    ungated = SimpleNamespace(platform_opening_gate=None)
+    perpetual = {"connector": "binance_perpetual"}
+    with_store = host_module.NtTradingNodeHost(state_store=object())
+
+    assert with_store._opens_under_release(perpetual, "live", gated)
+    assert not with_store._opens_under_release({"connector": "binance"}, "live", gated)
+    assert not with_store._opens_under_release({"connector": "okx_perpetual"}, "live", gated)
+    assert not with_store._opens_under_release(perpetual, "live", ungated)
+    assert not with_store._opens_under_release(perpetual, "live", None)
+    assert not host_module.NtTradingNodeHost()._opens_under_release(perpetual, "live", gated)
+
+
 async def test_nothing_leaves_the_node_until_the_takeover_is_over(released_account):
     """A cancel too: what the strategy would withdraw is the stop of the position it found."""
     subject = released_account
