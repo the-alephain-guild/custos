@@ -54,9 +54,25 @@ REFUSAL_PENDING_STOP_DDL = """
       updated_at_ns INTEGER NOT NULL
     )
 """
-# Tables added to the runner state after the opening extensions, by DDL. A store
-# written before one of them existed is upgraded in place by creating it.
-RUNNER_STATE_EXTENSION_DDL = {REFUSAL_PENDING_STOP_TABLE: REFUSAL_PENDING_STOP_DDL}
+# The name the engine gave a deployment's strategy. It is part of the id of every position
+# of that strategy, so a fill learned before the engine runs can be booked under that id.
+ENGINE_STRATEGY_TABLE = "runner_engine_strategy"
+ENGINE_STRATEGY_DDL = """
+    CREATE TABLE IF NOT EXISTS runner_engine_strategy (
+      deployment_instance_id TEXT PRIMARY KEY,
+      strategy_id TEXT NOT NULL,
+      recorded_at_ns INTEGER NOT NULL
+    )
+"""
+# Tables added to the runner state after the opening extensions, by DDL, oldest release
+# first. A store written before one of them existed is upgraded in place by creating it.
+RUNNER_STATE_EXTENSION_STEPS = (
+    {REFUSAL_PENDING_STOP_TABLE: REFUSAL_PENDING_STOP_DDL},
+    {ENGINE_STRATEGY_TABLE: ENGINE_STRATEGY_DDL},
+)
+RUNNER_STATE_EXTENSION_DDL = {
+    table: ddl for step in RUNNER_STATE_EXTENSION_STEPS for table, ddl in step.items()
+}
 
 PLATFORM_STATE_TABLES = (
     frozenset(

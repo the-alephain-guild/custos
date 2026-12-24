@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from custos.core.local_runtime_state import RuntimeStoreIdentity
     from custos.core.okx_ledger_binding import OkxLedgerAccountBinding, OkxLedgerObservationOwner
     from custos.core.platform_process_fence import PlatformProcessLease
+    from custos.core.takeover_state import TakeoverBooks
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -6239,6 +6240,18 @@ class RunnerStateStore:
         from custos.core.opening_release_state import released_generation
 
         return await asyncio.to_thread(released_generation, self, deployment_instance_id)
+
+    async def load_takeover_books(self, deployment_instance_id: UUID) -> TakeoverBooks:
+        """What this deployment last recorded of its orders and its position."""
+        from custos.core.takeover_state import load_books
+
+        return await asyncio.to_thread(load_books, self._outbox, deployment_instance_id)
+
+    def remember_engine_strategy_sync(self, deployment_instance_id: UUID, strategy_id: str) -> None:
+        """Keep the name the engine gave this deployment's strategy."""
+        from custos.core.takeover_state import remember_engine_strategy
+
+        remember_engine_strategy(self._outbox, deployment_instance_id, strategy_id)
 
     async def has_opening_release_history(self, deployment_instance_id):
         from custos.core.opening_release_state import has_acknowledgement

@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
+from custos.core.engine_lifecycle import takes_a_position_over
 from custos.core.engine_protocol import (
     ActivatedEngineArtifactV1,
     ConnectivityState,
@@ -124,6 +125,7 @@ from custos.engines.nautilus.order_watch import OrderIssue, OrderWatch
 from custos.engines.nautilus.papertrade_platform_opening import (
     PapertradeClosedOpening,
     PapertradeTargetCredentialInvalid,
+    registered_native_strategy_id,
 )
 from custos.engines.nautilus.platform_account_identity import PlatformExecutionProcessFence
 from custos.engines.nautilus.portfolio_snapshot import (
@@ -535,6 +537,11 @@ def _cached_order(cache, client_order_id: str):
     from nautilus_trader.model import ClientOrderId
 
     return cache.order(ClientOrderId(client_order_id))
+
+
+def _order_is_closed(cache, client_order_id: str) -> bool:
+    order = _cached_order(cache, client_order_id)
+    return order is not None and bool(order.is_closed)
 
 
 def _base_fill_quantity(cache, instrument_id: str, quantity: str) -> str:
@@ -2048,6 +2055,14 @@ class NtTradingNodeHost:
             self._dust_at_stop.pop(deployment_instance_id, None)
             self._stopped_unread.discard(deployment_instance_id)
             node.add_strategy(strategy)
+            if self._state_store is not None and takes_a_position_over(spec, trading_mode):
+                # The engine names a position after the strategy, and gives the strategy its
+                # full name only now. Kept before the run, so that a first fill missed while
+                # the runner was down can still be booked under the position it made.
+                self._state_store.remember_engine_strategy_sync(
+                    lifecycle_authority.deployment_instance_id,
+                    registered_native_strategy_id(strategy),
+                )
             # Captured before the run: run_async moves the node into the awaitable, and
             # reaching for these through the node afterwards raises.
             handle, cache, portfolio = node.handle(), node.cache, node.portfolio
@@ -2239,6 +2254,7 @@ class NtTradingNodeHost:
                     if runner_safety_boundary is not None
                     else None
                 ),
+                order_is_closed=lambda order_id: _order_is_closed(cache, order_id),
                 runtime_log_emitter=RunnerRuntimeLogEmitter(
                     emitter=self._runner_fact_emitter,
                     capability=self._capability_receipt,

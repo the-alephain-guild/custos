@@ -1213,6 +1213,38 @@ async def test_the_node_holder_carries_its_generation_while_a_platform_lease_is_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("trading_mode", ["testnet", "sandbox"])
+async def test_the_strategys_engine_name_is_kept_before_it_can_trade(
+    monkeypatch, trading_mode: str
+) -> None:
+    """A first fill missed while the runner is down is booked under a position of that name."""
+    monkeypatch.setattr(nautilus_host, "LiveNode", FakeLiveNodeType)
+    kept: list[tuple[object, str, bool]] = []
+    strategies: list[object] = []
+
+    def name(strategy: object) -> str:
+        strategies.append(strategy)
+        return "TripleFilter-000"
+
+    def remember(instance: UUID, strategy_id: str) -> None:
+        kept.append((instance, strategy_id, label in host._active_nodes))
+
+    monkeypatch.setattr(nautilus_host, "registered_native_strategy_id", name)
+    host = NtTradingNodeHost()
+    host._state_store = SimpleNamespace(remember_engine_strategy_sync=remember)
+    label = _deployment_instance_id("engine-name")
+    await host.deploy(_spec("engine-name", trading_mode=trading_mode), _credential(), _Artifact())
+    try:
+        if trading_mode == "sandbox":
+            assert kept == []
+        else:
+            assert kept == [(UUID(label), "TripleFilter-000", False)]
+            assert strategies == list(host._active_nodes[label].strategies)
+    finally:
+        await host.stop(label)
+
+
+@pytest.mark.asyncio
 async def test_an_occupied_refusal_from_the_host_is_final_and_spends_no_restart(
     monkeypatch,
 ) -> None:

@@ -396,6 +396,70 @@ def strategy_signal_metadata(
     return strategy_version, timeframe
 
 
+def execution_fill_event_id(
+    authority: RunnerFactAuthority, venue: str, instrument: str, trade_id: str
+) -> UUID:
+    """The identity of a trade's fact. It keeps the trade from being signed twice."""
+    return _scoped_event_id(authority, "execution_fill", venue, instrument, trade_id)
+
+
+def order_fill_facts(
+    authority: RunnerFactAuthority,
+    *,
+    venue: str,
+    currency: str,
+    trade_id: str,
+    client_order_id: str | None,
+    venue_order_id: str,
+    instrument: str,
+    side: str,
+    quantity: str,
+    price: str,
+    average_price: str,
+    fee: str,
+    fee_currency: str,
+    order_type: str,
+    liquidity: str,
+    occurred_at: str,
+) -> tuple[dict[str, Any], ...]:
+    """The three facts of one trade, whichever way the runner learned of it."""
+    fill_id = _scoped_event_id(authority, "fill_identity", venue, instrument, trade_id)
+    return (
+        execution_fill(
+            event_id=execution_fill_event_id(authority, venue, instrument, trade_id),
+            venue=venue,
+            venue_trade_id=trade_id,
+            client_order_id=client_order_id,
+            venue_order_id=venue_order_id,
+            instrument=instrument,
+            side=side,
+            quantity=quantity,
+            price=price,
+            fee=fee,
+            fee_currency=fee_currency,
+            currency=currency,
+            occurred_at=occurred_at,
+        ),
+        settlement_fill(
+            event_id=_scoped_event_id(authority, "settlement_fill", venue, instrument, trade_id),
+            fill_id=fill_id,
+            order_type=order_type,
+            category=liquidity,
+            price=price,
+            avg_fill_price=average_price,
+            currency=currency,
+            filled_at=occurred_at,
+        ),
+        settlement_fee(
+            event_id=_scoped_event_id(authority, "settlement_fee", venue, instrument, trade_id),
+            fill_id=fill_id,
+            amount=fee,
+            currency=fee_currency,
+            assessed_at=occurred_at,
+        ),
+    )
+
+
 class RunnerFactEventBridge:
     """Synchronously commits execution events to SQLite before returning."""
 
@@ -407,6 +471,7 @@ class RunnerFactEventBridge:
         runtime_log_emitter: RunnerRuntimeLogPort | None = None,
         quantity_to_base: Callable[[str, str], str] | None = None,
         order_reduces_exposure: Callable[[str], bool | None] | None = None,
+        order_is_closed: Callable[[str], bool] | None = None,
     ) -> None:
         self._emitter = emitter
         self._deployment = deployment
@@ -414,6 +479,7 @@ class RunnerFactEventBridge:
         # The submission gate's verdict on each order it let out. Without it the
         # reduce-only flag is the only evidence, and a spot venue refuses that flag.
         self._order_reduces_exposure = order_reduces_exposure
+        self._order_is_closed = order_is_closed
         self._runtime_log_emitter = runtime_log_emitter
         self._order_directions: dict[str, str] = {}
         self._order_roles: dict[str, str] = {}
@@ -477,6 +543,25 @@ class RunnerFactEventBridge:
         if event_name != "OrderFilled":
             return
         self._emit_order_fill(event)
+        self._release_if_filled(client_order_id)
+
+    def _release_if_filled(self, client_order_id: str) -> None:
+        """Let go of an order whose last unit traded, as of one that was cancelled.
+
+        A restart asks the venue about every order that is still held, and the venue does not
+        keep old ones for ever.
+        """
+        if not client_order_id or self._order_is_closed is None:
+            return
+        try:
+            if self._order_is_closed(client_order_id):
+                self._release_order(client_order_id)
+        except Exception as exc:  # noqa: BLE001 - the fill is signed; holding on is harmless
+            _log.warning(
+                "runner_fact_filled_order_not_released",
+                client_order_id=client_order_id,
+                error_type=type(exc).__name__,
+            )
 
     def recovered_opening_facts(self, event: Any) -> tuple[dict[str, Any], ...]:
         """Build facts for a fill matched to the original reservation and Native journal."""
@@ -521,46 +606,23 @@ class RunnerFactEventBridge:
         quantity = str(data.get("last_qty") or "")
         if self._quantity_to_base is not None:
             quantity = self._quantity_to_base(instrument, quantity)
-        fill_id = _scoped_event_id(authority, "fill_identity", venue, instrument, stable_trade_id)
-        return (
-            execution_fill(
-                event_id=_scoped_event_id(
-                    authority, "execution_fill", venue, instrument, stable_trade_id
-                ),
-                venue=venue,
-                venue_trade_id=stable_trade_id,
-                client_order_id=client_order_id,
-                venue_order_id=venue_order_id,
-                instrument=instrument,
-                side=str(data.get("order_side") or ""),
-                quantity=quantity,
-                price=str(data.get("last_px") or ""),
-                fee=fee_amount,
-                fee_currency=fee_currency,
-                currency=currency,
-                occurred_at=occurred_at,
-            ),
-            settlement_fill(
-                event_id=_scoped_event_id(
-                    authority, "settlement_fill", venue, instrument, stable_trade_id
-                ),
-                fill_id=fill_id,
-                order_type=str(data.get("order_type") or "unknown"),
-                category=str(data.get("liquidity_side") or "execution"),
-                price=str(data.get("last_px") or ""),
-                avg_fill_price=str(data.get("avg_px") or data.get("last_px") or ""),
-                currency=currency,
-                filled_at=occurred_at,
-            ),
-            settlement_fee(
-                event_id=_scoped_event_id(
-                    authority, "settlement_fee", venue, instrument, stable_trade_id
-                ),
-                fill_id=fill_id,
-                amount=fee_amount,
-                currency=fee_currency,
-                assessed_at=occurred_at,
-            ),
+        return order_fill_facts(
+            authority,
+            venue=venue,
+            currency=currency,
+            trade_id=stable_trade_id,
+            client_order_id=client_order_id,
+            venue_order_id=venue_order_id,
+            instrument=instrument,
+            side=str(data.get("order_side") or ""),
+            quantity=quantity,
+            price=str(data.get("last_px") or ""),
+            average_price=str(data.get("avg_px") or data.get("last_px") or ""),
+            fee=fee_amount,
+            fee_currency=fee_currency,
+            order_type=str(data.get("order_type") or "unknown"),
+            liquidity=str(data.get("liquidity_side") or "execution"),
+            occurred_at=occurred_at,
         )
 
     def _on_order_initialized(self, event: Any) -> None:

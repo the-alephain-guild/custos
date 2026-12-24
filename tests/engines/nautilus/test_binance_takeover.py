@@ -24,8 +24,8 @@ from custos.engines.nautilus.binance_takeover import (
 
 D = Decimal
 BTC = "BTCUSDT"
-STOP = RecordedOrder("stop-1", BTC, "sell", D(0))
-ENTRY = RecordedOrder("entry-1", BTC, "buy", D(0))
+STOP = RecordedOrder("stop-1", BTC, "sell")
+ENTRY = RecordedOrder("entry-1", BTC, "buy")
 RESTING = OrderOutcome("resting")
 
 
@@ -123,7 +123,7 @@ def test_a_stop_that_filled_while_the_runner_was_down_is_reported_and_explains_t
 
 def test_only_the_fills_not_yet_booked_are_reported():
     trades = (VenueTrade("7", "sell", D("0.004")), VenueTrade("8", "sell", D("0.006")))
-    known = record(RecordedLot(BTC, "buy", D("0.006")), orders=(replace(STOP, filled=D("0.004")),))
+    known = record(RecordedLot(BTC, "buy", D("0.006")), orders=(STOP,))
     decision = decide(
         known,
         account("0", orders=()),
@@ -170,15 +170,26 @@ def test_an_order_whose_end_cannot_be_shown_is_an_incomplete_backfill(outcome):
     assert decision.missed == ()
 
 
-def test_a_fill_the_venue_does_not_show_is_an_incomplete_backfill():
-    known = record(orders=(replace(STOP, filled=D("0.004")),))
-    assert decide(known, account()).code == "backfill_incomplete"
+def test_a_booked_fill_the_venue_does_not_show_leaves_the_position_unexplained():
+    known = record(RecordedLot(BTC, "buy", D("0.006")))
+    assert codes(decide(known, account())) == [("position_mismatch", BTC)]
 
 
-def test_a_booked_trade_the_order_never_counted_is_an_incomplete_backfill():
-    outcome = filled("0.010", VenueTrade("7", "sell", D("0.010")))
-    decision = decide(record(), account("0", orders=()), {"stop-1": outcome}, booked={"7"})
-    assert decision.code == "backfill_incomplete"
+def test_an_order_whose_end_was_reported_may_be_forgotten_by_the_venue():
+    ended = replace(STOP, released=True)
+    assert decide(
+        record(orders=(ended,)), account(orders=()), {"stop-1": OrderOutcome("unknown")}
+    ).accepted
+    # Not looked up is not the same as not known.
+    assert decide(record(orders=(ended,)), account(orders=()), {}).code == "backfill_incomplete"
+
+
+def test_a_late_fill_of_an_order_whose_end_was_reported_is_booked():
+    ended = replace(STOP, released=True)
+    late = filled("0.004", VenueTrade("7", "sell", D("0.004")))
+    decision = decide(record(orders=(ended,)), account("0.006", orders=()), {"stop-1": late})
+    assert decision.accepted
+    assert [item.order for item in decision.missed] == [ended]
 
 
 @pytest.mark.parametrize(
@@ -251,7 +262,7 @@ def test_a_deployment_must_trade_exactly_one_instrument(symbols):
     "known",
     [
         record(RecordedLot("ETHUSDT", "buy", D(1)), RecordedLot(BTC, "buy", D("0.01"))),
-        record(orders=(STOP, RecordedOrder("eth-1", "ETHUSDT", "buy", D(0)))),
+        record(orders=(STOP, RecordedOrder("eth-1", "ETHUSDT", "buy"))),
     ],
 )
 def test_a_record_outside_the_instrument_is_unsupported(known):
@@ -311,8 +322,7 @@ def test_findings_never_come_with_fills_to_book():
         lambda: VenueTrade("1", "BUY", D(1)),
         lambda: VenueTrade("1", "buy", D(0)),
         lambda: RecordedLot(BTC, "buy", D(-1)),
-        lambda: RecordedOrder("a", BTC, "long", D(0)),
-        lambda: RecordedOrder("a", BTC, "buy", D(-1)),
+        lambda: RecordedOrder("a", BTC, "long"),
         lambda: OrderOutcome("over", D(-1)),
         lambda: OrderOutcome("gone"),
         lambda: OrderOutcome("over", D(2), (VenueTrade("1", "buy", D(1)),) * 2),

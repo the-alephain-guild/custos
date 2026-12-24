@@ -96,6 +96,8 @@ async def deployed(monkeypatch, runtime, spec, uids, venue, fence=None):
 
     strategy = Strategy(spec)
     strategy.submitted = []
+    # The double is no engine strategy, which is what has the name.
+    monkeypatch.setattr(host_module, "registered_native_strategy_id", lambda _: "Double-000")
     await host.deploy(spec, _credential(), _Artifact(strategy=strategy))
     provider = host._opening_inventory_providers[spec["deployment_instance_id"]]
     if not isinstance(provider, InventoryUnavailable):

@@ -59,6 +59,7 @@ from custos.contracts.crucible_runner_safety_policy import (
 from custos.core.credential_resolver import VaultRunnerCredentialResolverV1
 from custos.core.engine_lifecycle import (
     EngineLifecycleSupervisor,
+    PositionTakeover,
     VenueCredentialRestrictionsCheck,
 )
 from custos.core.engine_protocol import (
@@ -609,6 +610,51 @@ def _venue_account_uids(engine: str, venue_proxy: VenueProxy | None) -> BinanceA
     return BinanceAccountUids(proxy=venue_proxy)
 
 
+_TAKEOVER_REST_LIMITS: Final = {
+    "connect_secs": 5.0,
+    "read_secs": 10.0,
+    "total_secs": 15.0,
+    "receive_window_ms": 5_000,
+}
+
+
+def _position_takeover(
+    engine: str,
+    *,
+    state_store: Any,
+    capability: RunnerCapabilityReceipt | None,
+    fact_emitter: Any,
+    venue_proxy: VenueProxy | None,
+) -> PositionTakeover | None:
+    """What settles a released deployment's books with its account before it starts again.
+
+    None where nothing can be signed or no real venue is reached; the lifecycle then refuses
+    to start such a deployment again.
+    """
+
+    if engine != "nautilus" or capability is None or fact_emitter is None:
+        return None
+    from custos.engines.nautilus.binance_account_reader import BinanceAccountReader
+    from custos.engines.nautilus.binance_position_takeover import BinancePositionTakeover
+    from custos.engines.nautilus.binance_rest import BinanceRestClient, RestLimits
+
+    def reader(trading_mode: str, credential: Mapping[str, Any]) -> BinanceAccountReader:
+        client = BinanceRestClient(
+            trading_mode=trading_mode,
+            credential=credential,
+            limits=RestLimits(**_TAKEOVER_REST_LIMITS),
+            proxy=venue_proxy,
+        )
+        return BinanceAccountReader(client.reads())
+
+    return BinancePositionTakeover(
+        store=state_store,
+        emitter=fact_emitter,
+        authority_for=partial(_runner_fact_authority, capability),
+        reader_for=reader,
+    )
+
+
 def _build_engine_lifecycle(
     *,
     engine: str,
@@ -617,6 +663,7 @@ def _build_engine_lifecycle(
     live_admission: LiveAdmission,
     venue_proxy: VenueProxy | None,
     venue_account_uids: BinanceAccountUids | None = None,
+    position_takeover: PositionTakeover | None = None,
 ) -> EngineLifecycleSupervisor:
     return EngineLifecycleSupervisor(
         engine=host,
@@ -627,6 +674,7 @@ def _build_engine_lifecycle(
         venue_account_identity=(
             venue_account_uids.require if venue_account_uids is not None else None
         ),
+        position_takeover=position_takeover,
     )
 
 
@@ -665,6 +713,13 @@ def _compose_host_and_lifecycle(
         live_admission=live_admission,
         venue_proxy=venue_proxy,
         venue_account_uids=venue_account_uids,
+        position_takeover=_position_takeover(
+            engine,
+            state_store=state_store,
+            capability=host_options.get("capability_receipt"),
+            fact_emitter=host_options.get("fact_emitter"),
+            venue_proxy=venue_proxy,
+        ),
     )
     return host, lifecycle
 

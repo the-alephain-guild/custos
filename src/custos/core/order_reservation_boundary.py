@@ -109,6 +109,16 @@ class OrderSemantics(Protocol):
     def event_side(self, event: Any) -> str | None: ...
 
 
+def fill_source_id(source_kind: str, source_id: object) -> str:
+    """The identity a fill is booked under: the venue's trade, whatever event carried it."""
+    digest = hashlib.sha256(str(source_id).encode("utf-8")).hexdigest()
+    return f"fill-source-v1:{source_kind}:{digest}"
+
+
+def reservation_event_id(runtime_id: UUID, action: str, source_id: object, subject: str) -> str:
+    return f"runner-order-reservation:{runtime_id}:{action}:{source_id}:{subject}"
+
+
 class RunnerRiskIncreaseFrozenError(RuntimeError):
     """The local fallback breaker intentionally refused new exposure."""
 
@@ -947,11 +957,8 @@ class RunnerReservationBoundary:
             # Venue executions survive reconstruction of the engine event envelope.
             trade_id = data.get("trade_id") or getattr(event, "trade_id", None)
             if trade_id or stable_event_id is not None:
-                source_kind = "venue" if trade_id else "engine"
-                source_id = trade_id or stable_event_id
-                stable_event_id = (
-                    f"fill-source-v1:{source_kind}:"
-                    + hashlib.sha256(str(source_id).encode("utf-8")).hexdigest()
+                stable_event_id = fill_source_id(
+                    "venue" if trade_id else "engine", trade_id or stable_event_id
                 )
         if stable_event_id is None:
             raise RuntimeError(f"{event_name} has no stable event identity")
@@ -1322,7 +1329,7 @@ class RunnerReservationBoundary:
         return self._semantics
 
     def _event_id(self, action: str, source_id: Any, client_order_id: str) -> str:
-        return f"runner-order-reservation:{self._runtime_id}:{action}:{source_id}:{client_order_id}"
+        return reservation_event_id(self._runtime_id, action, source_id, client_order_id)
 
     @staticmethod
     def _event_data(event: Any) -> dict[str, Any]:

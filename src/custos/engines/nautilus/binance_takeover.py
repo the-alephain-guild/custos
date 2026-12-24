@@ -11,7 +11,7 @@ account moved while it was being read, so the caller reads it again.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal, Inexact, localcontext
 from typing import Literal
 
@@ -94,10 +94,28 @@ class VenueAccount:
 
 
 @dataclass(frozen=True, slots=True)
+class VenueFill:
+    """One execution as the venue lists it."""
+
+    trade_id: int
+    order_id: int
+    side: Side
+    price: Decimal
+    quantity: Decimal
+    fee: Decimal
+    fee_asset: str
+    realized_pnl: Decimal
+    maker: bool
+    time_ms: int
+
+
+@dataclass(frozen=True, slots=True)
 class VenueTrade:
     trade_id: str
     side: Side
     quantity: Decimal
+    # What it takes to book the trade; the comparison itself does not look at it.
+    fill: VenueFill | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         _side(self.side)
@@ -120,6 +138,9 @@ class OrderOutcome:
     standing: Literal["resting", "over", "unknown"]
     filled: Decimal = Decimal(0)
     trades: tuple[VenueTrade, ...] = ()
+    # Of the order that filled, for booking.
+    order_type: str | None = field(default=None, compare=False)
+    quantity: Decimal | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         if self.standing not in ("resting", "over", "unknown"):
@@ -132,17 +153,19 @@ class OrderOutcome:
 
 @dataclass(frozen=True, slots=True)
 class RecordedOrder:
-    """An order this deployment placed and has not seen the end of."""
+    """An order this deployment placed.
+
+    ``released``: its end was reported, and it is kept only for a fill that comes late. Of
+    such an order the venue may have no record any more; of any other it must.
+    """
 
     venue_id: str
     symbol: str
     side: Side
-    filled: Decimal
+    released: bool = False
 
     def __post_init__(self) -> None:
         _side(self.side)
-        if _exact(self.filled, "recorded fill") < 0:
-            raise TakeoverInputError("recorded fill must not be negative")
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,6 +265,8 @@ def decide_takeover(
     missed: list[MissedTrade] = []
     for order in record.orders:
         outcome = outcomes.get(order.venue_id)
+        if outcome is not None and outcome.standing == "unknown" and order.released:
+            continue
         if outcome is None or outcome.standing == "unknown":
             found.append(Finding("backfill_incomplete", order.venue_id))
             continue
@@ -306,11 +331,7 @@ def _missed(
         return None
     if _total(trade.quantity for trade in outcome.trades) != outcome.filled:
         return None
-    known = [trade for trade in outcome.trades if is_recorded(order, trade)]
-    if _total(trade.quantity for trade in known) != order.filled:
-        return None
-    booked = {trade.trade_id for trade in known}
-    return [MissedTrade(order, trade) for trade in outcome.trades if trade.trade_id not in booked]
+    return [MissedTrade(order, trade) for trade in outcome.trades if not is_recorded(order, trade)]
 
 
 def check_after_start(
@@ -342,6 +363,7 @@ __all__ = [
     "TakeoverDecision",
     "TakeoverInputError",
     "VenueAccount",
+    "VenueFill",
     "VenueOpenOrder",
     "VenuePosition",
     "VenueTrade",

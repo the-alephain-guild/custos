@@ -37,6 +37,7 @@ from custos.engines.nautilus.binance_takeover import (
     Side,
     SymbolSettings,
     VenueAccount,
+    VenueFill,
     VenueOpenOrder,
     VenuePosition,
     VenueTrade,
@@ -141,20 +142,6 @@ class VenueConditionalOrder:
 class WorkingOrders:
     ordinary: tuple[VenueOrder, ...]
     conditional: tuple[VenueConditionalOrder, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class VenueFill:
-    trade_id: int
-    order_id: int
-    side: Side
-    price: Decimal
-    quantity: Decimal
-    fee: Decimal
-    fee_asset: str
-    realized_pnl: Decimal
-    maker: bool
-    time_ms: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -494,7 +481,9 @@ def _outcome(requests: _Requests, order: VenueOrder) -> OrderOutcome:
     return OrderOutcome(
         "resting" if order.resting else "over",
         order.filled,
-        tuple(VenueTrade(str(fill.trade_id), fill.side, fill.quantity) for fill in fills),
+        tuple(VenueTrade(str(fill.trade_id), fill.side, fill.quantity, fill) for fill in fills),
+        order_type=order.order_type,
+        quantity=order.quantity,
     )
 
 

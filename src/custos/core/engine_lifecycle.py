@@ -115,7 +115,7 @@ class EngineLifecycleRefused(EngineLifecycleError):
         return f"{self.refusal_kind}:{self.code.value}"
 
 
-def _takes_a_position_over(runtime_spec: Mapping[str, Any], trading_mode: str) -> bool:
+def takes_a_position_over(runtime_spec: Mapping[str, Any], trading_mode: str) -> bool:
     """Whether a restart of this deployment has to prove the account it goes on with."""
 
     return runtime_spec.get("connector") == "binance_perpetual" and trading_mode in {
@@ -136,6 +136,23 @@ class LiveAdmissionRefused(EngineLifecycleRefused):
 
     def __init__(self, code: str) -> None:
         super().__init__("live_admission_refused", code)
+
+
+class LiveTakeoverUnavailable(EngineLifecycleBlocked):
+    """The account could not be read, or kept changing. Nothing was written; ask again."""
+
+    def __init__(self, code: str, retry_after_secs: float | None = None) -> None:
+        super().__init__(f"live takeover reading unavailable: {code}")
+        self.code = _ClosedReasonCode(code)
+        self.retry_after_secs = retry_after_secs
+
+
+class PositionTakeover(Protocol):
+    """Settles the runner's books with the account before a released engine starts again."""
+
+    async def settle(
+        self, *, verified: Any, runtime_spec: Mapping[str, Any], credential: Mapping[str, Any]
+    ) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -366,6 +383,7 @@ class EngineLifecycleSupervisor:
         venue_credential_restrictions: VenueCredentialRestrictionsCheck | None = None,
         venue_account_identity: VenueAccountIdentityCheck | None = None,
         live_admission: LiveAdmission | None = None,
+        position_takeover: PositionTakeover | None = None,
     ) -> None:
         self._engine = engine
         self._store = state_store
@@ -378,6 +396,7 @@ class EngineLifecycleSupervisor:
         self._venue_account_identity = venue_account_identity
         # Without an admission every start of a live deployment is refused.
         self._live_admission = live_admission or not_admitted()
+        self._position_takeover = position_takeover
         self._sleep = sleep
         self._clock_ns = clock_ns
         # (instance, generation, fingerprint) -> a stop whose node already stopped
@@ -833,18 +852,28 @@ class EngineLifecycleSupervisor:
             artifact_policy_id=artifact_policy_id,
             restart_count=restart_count,
         )
-        return await self._start_with_budget(
-            delivery_id=delivery_id,
-            verified=verified,
-            authority=authority,
-            runtime_spec=runtime_spec,
-            credential=credential,
-            artifact=artifact,
-            artifact_activation_id=artifact_activation_id,
-            artifact_policy_id=artifact_policy_id,
-            restart_count=restart_count,
-            recovered_applied=True,
-        )
+        try:
+            return await self._start_with_budget(
+                delivery_id=delivery_id,
+                verified=verified,
+                authority=authority,
+                runtime_spec=runtime_spec,
+                credential=credential,
+                artifact=artifact,
+                artifact_activation_id=artifact_activation_id,
+                artifact_policy_id=artifact_policy_id,
+                restart_count=restart_count,
+                recovered_applied=True,
+            )
+        except LiveTakeoverRefused as refusal:
+            await self._give_up_restart(
+                delivery_id=delivery_id,
+                verified=verified,
+                reason_code=refusal.reason_code,
+                artifact_activation_id=artifact_activation_id,
+                artifact_policy_id=artifact_policy_id,
+            )
+            raise
 
     async def _start_with_budget(
         self,
@@ -874,6 +903,13 @@ class EngineLifecycleSupervisor:
                 delivery_id=delivery_id,
                 verified=verified,
                 lease_until_ns=self._lease_deadline_ns(),
+            )
+            # Before every attempt: a stop can fill while a start fails.
+            await self._settle_position(
+                delivery_id=delivery_id,
+                verified=verified,
+                runtime_spec=runtime_spec,
+                credential=credential,
             )
             handle: str | None = None
             self._started_here.add(str(authority.deployment_instance_id))
@@ -1189,13 +1225,66 @@ class EngineLifecycleSupervisor:
         its account anew; the same generation may still be started again.
         """
 
-        if not _takes_a_position_over(runtime_spec, str(verified.command.trading_mode)):
+        if not takes_a_position_over(runtime_spec, str(verified.command.trading_mode)):
             return
         released = await self._store.load_released_generation(
             verified.command.deployment_instance_id
         )
         if released is not None and verified.command.generation > released:
             raise LiveTakeoverRefused("new_generation_unsupported")
+
+    async def _settle_position(
+        self,
+        *,
+        delivery_id: str,
+        verified: Any,
+        runtime_spec: Mapping[str, Any],
+        credential: Mapping[str, Any],
+    ) -> None:
+        """Settle a released deployment's books with its account; raise only a final refusal.
+
+        A reading that could not be taken is repeated here, with the attempts and back-off of
+        a command delivery and the lease refreshed each time. It is no engine failure and
+        spends no restart; once the attempts are gone the refusal is final, because nobody
+        can say what the engine would start on.
+        """
+
+        command = verified.command
+        if not takes_a_position_over(runtime_spec, str(command.trading_mode)):
+            return
+        if await self._store.load_released_generation(command.deployment_instance_id) is None:
+            return  # It never traded: the opening release judges the account it starts on.
+        if self._position_takeover is None:
+            raise LiveTakeoverRefused("unsupported_takeover_scope")
+        policy = self._config.credential_read_policy
+        attempt = 0
+        while True:
+            attempt += 1
+            await self._store.record_in_progress_lease(
+                delivery_id=delivery_id, verified=verified, lease_until_ns=self._lease_deadline_ns()
+            )
+            try:
+                await self._position_takeover.settle(
+                    verified=verified, runtime_spec=runtime_spec, credential=credential
+                )
+                return
+            except LiveTakeoverUnavailable as unavailable:
+                fields = {
+                    "deployment_instance_id": str(command.deployment_instance_id),
+                    "generation": command.generation,
+                    "reason_code": unavailable.code.value,
+                    "attempt": attempt,
+                    "max_attempts": policy.max_deliver,
+                }
+                asked = unavailable.retry_after_secs or 0.0
+                # A venue that bans the address can ask for days. Nobody watches the position
+                # meanwhile, so past the policy's longest wait a person is told instead.
+                if attempt >= policy.max_deliver or asked > max(policy.backoff_seconds):
+                    log.error("live_takeover_reading_given_up", **fields, asked_to_wait_secs=asked)
+                    raise LiveTakeoverRefused("venue_snapshot_unavailable") from unavailable
+                delay = max(policy.backoff_for(attempt), asked)
+                log.warning("live_takeover_reading_retry_scheduled", **fields, retry_in_secs=delay)
+            await self._sleep(delay)
 
     async def _require_live_admission(self, verified: Any, entry: Entry) -> None:
         """Refuse a live start for good unless the runtime is admitted at this moment."""

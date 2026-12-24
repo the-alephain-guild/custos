@@ -25,6 +25,7 @@ from custos.engines.nautilus.binance_rest import (
 from custos.engines.nautilus.binance_takeover import (
     OrderOutcome,
     SymbolSettings,
+    VenueFill,
     VenueOpenOrder,
     VenuePosition,
     VenueTrade,
@@ -270,6 +271,24 @@ def test_an_order_that_ended_carries_its_trades(status) -> None:
 
     assert outcome(venue) == OrderOutcome(
         "over", D("0.010"), (VenueTrade("1", "buy", D("0.004")), VenueTrade("2", "buy", D("0.006")))
+    )
+
+
+def test_an_order_carries_what_it_takes_to_book_its_trades() -> None:
+    venue = Venue(order=order(), userTrades=[trade(1, "0.010")])
+    found = outcome(venue)
+    assert (found.order_type, found.quantity) == ("LIMIT", D("0.010"))
+    assert found.trades[0].fill == VenueFill(
+        trade_id=1,
+        order_id=77,
+        side="buy",
+        price=D("99.50"),
+        quantity=D("0.010"),
+        fee=D("0.0004"),
+        fee_asset="USDT",
+        realized_pnl=D("-0.10"),
+        maker=False,
+        time_ms=MADE + 5,
     )
 
 

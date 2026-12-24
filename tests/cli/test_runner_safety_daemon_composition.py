@@ -393,6 +393,9 @@ def test_a_daemon_without_live_keeps_a_process_wide_proxy_variable() -> None:
 
 
 class _LifecycleStoreForDaemon:
+    async def load_released_generation(self, _instance) -> None:
+        return None
+
     def __init__(self) -> None:
         from custos.core.engine_lifecycle import EngineLifecycleDurableState
 
@@ -540,7 +543,7 @@ class _RecordingHost(_LiveCapableHost):
     pass
 
 
-def _compose(monkeypatch, environ: dict, *, live: bool):
+def _compose(monkeypatch, environ: dict, *, live: bool, **host_options):
     import custos.cli._daemon as daemon
     import custos.engines.nautilus.binance_key_restrictions as restrictions
 
@@ -564,8 +567,41 @@ def _compose(monkeypatch, environ: dict, *, live: bool):
         live_admission=SimpleNamespace(decision=SimpleNamespace(accepted=live)),
         state_store=_LifecycleStoreForDaemon(),
         fact_emitter="emitter",
+        **host_options,
     )
     return host, lifecycle, seen
+
+
+def test_a_released_deployment_is_settled_through_the_same_proxy(monkeypatch) -> None:
+    from custos.engines.nautilus import binance_position_takeover, binance_rest
+
+    built: list[dict[str, object]] = []
+    client = binance_rest.BinanceRestClient
+
+    def rest_client(**options: object) -> object:
+        built.append(options)
+        return client(**options)
+
+    monkeypatch.setattr(binance_rest, "BinanceRestClient", rest_client)
+    _, lifecycle, seen = _compose(
+        monkeypatch,
+        {"CUSTOS_VENUE_PROXY_URL": "http://proxy.example:3128"},
+        live=True,
+        capability_receipt=object(),
+    )
+    takeover = lifecycle._position_takeover
+    assert type(takeover) is binance_position_takeover.BinancePositionTakeover
+    assert takeover._store is lifecycle._store
+    assert takeover._emitter == "emitter"
+    credential = {"api_key": "key", "api_secret": "secret"}
+    takeover._reader_for("live", credential)
+    assert built[0]["proxy"] is seen["host_proxy"]
+    assert (built[0]["trading_mode"], built[0]["credential"]) == ("live", credential)
+
+
+def test_without_an_identity_to_sign_as_no_released_deployment_goes_on(monkeypatch) -> None:
+    _, lifecycle, _ = _compose(monkeypatch, {}, live=True)
+    assert lifecycle._position_takeover is None
 
 
 def test_the_host_and_the_reading_take_the_one_proxy_the_daemon_read(monkeypatch) -> None:
