@@ -56,6 +56,7 @@ Files holding identity or credentials use `0600`; private directories use `0700`
 | `CUSTOS_DEVELOPMENT_LOCAL_NATS_URL` | Explicit loopback sandbox transport exception for the signed development path |
 | `CUSTOS_VENUE_PROXY_URL` | Forward proxy for all venue traffic; see below |
 | `CUSTOS_RUNTIME_IMAGE_DIGEST` | Index digest of the image this runner runs, declared in its capability; unset only from a source checkout. See [runtime identity](/operator-guide/production-preparation#runtime-identity) |
+| `CUSTOS_RUNTIME_PROMOTION_RECEIPT` / `CUSTOS_RUNTIME_PROMOTION_BUNDLE` / `CUSTOS_RUNTIME_SIGSTORE_TRUSTED_ROOT` / `CUSTOS_RUNTIME_ADMISSION_IMAGE_DIGEST` / `CUSTOS_RUNTIME_ADMISSION_SOURCE_REVISION` / `CUSTOS_RUNTIME_REVOCATION_LIST` / `CUSTOS_RUNTIME_REVOCATION_BUNDLE` | The seven inputs that open live, given together. See [runtime approval](/operator-guide/production-preparation#runtime-approval) |
 
 ### Venue proxy
 

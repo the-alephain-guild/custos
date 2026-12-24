@@ -51,13 +51,15 @@ RUNTIME_CANDIDATE_PUBLICATION_RECEIPT_PATH = (
     "docs/authority/external/custos/runtime-image-publication-receipt-v1.json"
 )
 RUNTIME_CANDIDATE_ACCEPTANCE_SCHEMA_PATH = (
-    "docs/gateway-contract/v1/runtime_candidate_acceptance_v1.schema.json"
+    "docs/gateway-contract/v1/runtime_candidate_acceptance_v2.schema.json"
 )
 RUNTIME_CANDIDATE_PROMOTION_SCHEMA_PATH = (
-    "docs/gateway-contract/v1/runtime_candidate_promotion_receipt_v1.schema.json"
+    "docs/gateway-contract/v1/runtime_candidate_promotion_receipt_v2.schema.json"
 )
 RUNTIME_CANDIDATE_PROMOTION_SOURCE = "scripts/runtime_candidate_promote.py"
 RUNTIME_CANDIDATE_PROMOTION_WORKFLOW = ".github/workflows/promote-runtime-candidate.yml"
+RUNTIME_APPROVAL_POLICY_PATH = "docs/authority/runtime-acceptance/approval-policy.json"
+RUNTIME_REVOCATION_ENTRIES_PATH = "docs/authority/runtime-admission/revocations.json"
 ENGINE_LIFECYCLE_RECEIPT_PATH = "docs/authority/receipts/custos-engine-lifecycle-v1-receipt.json"
 ENGINE_LIFECYCLE_SOURCE = "src/custos/core/engine_lifecycle.py"
 PORTFOLIO_SEMANTICS_RECEIPT_PATH = (
@@ -1053,7 +1055,7 @@ def verify_runner_fact_durable_state(manifest: dict[str, Any], errors: list[str]
 
 
 def verify_runtime_candidate_promotion(manifest: dict[str, Any], errors: list[str]) -> None:
-    """Keep unchanged-digest promotion fail closed until both owner receipts exist."""
+    """Keep unchanged-digest promotion fail closed until both acceptances exist."""
 
     paths = {
         "candidate publication receipt": RUNTIME_CANDIDATE_PUBLICATION_RECEIPT_PATH,
@@ -1061,6 +1063,8 @@ def verify_runtime_candidate_promotion(manifest: dict[str, Any], errors: list[st
         "promotion receipt schema": RUNTIME_CANDIDATE_PROMOTION_SCHEMA_PATH,
         "promotion runner": RUNTIME_CANDIDATE_PROMOTION_SOURCE,
         "promotion workflow": RUNTIME_CANDIDATE_PROMOTION_WORKFLOW,
+        "approval policy": RUNTIME_APPROVAL_POLICY_PATH,
+        "revocation entries": RUNTIME_REVOCATION_ENTRIES_PATH,
     }
     resolved = {name: resolve(path) for name, path in paths.items()}
     missing = [name for name, path in resolved.items() if not path.is_file()]
@@ -1096,14 +1100,13 @@ def verify_runtime_candidate_promotion(manifest: dict[str, Any], errors: list[st
 
     acceptance_schema = load_json(resolved["acceptance schema"])
     promotion_schema = load_json(resolved["promotion receipt schema"])
-    if acceptance_schema.get("title") != "RuntimeCandidateAcceptanceV1":
+    if acceptance_schema.get("title") != "RuntimeCandidateAcceptanceV2":
         errors.append("runtime candidate acceptance schema identity differs")
-    if promotion_schema.get("title") != "RuntimeCandidatePromotionReceiptV1":
+    if promotion_schema.get("title") != "RuntimeCandidatePromotionReceiptV2":
         errors.append("runtime candidate promotion receipt schema identity differs")
 
     runner_source = resolved["promotion runner"].read_text(encoding="utf-8")
     for marker in (
-        "class RuntimeCandidatePromotionError",
         "def promote_runtime_candidate(",
         '"PROMOTED_UNCHANGED"',
         '"system_production_ready": False',
@@ -1111,28 +1114,21 @@ def verify_runtime_candidate_promotion(manifest: dict[str, Any], errors: list[st
         if marker not in runner_source:
             errors.append(f"runtime candidate promotion runner lacks {marker!r}")
 
+    # The steps and their order are held by the tests of the workflow.
     workflow = resolved["promotion workflow"].read_text(encoding="utf-8")
     for marker in (
         "environment: v1-team-runtime-promotion",
         "id-token: write",
-        "python3 scripts/runtime_candidate_promote.py",
+        "python -m scripts.runtime_candidate_inputs",
+        "python -m scripts.runtime_acceptance_approval",
+        "python -m scripts.runtime_candidate_promote write",
+        "python -m scripts.runtime_candidate_promote check",
         "cosign verify ",
         "cosign sign-blob",
         "cosign verify-blob",
-        "runtime-candidate-deployed-round-trip-acceptance-v1.json",
-        "runtime-candidate-deployed-round-trip-acceptance-v1.sigstore.json",
-        "runtime-candidate-acceptance-v1.json",
-        "runtime-candidate-acceptance-v1.sigstore.json",
-        "https://github.com/tesseract-trading-ltd/crucible-rust/.github/workflows/accept-custos-runtime-candidate.yml@refs/heads/main",
-        "https://github.com/alchymia-labs/philosophers-stone/.github/workflows/custos-runtime-acceptance.yml@refs/heads/main",
-        "runtime-candidate-promotion-sha256-2e9081c14df31cac15112ba0a38100da94cb271a6bbaf7f9ad3c1096548c6753",
-        "CANDIDATE_DIGEST: sha256:2e9081c14df31cac15112ba0a38100da94cb271a6bbaf7f9ad3c1096548c6753",
-        "PUBLICATION_RECEIPT_SHA256: b7fca7c14deba4ad3b0566684a2bdad02fb2374102190dfb0e2fe4095ce51194",
     ):
         if marker not in workflow:
             errors.append(f"runtime candidate promotion workflow lacks {marker!r}")
-    if workflow.count("cosign verify-blob") != 3:
-        errors.append("runtime candidate promotion must verify two owner receipts and its output")
     for forbidden in (
         "packages: write",
         "contents: write",
@@ -1141,8 +1137,7 @@ def verify_runtime_candidate_promotion(manifest: dict[str, Any], errors: list[st
         "docker tag ",
         "imagetools create",
         "crane tag ",
-        "d66c25345c869ed25d93791bcb98357c7d33c44a3330cee2312dfe377c762690",
-        "aa0cd73656128059a53f2aa5db21ac2fbd4fa012c31b30c6d07830c1909d7ead",
+        "philosophers-stone",
     ):
         if forbidden in workflow:
             errors.append(
@@ -1151,12 +1146,12 @@ def verify_runtime_candidate_promotion(manifest: dict[str, Any], errors: list[st
 
     expected_entries = (
         {
-            "role": "runtime_candidate_acceptance_schema_v1",
+            "role": "runtime_candidate_acceptance_schema_v2",
             "path": RUNTIME_CANDIDATE_ACCEPTANCE_SCHEMA_PATH,
             "contract_only": True,
         },
         {
-            "role": "runtime_candidate_promotion_receipt_schema_v1",
+            "role": "runtime_candidate_promotion_receipt_schema_v2",
             "path": RUNTIME_CANDIDATE_PROMOTION_SCHEMA_PATH,
             "contract_only": True,
         },
@@ -1175,6 +1170,18 @@ def verify_runtime_candidate_promotion(manifest: dict[str, Any], errors: list[st
             "promotion_receipt_published": False,
         },
         {
+            "role": "runtime_acceptance_approval_policy_v1",
+            "path": RUNTIME_APPROVAL_POLICY_PATH,
+        },
+        {
+            "role": "runtime_revocation_entries_v1",
+            "path": RUNTIME_REVOCATION_ENTRIES_PATH,
+        },
+        {
+            "role": "runtime_revocation_list",
+            "path": "docs/authority/runtime-revocation-list.md",
+        },
+        {
             "role": "runtime_candidate_publication_receipt_v1",
             "path": RUNTIME_CANDIDATE_PUBLICATION_RECEIPT_PATH,
             "receipt_status": "IMAGE_PUBLISHED_ATTESTED",
@@ -1191,24 +1198,15 @@ def verify_runtime_candidate_promotion(manifest: dict[str, Any], errors: list[st
     )
     expected_promotion = {
         "status": "PROMOTION_CAPABILITY_READY_DOWNSTREAM_ACCEPTANCE_OPEN",
-        "crucible_acceptance_path": (
-            "docs/authority/external/crucible-rust/"
-            "runtime-candidate-deployed-round-trip-acceptance-v1.json"
-        ),
-        "crucible_acceptance_sigstore_bundle_path": (
-            "docs/authority/external/crucible-rust/"
-            "runtime-candidate-deployed-round-trip-acceptance-v1.sigstore.json"
-        ),
-        "strategy_owner_acceptance_path": (
-            "docs/authority/external/philosophers-stone/runtime-candidate-acceptance-v1.json"
-        ),
-        "strategy_owner_acceptance_sigstore_bundle_path": (
-            "docs/authority/external/philosophers-stone/"
-            "runtime-candidate-acceptance-v1.sigstore.json"
-        ),
+        "acceptance_contract": RUNTIME_CANDIDATE_ACCEPTANCE_SCHEMA_PATH,
+        "promotion_receipt_contract": RUNTIME_CANDIDATE_PROMOTION_SCHEMA_PATH,
+        "candidate_declarations": "docs/authority/runtime-acceptance/candidates/",
+        "acceptance_receipts": "docs/authority/runtime-acceptance/receipts/",
+        "approval_policy": RUNTIME_APPROVAL_POLICY_PATH,
+        "runner_reads_promotion_version": 1,
         "candidate_publication_receipt_present": True,
         "crucible_acceptance_present": False,
-        "strategy_owner_acceptance_present": False,
+        "custos_acceptance_present": False,
         "promotion_capability_ready": True,
         "unchanged_digest_promotion_completed": False,
         "artifact_runtime_ready": False,

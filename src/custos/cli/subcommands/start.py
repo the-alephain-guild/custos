@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 if TYPE_CHECKING:
+    from custos.core.runtime_admission import Admission, AdmissionInputs
     from custos.engines.nautilus.external_source_runner_runtime import SourceRunnerOptions
 
 from custos.core.machine_credential_vault import (
@@ -390,23 +391,42 @@ def _source_runner_options(args: argparse.Namespace) -> SourceRunnerOptions | No
     )
 
 
+def _runtime_admission_inputs(args: argparse.Namespace) -> AdmissionInputs:
+    """The options first, then the environment. The revocation list has no option."""
+    from custos.core.runtime_admission import AdmissionInputs
+
+    return AdmissionInputs(
+        promotion_receipt=getattr(args, "runtime_promotion_receipt", None),
+        promotion_bundle=getattr(args, "runtime_promotion_bundle", None),
+        sigstore_trusted_root=getattr(args, "runtime_sigstore_trusted_root", None),
+        image_digest=getattr(args, "runtime_image_digest", None),
+        source_revision=getattr(args, "runtime_source_revision", None),
+    ).over(AdmissionInputs.from_environment(os.environ))
+
+
+def _admit_runtime(
+    args: argparse.Namespace, inputs: AdmissionInputs, state_root: Path | None
+) -> Admission | None:
+    if args.reconcile_strategy_id:
+        return None
+    from custos.core.runtime_admission import admit
+
+    admission = admit(inputs, state_root)
+    print(admission.decision.line("receipts"), file=sys.stderr, flush=True)
+    return admission
+
+
 def run(args: argparse.Namespace) -> int:
     try:
         if args.reconcile_strategy_id and getattr(args, "native_runtime_bundle", None) is not None:
             raise ValueError("native runtime bundle applies only to the signed lane")
-        if args.reconcile_strategy_id and any(
-            getattr(args, field, None)
-            for field in (
-                "runtime_promotion_receipt",
-                "runtime_promotion_bundle",
-                "runtime_sigstore_trusted_root",
-                "runtime_image_digest",
-                "runtime_source_revision",
-            )
-        ):
+        admission_inputs = _runtime_admission_inputs(args)
+        if args.reconcile_strategy_id and admission_inputs.given:
             raise ValueError("runtime promotion evidence applies only to the signed lane")
         production_state_root = _require_production_state_root(args)
         source_runner_options = _source_runner_options(args)
+        # Decided and said before any key or machine identity is read.
+        runtime_admission = _admit_runtime(args, admission_inputs, production_state_root)
         args.ready_file.expanduser().resolve().unlink(missing_ok=True)
         metadata = RunnerToml.read(args.runner_toml_path)
         bound_vault_path = Path(metadata.machine_vault_path).expanduser().resolve()
@@ -489,11 +509,7 @@ def run(args: argparse.Namespace) -> int:
         runner_fact_period_secs=args.runner_fact_period_secs,
         runner_fact_period_retry_secs=args.runner_fact_period_retry_secs,
         production_state_root=production_state_root,
-        runtime_promotion_receipt=args.runtime_promotion_receipt,
-        runtime_promotion_bundle=args.runtime_promotion_bundle,
-        runtime_sigstore_trusted_root=args.runtime_sigstore_trusted_root,
-        runtime_image_digest=args.runtime_image_digest,
-        runtime_source_revision=args.runtime_source_revision,
+        runtime_admission=runtime_admission,
         source_runner_options=source_runner_options,
     )
     from custos.cli._daemon import run_daemon

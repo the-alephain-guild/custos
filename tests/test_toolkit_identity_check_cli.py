@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import asdict
+from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,7 +14,7 @@ import pytest
 
 from custos.cli import subcommands
 from custos.cli.subcommands import toolkit_identity as check_cli
-from custos.core.runtime_admission import RuntimeAdmission
+from custos.core.runtime_admission import AdmissionDecision
 from tests.fixtures.toolkit_identity import RC, release_bom, running
 
 TARGET = "sha256:" + "7" * 64
@@ -36,8 +39,15 @@ def _material(directory: Path, instance: str, bom: dict, **extra: object) -> Pat
     return path
 
 
-def _admitted(_args: object) -> RuntimeAdmission:
-    return RuntimeAdmission(image_digest=TARGET, source_revision=REVISION, receipt_sha256="1" * 64)
+def _admitted(_args: object, image_digest: str = TARGET) -> AdmissionDecision:
+    return AdmissionDecision(
+        "accepted",
+        None,
+        "none",
+        datetime.now(UTC),
+        candidate_digest=image_digest,
+        source_revision=REVISION,
+    )
 
 
 def _args(tmp_path: Path) -> SimpleNamespace:
@@ -47,6 +57,9 @@ def _args(tmp_path: Path) -> SimpleNamespace:
         runtime_sigstore_trusted_root=tmp_path / "root.json",
         runtime_image_digest=TARGET,
         runtime_source_revision=REVISION,
+        runtime_revocation_list=tmp_path / "list.json",
+        runtime_revocation_bundle=tmp_path / "list-bundle.json",
+        production_state_root=tmp_path,
     )
 
 
@@ -81,30 +94,46 @@ def test_each_instance_is_judged_and_any_inconsistency_fails_the_check(tmp_path:
 def test_an_image_without_a_runtime_promotion_receipt_fails_the_check(tmp_path: Path) -> None:
     materials = [_material(tmp_path, "consistent", release_bom())]
 
-    # The real admission loader, given receipt paths that do not exist.
+    # The real evaluation, given files that do not exist.
     lines, overall = check_cli.run_check(materials, _args(tmp_path), runtime=running())
 
     assert lines[0]["state"] == "consistent"
     assert overall["image_admitted"] is False
-    assert overall["admission_error"] == "runtime admission signature verification failed"
+    assert overall["admission_error"] == "trusted_root_unreadable"
     assert overall["overall"] == "fail"
 
 
 def test_a_receipt_for_another_image_does_not_admit_the_target(tmp_path: Path) -> None:
-    def other_image(_args: object) -> RuntimeAdmission:
-        return RuntimeAdmission(
-            image_digest="sha256:" + "6" * 64, source_revision=REVISION, receipt_sha256="1" * 64
-        )
-
     _, overall = check_cli.run_check(
         [_material(tmp_path, "consistent", release_bom())],
         _args(tmp_path),
         runtime=running(),
-        load_admission=other_image,
+        load_admission=partial(_admitted, image_digest="sha256:" + "6" * 64),
     )
 
     assert overall["image_admitted"] is False
     assert overall["overall"] == "fail"
+
+
+def test_the_check_decides_as_a_start_of_this_image_would(tmp_path: Path, monkeypatch) -> None:
+    from tests.live_admission_fixture import Host, running_image
+    from tests.signed_file_fixture import Authority
+
+    running_image(monkeypatch, tmp_path)
+    host = Host(tmp_path / "host", Authority())
+    args = SimpleNamespace(
+        **{f"runtime_{name}": value for name, value in asdict(host.inputs).items()},
+        production_state_root=host.state_root,
+    )
+    materials = [_material(tmp_path, "consistent", release_bom())]
+    _, overall = check_cli.run_check(materials, args, runtime=running())
+    assert (overall["overall"], overall["admission_error"]) == ("pass", None)
+    assert not host.state_file.exists()
+
+    host.publish(11, "candidate_digest")
+    _, overall = check_cli.run_check(materials, args, runtime=running())
+    assert (overall["overall"], overall["image_admitted"]) == ("fail", False)
+    assert overall["admission_error"] == "revoked_candidate_digest"
 
 
 def test_a_bom_that_differs_from_its_digest_is_unreadable(tmp_path: Path) -> None:
@@ -159,6 +188,12 @@ def _main(tmp_path: Path, materials: list[Path]) -> list[str]:
         str(tmp_path / "bundle.json"),
         "--runtime-sigstore-trusted-root",
         str(tmp_path / "root.json"),
+        "--runtime-revocation-list",
+        str(tmp_path / "list.json"),
+        "--runtime-revocation-bundle",
+        str(tmp_path / "list-bundle.json"),
+        "--production-state-root",
+        str(tmp_path),
     ]
     return argv
 
@@ -169,7 +204,7 @@ def test_the_command_prints_one_line_per_instance_and_exits_by_the_overall_resul
     monkeypatch.setattr(
         check_cli, "observe_runtime_toolkit_identity", lambda **_report: running()()
     )
-    monkeypatch.setattr(check_cli, "load_runtime_admission", _admitted)
+    monkeypatch.setattr(check_cli, "_admission", _admitted)
     passing = [_material(tmp_path, "consistent", release_bom())]
 
     assert subcommands.main(_main(tmp_path, passing)) == 0
@@ -186,7 +221,7 @@ def test_an_unreadable_material_file_is_a_usage_error(
     monkeypatch.setattr(
         check_cli, "observe_runtime_toolkit_identity", lambda **_report: running()()
     )
-    monkeypatch.setattr(check_cli, "load_runtime_admission", _admitted)
+    monkeypatch.setattr(check_cli, "_admission", _admitted)
     broken = tmp_path / "broken.json"
     broken.write_text("{not json")
 
@@ -199,7 +234,7 @@ def test_the_output_carries_no_credential_material(
     monkeypatch.setattr(
         check_cli, "observe_runtime_toolkit_identity", lambda **_report: running()()
     )
-    monkeypatch.setattr(check_cli, "load_runtime_admission", _admitted)
+    monkeypatch.setattr(check_cli, "_admission", _admitted)
     materials = [
         _material(
             tmp_path,
@@ -268,8 +303,6 @@ def test_diagnostics_go_to_standard_error_and_the_output_stays_one_line_per_inst
 ) -> None:
     """The real observer, on an identity file it cannot trust."""
 
-    from functools import partial
-
     from custos.core.toolkit_identity import observe_runtime_toolkit_identity
 
     broken = tmp_path / "toolkit-identity.json"
@@ -279,7 +312,7 @@ def test_diagnostics_go_to_standard_error_and_the_output_stays_one_line_per_inst
         "observe_runtime_toolkit_identity",
         partial(observe_runtime_toolkit_identity, broken),
     )
-    monkeypatch.setattr(check_cli, "load_runtime_admission", _admitted)
+    monkeypatch.setattr(check_cli, "_admission", _admitted)
     materials = [_material(tmp_path, "consistent", release_bom())]
 
     assert subcommands.main(_main(tmp_path, materials)) == 1
@@ -298,8 +331,6 @@ def test_an_identity_that_cannot_be_examined_still_gives_every_line(
 ) -> None:
     """A permission error on the identity path is a diagnostic, not a crash."""
 
-    from functools import partial
-
     from custos.core.toolkit_identity import observe_runtime_toolkit_identity
 
     locked = tmp_path / "locked"
@@ -310,7 +341,7 @@ def test_an_identity_that_cannot_be_examined_still_gives_every_line(
         "observe_runtime_toolkit_identity",
         partial(observe_runtime_toolkit_identity, locked / "toolkit-identity.json"),
     )
-    monkeypatch.setattr(check_cli, "load_runtime_admission", _admitted)
+    monkeypatch.setattr(check_cli, "_admission", _admitted)
     materials = [_material(tmp_path, "consistent", release_bom())]
     locked.chmod(0)
     try:

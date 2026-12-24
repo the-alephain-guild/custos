@@ -25,6 +25,18 @@ uv run arx-runner health --json
 
 文件包含公开身份/有效期、订阅状态和 `runtime_metrics`，不包含密钥或策略参数，以原子方式写入 `0700` 目录，文件权限为 `0600`。离线组合使用同一指标结构，但没有签名 outbox 或策略授权；相应计数为零不能证明签名投递成功。
 
+## 运行环境批准 {#runtime-approval}
+
+三个字段说明 runner 对实盘的判定，见[运行环境批准](/operator-guide/production-preparation#runtime-approval)。
+
+| 字段 | 内容 |
+|---|---|
+| `live_admission` | 启动时的结论：`accepted`、`absent` 或 `refused(<原因>)` |
+| `promotion_expires_at` | 启动时所用批准的到期时间 |
+| `runtime_admission` | 当前挂载文件的状况：`mounted` 与 `mounted_promotion_expires_at`；运行版本被撤销时 `revoked` 给出原因；`restart_would_be_refused`；最新清单的序号还没有保存时 `restart_loses_revocations` 为真 |
+
+只服务实盘的 runner，仅在 `live_admission` 为 `accepted` 时就绪。还启用了其他模式时，实盘关闭不影响就绪。
+
 ## 引擎就绪
 
 当前引擎检查八项条件：node 任务存活、行情连接、执行连接、投资组合初始化、可靠估值、对账初始化、策略可接收生命周期操作、必要能力已启用。

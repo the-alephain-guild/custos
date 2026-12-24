@@ -25,6 +25,18 @@ The document must report ready, connected transport, an active and correctly bou
 
 The file contains public identity/expiry metadata, subscription state and `runtime_metrics`, without keys or strategy parameters. It is atomically written with mode `0600` in a `0700` directory. The offline composition fills the common metrics shape but has no signed outbox or policy authorities; zero counts for those components do not prove signed delivery.
 
+## Runtime approval
+
+Three fields say what the runner decided about live. See [runtime approval](/operator-guide/production-preparation#runtime-approval).
+
+| Field | Content |
+|---|---|
+| `live_admission` | What the start decided: `accepted`, `absent` or `refused(<reason>)` |
+| `promotion_expires_at` | When the approval of the start expires |
+| `runtime_admission` | How the mounted files look now: `mounted` and `mounted_promotion_expires_at`, `revoked` with the reason when this runtime was revoked, `restart_would_be_refused`, and `restart_loses_revocations` when the number of the newest list is not saved yet |
+
+A runner that serves live alone is ready only while `live_admission` is `accepted`. With another mode enabled, live being closed does not make it unready.
+
 ## Engine readiness
 
 The current engine checks all eight conditions: live node task, data connection, execution connection, portfolio initialization, reliable portfolio valuation, reconciliation initialization, strategy lifecycle acceptance and active mandatory capabilities.
