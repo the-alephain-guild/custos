@@ -148,11 +148,24 @@ class LiveTakeoverUnavailable(EngineLifecycleBlocked):
 
 
 class PositionTakeover(Protocol):
-    """Settles the runner's books with the account before a released engine starts again."""
+    """Takes the position of a released deployment over, in this order.
+
+    ``settle`` brings the runner's books up to the account before the engine starts,
+    ``begin`` signs that it starts, ``confirm`` compares the running engine with both and
+    continues the opening release, and ``finish`` lets the engine trade once it is recorded.
+    """
 
     async def settle(
         self, *, verified: Any, runtime_spec: Mapping[str, Any], credential: Mapping[str, Any]
+    ) -> Any: ...
+
+    async def begin(self, *, verified: Any, restart_count: int) -> None: ...
+
+    async def confirm(
+        self, *, verified: Any, runtime_spec: Mapping[str, Any], credential: Mapping[str, Any]
     ) -> None: ...
+
+    async def finish(self, *, verified: Any) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -905,7 +918,7 @@ class EngineLifecycleSupervisor:
                 lease_until_ns=self._lease_deadline_ns(),
             )
             # Before every attempt: a stop can fill while a start fails.
-            await self._settle_position(
+            takeover = await self._settle_position(
                 delivery_id=delivery_id,
                 verified=verified,
                 runtime_spec=runtime_spec,
@@ -914,9 +927,22 @@ class EngineLifecycleSupervisor:
             handle: str | None = None
             self._started_here.add(str(authority.deployment_instance_id))
             try:
+                if takeover is not None:
+                    await takeover.begin(verified=verified, restart_count=restart_count)
                 handle = await self._engine.deploy(runtime_spec, credential, artifact)
                 receipt = await self._await_ready(authority)
                 self._require_ready_identity(receipt, authority)
+                if takeover is not None:
+                    # After the wait for the engine, whose bound it does not share: a slow
+                    # reading is not an engine that failed to start.
+                    await self._store.record_in_progress_lease(
+                        delivery_id=delivery_id,
+                        verified=verified,
+                        lease_until_ns=self._lease_deadline_ns(),
+                    )
+                    await takeover.confirm(
+                        verified=verified, runtime_spec=runtime_spec, credential=credential
+                    )
                 start_equity = (
                     {"start_equity": await self._engine.observe_start_equity(authority)}
                     if first_equity
@@ -937,6 +963,13 @@ class EngineLifecycleSupervisor:
                     artifact_policy_id=artifact_policy_id,
                     **start_equity,
                 )
+                if takeover is not None:
+                    await takeover.finish(verified=verified)
+            except LiveTakeoverRefused:
+                # What it holds is not what the runner recorded. It goes on nowhere, and
+                # nothing is closed for it: the stop leaves the position and its stops.
+                await self._stop_start_leftover(authority)
+                raise
             except EngineDependencyUnavailable as exc:
                 raise EngineLifecycleBlocked(str(exc)) from exc
             except EngineDeploymentRefused as exc:
@@ -1240,8 +1273,10 @@ class EngineLifecycleSupervisor:
         verified: Any,
         runtime_spec: Mapping[str, Any],
         credential: Mapping[str, Any],
-    ) -> None:
+    ) -> PositionTakeover | None:
         """Settle a released deployment's books with its account; raise only a final refusal.
+
+        Returns what takes the position over, or None where there is none to take over.
 
         A reading that could not be taken is repeated here, with the attempts and back-off of
         a command delivery and the lease refreshed each time. It is no engine failure and
@@ -1251,9 +1286,9 @@ class EngineLifecycleSupervisor:
 
         command = verified.command
         if not takes_a_position_over(runtime_spec, str(command.trading_mode)):
-            return
+            return None
         if await self._store.load_released_generation(command.deployment_instance_id) is None:
-            return  # It never traded: the opening release judges the account it starts on.
+            return None  # It never traded: the opening release judges the account it starts on.
         if self._position_takeover is None:
             raise LiveTakeoverRefused("unsupported_takeover_scope")
         policy = self._config.credential_read_policy
@@ -1267,7 +1302,7 @@ class EngineLifecycleSupervisor:
                 await self._position_takeover.settle(
                     verified=verified, runtime_spec=runtime_spec, credential=credential
                 )
-                return
+                return self._position_takeover
             except LiveTakeoverUnavailable as unavailable:
                 fields = {
                     "deployment_instance_id": str(command.deployment_instance_id),

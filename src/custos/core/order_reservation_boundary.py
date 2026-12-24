@@ -21,6 +21,7 @@ from custos.core.execution_reservation_store import (
 from custos.core.fallback_breaker import FallbackBreaker
 from custos.core.local_runtime_state import RuntimeLease
 from custos.core.log import get_logger
+from custos.core.reduce_only import REDUCE_ONLY_REFUSAL
 from custos.core.reduction_claims import DurableReductionPort
 from custos.core.runtime_authority import RuntimeAuthorityError
 
@@ -144,6 +145,10 @@ class OpeningGateSuperseded(OrderGateRefusal):
 
 class NewExposureHeld(OrderGateRefusal):
     """What became of an earlier order is not known: nothing may add exposure until it is."""
+
+
+class ReduceOnlyUntilReleased(OrderGateRefusal):
+    """The deployment may close its position but not add to it until a person says so."""
 
 
 class OrderModificationPending(OrderGateRefusal):
@@ -324,6 +329,7 @@ class RunnerReservationBoundary:
         # sibling deployment are indistinguishable from this instance's protection.
         self._risk_reducing_order_ids: set[str] = set()
         self._new_exposure_held = False
+        self._reduce_only: UUID | None = None
         # client_order_id -> (instrument_id, quantity still unsettled). A plain
         # close is only "reducing" against the room left after the closes already
         # accepted, so that room has to be tracked until they settle.
@@ -1244,6 +1250,22 @@ class RunnerReservationBoundary:
             raise RunnerRiskIncreaseFrozenError("runner fallback breaker is frozen")
         if self._new_exposure_held:
             raise NewExposureHeld("custos_runner_new_exposure_held")
+        if self._reduce_only is not None:
+            raise ReduceOnlyUntilReleased(REDUCE_ONLY_REFUSAL)
+
+    @property
+    def reduce_only(self) -> UUID | None:
+        """The takeover, or the request, this deployment may only reduce under; or None."""
+        return self._reduce_only
+
+    def enter_reduce_only(self, identity: UUID) -> None:
+        """Refuse every order that adds exposure. The store holds the same, and is written first."""
+        self._reduce_only = identity
+
+    def leave_reduce_only(self, identity: UUID) -> None:
+        """Let orders add exposure again, unless something else was entered since."""
+        if self._reduce_only == identity:
+            self._reduce_only = None
 
     def hold_new_exposure(self, held: bool) -> None:
         """Refuse, or stop refusing, every order that adds exposure; reductions still pass.

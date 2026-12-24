@@ -204,6 +204,9 @@ class Books:
             emitter=self.emitter,
             authority_for=lambda _verified: AUTHORITY,
             reader_for=lambda _mode, _credential: venue,
+            host=None,
+            continue_release=None,
+            logs=None,
             clock_ns=lambda: AT * 1_000_000,
         )
         await takeover.settle(
@@ -540,3 +543,233 @@ async def test_a_position_goes_on_under_the_id_it_was_booked_under(tmp_path) -> 
     other = await books.store.load_takeover_books(INSTANCE_B)
     assert (other.orders, other.lots, other.booked) == ((), (), frozenset())
     assert other.position_id(INSTRUMENT) is None
+
+
+class Node:
+    """The running engine and what the takeover asks of its host, in the order asked."""
+
+    def __init__(self, *positions: tuple[tuple[str, str, Decimal], ...]) -> None:
+        self.positions = list(positions)
+        self.calls: list[str] = []
+        self.identity = UUID("70000000-0000-4000-8000-000000000001")
+        self.continuity: Exception | None = None
+        self.signed: list[dict[str, Any]] = []
+        self.signing: Exception | None = None
+
+    def engine_positions(self, instance: str) -> tuple[tuple[str, str, Decimal], ...]:
+        assert instance == str(INSTANCE_A)
+        self.calls.append("positions")
+        return self.positions.pop(0) if len(self.positions) > 1 else self.positions[0]
+
+    async def continue_release(self, instance: UUID) -> UUID:
+        assert instance == INSTANCE_A
+        self.calls.append("continue")
+        if self.continuity is not None:
+            raise self.continuity
+        return self.identity
+
+    def enter_reduce_only(self, instance: str, identity: UUID) -> None:
+        assert (instance, identity) == (str(INSTANCE_A), self.identity)
+        self.calls.append("reduce_only")
+
+    def finish_takeover(self, instance: str) -> None:
+        assert instance == str(INSTANCE_A)
+        self.calls.append("finish")
+
+    def emit_sync(self, authority: RunnerFactAuthority, **fields: Any) -> None:
+        assert authority == AUTHORITY
+        self.calls.append(fields["message"])
+        if self.signing is not None:
+            raise self.signing
+        self.signed.append(fields)
+
+    async def wait(self, seconds: float) -> None:
+        self.calls.append(f"wait:{seconds:g}")
+
+
+def held(quantity: str, position: str = POSITION) -> tuple[tuple[str, str, Decimal], ...]:
+    return ((position, INSTRUMENT, D(quantity)),) if D(quantity) else ()
+
+
+def on_node(books: Books, venue: Venue, node: Node) -> BinancePositionTakeover:
+    return BinancePositionTakeover(
+        store=books.store,
+        emitter=books.emitter,
+        authority_for=lambda _verified: AUTHORITY,
+        reader_for=lambda _mode, _credential: venue,
+        host=node,
+        continue_release=node.continue_release,
+        logs=node,
+        clock_ns=lambda: AT * 1_000_000,
+        sleep=node.wait,
+    )
+
+
+VERIFIED = SimpleNamespace(command=COMMAND)
+RUNNING = {"verified": VERIFIED, "runtime_spec": SPEC, "credential": {}}
+
+
+def long_with_its_stop(tmp_path: Any) -> tuple[Books, Venue]:
+    books = Books(tmp_path / "state.sqlite3", filled="0.03")
+    venue = Venue("0.03", resting=(STOP,))
+    venue.ordinary[ENTRY] = ended("0.03", executed(1, "buy", "0.03"))
+    venue.conditional[STOP] = OrderOutcome("resting")
+    return books, venue
+
+
+@pytest.mark.asyncio
+async def test_a_node_that_holds_what_the_account_does_is_taken_over(tmp_path) -> None:
+    books, venue = long_with_its_stop(tmp_path)
+    node = Node(held("0.03"))
+    takeover = on_node(books, venue, node)
+    await takeover.settle(**RUNNING)
+    await takeover.begin(verified=VERIFIED, restart_count=2)
+    await takeover.confirm(**RUNNING)
+    # Reduce-only stands at the node's gate before anything lets its orders through.
+    assert node.calls == ["live_takeover_started", "positions", "continue", "reduce_only"]
+    await takeover.finish(verified=VERIFIED)
+    assert node.calls[4:] == ["finish", "live_takeover_completed"]
+    assert [(row["level"], row["structured_fields"]) for row in node.signed] == [
+        ("INFO", {"restart_count": 2}),
+        (
+            "WARN",
+            {
+                "takeover_id": str(node.identity),
+                "reduce_only": True,
+                "positions": {SYMBOL: "0.03"},
+            },
+        ),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_engine_that_agrees_a_moment_later_is_enough(tmp_path) -> None:
+    books, venue = long_with_its_stop(tmp_path)
+    node = Node((), held("0.01"), held("0.03"))
+    await on_node(books, venue, node).confirm(**RUNNING)
+    assert node.calls == [
+        *("positions", "wait:3", "positions", "wait:3", "positions"),
+        *("continue", "reduce_only"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "position",
+    [
+        held("0"),
+        held("0.02"),
+        held("-0.03"),
+        # The same quantity under a name no close would find the booked lots by.
+        held("0.03", f"{INSTRUMENT}-EXTERNAL"),
+    ],
+)
+async def test_an_engine_that_keeps_differing_ends_the_takeover(tmp_path, position) -> None:
+    books, venue = long_with_its_stop(tmp_path)
+    node = Node(position)
+    with pytest.raises(LiveTakeoverRefused) as refused:
+        await on_node(books, venue, node).confirm(**RUNNING)
+    assert refused.value.code.value == "post_start_mismatch"
+    assert node.calls.count("positions") == 3
+    assert not {"continue", "reduce_only", "finish"} & set(node.calls)
+
+
+@pytest.mark.asyncio
+async def test_a_short_is_compared_as_a_short(tmp_path) -> None:
+    books, venue = long_with_its_stop(tmp_path)
+    account = Venue("-0.03").account((SYMBOL,)).value
+
+    async def short(_instance: UUID) -> Any:
+        return SimpleNamespace(lots=[SimpleNamespace(**lot)])
+
+    lot = {
+        "position_id": POSITION,
+        "instrument_id": INSTRUMENT,
+        "side": "sell",
+        "quantity": D("0.03"),
+    }
+    books.store.load_takeover_books = short
+    for quantity, found in (("-0.03", ()), ("0.03", (f"post_start_mismatch:{SYMBOL}",))):
+        takeover = on_node(books, venue, Node(held(quantity)))
+        assert await takeover._compare_with_engine(INSTANCE_A, SPEC, account) == found
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("said_filled", ["0", "0.03"])
+async def test_a_stop_that_fills_while_the_node_starts_is_booked_and_agreed(
+    tmp_path, said_filled: str
+) -> None:
+    books, venue = long_with_its_stop(tmp_path)
+    node = Node(held("0"))
+    filled = ended("0.03", executed(9, "sell", "0.03", price="90"), order_type="STOP_MARKET")
+
+    async def fills(seconds: float) -> None:
+        # The position went first; its trade is listed one reading later.
+        venue.conditional[STOP] = filled
+
+    venue.net, venue.resting = "0", ()
+    venue.conditional[STOP] = OrderOutcome("over", D(said_filled), (), "STOP_MARKET", D("0.03"))
+    takeover = on_node(books, venue, node)
+    takeover._sleep = fills
+    await takeover.confirm(**RUNNING)
+    assert await books.lots() == []
+    assert signed_trades(books) == ["1", "9"]
+    assert node.calls[-2:] == ["continue", "reduce_only"]
+
+
+@pytest.mark.asyncio
+async def test_an_account_changed_for_good_after_the_start_is_named_so(tmp_path) -> None:
+    books, venue = long_with_its_stop(tmp_path)
+    venue.net = "0.05"
+    node = Node(held("0.03"))
+    with pytest.raises(LiveTakeoverRefused) as refused:
+        await on_node(books, venue, node).confirm(**RUNNING)
+    assert refused.value.code.value == "post_start_mismatch"
+    assert node.calls == ["wait:3", "wait:3"]
+
+
+@pytest.mark.asyncio
+async def test_an_order_nobody_recorded_is_not_looked_at_twice(tmp_path) -> None:
+    books, venue = long_with_its_stop(tmp_path)
+    venue.resting = (STOP, "33333333-3333-4333-8333-333333333333")
+    node = Node(held("0.03"))
+    with pytest.raises(LiveTakeoverRefused) as refused:
+        await on_node(books, venue, node).confirm(**RUNNING)
+    assert refused.value.code.value == "foreign_open_order"
+    assert node.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        (TimeoutError(), "continuity_timeout"),
+        (RunnerStateAuthorityError("no"), "continuity_unproven"),
+    ],
+)
+async def test_a_release_that_cannot_go_on_leaves_the_node_closed(tmp_path, error, code) -> None:
+    books, venue = long_with_its_stop(tmp_path)
+    node = Node(held("0.03"))
+    node.continuity = error
+    with pytest.raises(LiveTakeoverRefused) as refused:
+        await on_node(books, venue, node).confirm(**RUNNING)
+    assert refused.value.code.value == code
+    assert node.calls == ["positions", "continue"]
+
+
+@pytest.mark.asyncio
+async def test_a_running_node_is_not_ended_because_its_report_could_not_be_signed(
+    tmp_path, capsys
+) -> None:
+    books, venue = long_with_its_stop(tmp_path)
+    node = Node(held("0.03"))
+    takeover = on_node(books, venue, node)
+    await takeover.confirm(**RUNNING)
+    node.signing = OSError("secret-path")
+    await takeover.finish(verified=VERIFIED)
+    assert "finish" in node.calls
+    written = capsys.readouterr()
+    assert "secret-path" not in written.out + written.err
+    # Whereas a start that cannot be signed is no start.
+    with pytest.raises(OSError):
+        await takeover.begin(verified=VERIFIED, restart_count=0)

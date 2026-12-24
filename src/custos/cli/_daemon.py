@@ -120,6 +120,7 @@ from custos.core.runner_fact import (
 from custos.core.runner_fact_producer import (
     RunnerFactHost,
     RunnerFactProductionLoop,
+    continue_taken_over_release,
     observe_pending_opening_release,
 )
 from custos.core.runner_material_authority import RunnerMaterialAuthorityClient
@@ -625,6 +626,7 @@ def _position_takeover(
     capability: RunnerCapabilityReceipt | None,
     fact_emitter: Any,
     venue_proxy: VenueProxy | None,
+    host: Any,
 ) -> PositionTakeover | None:
     """What settles a released deployment's books with its account before it starts again.
 
@@ -652,6 +654,16 @@ def _position_takeover(
         emitter=fact_emitter,
         authority_for=partial(_runner_fact_authority, capability),
         reader_for=reader,
+        host=host,
+        continue_release=partial(
+            continue_taken_over_release,
+            host=host,
+            state_store=state_store,
+            manifest=capability.capability_manifest,
+        ),
+        logs=RunnerRuntimeLogEmitter(
+            emitter=fact_emitter, capability=capability, redactor=RuntimeLogRedactor()
+        ),
     )
 
 
@@ -719,6 +731,7 @@ def _compose_host_and_lifecycle(
             capability=host_options.get("capability_receipt"),
             fact_emitter=host_options.get("fact_emitter"),
             venue_proxy=venue_proxy,
+            host=host,
         ),
     )
     return host, lifecycle

@@ -583,16 +583,22 @@ def test_a_released_deployment_is_settled_through_the_same_proxy(monkeypatch) ->
         return client(**options)
 
     monkeypatch.setattr(binance_rest, "BinanceRestClient", rest_client)
-    _, lifecycle, seen = _compose(
+    host, lifecycle, seen = _compose(
         monkeypatch,
         {"CUSTOS_VENUE_PROXY_URL": "http://proxy.example:3128"},
         live=True,
-        capability_receipt=object(),
+        capability_receipt=SimpleNamespace(binding_status="validated", capability_manifest={}),
     )
     takeover = lifecycle._position_takeover
     assert type(takeover) is binance_position_takeover.BinancePositionTakeover
     assert takeover._store is lifecycle._store
     assert takeover._emitter == "emitter"
+    assert takeover._host is host
+    assert takeover._continue_release.keywords == {
+        "host": host,
+        "state_store": lifecycle._store,
+        "manifest": {},
+    }
     credential = {"api_key": "key", "api_secret": "secret"}
     takeover._reader_for("live", credential)
     assert built[0]["proxy"] is seen["host_proxy"]

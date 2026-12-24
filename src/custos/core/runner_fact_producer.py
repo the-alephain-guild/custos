@@ -1080,6 +1080,9 @@ async def observe_pending_opening_release(
         )
         if not await host.deployment_ready(instance):
             return
+        takeover = getattr(host, "takeover_in_progress", None)
+        if callable(takeover) and takeover(instance):
+            return  # The takeover continues the release itself, once the positions agree.
         if pending is None and not await state_store.has_opening_release_history(
             authority.deployment_instance_id
         ):
@@ -1183,6 +1186,64 @@ async def observe_pending_opening_release(
             deployment_instance_id=instance,
             error_type=type(exc).__name__,
         )
+
+
+CONTINUITY_TIMEOUT_SECS: Final = 60.0
+# The first wait lets an account that changed under the reading settle. Each reading costs
+# a twelfth of the request weight its address has in a minute.
+_CONTINUITY_WAITS_SECS: Final = (5.0, 15.0)
+
+
+async def continue_taken_over_release(
+    deployment_instance_id: UUID,
+    *,
+    host: RunnerFactHost,
+    state_store: RunnerStateStore,
+    manifest: Mapping[str, Any],
+    timeout_secs: float = CONTINUITY_TIMEOUT_SECS,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> UUID:
+    """Continue the opening release over the running node, and return the takeover's identity.
+
+    The commit that grants the permission also makes the deployment reduce-only. Raises
+    ``RunnerStateAuthorityError`` where the account is not shown to be the released one, and
+    ``TimeoutError`` where that could not be told in time.
+    """
+    from custos.core.reduce_only import takeover_id
+
+    instance = str(deployment_instance_id)
+    (deployment,) = (
+        row for row in host.runner_fact_deployments() if row.deployment_instance_id == instance
+    )
+    authority = deployment.authority
+    async with asyncio.timeout(timeout_secs):
+        waits = iter(_CONTINUITY_WAITS_SECS)
+        wait = _CONTINUITY_WAITS_SECS[-1]
+        while True:
+            token = await host.runner_fact_observation_token(authority)
+            try:
+                bundle = await host.runner_fact_opening_bundle(instance, deployment.currency)
+            except RunnerFactObservationRetired:
+                raise
+            except Exception as error:  # noqa: BLE001 - a reading that failed is taken again
+                _log.warning(
+                    "live_takeover_continuity_unread",
+                    deployment_instance_id=instance,
+                    error_type=type(error).__name__,
+                )
+            else:
+                if bundle.token == token and bundle.inventory["native_capture"] is not None:
+                    lease = await host.runner_fact_opening_process_lease(authority, token)
+                    owner = await host.runner_fact_opening_observation_owner(authority, token)
+                    await state_store.rebind_opening_release(
+                        process_lease=lease,
+                        capability_manifest=manifest,
+                        observation=bundle,
+                        observation_owner=owner,
+                    )
+                    return takeover_id(lease)
+            wait = next(waits, wait)
+            await sleep(wait)
 
 
 # One Binance account observation costs 181 of the 2,400 request weight its address

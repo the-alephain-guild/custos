@@ -48,7 +48,11 @@ from custos.core.engine_protocol import (
     PositionSnapshot,
     StopBoundaryValuation,
 )
-from custos.core.execution_reservation_store import PlatformOpeningGate, PlatformReservationStore
+from custos.core.execution_reservation_store import (
+    PlatformOpeningGate,
+    PlatformReservationStore,
+    RunnerOpeningGateClosed,
+)
 from custos.core.fallback_breaker import FallbackBreaker, FallbackBreakerConfig
 from custos.core.log import get_logger
 from custos.core.native_runtime_bundle import PAPERTRADE_HOLD_PROFILES
@@ -813,6 +817,9 @@ class NtTradingNodeHost:
         # it that finds nothing held, or by a new run that is ready. While it is unsettled
         # and no run is on, the stop counts as unprotected.
         self._uncovered_preserves: set[str] = set()
+        # Released deployments whose new node may send nothing yet, a cancel included: the
+        # position it found has not been shown to be the one the runner recorded.
+        self._takeovers: set[str] = set()
         # The dust a preserving stop last said it does not wait for, and the holdings a
         # strategy called dust that the runner did not find too small, per instance, so a
         # poll says each once.
@@ -2056,6 +2063,12 @@ class NtTradingNodeHost:
             self._stopped_unread.discard(deployment_instance_id)
             node.add_strategy(strategy)
             if self._state_store is not None and takes_a_position_over(spec, trading_mode):
+                if await self._state_store.load_released_generation(
+                    lifecycle_authority.deployment_instance_id
+                ):
+                    # Held here and not where the takeover is run, so that no other way of
+                    # starting this deployment can skip it.
+                    self._takeovers.add(deployment_instance_id)
                 # The engine names a position after the strategy, and gives the strategy its
                 # full name only now. Kept before the run, so that a first fill missed while
                 # the runner was down can still be booked under the position it made.
@@ -2074,6 +2087,7 @@ class NtTradingNodeHost:
             self._runner_fact_contexts.pop(deployment_instance_id, None)
             self._opening_inventory_providers.pop(deployment_instance_id, None)
             self._runner_safety_boundaries.pop(deployment_instance_id, None)
+            self._takeovers.discard(deployment_instance_id)
             self._cancel_disciplines.pop(deployment_instance_id, None)
             self._event_forwarding_failures.pop(deployment_instance_id, None)
             self._dispose_and_release_node(deployment_instance_id, node)
@@ -2371,6 +2385,7 @@ class NtTradingNodeHost:
             boundary=boundary,
             recorder=fact_bridge,
             on_recording_failure=functools.partial(forwarding_failure, "execution_records"),
+            startup_check=functools.partial(self._require_taken_over, deployment_instance_id),
             client_order_id_len_limit=client_order_id_len_limit,
             client_order_id_validator=client_order_id_validator,
             account_model=account_model,
@@ -3231,6 +3246,7 @@ class NtTradingNodeHost:
         if read_entry is not None and read_entry[1].done():
             self._opening_fact_reads.pop(deployment_instance_id, None)
         self._runner_safety_boundaries.pop(deployment_instance_id, None)
+        self._takeovers.discard(deployment_instance_id)
         self._cancel_disciplines.pop(deployment_instance_id, None)
         self._signed_unpriced_dust.pop(deployment_instance_id, None)
         self._drop_unsigned_toolkit_difference(deployment_instance_id)
@@ -3270,6 +3286,7 @@ class NtTradingNodeHost:
         if read_entry is not None and read_entry[1].done():
             self._opening_fact_reads.pop(deployment_instance_id, None)
         self._runner_safety_boundaries.pop(deployment_instance_id, None)
+        self._takeovers.discard(deployment_instance_id)
         self._event_forwarding_failures.pop(deployment_instance_id, None)
         self._release_execution_account_partition(deployment_instance_id)
         self._shutdown_policies.pop(deployment_instance_id, None)
@@ -3411,6 +3428,42 @@ class NtTradingNodeHost:
         # The stop was confirmed, flat or kept: what a preserve before it left is settled.
         self._uncovered_preserves.discard(deployment_instance_id)
 
+    def takeover_in_progress(self, deployment_instance_id: str) -> bool:
+        """Whether this node has yet to be shown to hold what the runner recorded."""
+        return deployment_instance_id in self._takeovers
+
+    def _require_taken_over(self, deployment_instance_id: str) -> None:
+        # A stop keeps the position and withdraws what could still add to it. It may do that
+        # before the takeover is over; what it may place is decided by the opening gate.
+        if (
+            deployment_instance_id in self._takeovers
+            and deployment_instance_id not in self._stopping
+        ):
+            raise RunnerOpeningGateClosed("custos_runner_takeover_in_progress")
+
+    def engine_positions(self, deployment_instance_id: str) -> tuple[tuple[str, str, Decimal], ...]:
+        """What the engine holds open: position id, instrument id, signed quantity."""
+        cache = self._active_nodes[deployment_instance_id].cache
+        rows = []
+        for position in cache.positions_open():
+            quantity = Decimal(str(position.quantity))
+            rows.append(
+                (
+                    str(position.id),
+                    str(position.instrument_id),
+                    quantity if bool(position.is_long) else quantity.copy_negate(),
+                )
+            )
+        return tuple(rows)
+
+    def enter_reduce_only(self, deployment_instance_id: str, identity: UUID) -> None:
+        """Let this deployment only reduce, as its store already says."""
+        self._runner_safety_boundaries[deployment_instance_id].enter_reduce_only(identity)
+
+    def finish_takeover(self, deployment_instance_id: str) -> None:
+        """Let the node's orders reach the order gate."""
+        self._takeovers.discard(deployment_instance_id)
+
     def _close_out_of_reach(self, deployment_instance_id: str, runtime: _NodeRuntime) -> str | None:
         """Why the gate will never let a close out for a position this run holds; None where
         there is no such reason.
@@ -3429,6 +3482,8 @@ class NtTradingNodeHost:
             return None
         if not self._without_dust(deployment_instance_id, runtime, positions):
             return None
+        if self.takeover_in_progress(deployment_instance_id):
+            return "takeover_in_progress"
         reason_code = boundary.close_refusal()
         if not runtime.seen.ready:
             return reason_code

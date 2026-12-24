@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Protocol
@@ -45,8 +45,10 @@ from custos.engines.nautilus.binance_takeover import (
     RecordedOrder,
     TakeoverDecision,
     TakeoverInputError,
+    VenueAccount,
     VenueFill,
     VenueTrade,
+    check_after_start,
     decide_takeover,
 )
 from custos.engines.nautilus.venue_binance import BINANCE_VENUE, build_instrument_id_strings
@@ -54,6 +56,9 @@ from custos.engines.nautilus.venue_binance import BINANCE_VENUE, build_instrumen
 _log = get_logger("custos.binance-position-takeover")
 
 _VENUE_SOURCE = "venue"
+# How often the running node is compared, and how far apart: a stop may be filling meanwhile.
+_POST_START_READINGS = 3
+_POST_START_WAIT_SECS = 3.0
 
 
 class TakeoverStore(Protocol):
@@ -74,6 +79,18 @@ class TakeoverEmitter(Protocol):
     def emit_sync(self, authority: RunnerFactAuthority, facts: Any) -> Any: ...
 
     def release_order(self, **fields: Any) -> None: ...
+
+
+class TakeoverHost(Protocol):
+    def engine_positions(self, instance: str) -> tuple[tuple[str, str, Decimal], ...]: ...
+
+    def enter_reduce_only(self, instance: str, identity: Any) -> None: ...
+
+    def finish_takeover(self, instance: str) -> None: ...
+
+
+class TakeoverLogs(Protocol):
+    def emit_sync(self, authority: RunnerFactAuthority, **fields: Any) -> Any: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,18 +117,27 @@ class BinancePositionTakeover:
         emitter: TakeoverEmitter,
         authority_for: Callable[[Any], RunnerFactAuthority],
         reader_for: Callable[[str, Mapping[str, Any]], BinanceAccountReader],
+        host: TakeoverHost,
+        continue_release: Callable[[Any], Awaitable[Any]],
+        logs: TakeoverLogs,
         clock_ns: Callable[[], int] = time.time_ns,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._store = store
         self._emitter = emitter
         self._authority_for = authority_for
         self._reader_for = reader_for
+        self._host = host
+        self._continue_release = continue_release
+        self._logs = logs
         self._clock_ns = clock_ns
+        self._sleep = sleep
+        self._confirmed: dict[str, tuple[Any, VenueAccount]] = {}
 
     async def settle(
         self, *, verified: Any, runtime_spec: Mapping[str, Any], credential: Mapping[str, Any]
-    ) -> None:
-        """Return once the books agree with the account; raise when they do not.
+    ) -> VenueAccount:
+        """Return the account once the books agree with it; raise when they do not.
 
         ``LiveTakeoverRefused`` is final. ``LiveTakeoverUnavailable`` says that the account
         could not be read, or kept changing, and nothing was written.
@@ -125,7 +151,7 @@ class BinancePositionTakeover:
         instruments = build_instrument_id_strings(dict(runtime_spec))
         reader = self._reader_for(str(command.trading_mode), credential)
         try:
-            decision, outcomes = await asyncio.to_thread(
+            decision, outcomes, account = await asyncio.to_thread(
                 self._compare, books, instruments, int(runtime_spec["leverage"]), reader
             )
         except BinanceRefused as error:
@@ -151,6 +177,124 @@ class BinancePositionTakeover:
             await asyncio.to_thread(self._book, verified, books, instruments, outcomes)
         except RunnerStateAuthorityError as error:
             raise _books_unusable(verified, error) from error
+        return account
+
+    async def begin(self, *, verified: Any, restart_count: int) -> None:
+        """Say that the engine starts on a position this runner did not see it open."""
+        await asyncio.to_thread(
+            self._sign, verified, "INFO", "live_takeover_started", {"restart_count": restart_count}
+        )
+
+    async def confirm(
+        self, *, verified: Any, runtime_spec: Mapping[str, Any], credential: Mapping[str, Any]
+    ) -> None:
+        """Show that the running node holds what the account does, then continue the release.
+
+        The node may send nothing until :meth:`finish`. When this returns the deployment is
+        reduce-only, in the store and at the node's order gate. The same refusals as from
+        :meth:`settle` apply, and those of the continuity.
+        """
+        command = verified.command
+        instance = command.deployment_instance_id
+        fields = {"verified": verified, "runtime_spec": runtime_spec, "credential": credential}
+        for attempt in range(1, _POST_START_READINGS + 1):
+            try:
+                account = await self.settle(**fields)
+                found = await self._compare_with_engine(instance, runtime_spec, account)
+            except (LiveTakeoverRefused, LiveTakeoverUnavailable) as error:
+                if attempt == _POST_START_READINGS or not _may_settle(error):
+                    raise _after_start(error) from error
+                found = (str(error),)
+            if not found:
+                break
+            _log.warning(
+                "live_takeover_node_differs",
+                deployment_instance_id=str(instance),
+                generation=command.generation,
+                attempt=attempt,
+                findings=list(found),
+            )
+            if attempt == _POST_START_READINGS:
+                raise LiveTakeoverRefused("post_start_mismatch")
+            await self._sleep(_POST_START_WAIT_SECS)
+        try:
+            identity = await self._continue_release(instance)
+        except TimeoutError as error:
+            raise LiveTakeoverRefused("continuity_timeout") from error
+        except RunnerStateAuthorityError as error:
+            _log.error(
+                "live_takeover_continuity_unproven",
+                deployment_instance_id=str(instance),
+                generation=command.generation,
+                reason=str(error),
+            )
+            raise LiveTakeoverRefused("continuity_unproven") from error
+        self._host.enter_reduce_only(str(instance), identity)
+        self._confirmed[str(instance)] = (identity, account)
+
+    async def finish(self, *, verified: Any) -> None:
+        """Let the node trade within reduce-only. Called once it is recorded as ready."""
+        instance = str(verified.command.deployment_instance_id)
+        identity, account = self._confirmed.pop(instance)
+        self._host.finish_takeover(instance)
+        fields = {
+            "takeover_id": str(identity),
+            "reduce_only": True,
+            "positions": {row.symbol: format(row.quantity, "f") for row in account.positions},
+        }
+        try:
+            await asyncio.to_thread(self._sign, verified, "WARN", "live_takeover_completed", fields)
+        except Exception as error:  # noqa: BLE001 - the node runs on and is guarded already
+            _log.error(
+                "live_takeover_completed_unsigned",
+                deployment_instance_id=instance,
+                error_type=type(error).__name__,
+                **fields,
+            )
+
+    def _sign(self, verified: Any, level: str, event: str, fields: Mapping[str, Any]) -> None:
+        instance = verified.command.deployment_instance_id
+        self._logs.emit_sync(
+            self._authority_for(verified),
+            level=level,
+            component="custos.live_takeover",
+            message=event,
+            structured_fields=dict(fields),
+            correlation_id=instance,
+        )
+
+    async def _compare_with_engine(
+        self, instance: Any, runtime_spec: Mapping[str, Any], account: VenueAccount
+    ) -> tuple[str, ...]:
+        books = await self._store.load_takeover_books(instance)
+        held = self._host.engine_positions(str(instance))
+        symbols = tuple(_symbol(row) for row in build_instrument_id_strings(dict(runtime_spec)))
+        found = [
+            f"{row.code}:{row.subject}"
+            for row in check_after_start(
+                symbols,
+                engine=_net(symbols, ((_symbol(row[1]), row[2]) for row in held)),
+                venue=account,
+                held=_net(
+                    symbols,
+                    (
+                        (
+                            _symbol(lot.instrument_id),
+                            lot.quantity if lot.side == "buy" else lot.quantity.copy_negate(),
+                        )
+                        for lot in books.lots
+                    ),
+                ),
+            )
+        ]
+        # A close is booked against the position the engine names. Under another name it
+        # would find no lots, however well the quantities agree.
+        named = {position_id for position_id, _instrument, _quantity in held}
+        found += [
+            f"position_unknown_to_engine:{position_id}"
+            for position_id in sorted({lot.position_id for lot in books.lots} - named)
+        ]
+        return tuple(found)
 
     def _compare(
         self,
@@ -158,7 +302,7 @@ class BinancePositionTakeover:
         instruments: tuple[str, ...],
         leverage: int,
         reader: BinanceAccountReader,
-    ) -> tuple[TakeoverDecision, dict[str, OrderOutcome]]:
+    ) -> tuple[TakeoverDecision, dict[str, OrderOutcome], VenueAccount]:
         symbols = tuple(_symbol(instrument) for instrument in instruments)
         # Only one instrument can be judged, and the comparison refuses any other number. Until
         # then an order is looked up in the first.
@@ -192,9 +336,8 @@ class BinancePositionTakeover:
                 fill_source_id(_VENUE_SOURCE, trade.trade_id) in books.booked
             ),
         )
-        return decision, {
-            order.client_order_id: outcomes[venue_id] for venue_id, order in orders.items()
-        }
+        by_order = {order.client_order_id: outcomes[venue_id] for venue_id, order in orders.items()}
+        return decision, by_order, after
 
     def _book(
         self,
@@ -296,6 +439,30 @@ class BinancePositionTakeover:
             return False
         reservation = self._store.load_order_reservation_sync(instance, client_order_id)
         return reservation.reserved_notional > 0
+
+
+def _may_settle(error: LiveTakeoverRefused | LiveTakeoverUnavailable) -> bool:
+    """Whether another reading could end otherwise. A stop that is filling moves the position,
+    and its trades can be listed a moment later than the position changes."""
+    return isinstance(error, LiveTakeoverUnavailable) or error.code.value in {
+        "position_mismatch",
+        "backfill_incomplete",
+    }
+
+
+def _after_start(
+    error: LiveTakeoverRefused | LiveTakeoverUnavailable,
+) -> LiveTakeoverRefused | LiveTakeoverUnavailable:
+    if isinstance(error, LiveTakeoverRefused) and error.code.value == "position_mismatch":
+        return LiveTakeoverRefused("post_start_mismatch")
+    return error
+
+
+def _net(symbols: tuple[str, ...], rows: Iterable[tuple[str, Decimal]]) -> dict[str, Decimal]:
+    totals = dict.fromkeys(symbols, Decimal(0))
+    for symbol, quantity in rows:
+        totals[symbol] = totals.get(symbol, Decimal(0)) + quantity
+    return totals
 
 
 _READING_CODES = {

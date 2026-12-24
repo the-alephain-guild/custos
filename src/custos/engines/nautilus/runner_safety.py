@@ -1492,6 +1492,7 @@ def install_recorded_order_gate(
     account_model: str,
     venue: str | None,
     client_order_id_validator: Callable[[str], bool] | None = None,
+    startup_check: Callable[[], None] | None = None,
 ) -> None:
     """Install the gate with the account model the deployment's connector settles in."""
     if recorder is None:
@@ -1516,5 +1517,6 @@ def install_recorded_order_gate(
             client_order_id_validator=client_order_id_validator,
             on_refusal=record,
             on_recording_failure=on_recording_failure,
+            startup_check=startup_check,
         ),
     )

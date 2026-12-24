@@ -7,6 +7,8 @@ release itself is given: what the store answers for one is tested with the real 
 
 from __future__ import annotations
 
+import asyncio
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -63,6 +65,9 @@ class Takeover:
     def __init__(self, *outcomes: Exception | None) -> None:
         self.outcomes = list(outcomes) or [None]
         self.settled: list[tuple[int, str, str]] = []
+        self.steps: list[str] = []
+        # What comparing the running engine ends in.
+        self.found: Exception | None = None
 
     async def settle(self, *, verified: Any, runtime_spec: Any, credential: Any) -> None:
         self.settled.append(
@@ -71,6 +76,18 @@ class Takeover:
         outcome = self.outcomes.pop(0) if len(self.outcomes) > 1 else self.outcomes[0]
         if outcome is not None:
             raise outcome
+        self.steps.append("settle")
+
+    async def begin(self, *, verified: Any, restart_count: int) -> None:
+        self.steps.append(f"begin:{restart_count}")
+
+    async def confirm(self, *, verified: Any, runtime_spec: Any, credential: Any) -> None:
+        self.steps.append("confirm")
+        if self.found is not None:
+            raise self.found
+
+    async def finish(self, *, verified: Any) -> None:
+        self.steps.append("finish")
 
 
 def settles(live: Live, *outcomes: Exception | None) -> Takeover:
@@ -171,6 +188,15 @@ async def start_again(live: Live, path: str, takeover: Takeover | None) -> None:
     live.keys_read = 0
     live.supervisor._position_takeover = takeover
     await (live.recover() if path == "runner" else live.crash())
+
+
+async def reaches(done: Any) -> None:
+    """The supervision goes on by itself; wait until it has come this far."""
+    for _ in range(200):
+        if done():
+            return
+        await asyncio.sleep(0.005)
+    raise AssertionError("the supervision did not come this far")
 
 
 PATHS = pytest.mark.parametrize("path", ["engine", "runner"])
@@ -284,6 +310,104 @@ async def test_without_a_way_to_settle_it_does_not_go_on(live: Live, path: str) 
     released(live, 1)
     await start_again(live, path, None)
     assert live.row()["quarantine_reason"] == "live_takeover_refused:unsupported_takeover_scope"
+    await live.finish()
+
+
+@PATHS
+@pytest.mark.asyncio
+async def test_a_position_is_taken_over_around_the_start_of_the_engine(
+    live: Live, path: str
+) -> None:
+    await live.run_first()
+    released(live, 1)
+    if path == "runner":
+        await live.restart_runner()
+    takeover = settles(live)
+    deploy, commit = live.engine.deploy, live.supervisor._commit_engine_ready
+
+    async def deploys(*arguments: Any) -> str:
+        takeover.steps.append("deploy")
+        return await deploy(*arguments)
+
+    async def commits(**fields: Any) -> Any:
+        takeover.steps.append("ready")
+        return await commit(**fields)
+
+    live.engine.deploy = deploys  # type: ignore[method-assign]
+    live.supervisor._commit_engine_ready = commits  # type: ignore[method-assign]
+    await (live.recover() if path == "runner" else live.crash())
+    await reaches(lambda: takeover.steps[-1:] == ["finish"])
+    steps = [step.partition(":")[0] for step in takeover.steps]
+    assert steps == ["settle", "begin", "deploy", "confirm", "ready", "finish"]
+    assert live.row()["quarantine_reason"] is None
+    await live.finish()
+
+
+@pytest.mark.asyncio
+async def test_a_slow_comparison_is_not_an_engine_that_did_not_start(live: Live) -> None:
+    await live.run_first()
+    released(live, 1)
+    await live.restart_runner()
+    takeover = settles(live)
+    config = live.supervisor._config
+    live.supervisor._config = replace(config, readiness_timeout_secs=0.05)
+    leases = []
+    refresh = live.store.record_in_progress_lease
+
+    async def confirms(**_fields: Any) -> None:
+        leases.append(refreshed[-1])
+        await asyncio.sleep(0.15)
+        takeover.steps.append("confirm")
+
+    refreshed: list[int] = []
+
+    async def refreshes(**fields: Any) -> Any:
+        refreshed.append(fields["lease_until_ns"])
+        return await refresh(**fields)
+
+    live.store.record_in_progress_lease = refreshes
+    takeover.confirm = confirms  # type: ignore[method-assign]
+    await live.recover()
+    assert takeover.steps[-2:] == ["confirm", "finish"]
+    assert live.engine.events.count("deploy") == 1
+    assert len(refreshed) == 3 and leases == refreshed[2:], "the wait has a lease of its own"
+    await live.finish()
+
+
+@PATHS
+@pytest.mark.asyncio
+async def test_a_node_that_holds_something_else_is_stopped_and_not_started_again(
+    live: Live, path: str
+) -> None:
+    await live.run_first()
+    released(live, 1)
+    if path == "runner":
+        await live.restart_runner()
+    takeover = settles(live)
+    takeover.found = LiveTakeoverRefused("post_start_mismatch")
+    before = len(live.engine.events)
+    await (live.recover() if path == "runner" else live.crash())
+    await reaches(lambda: live.row()["quarantine_reason"] is not None)
+    assert takeover.steps[-1] == "confirm"
+    events = live.engine.events[before:]
+    assert events.count("deploy") == 1
+    assert events[-1] == "stop"
+    row = live.row()
+    assert row["quarantine_reason"] == "live_takeover_refused:post_start_mismatch"
+    assert row["desired_status"] == "quarantined"
+    await live.finish()
+
+
+@PATHS
+@pytest.mark.asyncio
+async def test_a_start_that_has_no_history_is_not_a_takeover(live: Live, path: str) -> None:
+    await live.run_first()
+    released(live, None)
+    if path == "runner":
+        await live.restart_runner()
+    takeover = settles(live)
+    await (live.recover() if path == "runner" else live.crash())
+    assert (takeover.settled, takeover.steps) == ([], [])
     await live.finish()
 
 

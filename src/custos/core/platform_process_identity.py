@@ -64,11 +64,28 @@ ENGINE_STRATEGY_DDL = """
       recorded_at_ns INTEGER NOT NULL
     )
 """
+# When a deployment could only reduce its position, why, and who let it add again.
+REDUCE_ONLY_TABLE = "runner_reduce_only"
+REDUCE_ONLY_DDL = """
+    CREATE TABLE IF NOT EXISTS runner_reduce_only (
+      takeover_id TEXT PRIMARY KEY,
+      deployment_instance_id TEXT NOT NULL,
+      generation INTEGER NOT NULL CHECK (generation > 0),
+      cause TEXT NOT NULL CHECK (cause IN ('takeover', 'operator')),
+      operator TEXT,
+      reason TEXT,
+      entered_at_ns INTEGER NOT NULL,
+      released_at_ns INTEGER,
+      released_by TEXT,
+      release_reason TEXT,
+      CHECK ((released_at_ns IS NULL) = (released_by IS NULL))
+    )
+"""
 # Tables added to the runner state after the opening extensions, by DDL, oldest release
 # first. A store written before one of them existed is upgraded in place by creating it.
 RUNNER_STATE_EXTENSION_STEPS = (
     {REFUSAL_PENDING_STOP_TABLE: REFUSAL_PENDING_STOP_DDL},
-    {ENGINE_STRATEGY_TABLE: ENGINE_STRATEGY_DDL},
+    {ENGINE_STRATEGY_TABLE: ENGINE_STRATEGY_DDL, REDUCE_ONLY_TABLE: REDUCE_ONLY_DDL},
 )
 RUNNER_STATE_EXTENSION_DDL = {
     table: ddl for step in RUNNER_STATE_EXTENSION_STEPS for table, ddl in step.items()

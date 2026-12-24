@@ -5,16 +5,20 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import sqlite3
 from dataclasses import replace
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
-from uuid import uuid4
+from unittest.mock import AsyncMock, Mock
+from uuid import UUID, uuid4
 
 import pytest
 
 pytest.importorskip("nautilus_trader")
 
+from nautilus_trader.model import ClientOrderId
+
+from custos.core import reduce_only
 from custos.core.engine_protocol import EngineLifecycleAuthority
 from custos.core.platform_process_fence import PlatformProcessRegistry
 from custos.core.runner_fact import (
@@ -26,7 +30,10 @@ from custos.core.runner_fact import (
     runner_fact_capability_shape,
 )
 from custos.core.runner_fact_producer import (
+    CONTINUITY_TIMEOUT_SECS,
+    RunnerFactEventBridge,
     RunnerFactProductionLoop,
+    continue_taken_over_release,
     observe_pending_opening_release,
 )
 from custos.engines.nautilus import host as host_module
@@ -34,7 +41,7 @@ from custos.engines.nautilus.binance_account_uid import BinanceAccountUids
 from custos.engines.nautilus.binance_ledger import BinanceVenueLedgerSource
 from custos.engines.nautilus.opening_inventory import InventoryUnavailable
 from custos.engines.nautilus.platform_account_identity import PlatformExecutionProcessFence
-from tests.engines.nautilus.test_runner_safety_execution_boundary import _GatedStrategy
+from tests.engines.nautilus.test_runner_safety_execution_boundary import _GatedStrategy, _order
 from tests.fixtures.fake_live_node import FakeLiveNodeType
 from tests.fixtures.platform_opening import closed_platform_runtime
 from tests.test_binance_account_uid import Opener
@@ -394,6 +401,25 @@ class ReleasedAccount:
         lease = host._platform_process_leases[deployment.deployment_instance_id]
         return self.runtime.store.load_opening_gate_state_sync(lease.authority, lease)
 
+    def gate(self, host):
+        lease = host._platform_process_leases[self.spec["deployment_instance_id"]]
+        return self.runtime.store.load_opening_gate_state_sync(lease.authority, lease)
+
+    async def continued(self, host, **bounds):
+        """The takeover's own continuation, seven seconds after the last reading."""
+
+        self.venue.now_ns += 7 * 10**9
+        return await continue_taken_over_release(
+            UUID(self.spec["deployment_instance_id"]),
+            host=host,
+            state_store=self.runtime.store,
+            manifest=manifest(),
+            **{"sleep": AsyncMock(), **bounds},
+        )
+
+    def reduce_only(self):
+        return self.runtime.store.load_reduce_only_sync(UUID(self.spec["deployment_instance_id"]))
+
 
 @pytest.fixture
 async def released_account(tmp_path, monkeypatch, venue):
@@ -418,13 +444,30 @@ async def test_a_release_waits_for_two_captures_and_survives_a_restart_with_a_po
     # The position belongs to the account, not to the process that opened it.
     subject.venue.states = [{"account": account(positions=[("BTCUSDT", "BOTH", "0.01")])}]
     second = await subject.host()
-    lease = second._platform_process_leases[instance]
-    assert (
-        subject.runtime.store.load_opening_gate_state_sync(lease.authority, lease)
-        == "awaiting_release"
-    )
-    assert await subject.cycle(second) == "released"
+    assert second.takeover_in_progress(instance)
+    # The loop that observes the account leaves the release to the takeover.
+    assert await subject.cycle(second) == "awaiting_release"
+    assert await subject.cycle(second) == "awaiting_release"
+    assert subject.reduce_only() is None
+
+    identity = await subject.continued(second)
+    assert subject.gate(second) == "released"
+    entered = subject.reduce_only()
+    assert (entered.takeover_id, entered.cause, entered.generation) == (identity, "takeover", 1)
+    # Released, and still nothing leaves the node until the takeover is recorded.
+    assert second.takeover_in_progress(instance)
+    second.enter_reduce_only(instance, identity)
+    second.finish_takeover(instance)
+    assert not second.takeover_in_progress(instance)
     await second.stop(instance)
+
+    # Reduce-only is the deployment's, not the process's, and each takeover is its own.
+    third = await subject.host()
+    assert subject.reduce_only() == entered
+    again = await subject.continued(third)
+    assert again != identity
+    assert subject.reduce_only().takeover_id == again
+    await third.stop(instance)
 
 
 async def test_a_release_that_names_another_account_is_refused_and_opens_nothing(
@@ -469,13 +512,146 @@ async def test_a_replacement_process_must_prove_every_dimension(released_account
     second = await subject.host()
     # A reading no later than the released one says nothing about the account since.
     subject.venue.now_ns -= 60 * 10**9
-    assert await subject.cycle(second) == "awaiting_release"
+    with pytest.raises(RunnerStateAuthorityError):
+        await subject.continued(second)
     subject.venue.now_ns += 60 * 10**9
     subject.venue.states = [{"account": account(usdt="-1")}]
-    assert await subject.cycle(second) == "awaiting_release"
+    with pytest.raises(RunnerStateAuthorityError):
+        await subject.continued(second)
+    assert (subject.gate(second), subject.reduce_only()) == ("awaiting_release", None)
     subject.venue.states = [{}]
-    assert await subject.cycle(second) == "released"
+    await subject.continued(second)
+    assert subject.gate(second) == "released"
     await second.stop(instance)
+
+
+async def test_nothing_leaves_the_node_until_the_takeover_is_over(released_account):
+    """A cancel too: what the strategy would withdraw is the stop of the position it found."""
+    subject = released_account
+    instance = subject.spec["deployment_instance_id"]
+    await subject.command_release()
+    first = await subject.host()
+    await subject.cycle(first)
+    assert await subject.cycle(first) == "released"
+    await first.stop(instance)
+
+    left = []
+    for name in ("cancel_order", "cancel_orders", "cancel_all_orders", "close_position"):
+        subject.monkeypatch.setattr(
+            _GatedStrategy, name, lambda self, *_args, _name=name, **_kwargs: left.append(_name)
+        )
+    refused = []
+    subject.monkeypatch.setattr(
+        RunnerFactEventBridge,
+        "record_local_refusal",
+        lambda self, **fields: refused.append(fields["reason_code"]),
+    )
+    second = await subject.host()
+    (strategy,) = second._active_nodes[instance].strategies
+
+    def everything():
+        strategy.submit_order(_order("exit", reduce_only=True))
+        strategy.modify_order(ClientOrderId("stop"))
+        strategy.close_position(SimpleNamespace())
+        strategy.cancel_order(ClientOrderId("stop"))
+        strategy.cancel_orders([ClientOrderId("stop")])
+        strategy.cancel_all_orders("BTCUSDT-PERP.BINANCE")
+
+    everything()
+    identity = await subject.continued(second)
+    assert subject.gate(second) == "released"
+    everything()
+    assert (left, strategy.submitted) == ([], [])
+    assert set(refused) == {"custos_runner_takeover_in_progress"}
+
+    # Whoever stops it may still withdraw what could add to the position.
+    second._stopping.add(instance)
+    strategy.cancel_order(ClientOrderId("entry"))
+    assert left == ["cancel_order"]
+    second._stopping.discard(instance)
+
+    second.enter_reduce_only(instance, identity)
+    second.finish_takeover(instance)
+    strategy.cancel_order(ClientOrderId("stop"))
+    assert left == ["cancel_order", "cancel_order"]
+    await second.stop(instance)
+
+
+async def test_the_engines_positions_are_read_with_their_sign_and_name(released_account):
+    host = await released_account.host()
+    instance = released_account.spec["deployment_instance_id"]
+    cache = host._active_nodes[instance].cache
+
+    def position(name, quantity, is_long):
+        return SimpleNamespace(
+            id=name, instrument_id="BTCUSDT-PERP.BINANCE", quantity=quantity, is_long=is_long
+        )
+
+    cache.positions[:] = [position("P-1", "0.030", True), position("P-2", "0.010", False)]
+    assert host.engine_positions(instance) == (
+        ("P-1", "BTCUSDT-PERP.BINANCE", Decimal("0.030")),
+        ("P-2", "BTCUSDT-PERP.BINANCE", Decimal("-0.010")),
+    )
+    cache.positions.clear()
+    await host.stop(instance)
+
+
+async def test_the_permission_and_reduce_only_are_one_commit(released_account, monkeypatch):
+    subject = released_account
+    instance = subject.spec["deployment_instance_id"]
+    await subject.command_release()
+    first = await subject.host()
+    await subject.cycle(first)
+    assert await subject.cycle(first) == "released"
+    await first.stop(instance)
+    second = await subject.host()
+
+    enter = reduce_only.enter
+    monkeypatch.setattr(reduce_only, "enter", Mock(side_effect=sqlite3.OperationalError("full")))
+    with pytest.raises(sqlite3.OperationalError):
+        await subject.continued(second)
+    # Never the permission alone: it would let this node add to the position it found.
+    assert (subject.gate(second), subject.reduce_only()) == ("awaiting_release", None)
+    monkeypatch.setattr(reduce_only, "enter", enter)
+    await subject.continued(second)
+    assert subject.gate(second) == "released"
+    assert subject.reduce_only() is not None
+    await second.stop(instance)
+
+
+async def test_an_account_that_keeps_moving_ends_the_takeover_in_time(released_account):
+    subject = released_account
+    instance = subject.spec["deployment_instance_id"]
+    await subject.command_release()
+    first = await subject.host()
+    await subject.cycle(first)
+    assert await subject.cycle(first) == "released"
+    await first.stop(instance)
+    second = await subject.host()
+    # It settles after a few readings: those before it are neither an answer nor a refusal.
+    # Each reading of the account holds up to several passes.
+    subject.venue.passes = 0
+    subject.venue.states = [{"account": account(usdt=str(n))} for n in range(1, 40)]
+    waits = []
+
+    async def wait(seconds):
+        waits.append(seconds)
+        if len(waits) == 3:
+            subject.venue.states = [{}]
+
+    await subject.continued(second, sleep=wait)
+    assert waits == [5.0, 15.0, 15.0]
+    assert CONTINUITY_TIMEOUT_SECS == 60
+    assert subject.gate(second) == "released"
+    await second.stop(instance)
+
+    third = await subject.host()
+    subject.venue.passes = 0
+    subject.venue.states = [{"account": account(usdt=str(n))} for n in range(1, 10_000)]
+    with pytest.raises(TimeoutError):
+        await subject.continued(third, timeout_secs=0.5, sleep=lambda _: asyncio.sleep(0.05))
+    assert subject.gate(third) == "awaiting_release"
+    await third.stop(instance)
 
 
 async def test_the_first_equity_precedes_the_start_and_everything_held_behind_it(

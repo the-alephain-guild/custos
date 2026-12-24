@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 import pytest
@@ -1231,7 +1232,10 @@ async def test_the_strategys_engine_name_is_kept_before_it_can_trade(
 
     monkeypatch.setattr(nautilus_host, "registered_native_strategy_id", name)
     host = NtTradingNodeHost()
-    host._state_store = SimpleNamespace(remember_engine_strategy_sync=remember)
+    host._state_store = SimpleNamespace(
+        remember_engine_strategy_sync=remember,
+        load_released_generation=AsyncMock(return_value=None),
+    )
     label = _deployment_instance_id("engine-name")
     await host.deploy(_spec("engine-name", trading_mode=trading_mode), _credential(), _Artifact())
     try:
@@ -1469,7 +1473,6 @@ async def test_deploy_sodex_sandbox_simulates_execution_against_the_venues_own_f
 
 @pytest.mark.asyncio
 async def test_deploy_sodex_testnet_uses_the_adapters_own_execution_client(monkeypatch) -> None:
-    from unittest.mock import AsyncMock
 
     from nautilus_trader.adapters.sodex import SodexExecutionClientFactory
 

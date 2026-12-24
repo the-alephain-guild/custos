@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from custos.core.local_runtime_state import RuntimeStoreIdentity
     from custos.core.okx_ledger_binding import OkxLedgerAccountBinding, OkxLedgerObservationOwner
     from custos.core.platform_process_fence import PlatformProcessLease
+    from custos.core.reduce_only import ReduceOnly
     from custos.core.takeover_state import TakeoverBooks
 
 from cryptography.hazmat.primitives import serialization
@@ -6234,6 +6235,13 @@ class RunnerStateStore:
             observation,
             observation_owner,
         )
+
+    def load_reduce_only_sync(self, deployment_instance_id: UUID) -> ReduceOnly | None:
+        """Why this deployment may only reduce its position now, or None."""
+        from custos.core.reduce_only import current
+
+        with self._outbox.scoped_connection(instance=deployment_instance_id) as connection:
+            return current(connection, deployment_instance_id)
 
     async def load_released_generation(self, deployment_instance_id: UUID) -> int | None:
         """The generation this deployment's opening was last released under, or None."""
