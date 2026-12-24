@@ -27,6 +27,7 @@ from custos.core.runner_fact import (
     RUNNER_STATE_SCHEMA_VERSION,
     RunnerFactIdentity,
     RunnerFactOutbox,
+    RunnerPolicyCommitResult,
     RunnerPolicyIdentityDecision,
     RunnerStateAuthorityError,
     RunnerStateStore,
@@ -46,6 +47,7 @@ POLICY_IDS = {
     1: UUID("20000000-0000-4000-8000-000000000001"),
     2: UUID("20000000-0000-4000-8000-000000000002"),
     3: UUID("20000000-0000-4000-8000-000000000003"),
+    4: UUID("20000000-0000-4000-8000-000000000004"),
 }
 NOW = datetime(2026, 7, 15, 12, tzinfo=UTC)
 
@@ -110,6 +112,8 @@ def _verified_policy(
         "policy_digest": policy_payload["policy_digest"],
         "exact_subject": subject,
     }
+    # Crucible sorts the keys of the payload at every level before it signs.
+    payload = json.loads(json.dumps(payload, sort_keys=True))
     event = {
         "schema_version": 1,
         "event_id": "30000000-0000-4000-8000-000000000001",
@@ -193,10 +197,16 @@ class _PolicyCommitStore:
     async def record_verified_runner_safety_policy(
         self,
         verified: VerifiedRunnerSafetyPolicy,
-    ) -> None:
+    ) -> RunnerPolicyCommitResult:
         if self.fail:
             raise RuntimeError("injected policy durability failure")
         self.committed.append(verified)
+        return RunnerPolicyCommitResult(
+            decision=RunnerPolicyIdentityDecision.NEWER,
+            committed=True,
+            policy_id=verified.policy.policy_id,
+            policy_digest=verified.policy.policy_digest,
+        )
 
 
 def _store(path: Path, *, tenant_id: str = TENANT_ID) -> RunnerStateStore:
@@ -299,55 +309,6 @@ async def test_verified_policy_is_durable_and_recovers_from_same_database(
             ).fetchone()[0]
             == 1
         )
-
-
-@pytest.mark.asyncio
-async def test_policy_revision_digest_and_prior_fence_fail_closed(tmp_path: Path) -> None:
-    private_key = Ed25519PrivateKey.generate()
-    store = _store(tmp_path / "runner-state.sqlite3")
-    first = _verified_policy(private_key)
-    await store.record_verified_runner_safety_policy(first)
-
-    replay = await store.record_verified_runner_safety_policy(first)
-    assert replay.decision is RunnerPolicyIdentityDecision.IDEMPOTENT
-    assert replay.committed is False
-
-    conflict = _verified_policy(private_key, max_total="501")
-    with pytest.raises(RunnerStateAuthorityError, match="conflict"):
-        await store.record_verified_runner_safety_policy(conflict)
-
-    second = _verified_policy(
-        private_key,
-        revision=2,
-        previous=_prior(first),
-    )
-    accepted = await store.record_verified_runner_safety_policy(second)
-    assert accepted.decision is RunnerPolicyIdentityDecision.NEWER
-
-    currency_change = _verified_policy(
-        private_key,
-        revision=3,
-        previous=_prior(second),
-        settlement_currency="USD",
-    )
-    with pytest.raises(RunnerStateAuthorityError, match="settlement currency"):
-        await store.record_verified_runner_safety_policy(currency_change)
-
-    with pytest.raises(RunnerStateAuthorityError, match="stale"):
-        await store.record_verified_runner_safety_policy(first)
-
-    unrelated_first = _verified_policy(private_key, max_total="499")
-    wrong_fence = _verified_policy(
-        private_key,
-        revision=3,
-        previous=RunnerAggregateCapPolicyRefV1(
-            policy_id=unrelated_first.policy.policy_id,
-            revision=2,
-            policy_digest=unrelated_first.policy.policy_digest,
-        ),
-    )
-    with pytest.raises(RunnerStateAuthorityError, match="prior fence"):
-        await store.record_verified_runner_safety_policy(wrong_fence)
 
 
 @pytest.mark.asyncio

@@ -215,6 +215,21 @@ def test_the_daemon_hands_a_renewal_to_the_boundary_of_that_mode() -> None:
     assert breaker.config.max_notional == Decimal("5000")
 
 
+def _first_policy():
+    return NS(trading_mode="sandbox", policy_id=SECOND_POLICY, revision=1)
+
+
+def _newer():
+    from custos.core.runner_fact import RunnerPolicyCommitResult, RunnerPolicyIdentityDecision
+
+    return RunnerPolicyCommitResult(
+        decision=RunnerPolicyIdentityDecision.NEWER,
+        committed=True,
+        policy_id=SECOND_POLICY,
+        policy_digest="a" * 64,
+    )
+
+
 @pytest.mark.asyncio
 async def test_the_consumer_calls_the_notifier_after_it_commits() -> None:
     """Wiring, not capability: a notifier nobody calls changes nothing.
@@ -226,12 +241,12 @@ async def test_the_consumer_calls_the_notifier_after_it_commits() -> None:
     from custos.core.runner_control_consumer import RunnerControlConsumerV1
 
     sequence: list[str] = []
-    verified = NS(policy=NS(trading_mode="sandbox"))
+    verified = NS(policy=_first_policy())
 
     class _Store:
         async def record_verified_runner_safety_policy(self, value):
             sequence.append("commit")
-            return NS(decision=NS(value="newer"))
+            return _newer()
 
     class _Message:
         subject = "crucible.runner.policy.v1.acme.sandbox"
@@ -271,7 +286,7 @@ async def test_a_notifier_that_raises_does_not_undo_a_committed_policy() -> None
 
     class _Store:
         async def record_verified_runner_safety_policy(self, value):
-            return NS(decision=NS(value="newer"))
+            return _newer()
 
     class _Message:
         subject = "crucible.runner.policy.v1.acme.sandbox"
@@ -288,7 +303,7 @@ async def test_a_notifier_that_raises_does_not_undo_a_committed_policy() -> None
 
     consumer = RunnerControlConsumerV1(
         command_runtime=NS(),
-        policy_authenticator=NS(verify=lambda **_kw: NS(policy=NS(trading_mode="sandbox"))),
+        policy_authenticator=NS(verify=lambda **_kw: NS(policy=_first_policy())),
         state_store=_Store(),
         on_policy_committed=explode,
     )
