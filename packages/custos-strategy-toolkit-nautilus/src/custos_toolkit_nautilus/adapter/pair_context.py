@@ -28,6 +28,18 @@ if TYPE_CHECKING:
 
 
 @dataclass
+class TakeProfitState:
+    """What is known about the take-profit of one position."""
+
+    # The position it is about: a netting position opened again keeps its id, not this.
+    opened_ns: int | None = None
+    price: Decimal | None = None
+    refusals: int = 0
+    next_try_ns: int = 0
+    missing: bool = False
+
+
+@dataclass
 class PairContext:
     """
     Encapsulates all state for a single trading pair.
@@ -115,6 +127,9 @@ class PairContext:
     # Stale-order sweep rate guard: client_order_id -> last cancel attempt (ns)
     stale_cancel_attempts: dict[object, int] = field(default_factory=dict)
 
+    # What is known about the take-profit of the position held now (exchange mode).
+    take_profit: TakeProfitState = field(default_factory=TakeProfitState)
+
     # native_trailing protection rebuild cooldown (ns).
     # Guards the per-bar self-heal against a reject->rebuild->reject flood when the
     # venue keeps rejecting the trailing stop. 0 = may rebuild now.
@@ -136,6 +151,7 @@ class PairContext:
         self.active_signal_id = None
         self.allocated_capital = Decimal("0")
         self.stale_cancel_attempts.clear()
+        self.take_profit = TakeProfitState()
         self.native_trailing_rebuild_deadline_ns = 0
         self.exchange_sl_rebuild_deadline_ns = 0
         if self.tick_monitor:

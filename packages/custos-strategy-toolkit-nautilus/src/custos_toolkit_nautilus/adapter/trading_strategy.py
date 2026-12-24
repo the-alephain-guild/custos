@@ -88,6 +88,7 @@ from custos_toolkit_nautilus.adapter.coordinators import (
     SignalExecutionCoordinator,
     SizingCoordinator,
     SLTPCoordinator,
+    TakeProfitCoordinator,
     SnapshotCoordinator,
     StartupValidator,
     TradeEventHandler,
@@ -313,6 +314,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         #   TradeEventHandler   <- order/position event telemetry / tracker cleanup /
         #                          post-fill protection dispatch / close cleanup
         #   SLTPCoordinator     <- SL/TP submission / cancellation / break-even relocation
+        #   TakeProfitCoordinator <- keeps the resting take-profit (exchange mode)
         #   ExecutionCoordinator <- tick routing + partial/trailing/full exit execution
         #   SizingCoordinator   <- position sizing: default notional + fixed-risk path
         #   FilterCoordinator   <- FilterManager wiring: global/per-pair init + check + MTF
@@ -330,6 +332,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         self._reconciler = OrderReconciler(self)
         self._trade_event_handler = TradeEventHandler(self)
         self._sltp_coordinator = SLTPCoordinator(self)
+        self._take_profits = TakeProfitCoordinator(self)
         self._execution_coordinator = ExecutionCoordinator(self)
         self._sizing_coordinator = SizingCoordinator(self)
         self._filter_coordinator = FilterCoordinator(self)
@@ -1285,6 +1288,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
             self._spot_release.advance(ctx)
             self._reconciler.sweep_stale_orders_for_pair(ctx)
             self._reconciler.ensure_exchange_sl_protection(ctx)
+            self._take_profits.maintain(ctx)
             self._reconciler.ensure_native_trailing_protection(ctx)
             if self._mode.uses_strategy_stops:
                 self._protective_stops.maintain(ctx)

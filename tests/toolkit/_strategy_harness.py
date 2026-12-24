@@ -27,6 +27,7 @@ from custos_toolkit_nautilus.adapter.orders import (
     StopLossSubmitter,
     TakeProfitSubmitter,
 )
+from custos_toolkit_nautilus.adapter.pair_context import TakeProfitState
 from custos_toolkit_nautilus.adapter.protective_slots import ProtectiveSlots
 from custos_toolkit_nautilus.adapter.sltp_mode import SLTPMode
 from custos_toolkit_nautilus.adapter.tick_monitor import TickMonitorManager
@@ -161,6 +162,7 @@ class Harness:
             break_even_due=False,
             unfollowed_fills=[],
             stale_cancel_attempts={},
+            take_profit=TakeProfitState(),
             unowned_entry_order_ids=set(),
             exchange_sl_rebuild_deadline_ns=0,
             native_trailing_rebuild_deadline_ns=0,
@@ -181,6 +183,7 @@ class Harness:
         from custos_toolkit_nautilus.adapter.coordinators import (
             SignalExecutionCoordinator,
             SLTPCoordinator,
+            TakeProfitCoordinator,
         )
 
         self._sltp_coordinator = SLTPCoordinator(self)
@@ -192,6 +195,7 @@ class Harness:
         self.lift_block = MagicMock()
         self.on_trade_closed = MagicMock()
         self._shutdown_repair = ShutdownRepair(self)
+        self._take_profits = TakeProfitCoordinator(self)
         self._spot_release = MagicMock()
         self._spot_release.begin.return_value = False
         self._spot_release.move_stop.return_value = False

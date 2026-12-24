@@ -150,8 +150,11 @@ class SLTPCoordinator:
         )
         return True
 
-    def _dispatch_protection(self, ctx: PairContext, order: Order, kind: str) -> bool:
-        """Send a protective order, and un-register it if it never left.
+    def _dispatch_protection(
+        self, ctx: PairContext, order: Order, kind: str, *, stop: bool = True
+    ) -> bool:
+        """Send a protective order, and un-register it if it never left. A take-profit
+        (``stop`` false) is no protection: a shutdown does not count it among its repairs.
 
         The local gate refuses before the order reaches the native cache, so there
         is no OrderRejected callback and the repairer -- which only drops orders
@@ -168,7 +171,13 @@ class SLTPCoordinator:
         cache once that can be read (``OrderReconciler.covered_quantity``).
         """
         s = self._strategy
-        s._shutdown_repair.before_submit(ctx.instrument_id)
+        effect = (
+            "coverage released, position is unprotected until the next repair window"
+            if stop
+            else "it is tried again later, and the stop is not affected"
+        )
+        if stop:
+            s._shutdown_repair.before_submit(ctx.instrument_id)
         try:
             dispatched = cast(bool | None, s.submit_order(order))
         except Exception as exc:
@@ -177,25 +186,25 @@ class SLTPCoordinator:
             except Exception:  # noqa: BLE001 — what cannot be read may have left
                 held = True
                 ctx.order_tracker.mark_submission_unknown(order.client_order_id)
-            s._shutdown_repair.after_submit(ctx.instrument_id, refused=not held)
+            if stop:
+                s._shutdown_repair.after_submit(ctx.instrument_id, refused=not held)
             if held:
                 raise
             ctx.order_tracker.remove_order(order.client_order_id)
             s.log.error(
                 f"[{ctx.pair}] {kind} failed before the engine held it "
-                f"(id={order.client_order_id}, error_type={type(exc).__name__}); coverage "
-                "released, position is unprotected until the next repair window",
+                f"(id={order.client_order_id}, error_type={type(exc).__name__}); {effect}",
                 color=LogColor.RED,
             )
             return False
-        s._shutdown_repair.after_submit(ctx.instrument_id, refused=dispatched is False)
+        if stop:
+            s._shutdown_repair.after_submit(ctx.instrument_id, refused=dispatched is False)
         if dispatched is not False:
             return True
         ctx.order_tracker.remove_order(order.client_order_id)
         s.log.error(
             f"[{ctx.pair}] {kind} was refused locally before dispatch "
-            f"(id={order.client_order_id}); coverage released, position is unprotected "
-            "until the next repair window",
+            f"(id={order.client_order_id}); {effect}",
             color=LogColor.RED,
         )
         return False
@@ -315,8 +324,14 @@ class SLTPCoordinator:
         signal: Signal,
         *,
         quantity: Quantity | Decimal | None = None,
+        atr: Decimal | None = None,
+        price: Decimal | None = None,
     ) -> None:
-        """Submit take profit order(s) for a specific pair."""
+        """Submit take profit order(s) for a specific pair.
+
+        ``atr`` and ``price`` are for a caller that owns no entry (``take_profits``): the
+        ATR to size a single take-profit with, and the price to place it at instead of a
+        computed one."""
         s = self._strategy
         entry_price = ctx.position_tracker.first_entry_price
         if entry_price <= 0:
@@ -328,7 +343,7 @@ class SLTPCoordinator:
         if position is None:
             return
 
-        entry_atr = ctx.position_tracker.pending_entry_atr
+        entry_atr = atr if atr is not None else ctx.position_tracker.pending_entry_atr
 
         if tp_config.method == "scaled" and tp_config.scaled:
             orders = cast(TakeProfitSubmitter, ctx.tp_submitter).create_scaled_orders(
@@ -341,8 +356,9 @@ class SLTPCoordinator:
                 quantity=quantity,
             )
             for order in orders:
-                ctx.order_tracker.add_tp_order(order.client_order_id)
-                s.submit_order(order)
+                ctx.order_tracker.add_tp_order(order.client_order_id, order.quantity)
+                if not self._dispatch_protection(ctx, order, "Take-profit", stop=False):
+                    continue
                 self._link_order_to_signal(order, ctx)
                 s.log.info(
                     f"[{ctx.pair}] TAKE_PROFIT: scaled (id={order.client_order_id})",
@@ -362,10 +378,13 @@ class SLTPCoordinator:
                 position=position,
                 tags=self._signal_tags(ctx),  # TP order carries signal_id tag
                 quantity=quantity,
+                price=price,
             )
             if single_order:
-                ctx.order_tracker.add_tp_order(single_order.client_order_id)
-                s.submit_order(single_order)
+                ctx.order_tracker.add_tp_order(single_order.client_order_id, single_order.quantity)
+                s._take_profits.placed(ctx, position, single_order)
+                if not self._dispatch_protection(ctx, single_order, "Take-profit", stop=False):
+                    return
                 self._link_order_to_signal(single_order, ctx)
                 s.log.info(
                     f"[{ctx.pair}] TAKE_PROFIT: submitted (id={single_order.client_order_id})",

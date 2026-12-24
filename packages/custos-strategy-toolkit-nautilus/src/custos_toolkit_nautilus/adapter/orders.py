@@ -125,9 +125,13 @@ class OrderTracker:
         if quantity is not None:
             self._protection_quantities[order_id] = self._protection_quantity(quantity)
 
-    def add_tp_order(self, order_id: ClientOrderId) -> None:
-        """Add a take profit order ID."""
+    def add_tp_order(
+        self, order_id: ClientOrderId, quantity: Quantity | Decimal | None = None
+    ) -> None:
+        """Add a take profit order ID, and what it is for."""
         self._tp_order_ids.append(order_id)
+        if quantity is not None:
+            self._protection_quantities[order_id] = self._protection_quantity(quantity)
 
     def set_tp_orders(self, order_ids: list[ClientOrderId]) -> None:
         """Set all take profit order IDs at once."""
@@ -933,6 +937,7 @@ class TakeProfitSubmitter:
         position: Position,
         tags: list[str] | None = None,
         quantity: Quantity | Decimal | None = None,
+        price: Decimal | None = None,
     ) -> Order | None:
         """
         Create single take profit limit order.
@@ -948,17 +953,20 @@ class TakeProfitSubmitter:
             atr: Current ATR value (Decimal, for ATR-based TP)
             stop_loss: Stop loss price (Decimal, for risk/reward calculation)
             position: Open position to take profit on
+            price: Where to take it, if that is known already; otherwise it is computed
 
         Returns:
             Limit order or None if price is None or instrument not found
         """
         # Calculate take profit price
-        tp_price = self._order_calculator.calculate_take_profit(
-            entry_price=entry_price,
-            direction=signal.direction,
-            atr=atr,
-            stop_loss=stop_loss,
-        )
+        tp_price = price
+        if tp_price is None:
+            tp_price = self._order_calculator.calculate_take_profit(
+                entry_price=entry_price,
+                direction=signal.direction,
+                atr=atr,
+                stop_loss=stop_loss,
+            )
 
         if tp_price is None:
             return None

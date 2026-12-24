@@ -15,6 +15,7 @@ requires them); their bodies delegate to this component's ``handle_*`` methods.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from decimal import Decimal
 from typing import TYPE_CHECKING, cast
 
@@ -25,6 +26,7 @@ from custos_toolkit.risk.exchange_errors import (
 from custos_toolkit.signals.types import Signal, SignalDirection
 from nautilus_trader.common import LogColor
 from nautilus_trader.model import (
+    ClientOrderId,
     OrderCancelRejected,
     OrderDenied,
     OrderFilled,
@@ -145,6 +147,7 @@ class OrderReconciler:
             # 3. Check and recreate exchange SL orders (exchange/hybrid mode)
             if s._mode.uses_exchange_sl:
                 self.ensure_exchange_sl_exists(ctx, position)
+                s._take_profits.maintain(ctx)
 
             # 4. Re-claim or resubmit exchange-managed trailing stop (native_trailing)
             if s._mode.uses_native_trailing:
@@ -442,9 +445,15 @@ class OrderReconciler:
         the cache could not be read: NautilusTrader caches an order before it sends it, so
         one the cache, readable now, does not have never left. It is let go and covers
         nothing, and the repair places the stop again."""
+        tracker = ctx.order_tracker
+        return self.open_quantity(
+            ctx, tracker.exchange_sl_order_ids if exchange_managed else tracker.sl_order_ids
+        )
+
+    def open_quantity(self, ctx: PairContext, order_ids: Iterable[ClientOrderId]) -> Decimal:
+        """What these tracked orders still have open, as ``covered_quantity`` counts it."""
         s = self._strategy
         tracker = ctx.order_tracker
-        order_ids = tracker.exchange_sl_order_ids if exchange_managed else tracker.sl_order_ids
         covered = Decimal("0")
         for order_id in order_ids:
             order = s.cache.order(order_id)
@@ -784,6 +793,7 @@ class OrderReconciler:
             if ctx.tick_monitor is not None:
                 # Nothing was taken, so the scaled level it carried is still owed.
                 ctx.tick_monitor.release_level_order(event.client_order_id)
+            s._take_profits.refused(ctx, reason)
             s.log.warning(
                 f"[{ctx.pair}] Take-profit lot rejected ({reason}); stop coverage retained",
                 color=LogColor.YELLOW,
@@ -955,6 +965,7 @@ class OrderReconciler:
             if ctx.tick_monitor is not None:
                 # Nothing was taken, so the scaled level it carried is still owed.
                 ctx.tick_monitor.release_level_order(event.client_order_id)
+            s._take_profits.refused(ctx, reason)
             s.log.warning(
                 f"[{ctx.pair}] Take-profit lot denied before dispatch ({reason}); "
                 "stop coverage retained",
