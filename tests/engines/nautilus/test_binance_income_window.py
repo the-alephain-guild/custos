@@ -177,7 +177,7 @@ def ledger_source() -> BinanceVenueLedgerSource:
 
 
 def test_the_ledger_reads_its_income_this_way(monkeypatch) -> None:
-    """More rows than a page, no page parameter, and the last millisecond left to the next."""
+    """More rows than a page, no page parameter, both ends included."""
     monkeypatch.setattr(window_module, "INCOME_PAGE_SIZE", 4)
     start = datetime(2026, 10, 1, tzinfo=UTC)
     first = int(start.timestamp() * 1000)
@@ -191,11 +191,42 @@ def test_the_ledger_reads_its_income_this_way(monkeypatch) -> None:
     monkeypatch.setattr(
         BinanceVenueLedgerSource, "_signed_get", lambda self, path, query: signed_get(path, query)
     )
-    assert source._income_history(start, start + timedelta(seconds=1)) == venue.stored[1:-1]
+    assert source._income_history(start, first + 999) == venue.stored[1:-1]
 
     venue.latest = True
     with pytest.raises(BinanceVenueLedgerError, match="earliest"):
-        source._income_history(start, start + timedelta(seconds=1))
+        source._income_history(start, first + 999)
+
+
+def test_a_collection_reads_income_up_to_what_it_says_it_observed(monkeypatch) -> None:
+    """Rows after the close are read, and stay out of what is reported for the period."""
+    start = datetime(2026, 10, 1, tzinfo=UTC)
+    close = start + timedelta(days=1)
+    close_ms = int(close.timestamp() * 1000)
+    observed_ms = close_ms + 4000
+    venue = Venue([close_ms - 1, close_ms, close_ms + 3000, observed_ms, observed_ms + 1])
+    # The close is checked first; the venue's clock then moves on with every reading.
+    clock = iter([close_ms + 1000, observed_ms])
+
+    def signed_get(self, path, query):
+        if path == "/fapi/v1/income":
+            return venue(query)
+        if path == "/fapi/v3/account":
+            amounts = {"walletBalance": "9", "marginBalance": "9", "availableBalance": "9"}
+            return {"positions": [], "assets": [{"asset": "USDT", **amounts}]}
+        return []
+
+    monkeypatch.setattr(BinanceVenueLedgerSource, "_signed_get", signed_get)
+    monkeypatch.setattr(BinanceVenueLedgerSource, "_server_time_ms", lambda self: next(clock))
+
+    evidence = ledger_source()._collect(start, close, include_wallet=True)
+
+    assert venue.asked == [(int(start.timestamp() * 1000), observed_ms)]
+    assert evidence.observed_through == close + timedelta(seconds=4)
+    assert [row["fee_id"] for row in evidence.fees] == ["income:0:FUNDING_FEE"]
+    assert evidence.wallet_ledger is not None
+    assert [row["venue_id"] for row in evidence.wallet_ledger.movements] == ["FUNDING_FEE:0"]
+    assert evidence.completeness["cash_flows_complete"] is False
 
 
 # ---- partition -----------------------------------------------------------------------

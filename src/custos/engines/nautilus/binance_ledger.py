@@ -343,13 +343,11 @@ class BinanceVenueLedgerSource:
         trades: list[dict[str, Any]] = []
         for symbol in self._symbols:
             trades.extend(self._trade_history(symbol, coverage_from, closed_at))
-        incomes = self._income_history(coverage_from, closed_at) if self._futures else []
         balances, positions = self._account_rows(
             account,
             futures_positions=futures_positions,
         )
         fills, fees = self._trade_rows(trades)
-        fees.extend(self._income_fee_rows(incomes))
         inventory = None
         if not self._futures:
             if len(self._settlement_currencies) != 1:
@@ -365,7 +363,14 @@ class BinanceVenueLedgerSource:
                 next(iter(self._settlement_currencies)),
                 prices,
             )
+        # What the snapshot says it observed through is fixed before the income is read,
+        # and the income is read up to it, past the close: a transfer in between belongs to
+        # this snapshot's span. The rows reported by period stop at the close.
         observed_ms = self._server_time_ms()
+        observed_income = self._income_history(coverage_from, observed_ms) if self._futures else []
+        last_ms = self._closed_interval_end_ms(closed_at)
+        incomes = [row for row in observed_income if int(row["time"]) <= last_ms]
+        fees.extend(self._income_fee_rows(incomes))
         observed_through = datetime.fromtimestamp(observed_ms / 1000, UTC)
         venue_wallet_balances = (
             self._wallet_balances(account)
@@ -382,7 +387,7 @@ class BinanceVenueLedgerSource:
             "observed_ms": observed_ms,
             "symbols": list(self._symbols),
             "trade_ids": sorted((str(row.get("symbol")), str(row.get("id"))) for row in trades),
-            "income_ids": sorted(str(row.get("tranId")) for row in incomes),
+            "income_ids": sorted(str(row.get("tranId")) for row in observed_income),
         }
         watermark = hashlib.sha256(self._canonical(source_state)).hexdigest()
         wallet = None
@@ -513,7 +518,7 @@ class BinanceVenueLedgerSource:
             raise BinanceVenueLedgerError(f"Binance history has an invalid {field}")
         return int(text)
 
-    def _income_history(self, coverage_from: datetime, closed_at: datetime) -> list[dict[str, Any]]:
+    def _income_history(self, coverage_from: datetime, through_ms: int) -> list[dict[str, Any]]:
         def page(query: Mapping[str, int]) -> list[dict[str, Any]]:
             return self._expect_list(self._signed_get("/fapi/v1/income", query))
 
@@ -521,7 +526,7 @@ class BinanceVenueLedgerSource:
             rows = read_income(
                 page,
                 int(coverage_from.timestamp() * 1000),
-                self._closed_interval_end_ms(closed_at),
+                through_ms,
             )
         except VenueLedgerError as exc:
             raise BinanceVenueLedgerError(str(exc)) from exc
