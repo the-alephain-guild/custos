@@ -157,6 +157,7 @@ def _bar_exit_strategy(accounts: _Accounts, quantity: str = "0.00630") -> NS:
         _position=position,
         _order_signal_map={},
         _exit_order_built=lambda _order: None,
+        _spot_shorts=NS(is_false=lambda _position: False),
         _spot_release=NS(begin=lambda *_: False),
         log=MagicMock(),
     )

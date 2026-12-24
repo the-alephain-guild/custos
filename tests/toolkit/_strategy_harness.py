@@ -199,8 +199,10 @@ class Harness:
             self.order_factory, self.cache, self.log, self._order_calculator
         )
         from custos_toolkit_nautilus.adapter.coordinators import (
+            EarlierSpotStops,
             SignalExecutionCoordinator,
             SLTPCoordinator,
+            SpotShorts,
             TakeProfitCoordinator,
             UnprotectedCoordinator,
         )
@@ -216,6 +218,8 @@ class Harness:
         self._shutdown_repair = ShutdownRepair(self)
         self._take_profits = TakeProfitCoordinator(self)
         self._unprotected = UnprotectedCoordinator(self)
+        self._spot_shorts = SpotShorts(self)
+        self._earlier_spot_stops = EarlierSpotStops(self)
         self._spot_release = MagicMock()
         self._spot_release.begin.return_value = False
         self._spot_release.move_stop.return_value = False

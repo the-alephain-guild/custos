@@ -469,6 +469,7 @@ def _break_even_stub(sl_tp_mode, cache, risk_manager):
         _risk_manager=risk_manager,
         new_exposure_held=False,
         _sltp_coordinator=SimpleNamespace(move_stop_to_break_even=MagicMock()),
+        _spot_shorts=SimpleNamespace(is_false=lambda _position: False),
     )
 
 

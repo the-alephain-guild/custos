@@ -381,8 +381,10 @@ class SpotReleaseCoordinator:
         )
 
     def _own_protection(self, ctx: PairContext) -> list[Order]:
-        """This strategy's resting sales that are no close or partial exit under way."""
+        """This strategy's resting sales that are no close or partial exit under way, and no
+        stop an earlier run left: that one holds coins which are not the position's."""
         closes = set(ctx.order_tracker.close_order_ids)
+        closes.update(o.client_order_id for o in self._strategy._earlier_spot_stops.resting(ctx))
         return [
             order
             for order in self._strategy.cache.orders_open(instrument_id=ctx.instrument_id)

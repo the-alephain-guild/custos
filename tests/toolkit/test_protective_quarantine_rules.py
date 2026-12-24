@@ -321,6 +321,7 @@ def test_a_start_judges_everything_before_it_acts_and_guards_before_it_restores(
             quantity=D("2"),
             avg_px_open=D("100"),
             is_long=True,
+            is_short=False,
             is_closed=False,
             side="LONG",
             instrument_id=_ETH,

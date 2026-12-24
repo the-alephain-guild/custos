@@ -749,6 +749,7 @@ def test_a_refused_guard_is_told() -> None:
 def test_a_fill_and_a_bar_have_it_looked_at() -> None:
     s = MagicMock()
     s._mode = SLTPMode.HYBRID
+    s._spot_shorts.at.return_value = None
     trading_strategy._after_fill(s, "BTC-USDT.OKX")
     s._unprotected.wake.assert_called_once_with(s._get_context_from_instrument.return_value)
     NautilusTradingStrategy._on_bar_risk_hygiene(s, MagicMock())
