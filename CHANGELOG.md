@@ -63,6 +63,13 @@ become stricter for every strategy. Read these before upgrading:
   no file; the code that loads the documents has to.
   `runtime-admission-vectors-v1.json` holds 168 shared cases, 1011 single changes that
   must each be refused, and every reason code.
+- **The runtime tests its own published image and signs what it found.**
+  `acceptance/runtime/` runs one image, by digest, through 25 scenarios against a real
+  broker and a control-plane stub, without importing the runner. The acceptance workflow
+  checks the source and the build signature, hashes every layer of both platforms, runs
+  all scenarios on amd64 and arm64, waits for an approval and signs a receipt that is
+  written from the result files. A failed, missing or unfinished scenario leaves no
+  receipt. See `acceptance/README.md`.
 - **Promotion from two signed acceptances.** The promotion
   workflow takes one input, the image digest. It verifies the deployed acceptance and the
   runtime's own acceptance, waits for an approval, observes the published image before and
