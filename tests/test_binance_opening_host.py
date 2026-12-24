@@ -20,6 +20,7 @@ from custos.core.platform_process_fence import PlatformProcessRegistry
 from custos.core.runner_fact import (
     RunnerFactContractError,
     RunnerFactEmitter,
+    RunnerStateAuthorityError,
     _canonical_json_bytes,
     heartbeat,
     runner_fact_capability_shape,
@@ -422,6 +423,25 @@ async def test_a_release_waits_for_two_captures_and_survives_a_restart_with_a_po
     )
     assert await subject.cycle(second) == "released"
     await second.stop(instance)
+
+
+async def test_a_release_that_names_another_account_is_refused_and_opens_nothing(
+    released_account,
+):
+    subject = released_account
+    named = subject.event["payload"]["account_identity"]
+    named["account_uid"] = UID + 1
+    with pytest.raises(RunnerStateAuthorityError, match="differs from the signed account"):
+        await subject.command_release()
+    host = await subject.host()
+    assert await subject.cycle(host) == "awaiting_release"
+    assert await subject.cycle(host) == "awaiting_release"
+
+    # The same release for the signed account is still taken.
+    named["account_uid"] = UID
+    await subject.command_release()
+    assert await subject.cycle(host) == "released"
+    await host.stop(subject.spec["deployment_instance_id"])
 
 
 async def test_a_moving_account_neither_answers_nor_refuses_its_release(released_account):
