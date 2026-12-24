@@ -41,6 +41,12 @@ become stricter for every strategy. Read these before upgrading:
 
 ### Added
 
+- **A runner reports which safety policy it works under.** Every running deployment signs
+  a runtime log fact when the runner accepts, passes over or refuses a policy, and one for
+  the policy in use after it starts. The component is `custos.safety_policy` and the
+  message `runner_safety_policy_reported`. The structured fields name the outcome, the
+  reason code, the policy that arrived and the policy in use. A message delivered again is
+  reported once. A trading mode with no running deployment reports nothing until one starts.
 - **Contracts for admitting a runtime image to live, not used by the runner yet.**
   Five documents under `docs/gateway-contract/v1/`: the candidate declaration and
   the revocation list, both at version 1, and version 2 of the two runtime
@@ -525,6 +531,19 @@ become stricter for every strategy. Read these before upgrading:
   an order that Crucible does not write. It refused each such revision, a revocation
   and a lower limit included, and kept the policy it had until that expired. The
   signature, the digest and the exact set of keys are checked as before.
+- **A runner that missed a policy revision takes the current one.** It refused any
+  revision that did not follow the recorded one directly, so a runner that was away
+  during two changes could not start again. A later revision is now recorded, and the log
+  names the revision it had before. A revision at odds with the recorded one (another
+  policy under the same number, a reused policy id, another settlement currency, or
+  a direct successor that names another predecessor) is refused and stops every
+  order that adds risk in that trading mode, until a later revision is recorded. Orders
+  that reduce risk stay allowed.
+- **A policy message that can never be accepted no longer blocks the ones behind it.**
+  The runner put an out-of-date or conflicting policy back on the control stream, which
+  delivers one message at a time, so a stop or an undeploy waited behind it. An
+  out-of-date policy is now acknowledged and a conflicting one is closed. Only a failure
+  to store the policy on the host is tried again.
 - **A strategy hears that a `flatten` stop was given up.** The stop cancels the
   protective orders before it closes, and one that timed out or failed left the strategy
   as one that is being flattened. A strategy in a stop mode that rests stops at the
