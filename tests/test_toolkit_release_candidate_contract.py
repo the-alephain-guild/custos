@@ -193,8 +193,8 @@ def test_authority_registers_exact_v1_ready_receipt() -> None:
         for entry in manifest["authority_documents"]
         if isinstance(entry, dict)
     )
-    receipt_path = ROOT / "docs/authority/receipts/custos-toolkit-rc10-authority-v1.json"
+    receipt_path = ROOT / "docs/authority/receipts/custos-toolkit-rc11-authority-v1.json"
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     assert receipt["status"] == "READY_TOOLKIT_RC"
-    assert receipt["candidate_version"] == "0.1.0rc10"
-    assert receipt["source_commit"] == "417b0e17e19e359d91b0fde5e6a941a5950f8055"
+    assert receipt["candidate_version"] == "0.1.0rc11"
+    assert receipt["source_commit"] == "10259ba57d1da6b5416e3288abae2fc80610ab22"

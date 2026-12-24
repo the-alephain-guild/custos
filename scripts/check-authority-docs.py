@@ -808,13 +808,13 @@ def verify_toolkit_rc_release_authority(manifest: dict[str, object], errors: lis
         },
         {
             "role": "toolkit_rc_authority_receipt_v1",
-            "path": "docs/authority/receipts/custos-toolkit-rc10-authority-v1.json",
+            "path": "docs/authority/receipts/custos-toolkit-rc11-authority-v1.json",
             "contract_only": False,
             "ready_receipt_published": True,
         },
         {
             "role": "toolkit_rc_authority_receipt_v1_sha256",
-            "path": "docs/authority/receipts/custos-toolkit-rc10-authority-v1.json.sha256",
+            "path": "docs/authority/receipts/custos-toolkit-rc11-authority-v1.json.sha256",
             "contract_only": False,
             "ready_receipt_published": True,
         },
@@ -845,8 +845,8 @@ def verify_toolkit_rc_release_authority(manifest: dict[str, object], errors: lis
         "authority_schema": "docs/gateway-contract/v1/toolkit_rc_authority_receipt_v1.schema.json",
         "receipt_status": "READY_TOOLKIT_RC",
         "receipt_present": True,
-        "receipt_path": "docs/authority/receipts/custos-toolkit-rc10-authority-v1.json",
-        "receipt_sha256": "0b9eb3dd756cd660cb9ee33f29639f42de4e7fb8b023f24ae00e556fdcf60026",
+        "receipt_path": "docs/authority/receipts/custos-toolkit-rc11-authority-v1.json",
+        "receipt_sha256": "c41235a652089e76f1dd5a52fde43080fd1e6d06a92df7eb16aae59752a52ee3",
         "handoff_ready": True,
         "publication_protocol": "OCI_DISTRIBUTION_V1",
         "runtime_ready": False,
@@ -870,7 +870,7 @@ def _verify_toolkit_rc_receipt(errors: list[str]) -> None:
     if not isinstance(release, dict):
         errors.append("ecosystem toolkit_rc_release must be an object")
         return
-    receipt_path = ROOT / "docs/authority/receipts/custos-toolkit-rc10-authority-v1.json"
+    receipt_path = ROOT / "docs/authority/receipts/custos-toolkit-rc11-authority-v1.json"
     sidecar_path = receipt_path.with_suffix(f"{receipt_path.suffix}.sha256")
     if not receipt_path.is_file() or not sidecar_path.is_file():
         errors.append("canonical Toolkit RC READY receipt or sidecar is missing")
@@ -882,8 +882,8 @@ def _verify_toolkit_rc_receipt(errors: list[str]) -> None:
         errors.append("canonical Toolkit RC READY receipt sidecar differs")
     receipt = load_json(receipt_path)
     expected_receipt = {
-        "candidate_version": "0.1.0rc10",
-        "source_commit": "417b0e17e19e359d91b0fde5e6a941a5950f8055",
+        "candidate_version": "0.1.0rc11",
+        "source_commit": "10259ba57d1da6b5416e3288abae2fc80610ab22",
         "status": "READY_TOOLKIT_RC",
         "ready": True,
         "handoff_ready": True,
@@ -903,8 +903,8 @@ def _verify_toolkit_rc_receipt(errors: list[str]) -> None:
         errors.append("canonical Toolkit RC READY receipt lacks publication evidence")
     else:
         expected_publication = {
-            "manifest_digest": "sha256:9ac0136b243a6f51d7cadd00d7dcc48c8794794d9a4a05030c9178294382b2bb",
-            "workflow_run_id": 39036691989,
+            "manifest_digest": "sha256:81177f87debf7b686a067311d5ce593f20c3b68eb828944aa6a08a985b1a8d2c",
+            "workflow_run_id": 51479841016,
             "release_environment": "toolkit-rc-release",
             "tag_readback_verified": True,
             "manifest_commit_verified": True,
@@ -913,8 +913,8 @@ def _verify_toolkit_rc_receipt(errors: list[str]) -> None:
             if publication.get(key) != value:
                 errors.append(f"canonical Toolkit RC publication {key} differs")
     expected_release = {
-        "promotion_run_id": 39037175327,
-        "promotion_artifact_digest": "sha256:41e3960848aa7cf59a4e6e49bf9880bda3c7d10b141e7907ee4c5b6841060293",
+        "promotion_run_id": 51484503437,
+        "promotion_artifact_digest": "sha256:bee3a4f690111af6c6a5279251a60ef710bee3844b64debc6fdb57a3fdf252af",
         "receipt_sha256": receipt_digest,
         # The record's identity is not covered by receipt_sha256, so it must repeat the receipt.
         "candidate_version": receipt.get("candidate_version"),
