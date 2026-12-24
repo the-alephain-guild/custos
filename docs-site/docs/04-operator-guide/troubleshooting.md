@@ -168,6 +168,33 @@ Whoever sent an order, when it fills and adds to the position, the strategy prot
 - **Run one deployment per account and instrument.** Two of them share one position, and each start of one waits for the entry the other has resting.
 - **Before you upgrade from a version without the mark,** cancel resting entry orders at the venue, or the first start waits for them. Upgrade all deployments of an account together: one that is not upgraded makes the others wait at every start.
 
+## When the wallet balance is not explained
+
+This applies to `binance_perpetual`. The signed runtime log has an entry of the component `custos.cash_ledger`:
+
+| Message | What happened | What to do |
+|---|---|---|
+| `wallet_balance_unexplained` | For five minutes the wallet balance has differed from what the account's income explains. The entry names the currency, the difference and since when | Compare the balance and the transaction history at Binance. Look for a movement that is in one and not in the other |
+| `wallet_balance_explained` | The balance matches again | Nothing |
+| `wallet_income_unexplained` | The account has an income row that the runner cannot report | See the reason below |
+
+| Reason | What it means |
+|---|---|
+| `income_kind_not_carried` | A bonus or a rebate. The ledger has no place for it yet |
+| `income_kind_unknown` | A kind of row the runner does not know |
+| `income_symbol_not_deployed` | A row on a pair that is not the deployment's: something else trades in the account |
+| `income_currency_not_settled` | A row in another currency than the settlement currency |
+| `transfer_unmatched` | A transfer is in the income or in the transfer histories, but not in both |
+| `transfer_pending` | A transfer that Binance has not finished |
+| `income_posted_late` | A row was posted only after the ledger period it belongs to had been reported, so no period reports it |
+| `transfer_unexplained` | The two sides of a transfer differ, or the money came from or went to an account or wallet the ledger has no place for |
+
+A transfer is looked up when its ledger period is about to close. If its record may only be late, it is reported after five minutes.
+
+Trading goes on in every case. The ledger period that the difference or the row falls in is reported with its cash flows incomplete.
+
+A row is normally written once. A difference is written once, and again after a restart if it is still there. The runner sends no message to anybody: watch the log with your own alerting.
+
 ## Vault check
 
 ```bash

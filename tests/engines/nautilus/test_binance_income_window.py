@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -12,6 +13,7 @@ from custos.engines.nautilus.binance_income_window import (
     BalanceTrail,
     Shortfall,
     WalletReading,
+    already_counting,
     check_balance,
     income_row,
     income_rows,
@@ -40,6 +42,10 @@ def raw(kind, number, amount, time, *, symbol=None, asset="USDT"):
         "tranId": number,
         "tradeId": "",
     }
+
+
+# How far before the last reading income has to be read, to find what was posted late.
+BACK = window_module.LATE_POST_MS
 
 
 def rows(*values):
@@ -191,11 +197,11 @@ def test_the_ledger_reads_its_income_this_way(monkeypatch) -> None:
     monkeypatch.setattr(
         BinanceVenueLedgerSource, "_signed_get", lambda self, path, query: signed_get(path, query)
     )
-    assert source._income_history(start, first + 999) == venue.stored[1:-1]
+    assert source._income_history(first, first + 999) == venue.stored[1:-1]
 
     venue.latest = True
     with pytest.raises(BinanceVenueLedgerError, match="earliest"):
-        source._income_history(start, first + 999)
+        source._income_history(first, first + 999)
 
 
 def test_a_collection_reads_income_up_to_what_it_says_it_observed(monkeypatch) -> None:
@@ -319,12 +325,83 @@ def test_a_balance_is_explained_by_the_rows_between_its_readings() -> None:
         ("TRANSFER", 4, "-20", 150),
         ("FUNDING_FEE", 5, "9", 300),
     )
-    check = check_balance(reading("100", 100), reading("84.5", 200), income, currency="USDT")
+    held = frozenset({("FUNDING_FEE", 1)})
+    earlier = replace(reading("100", 100), counted=held)
+    check = check_balance(earlier, reading("84.5", 200), income, currency="USDT")
     assert check.agrees
     assert check.difference == 0
     # What a caller waiting for one transfer looks at.
     assert [row.tran_id for row in check.rows if row.kind == "TRANSFER"] == [4]
     assert {row.tran_id for row in check.rows} == {2, 3, 4}
+    assert check.late == ()
+    assert {number for _kind, number in check.reading.counted} == {1, 2, 3, 4}
+
+
+HOUR = 3_600_000
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_a_row_stamped_before_a_reading_and_posted_after_it_is_counted(first) -> None:
+    """Funding is stamped with the hour and paid a little later."""
+    earlier = reading("100", HOUR + 5)
+    income = rows(("FUNDING_FEE", 1, "-3", HOUR), ("REALIZED_PNL", 2, "5", HOUR + 50))
+    later = reading("102", HOUR + 90)
+    check = check_balance(earlier, later, income, currency="USDT", first=first)
+    assert check.agrees
+    assert [row.tran_id for row in check.rows] == [1, 2]
+    assert [row.tran_id for row in check.late] == [1]
+    # Once it is counted it is not counted again.
+    following = check_balance(check.reading, reading("102", HOUR + 200), income, currency="USDT")
+    assert following.agrees
+    assert (following.rows, following.late) == ((), ())
+
+
+def test_only_the_reading_that_began_a_trail_may_already_hold_a_late_row() -> None:
+    income = rows(("FUNDING_FEE", 1, "-3", HOUR))
+    earlier, later = reading("100", HOUR + 5), reading("100", HOUR + 90)
+    check = check_balance(earlier, later, income, currency="USDT")
+    assert (check.agrees, check.difference) == (False, Decimal("3"))
+    begun = check_balance(earlier, later, income, currency="USDT", first=True)
+    assert begun.agrees
+    assert (begun.rows, begun.late) == ((), ())
+    assert begun.reading.counted == {("FUNDING_FEE", 1)}
+
+
+def test_a_row_later_than_ten_minutes_is_not_looked_for() -> None:
+    earlier, later = reading("100", HOUR), reading("103", HOUR + 90)
+    for at, agrees in [(HOUR - BACK, True), (HOUR - BACK - 1, False)]:
+        income = rows(("FUNDING_FEE", 1, "3", at))
+        assert check_balance(earlier, later, income, currency="USDT").agrees is agrees
+    held = rows(("FUNDING_FEE", 1, "0", HOUR - BACK), ("FUNDING_FEE", 2, "0", HOUR - BACK - 1))
+    check = check_balance(reading("1", HOUR - 90), reading("1", HOUR), held, currency="USDT")
+    assert check.reading.counted == {("FUNDING_FEE", 1)}
+
+
+def test_a_row_the_later_reading_does_not_hold_yet_is_left_for_the_next() -> None:
+    """Posted between the balance and the income: the balance goes on differing until then."""
+    income = rows(("FUNDING_FEE", 1, "3", 201), ("FUNDING_FEE", 2, "4", 202))
+    check = check_balance(reading("100", 100), reading("103", 200), income, currency="USDT")
+    assert check.agrees
+    assert check.reading.counted == {("FUNDING_FEE", 1)}
+    following = check_balance(check.reading, reading("107", 300), income, currency="USDT")
+    assert following.agrees
+    assert [row.tran_id for row in following.rows] == [2]
+
+
+def test_a_trail_begins_with_the_rows_shown_before_its_balance_was_asked_for() -> None:
+    shown = income_rows(
+        [
+            raw("FUNDING_FEE", 1, "1", HOUR - BACK - 1),
+            raw("FUNDING_FEE", 2, "1", HOUR - BACK),
+            raw("FUNDING_FEE", 3, "1", HOUR - 1),
+            raw("FUNDING_FEE", 4, "1", HOUR),
+            raw("FUNDING_FEE", 5, "1", HOUR - 1, asset="USDC"),
+        ]
+    )
+    begun = already_counting(reading("100", HOUR), "USDT", shown)
+    assert begun == replace(
+        reading("100", HOUR), counted=frozenset({("FUNDING_FEE", 2), ("FUNDING_FEE", 3)})
+    )
 
 
 def test_a_missing_row_shows_as_its_amount() -> None:
@@ -389,8 +466,8 @@ def test_sums_are_exact_at_the_widest_amounts() -> None:
 def test_readings_must_be_ordered_and_well_formed() -> None:
     with pytest.raises(VenueLedgerError):
         check_balance(reading("1", 100), reading("1", 102), (), currency="USDT")
-    for bad in [("NaN", 1, 2), ("1", 2, 1), ("1", -1, 2), ("1E+30", 1, 2)]:
-        with pytest.raises(VenueLedgerError):
+    for bad in [("NaN", 1, 2), ("1", 2, 1), ("1", -1, 2), ("1E+30", 1, 2), ("1E-19", 1, 2)]:
+        with pytest.raises(ValueError):
             WalletReading(Decimal(bad[0]), bad[1], bad[2])
 
 
@@ -405,7 +482,7 @@ def judge(income=(), **changes):
     income = income or rows(("FUNDING_FEE", 1, "5", START + 100))
     values = {
         "window_ms": (START, END),
-        "read_ms": (START - 1000, END + 2000),
+        "read_ms": (START - BACK, END + 2000),
         "income": income,
         "symbols": SYMBOLS,
         "currencies": USDT,
@@ -492,17 +569,17 @@ FUNDING = ("FUNDING_FEE", 1, "5", START + 100)
             Shortfall.INCOME_NOT_COVERED,
             {
                 "trail": BalanceTrail(START - DAY, {"USDT": reading("100", START - 500)}),
-                "read_ms": (START - 499, END + 2000),
+                "read_ms": (START - 499 - BACK, END + 2000),
             },
         ),
         # Read up to before the balance was answered.
-        (Shortfall.INCOME_NOT_COVERED, {"read_ms": (START - 1000, END + 11)}),
+        (Shortfall.INCOME_NOT_COVERED, {"read_ms": (START - BACK, END + 11)}),
         # The balance was asked for before the window closed.
         (Shortfall.INCOME_NOT_COVERED, {"later": {"USDT": reading("105", END - 1)}}),
         (
             Shortfall.HISTORY_EXPIRED,
             {
-                "trail": BalanceTrail(1, {"USDT": reading("100", END - 89 * DAY)}),
+                "trail": BalanceTrail(1, {"USDT": reading("100", END + BACK - 89 * DAY)}),
                 "read_ms": (0, END + 2000),
             },
         ),
@@ -516,10 +593,10 @@ def test_each_shortfall_alone_makes_the_day_incomplete(reason, changes) -> None:
 
 
 def test_the_edges_that_are_still_covered() -> None:
-    assert judge(read_ms=(START, END + 12)).complete
+    assert judge(read_ms=(START + 10 - BACK, END + 12)).complete
     assert judge(later={"USDT": reading("105", END)}).complete
     assert judge(trail=BalanceTrail(START, {"USDT": reading("100", START + 10)})).complete
-    oldest = {"USDT": reading("100", END + 12 - 89 * DAY)}
+    oldest = {"USDT": reading("100", END + 12 + BACK - 89 * DAY)}
     assert judge(trail=BalanceTrail(1, oldest), read_ms=(0, END + 2000)).complete
 
 
@@ -556,7 +633,7 @@ def test_a_late_row_is_made_up_for_by_the_next_judgement() -> None:
     second = judge(
         rows(FUNDING, late),
         window_ms=(START, END + DAY),
-        read_ms=(START, END + DAY + 2000),
+        read_ms=(START - BACK, END + DAY + 2000),
         trail=first.trail,
         later={"USDT": reading("104", END + DAY + 10)},
     )
@@ -580,7 +657,7 @@ def test_a_day_that_began_the_trail_is_incomplete_and_the_next_one_is_not() -> N
     second = judge(
         rows(("FUNDING_FEE", 3, "1", END + DAY)),
         window_ms=(END, END + DAY),
-        read_ms=(END - 1, END + DAY + 2000),
+        read_ms=(END - BACK, END + DAY + 2000),
         trail=first.trail,
         later={"USDT": reading("106", END + DAY + 10)},
     )
@@ -588,7 +665,7 @@ def test_a_day_that_began_the_trail_is_incomplete_and_the_next_one_is_not() -> N
     third = judge(
         rows(("FUNDING_FEE", 3, "1", END + DAY)),
         window_ms=(END + DAY, END + 2 * DAY),
-        read_ms=(END, END + 2 * DAY + 2000),
+        read_ms=(END - BACK, END + 2 * DAY + 2000),
         trail=second.trail,
         later={"USDT": reading("106", END + 2 * DAY + 10)},
     )
@@ -599,6 +676,41 @@ def test_the_trail_moves_past_a_day_that_only_a_person_can_explain() -> None:
     income = rows(FUNDING, ("REFERRAL_KICKBACK", 2, "1", START + 200))
     verdict = judge(income, later={"USDT": reading("106", END + 10)})
     assert verdict.trail.readings == {"USDT": reading("106", END + 10)}
+
+
+@pytest.mark.parametrize(
+    ("kind", "at", "shortfalls", "missed"),
+    [
+        ("TRANSFER", START - 1, (Shortfall.POSTED_LATE,), [2]),
+        ("FUNDING_FEE", START - 1, (), [2]),
+        ("FUNDING_FEE", START, (), []),
+    ],
+)
+def test_a_row_posted_after_its_period_went_out_is_named(kind, at, shortfalls, missed) -> None:
+    """Fees are compared by the wallet's value; a transfer has nothing else to show it."""
+    income = rows(FUNDING, (kind, 2, "10", at))
+    verdict = judge(income, later={"USDT": reading("115", END + 10)})
+    assert verdict.shortfalls == shortfalls
+    assert [row.tran_id for row in verdict.missed] == missed
+    # Said once: the balance moved on.
+    assert verdict.trail.readings["USDT"].balance == Decimal("115")
+    assert not verdict.reading_again_may_help
+
+
+def test_a_late_row_the_balance_does_not_hold_leaves_a_difference() -> None:
+    """Shown in the income before it is in the balance. Counted now, it would be lost."""
+    income = rows(FUNDING, ("FUNDING_FEE", 2, "10", START + 5))
+    verdict = judge(income)
+    assert verdict.shortfalls == (Shortfall.BALANCE_DIFFERS,)
+    assert verdict.trail.readings["USDT"].balance == Decimal("100")
+    assert judge(income, later={"USDT": reading("115", END + 10)}).complete
+
+
+def test_a_row_is_not_called_missed_while_the_balance_differs() -> None:
+    income = rows(FUNDING, ("TRANSFER", 2, "10", START - 1))
+    verdict = judge(income, later={"USDT": reading("116", END + 10)})
+    assert verdict.shortfalls == (Shortfall.BALANCE_DIFFERS,)
+    assert verdict.missed == ()
 
 
 def test_the_trail_stays_where_the_rows_were_not_all_read() -> None:

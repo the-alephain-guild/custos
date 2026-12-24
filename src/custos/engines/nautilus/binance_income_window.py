@@ -16,12 +16,13 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from decimal import Decimal, localcontext
 from enum import Enum
 from typing import Any, Final
 
+from custos.core.ledger_progress import BalanceTrail, WalletReading
 from custos.engines.nautilus.ledger_http import VenueLedgerError
 
 TRANSFER: Final = "TRANSFER"
@@ -41,6 +42,9 @@ MAX_INCOME_PAGES: Final = 1000
 # let the most rows a read can return be summed without rounding.
 _MONEY: Final = re.compile(r"-?[0-9]{1,20}(?:\.[0-9]{1,18})?")
 _MONEY_DIGITS: Final = 60
+# How long after its own time a row may still be posted. Binance says that funding is paid up
+# to 15 seconds after the hour, and not which of the two times its row carries.
+LATE_POST_MS: Final = 600_000
 
 
 class Shortfall(Enum):
@@ -56,6 +60,8 @@ class Shortfall(Enum):
     TRANSFER_UNMATCHED = ("transfer_unmatched", True)
     TRANSFER_UNEXPLAINED = ("transfer_unexplained", False)
     TRANSFER_PENDING = ("transfer_pending", True)
+    # Posted after the period it belongs to was reported, so no period reports it.
+    POSTED_LATE = ("income_posted_late", False)
     NO_EARLIER_BALANCE = ("no_earlier_balance", False)
     BALANCE_DIFFERS = ("balance_differs_from_income", True)
 
@@ -232,37 +238,26 @@ def partition_income(
 
 
 @dataclass(frozen=True, slots=True)
-class WalletReading:
-    """A wallet balance, true at some instant between asking for it and being answered.
-
-    Both times are the venue's clock, the one income rows are stamped with.
-    """
-
-    balance: Decimal
-    asked_ms: int
-    answered_ms: int
-
-    def __post_init__(self) -> None:
-        if (
-            not 0 <= self.asked_ms <= self.answered_ms
-            or not self.balance.is_finite()
-            or _MONEY.fullmatch(format(self.balance, "f")) is None
-        ):
-            raise VenueLedgerError("wallet reading is malformed")
-
-
-@dataclass(frozen=True, slots=True)
 class BalanceCheck:
     currency: str
     agrees: bool
     # What the balance did beyond what the rows explain, counting every row that
     # certainly fell between the readings. Zero whenever ``agrees``.
     difference: Decimal
+    # The rows counted between the readings, and those of them posted late.
     rows: tuple[IncomeRow, ...]
+    late: tuple[IncomeRow, ...]
+    # The later reading, with the rows that are in it. It means something when ``agrees``.
+    reading: WalletReading
 
 
 def check_balance(
-    earlier: WalletReading, later: WalletReading, rows: Iterable[IncomeRow], *, currency: str
+    earlier: WalletReading,
+    later: WalletReading,
+    rows: Iterable[IncomeRow],
+    *,
+    currency: str,
+    first: bool = False,
 ) -> BalanceCheck:
     """Does the income between two readings explain the change of the balance?
 
@@ -270,41 +265,73 @@ def check_balance(
     balance passed through the rows in time order, so only the splits that keep that
     order are tried: some first part of the rows during the earlier reading was already
     in it, and some first part of those during the later reading is in that one. Rows of
-    one millisecond are not split. ``rows`` in the result are the ones counted between
-    the readings.
+    one millisecond are not split.
 
-    ``rows`` must hold everything from the start of the earlier reading to the end of
-    the later one. Whether it does is the caller's to know (see ``judge_cash_flows``).
+    The venue may also post a row some seconds after the time it stamps on it, funding
+    above all. Such a row is stamped before the earlier reading and is not among the rows
+    that reading ``counted``: it moved the balance after it. For the ``first`` reading of a
+    trail nothing was compared, so there the late rows may already have been in it.
+
+    ``rows`` must hold everything from ``LATE_POST_MS`` before the earlier reading to the end
+    of the later one. Whether it does is the caller's to know (see ``judge_cash_flows``).
     """
 
     if later.asked_ms <= earlier.answered_ms:
         raise VenueLedgerError("wallet readings overlap or are out of order")
-    mine = sorted(
-        (
-            row
-            for row in rows
-            if row.currency == currency and earlier.asked_ms <= row.occurred_ms <= later.answered_ms
-        ),
-        key=lambda row: (row.occurred_ms, row.key),
-    )
+    mine = _of_currency(rows, currency, earlier.asked_ms - LATE_POST_MS, later.answered_ms)
+    new = [row for row in mine if row.key not in earlier.counted]
+    late = tuple(row for row in new if row.occurred_ms < earlier.asked_ms)
 
-    def between(start: int, end: int) -> BalanceCheck:
-        counted = tuple(row for row in mine if start < row.occurred_ms <= end)
+    def between(start: int, end: int, late: tuple[IncomeRow, ...]) -> BalanceCheck:
+        counted = (*late, *(row for row in new if start < row.occurred_ms <= end))
         with localcontext() as context:
             context.prec = _MONEY_DIGITS
             change = later.balance - earlier.balance
             difference = change - sum((row.amount for row in counted), Decimal(0))
-        return BalanceCheck(currency, not difference, difference, counted)
+        return BalanceCheck(
+            currency, not difference, difference, counted, late, _counting(later, mine, end)
+        )
 
-    certain = between(earlier.answered_ms, later.asked_ms - 1)
+    certain = between(earlier.answered_ms, later.asked_ms - 1, late)
     if certain.agrees:
         return certain
-    for start in _cuts(mine, earlier):
-        for end in _cuts(mine, later):
-            check = between(start, end)
-            if check.agrees:
-                return check
+    for missed in (late, ()) if first and late else (late,):
+        for start in _cuts(new, earlier):
+            for end in _cuts(new, later):
+                check = between(start, end, missed)
+                if check.agrees:
+                    return check
     return certain
+
+
+def already_counting(
+    reading: WalletReading, currency: str, shown: Iterable[IncomeRow]
+) -> WalletReading:
+    """A reading to begin a trail with. ``shown`` is the income read before the balance."""
+
+    oldest = reading.asked_ms - LATE_POST_MS
+    rows = _of_currency(shown, currency, oldest, reading.asked_ms)
+    return _counting(reading, rows, reading.asked_ms - 1)
+
+
+def _of_currency(
+    rows: Iterable[IncomeRow], currency: str, first_ms: int, last_ms: int
+) -> list[IncomeRow]:
+    return sorted(
+        (
+            row
+            for row in rows
+            if row.currency == currency and first_ms <= row.occurred_ms <= last_ms
+        ),
+        key=lambda row: (row.occurred_ms, row.key),
+    )
+
+
+def _counting(reading: WalletReading, rows: Iterable[IncomeRow], end: int) -> WalletReading:
+    oldest = reading.asked_ms - LATE_POST_MS
+    return replace(
+        reading, counted=frozenset(row.key for row in rows if oldest <= row.occurred_ms <= end)
+    )
 
 
 def _cuts(rows: Sequence[IncomeRow], reading: WalletReading) -> list[int]:
@@ -317,23 +344,6 @@ def _cuts(rows: Sequence[IncomeRow], reading: WalletReading) -> list[int]:
 
 
 @dataclass(frozen=True, slots=True)
-class BalanceTrail:
-    """How far back the balance has been followed without a gap, and where it stands.
-
-    Every change of the balance from ``since_ms`` to ``readings`` was matched by income
-    rows. A trail starts at a reading with nothing before it and says nothing about
-    earlier rows, so a period that began before the trail did cannot lean on it.
-    """
-
-    since_ms: int
-    readings: Mapping[str, WalletReading]
-
-    @classmethod
-    def starting_at(cls, readings: Mapping[str, WalletReading]) -> BalanceTrail:
-        return cls(max(reading.answered_ms for reading in readings.values()), dict(readings))
-
-
-@dataclass(frozen=True, slots=True)
 class CashFlowVerdict:
     shortfalls: tuple[Shortfall, ...]
     # The window's rows, sorted by meaning; the reasons above are about these.
@@ -342,6 +352,8 @@ class CashFlowVerdict:
     # also in a period that is incomplete for another reason; while the balance differs
     # it stays, so the next judgement covers this span again.
     trail: BalanceTrail
+    # Rows posted after the period they belong to was reported.
+    missed: tuple[IncomeRow, ...] = ()
 
     @property
     def complete(self) -> bool:
@@ -385,6 +397,7 @@ def judge_cash_flows(
     reach from before the trail's last reading to past the later one, because only then
     does a missing row show as a difference. ``mapped_transfers`` are the transfers whose
     other side is known, ``transfer_shortfalls`` what else the transfer records showed.
+    Without a ``trail`` a new one begins with ``later`` as it is (see ``already_counting``).
     """
 
     window = rows_within(income, window_ms)
@@ -404,22 +417,26 @@ def judge_cash_flows(
     )
     oldest = start
     matched = False
+    missed: tuple[IncomeRow, ...] = ()
     if trail is None or set(trail.readings) != currencies:
         found.add(Shortfall.NO_EARLIER_BALANCE)
         trail = BalanceTrail.starting_at(later)
     else:
         if trail.since_ms > start:
             found.add(Shortfall.NO_EARLIER_BALANCE)
-        oldest = min(start, *(reading.asked_ms for reading in trail.readings.values()))
+        oldest = min(start, trail.read_from_ms(LATE_POST_MS))
         covered = covered and read_ms[0] <= oldest
-        matched = all(
-            check_balance(
-                trail.readings[currency], later[currency], income, currency=currency
-            ).agrees
-            for currency in currencies
-        )
-        if not matched:
+        checks = check_trail(trail, later, income)
+        matched = all(check.agrees for check in checks.values())
+        if matched:
+            later = {currency: check.reading for currency, check in checks.items()}
+            missed = tuple(
+                row for check in checks.values() for row in check.late if row.occurred_ms < start
+            )
+        else:
             found.add(Shortfall.BALANCE_DIFFERS)
+        if any(row.kind == TRANSFER for row in missed):
+            found.add(Shortfall.POSTED_LATE)
     if not covered:
         found.add(Shortfall.INCOME_NOT_COVERED)
     if latest - oldest > SUPPORTED_INCOME_AGE // timedelta(milliseconds=1):
@@ -427,5 +444,22 @@ def judge_cash_flows(
     if matched and covered and Shortfall.HISTORY_EXPIRED not in found:
         trail = BalanceTrail(trail.since_ms, dict(later))
     return CashFlowVerdict(
-        tuple(reason for reason in Shortfall if reason in found), partition, trail
+        tuple(reason for reason in Shortfall if reason in found), partition, trail, missed
     )
+
+
+def check_trail(
+    trail: BalanceTrail, later: Mapping[str, WalletReading], income: Sequence[IncomeRow]
+) -> dict[str, BalanceCheck]:
+    """``check_balance`` for every currency, from where ``trail`` stands to ``later``."""
+
+    return {
+        currency: check_balance(
+            earlier,
+            later[currency],
+            income,
+            currency=currency,
+            first=trail.since_ms >= earlier.asked_ms,
+        )
+        for currency, earlier in trail.readings.items()
+    }

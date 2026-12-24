@@ -48,6 +48,29 @@ The reasons for a refusal, and what to do about them, are in [troubleshooting](/
 
 A new generation of a deployment that was released is refused as well. To change the strategy, its parameters or the toolkit, close the position and deploy a new instance.
 
+## How cash flows are accounted for on perpetuals
+
+The runner compares the USDⓈ-M wallet balance with the account's income once a minute and at each ledger period close. Between two readings the balance may change only by the income rows in between. A transfer is reported with where the money came from or went to: another wallet of the same account, or the master account. For that the runner reads the transfer histories, only when a transfer shows in the income.
+
+A ledger period says that its cash flows are complete only when all of this holds:
+
+- the balance was followed from before the period began, without a gap
+- every change of the balance is explained by income rows
+- every row is of a kind the runner can report, in the settlement currency, on a pair of the deployment
+- every transfer is found in a transfer history, with the same amount and direction
+
+So the first period after the runner starts to follow an account is never complete. Demo Trading has no transfer history: a period with a transfer is not complete there.
+
+A period normally ends at midnight UTC. A transfer ends the running period early, and the next one ends at midnight as usual. Such a period is reported two minutes after it ended. After a restart the runner goes on where the last reported period ended; days without a runner are reported as one longer period, split at the end of a month. If rows are missing when a period ends, the runner waits up to an hour for them and then reports the period as incomplete.
+
+A row can be posted after the time it carries: Binance pays funding up to 15 seconds after the hour. The runner looks for such rows up to ten minutes back. When a transfer is posted only after its period was reported, the next period is reported as incomplete.
+
+What to do when a balance or a row is not explained is in [troubleshooting](/operator-guide/troubleshooting#when-the-wallet-balance-is-not-explained).
+
+Spot accounts are not followed: their periods always say that the cash flows are not complete.
+
 ## Not verified yet
 
-Reading the UID and the account follows Binance's public documentation and has been tested against simulated answers. It has not been checked against a real Binance account, on Demo Trading or in production. The same is true of going on with a position after a restart.
+Reading the UID, the account and its cash flows follows Binance's public documentation and has been tested against simulated answers. It has not been checked against a real Binance account, on Demo Trading or in production. The same is true of going on with a position after a restart.
+
+The documentation does not say which key permission the transfer histories need, nor that a transfer has the same id in them as in the income. If either turns out otherwise, a period with a transfer is reported as incomplete; nothing is reported wrongly.

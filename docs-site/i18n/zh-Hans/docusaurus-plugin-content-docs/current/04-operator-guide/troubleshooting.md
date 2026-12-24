@@ -168,6 +168,33 @@ runner 确认订单已经结束后，会自行恢复放行。要多久、要不�
 - **一个账户的一个交易对上，只运行一个部署。** 两个部署会共用一个持仓，而且其中一个每次启动，都要等另一个挂着的入场单结束。
 - **从没有记号的版本升级之前，** 先到交易所撤掉挂着的入场单，否则第一次启动会停在那里等。同一账户的部署要一起升级：没有升级的那个，会让其他部署每次启动都要等。
 
+## 钱包余额对不上时 {#when-the-wallet-balance-is-not-explained}
+
+只适用于 `binance_perpetual`。签名运行日志里会有组件 `custos.cash_ledger` 的记录：
+
+| 消息 | 发生了什么 | 怎么处理 |
+|---|---|---|
+| `wallet_balance_unexplained` | 钱包余额和账户收支记录对不上已有五分钟。记录写明币种、差额和从什么时候开始 | 到 Binance 对照余额和资金流水，找出只在一边出现的那笔变动 |
+| `wallet_balance_explained` | 余额又对上了 | 不用处理 |
+| `wallet_income_unexplained` | 账户里有一条 runner 无法报告的收支记录 | 看下面的原因 |
+
+| 原因 | 含义 |
+|---|---|
+| `income_kind_not_carried` | 奖励或返佣。账本目前没有放它的位置 |
+| `income_kind_unknown` | runner 不认识的记录类型 |
+| `income_symbol_not_deployed` | 记录的交易对不属于这个部署：账户里还有别的程序或人在交易 |
+| `income_currency_not_settled` | 记录的币种不是结算币种 |
+| `transfer_unmatched` | 一笔划转只在收支记录或划转历史的一边出现 |
+| `transfer_pending` | Binance 还没有办完的划转 |
+| `income_posted_late` | 记录在它所属的账期报告之后才入账，所以没有账期报告它 |
+| `transfer_unexplained` | 划转的两边对不上，或者钱来自或去往账本没有位置的账户或钱包 |
+
+runner 在账期将要结束时查找划转的另一边。记录可能只是晚到时，满五分钟才报告。
+
+无论哪种情况，交易都照常进行。差额或记录所在的账期，会按资金流水不完整报告。
+
+收支记录的问题通常只写一次。余额对不上也只写一次，重启后如果还对不上，会再写一次。runner 不会给任何人发消息，请用你自己的告警盯住日志。
+
 ## 金库检查
 
 ```bash

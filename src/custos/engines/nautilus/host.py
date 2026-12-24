@@ -105,6 +105,7 @@ from custos.core.toolkit_identity import (
 )
 from custos.core.utc_time import render_utc_nanos
 from custos.core.venue_proxy import VenueProxy
+from custos.core.wallet_watch import WalletObservation
 from custos.engines.nautilus.binance_account_uid import (
     BinanceAccountUidError,
     BinanceAccountUids,
@@ -2563,6 +2564,13 @@ class NtTradingNodeHost:
                 provider = factory(spec, credential, ledger_owner=okx_ledger_owner)
             else:
                 provider = factory(spec, credential)
+            follow = getattr(provider, "follow_wallet", None)
+            if callable(follow) and self._state_store is not None:
+                follow(
+                    functools.partial(
+                        self._state_store.load_wallet_trail_sync, UUID(identity.instance_id)
+                    )
+                )
         strategy_version, timeframe = strategy_signal_metadata(
             spec,
             runtime_strategy=runtime_strategy,
@@ -5127,6 +5135,16 @@ class NtTradingNodeHost:
         ):
             raise RuntimeError("normal OKX provider returned unowned evidence")
         return evidence
+
+    async def runner_fact_wallet(self, deployment_instance_id: str) -> WalletObservation | None:
+        """What this deployment's wallet did since it was last matched, or None without one."""
+        context = self._runner_fact_contexts.get(deployment_instance_id)
+        observe = getattr(None if context is None else context[1], "observe_wallet", None)
+        return await observe() if callable(observe) else None
+
+    def sign_runner_report(self, deployment_instance_id: str, **report: Any) -> None:
+        """Put a report on the deployment's signed log; without one it is in the local log."""
+        self._sign_standing(deployment_instance_id, **report)
 
     async def reconfigure(self, spec: dict) -> None:
         """v1 reconfigure: apply runtime-tunable params in place, reject structural.

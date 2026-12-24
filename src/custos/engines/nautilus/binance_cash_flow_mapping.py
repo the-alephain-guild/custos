@@ -26,6 +26,7 @@ from types import MappingProxyType
 from typing import Any, Final, Literal
 
 from custos.core.runner_fact import RunnerFactContractError, _cash_flow
+from custos.core.wallet_watch import UnexplainedRow
 from custos.engines.nautilus.binance_income_window import (
     TRANSFER,
     IncomeRow,
@@ -148,6 +149,8 @@ class TransferMapping:
     shortfalls: frozenset[Shortfall]
     # Each row or record left over, with the reason, for the log and the person.
     left_over: tuple[tuple[str, int], ...]
+    # The same, as they are reported.
+    unexplained: tuple[UnexplainedRow, ...] = ()
 
 
 def map_transfers(
@@ -181,10 +184,13 @@ def map_transfers(
     mapped: set[tuple[str, int]] = set()
     shortfalls: set[Shortfall] = set()
     left_over: list[tuple[str, int]] = []
+    unexplained: list[UnexplainedRow] = []
 
     def leave(reason: str, number: int, shortfall: Shortfall) -> None:
         shortfalls.add(shortfall)
         left_over.append((reason, number))
+        moved = rows[number] if number in rows else next(iter(by_number[number]))
+        unexplained.append(UnexplainedRow(shortfall.code, TRANSFER, number, moved.currency))
 
     for number, row in sorted(rows.items(), key=lambda item: (item[1].occurred_ms, item[0])):
         if not start <= row.occurred_ms < end:
@@ -215,7 +221,13 @@ def map_transfers(
             leave("still_pending", number, Shortfall.TRANSFER_PENDING)
         else:
             leave("no_income_row", number, Shortfall.TRANSFER_UNMATCHED)
-    return TransferMapping(tuple(flows), frozenset(mapped), frozenset(shortfalls), tuple(left_over))
+    return TransferMapping(
+        tuple(flows),
+        frozenset(mapped),
+        frozenset(shortfalls),
+        tuple(left_over),
+        tuple(unexplained),
+    )
 
 
 def _mismatch(row: IncomeRow, found: set[TransferRecord]) -> str | None:

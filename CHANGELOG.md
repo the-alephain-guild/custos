@@ -41,6 +41,14 @@ become stricter for every strategy. Read these before upgrading:
 
 ### Added
 
+- **Cash flows of a `binance_perpetual` account are reported.** The runner compares the USDⓈ-M
+  wallet balance with the account's income once a minute and at each ledger period close,
+  and reports every transfer with where the money came from or went to. A period says that
+  its cash flows are complete only when every change of the balance is explained. A
+  difference that lasts five minutes, and an income row the runner cannot report, are
+  written to the signed runtime log. Demo Trading has no transfer history, so a period with
+  a transfer is not complete there. This was tested against simulated answers, not yet
+  against a real account. See [the Binance connector](https://custos.alephain.com/engines/binance).
 - **A new testnet or live deployment on `binance_perpetual` can prove its account before it
   opens a position.** The runner reads the whole USDⓈ-M account twice around one exchange
   clock reading and reports it in the opening inventory, for the control plane to decide on.
@@ -231,6 +239,9 @@ become stricter for every strategy. Read these before upgrading:
   live, with `live_takeover_refused:new_generation_unsupported`. As with every final refusal,
   the generation that runs is stopped under its shutdown policy first. Close the position and
   deploy a new instance to change the strategy, its parameters or the toolkit.
+- **A `binance_perpetual` ledger names its account by its UID.** Balances, transfers and the
+  valuation of a deployment that names `binance_uid` carry it as the sub-account. Until now
+  they carried none.
 - **Breaking: live needs seven signed inputs, checked again before every start.** The
   runner reads the promotion of version 2 with both acceptances, and the signed revocation
   list with its bundle, which come only from the environment. The other five inputs have
@@ -641,6 +652,11 @@ become stricter for every strategy. Read these before upgrading:
 - **A restart the runner did not live to finish is counted.** A deployment whose start ended
   the runner's process each time never ran out of restarts. It is now counted once for each
   process.
+- **A restart no longer leaves a day out of the ledger.** The runner keeps the end of the last
+  ledger period it reported and goes on from there. Days on which no runner ran, or on which
+  the exchange could not be read, are reported as one longer period, split at the end of a
+  month. A span of more than 85 days is left out as before, with the error
+  `runner_fact_period_gap_not_fabricated`. A new generation starts its own ledger, as before.
 - **Futures income on `binance_perpetual` is read by time, not by page number.** Binance's
   documentation of the income history no longer names the page parameter the runner used.
   The runner now walks the period forward by time. When an answer is full it asks once more
