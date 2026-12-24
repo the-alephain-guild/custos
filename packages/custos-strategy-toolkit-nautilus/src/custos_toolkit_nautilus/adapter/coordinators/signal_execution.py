@@ -102,10 +102,10 @@ class SignalExecutionCoordinator:
         race condition where the order fills on the exchange before our
         cancel request arrives.
 
-        Returns True while the previous entry is still live at the venue, i.e. the
-        cancel has been requested but not confirmed. The tracker holds one entry
-        identity, so submitting a replacement in that window would overwrite the
-        old order's identity while it can still fill.
+        Returns True while the previous entry is still live, i.e. the venue has not
+        answered it yet, or its cancel has been requested but not confirmed. The
+        tracker holds one entry identity, so submitting a replacement in that window
+        would overwrite the old order's identity while it can still fill.
         """
         s = self._strategy
         entry_order_id = ctx.order_tracker.entry_order_id
@@ -113,6 +113,11 @@ class SignalExecutionCoordinator:
             return False
 
         order = s.cache.order(entry_order_id)
+
+        # The venue has not answered yet: the order may still be accepted and fill, and a
+        # cancel sent now could reach the venue before the order does. Wait for the answer.
+        if order and order.is_inflight and not order.is_open:
+            return True
 
         # If order is still open, send cancel request
         if order and order.is_open:
@@ -166,13 +171,13 @@ class SignalExecutionCoordinator:
         s = self._strategy
         # Cancel any previous pending entry order before submitting new one
         if self._cancel_pending_entry_order(ctx):
-            # The cancel is out but unconfirmed. Entering now would point the single
+            # The order or its cancel is unconfirmed. Entering now would point the single
             # tracked identity at the new order while the old one can still fill --
             # that fill would then look external and receive no protection. The signal
             # is re-evaluated every bar, so this waits rather than forfeits.
             s.log.warning(
                 f"[{ctx.pair}] Holding this entry until the previous order's "
-                "cancellation is confirmed",
+                "answer or cancellation arrives",
                 color=LogColor.YELLOW,
             )
             return None

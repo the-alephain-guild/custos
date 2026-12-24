@@ -205,6 +205,7 @@ class Harness:
             side=kw["order_side"],
             is_reduce_only=kw.get("reduce_only", False),
             is_open=True,
+            is_inflight=False,
             is_closed=False,
             is_pending_cancel=False,
             is_pending_update=False,
