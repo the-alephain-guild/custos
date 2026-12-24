@@ -71,10 +71,21 @@ class TestAtrRepairKeepsItsAtr:
         assert len(h.sent) == 1
         assert h.sent[0].trigger_price == Decimal("96")
 
-    def test_unprotected_state_is_reported_when_no_atr_exists(self):
+    def test_without_an_atr_the_stop_goes_to_the_loss_bound_and_that_is_said(self):
+        """An indicator that is not ready leaves no position without a stop."""
+        h = Harness(mode=SLTPMode.EXCHANGE)
+        h.ctx.indicators["atr"] = None
+
+        OrderReconciler(h).ensure_exchange_sl_protection(h.ctx)
+
+        assert [order.trigger_price for order in h.sent] == [Decimal("95")]
+        assert any("fallback_max_loss" in c.args[0] for c in h.log.error.call_args_list)
+
+    def test_unprotected_state_is_reported_when_nothing_prices_a_stop(self):
         """Genuinely missing data must surface, not pass silently as 'repaired'."""
         h = Harness(mode=SLTPMode.EXCHANGE)
         h.ctx.indicators["atr"] = None
+        h.config.risk.trade.stop_loss.method = "indicator"
 
         OrderReconciler(h).ensure_exchange_sl_protection(h.ctx)
 

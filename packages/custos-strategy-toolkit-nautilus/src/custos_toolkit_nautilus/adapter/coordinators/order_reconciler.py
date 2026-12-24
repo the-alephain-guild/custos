@@ -392,6 +392,7 @@ class OrderReconciler:
                     ctx.order_tracker.add_sl_order(
                         existing_sl.client_order_id, existing_sl.quantity
                     )
+                    s._sltp_coordinator.remember_stop(ctx, existing_sl)
             if newly_reclaimed:
                 s.log.info(
                     f"[{ctx.pair}] Reclaimed {newly_reclaimed} existing SL order lot(s)",
@@ -421,12 +422,14 @@ class OrderReconciler:
             s._sltp_coordinator.submit_safety_stop_loss(ctx, signal, quantity=missing_quantity)
             return
 
-        # Exchange mode. The repair owns no entry of its own, so it hands the sizing
-        # ATR to the submitter directly. Writing a synthetic signal into the pending
-        # entry state instead would overwrite the context of an entry that is still
-        # filling -- and, with a blank ATR, leave an ATR-based stop unpriceable.
+        # Exchange mode. The repair owns no entry of its own, so it hands the price to the
+        # submitter directly. Writing a synthetic signal into the pending entry state
+        # instead would overwrite the context of an entry that is still filling.
         placed = s._sltp_coordinator.submit_stop_loss(
-            ctx, signal, quantity=missing_quantity, atr=protection_atr(ctx)
+            ctx,
+            signal,
+            quantity=missing_quantity,
+            price=s._sltp_coordinator.repair_price(ctx, position),
         )
         if placed is None:
             s.log.error(

@@ -205,11 +205,12 @@ def _recovering(account_type: AccountType | None, mode: SLTPMode) -> Harness:
             take_profit=NS(method="none", scaled=None),
             max_loss_pct=Decimal("0.05"),
             stop_loss=NS(
+                method="atr",
                 trailing=NS(
                     trailing_pct=Decimal("0.01"),
                     activation_pct=Decimal("0.01"),
                     trigger_price_type="last",
-                )
+                ),
             ),
         )
     )
@@ -358,10 +359,9 @@ def _confirm_cancels(h: Harness) -> None:
 def test_a_rejected_hatch_close_loses_an_exchange_take_profit_for_good() -> None:
     """Exchange mode: the stop comes back on the next repair, the take-profit does not.
 
-    The cancel-all takes both. The per-bar repair (``ensure_exchange_sl_protection``)
-    rebuilds stop coverage only; an exchange take-profit is placed once, when the entry
-    fills (``SLTPMode.on_entry_filled``), and nothing places it again while this
-    position lives.
+    The cancel-all takes both. The per-bar repair of the stop rebuilds its coverage; the
+    take-profit's gives way for as long as this position lives, since a close of it was
+    refused (``coordinators.take_profits``).
     """
     h, stop = _hatch_rejected(SLTPMode.EXCHANGE)
     take_profit = _resting(h, OrderType.LIMIT, OrderSide.SELL, reduce_only=True)
@@ -376,7 +376,12 @@ def test_a_rejected_hatch_close_loses_an_exchange_take_profit_for_good() -> None
     assert h.ctx.order_tracker.tp_order_ids == []
 
     _confirm_cancels(h)
-    OrderReconciler(h).ensure_exchange_sl_protection(h.ctx)
+    h._reconciler = OrderReconciler(h)
+    h._reconciler.ensure_exchange_sl_protection(h.ctx)
+    h.config.risk.trade.take_profit.method = "atr"
+    h.cache.account_for_venue = lambda _venue: NS(account_type="MARGIN")
+    h.ctx.order_tracker.clear_closing()
+    h._take_profits.maintain(h.ctx)
 
     placed = h.sent[sent_before:]
     assert [o.order_type for o in placed] == [OrderType.STOP_MARKET], (

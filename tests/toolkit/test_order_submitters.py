@@ -387,6 +387,7 @@ class TestSafetySLEndToEndAlignment:
 
         from custos_toolkit_nautilus.adapter.coordinators import SLTPCoordinator
         from custos_toolkit_nautilus.adapter.coordinators.shutdown_repair import ShutdownRepair
+        from custos_toolkit_nautilus.adapter.sltp_mode import SLTPMode
 
         position = MagicMock(is_long=is_long, avg_px_open=entry, quantity=Decimal("1"))
         stub_cache = MagicMock()
@@ -408,6 +409,7 @@ class TestSafetySLEndToEndAlignment:
             submit_order=MagicMock(),
             _order_signal_map={},
             _shutdown_position_policy=None,
+            _mode=SLTPMode.HYBRID,
         )
         stub._shutdown_repair = ShutdownRepair(stub)
         SLTPCoordinator(stub).submit_safety_stop_loss(ctx, MagicMock())

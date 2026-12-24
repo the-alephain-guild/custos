@@ -156,6 +156,7 @@ def _native_submit_stub(cache):
         config=MagicMock(),
         log=MagicMock(),
         submit_order=MagicMock(),
+        _mode=SLTPMode.NATIVE_TRAILING,
         _order_signal_map={},
         _shutdown_position_policy=None,
     )
@@ -431,6 +432,7 @@ def test_restart_reclaims_every_partial_fill_protection_lot(mode, order_type, tr
             submit_stop_loss=MagicMock(),
             submit_safety_stop_loss=MagicMock(),
             submit_native_trailing=MagicMock(),
+            remember_stop=MagicMock(),
         ),
     )
     reconciler = OrderReconciler(strategy)

@@ -39,6 +39,14 @@ class TakeProfitState:
     missing: bool = False
 
 
+@dataclass(frozen=True)
+class LastStop:
+    """The price of the stop that was sent or taken up last, for the position it guards."""
+
+    opened_ns: int
+    price: Decimal
+
+
 @dataclass
 class PairContext:
     """
@@ -127,6 +135,8 @@ class PairContext:
     # Stale-order sweep rate guard: client_order_id -> last cancel attempt (ns)
     stale_cancel_attempts: dict[object, int] = field(default_factory=dict)
 
+    # What a lost stop of the position held now is placed again at (exchange mode).
+    last_stop: LastStop | None = None
     # What is known about the take-profit of the position held now (exchange mode).
     take_profit: TakeProfitState = field(default_factory=TakeProfitState)
 
@@ -151,6 +161,7 @@ class PairContext:
         self.active_signal_id = None
         self.allocated_capital = Decimal("0")
         self.stale_cancel_attempts.clear()
+        self.last_stop = None
         self.take_profit = TakeProfitState()
         self.native_trailing_rebuild_deadline_ns = 0
         self.exchange_sl_rebuild_deadline_ns = 0

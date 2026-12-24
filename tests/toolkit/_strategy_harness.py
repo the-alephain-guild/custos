@@ -137,7 +137,11 @@ class Harness:
             position=NS(limits=NS(max_total_positions=0), capital_mode="fixed_capital"),
             trading=NS(order_type="market"),
             risk=NS(
-                trade=NS(take_profit=NS(method="none", scaled=None)),
+                trade=NS(
+                    take_profit=NS(method="none", scaled=None),
+                    stop_loss=NS(method="atr"),
+                    max_loss_pct=0.05,
+                ),
                 # tick() feeds trades, so the monitor is configured to read them.
                 tick_monitoring=TickMonitoringConfig(enabled=True, tick_type="trade"),
             ),
@@ -163,6 +167,7 @@ class Harness:
             unfollowed_fills=[],
             stale_cancel_attempts={},
             take_profit=TakeProfitState(),
+            last_stop=None,
             unowned_entry_order_ids=set(),
             exchange_sl_rebuild_deadline_ns=0,
             native_trailing_rebuild_deadline_ns=0,

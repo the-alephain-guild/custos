@@ -16,11 +16,13 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import TYPE_CHECKING, cast
 
-from custos_toolkit.signals.types import Signal
+from custos_toolkit.signals.types import Signal, SignalDirection
 from nautilus_trader.common import LogColor
 from nautilus_trader.model import OrderSide, Quantity
 
 from custos_toolkit_nautilus.adapter.coordinators.entry_reservation import clear_settled_orders
+from custos_toolkit_nautilus.adapter.coordinators.trade_event_handler import protection_atr
+from custos_toolkit_nautilus.adapter.pair_context import LastStop
 from custos_toolkit_nautilus.adapter.signal_correlation import make_signal_tag
 from custos_toolkit_nautilus.adapter.orders import StopLossSubmitter, TakeProfitSubmitter
 from custos_toolkit_nautilus.adapter.runtime_types import Order, Position
@@ -177,6 +179,7 @@ class SLTPCoordinator:
             else "it is tried again later, and the stop is not affected"
         )
         if stop:
+            self.remember_stop(ctx, order)
             s._shutdown_repair.before_submit(ctx.instrument_id)
         try:
             dispatched = cast(bool | None, s.submit_order(order))
@@ -276,6 +279,7 @@ class SLTPCoordinator:
         *,
         quantity: Quantity | Decimal | None = None,
         atr: Decimal | None = None,
+        price: Decimal | None = None,
     ) -> Order | None:
         """Submit stop loss order for a specific pair.
 
@@ -283,7 +287,11 @@ class SLTPCoordinator:
         owns no entry of its own -- supply the sizing input directly. Passing it
         through the pending-entry state instead would overwrite an in-flight entry's
         context. Omitted, the pending entry's ATR is used, which is the entry path's
-        own behaviour. Returns the submitted order, or None when none could be priced.
+        own behaviour. ``price`` is for one that knows where the stop goes already.
+
+        An ATR stop without an ATR is placed at the ``max_loss_pct`` bound: a position is
+        not left without a stop because an indicator is not ready. Returns the submitted
+        order, or None when there was none to submit.
         """
         s = self._strategy
         entry_price = ctx.position_tracker.first_entry_price
@@ -295,15 +303,28 @@ class SLTPCoordinator:
         if position is None:
             return None
 
-        order = cast(StopLossSubmitter, ctx.sl_submitter).create_order(
-            instrument_id=ctx.instrument_id,
-            signal=signal,
-            entry_price=entry_price,
-            atr=atr if atr is not None else ctx.position_tracker.pending_entry_atr,
-            position=position,
-            tags=self._signal_tags(ctx),  # SL order carries signal_id tag
-            quantity=quantity,
-        )
+        sizing_atr = atr if atr is not None else ctx.position_tracker.pending_entry_atr
+        if price is None and sizing_atr is None:
+            price = self._price_without_atr(ctx, position)
+        submitter = cast(StopLossSubmitter, ctx.sl_submitter)
+        if price is None:
+            order = submitter.create_order(
+                instrument_id=ctx.instrument_id,
+                signal=signal,
+                entry_price=entry_price,
+                atr=sizing_atr,
+                position=position,
+                tags=self._signal_tags(ctx),  # SL order carries signal_id tag
+                quantity=quantity,
+            )
+        else:
+            order = submitter.create_order_from_price(
+                instrument_id=ctx.instrument_id,
+                side=OrderSide.SELL if position.is_long else OrderSide.BUY,
+                quantity=position.quantity if quantity is None else quantity,
+                stop_price=price,
+                tags=self._signal_tags(ctx),
+            )
         if order is None:
             return None
 
@@ -317,6 +338,71 @@ class SLTPCoordinator:
             color=LogColor.RED,
         )
         return order
+
+    def loss_bound(self, position: Position) -> Decimal:
+        """Where the position has lost ``max_loss_pct`` of its average entry."""
+        share = Decimal(str(self._strategy.config.risk.trade.max_loss_pct))
+        average = Decimal(str(position.avg_px_open))
+        return average * (1 - share if position.is_long else 1 + share)
+
+    def _price_without_atr(self, ctx: PairContext, position: Position) -> Decimal | None:
+        """The bound, if the stop is one that needs an ATR; else what is configured has a
+        price, or is no stop at all."""
+        s = self._strategy
+        if s.config.risk.trade.stop_loss.method != "atr":
+            return None
+        bound = self.loss_bound(position)
+        s.log.error(
+            f"[{ctx.pair}] stop_loss_fallback_max_loss: no ATR to place the stop with; it "
+            f"goes to the max_loss_pct bound at {bound} and stays there",
+            color=LogColor.RED,
+        )
+        return bound
+
+    def repair_price(self, ctx: PairContext, position: Position) -> Decimal | None:
+        """Where a stop that is missing goes, in exchange mode; None for where an entry
+        without an ATR would put it (``submit_stop_loss``).
+
+        Where a stop of this position still rests, there (of several the one the market
+        reaches first); otherwise where the last one was: after a move to break-even that is
+        the entry price. Only a position none is known of gets a newly computed one, sized
+        with the ATR as it is now. That may be further away than at the entry, so it is held
+        to the ``max_loss_pct`` bound."""
+        s = self._strategy
+        resting = [
+            Decimal(str(order.trigger_price))
+            for order in map(s.cache.order, ctx.order_tracker.sl_order_ids)
+            if order is not None and order.is_open
+        ]
+        nearest = max if position.is_long else min
+        if resting:
+            return nearest(resting)
+        last = ctx.last_stop
+        if last is not None and last.opened_ns == int(position.ts_opened):
+            return last.price
+        atr = protection_atr(ctx)
+        direction = SignalDirection.ENTER_LONG if position.is_long else SignalDirection.ENTER_SHORT
+        price = s._order_calculator.calculate_stop_loss(
+            ctx.position_tracker.first_entry_price, direction, atr
+        )
+        if price is None or s.config.risk.trade.stop_loss.method != "atr":
+            return price
+        held = nearest(price, self.loss_bound(position))
+        s.log.error(
+            f"[{ctx.pair}] stop_loss_fallback_atr: no stop of this position is known; it is "
+            f"placed at {held} with the ATR as it is now ({atr})"
+            + ("" if held == price else ", held to the max_loss_pct bound"),
+            color=LogColor.RED,
+        )
+        return held
+
+    def remember_stop(self, ctx: PairContext, order: Order) -> None:
+        """What was sent or taken up last is what a lost stop is placed again at."""
+        positions = self._strategy.cache.positions_open(instrument_id=ctx.instrument_id)
+        if positions and self._strategy._mode is SLTPMode.EXCHANGE:
+            ctx.last_stop = LastStop(
+                int(positions[0].ts_opened), Decimal(str(order.trigger_price))
+            )
 
     def submit_take_profit(
         self,
