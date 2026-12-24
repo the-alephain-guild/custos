@@ -95,7 +95,7 @@ def stops_cover_position(strategy: NautilusTradingStrategy, ctx: PairContext) ->
     positions = [
         position
         for position in cache.positions_open(instrument_id=ctx.instrument_id)
-        if not position.is_closed
+        if not position.is_closed and not strategy._spot_shorts.is_false(position)
     ]
     if not positions:
         return True

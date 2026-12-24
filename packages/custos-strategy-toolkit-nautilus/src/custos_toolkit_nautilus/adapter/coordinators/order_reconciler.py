@@ -115,7 +115,7 @@ class OrderReconciler:
             if position.is_closed:
                 continue
 
-            if self._holds_dust(ctx, position):
+            if s._spot_shorts.at(ctx.instrument_id) or self._holds_dust(ctx, position):
                 continue
 
             # The position's lifecycle, as far as this run knows, begins here.
@@ -307,6 +307,8 @@ class OrderReconciler:
         positions = s.cache.positions_open(instrument_id=ctx.instrument_id)
         if not positions or positions[0].is_long != (event.order_side == OrderSide.BUY):
             return  # it took something away; what is left keeps its cover
+        if s._spot_shorts.at(ctx.instrument_id) is not None:
+            return
         position = positions[0]
         filled = (event.client_order_id, ctx.instrument_id)
         if filled not in ctx.unfollowed_fills:
@@ -706,6 +708,9 @@ class OrderReconciler:
             if oid is not None
         }
         positions = s.cache.positions_open(instrument_id=ctx.instrument_id)
+        # With a short on a cash account the sells that rest cover coins the engine shows no
+        # position for, and stay; a buy would settle that short (``coordinators.spot_shorts``).
+        false_short = bool(positions) and s._spot_shorts.is_false(positions[0])
         position_is_long = positions[0].is_long if positions else None
         sl_is_tracked = bool(tracker.sl_order_ids or tracker.exchange_sl_order_ids)
         now_ns = s.clock.timestamp_ns()
@@ -720,7 +725,10 @@ class OrderReconciler:
 
         cancelled = 0
         for order in open_orders:
-            if not is_stale_order(
+            if false_short:
+                if order.side != OrderSide.BUY or order.strategy_id != s.strategy_id:
+                    continue
+            elif not is_stale_order(
                 order,
                 position_is_long=position_is_long,
                 tracked_ids=tracked_ids,

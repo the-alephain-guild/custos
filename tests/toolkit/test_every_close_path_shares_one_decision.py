@@ -83,7 +83,9 @@ def _make_stub(tracker: OrderTracker | None = None) -> SimpleNamespace:
 
 
 def _position(instrument_id: str = "BTCUSDT-PERP.BINANCE") -> SimpleNamespace:
-    return SimpleNamespace(instrument_id=instrument_id, is_long=True, quantity="0.0070")
+    return SimpleNamespace(
+        instrument_id=instrument_id, is_long=True, is_short=False, quantity="0.0070"
+    )
 
 
 def _submitted_plain_close(stub: SimpleNamespace) -> None:

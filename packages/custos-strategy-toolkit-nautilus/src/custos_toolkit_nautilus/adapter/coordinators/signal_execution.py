@@ -149,6 +149,8 @@ class SignalExecutionCoordinator:
         follows its close (:meth:`enter_after_close`).
         """
         ctx.entry_after_close = None  # the newest signal decides
+        if self._strategy._spot_shorts.at(ctx.instrument_id) is not None:
+            return
         positions = self._strategy.cache.positions_open(instrument_id=ctx.instrument_id)
         if positions and positions[0].is_long != (signal.direction == SignalDirection.ENTER_LONG):
             self._close_before_entering(ctx, signal, size, bar)
@@ -497,7 +499,7 @@ class SignalExecutionCoordinator:
         s = self._strategy
         positions = s.cache.positions_open(instrument_id=ctx.instrument_id)
         position = positions[0] if positions else None
-        if position is None or position.is_closed:
+        if position is None or position.is_closed or s._spot_shorts.is_false(position):
             return False
 
         # In-flight gate: the exit is a market IOC order, but its fill event lags back to
@@ -626,7 +628,7 @@ class SignalExecutionCoordinator:
         s = self._strategy
         positions = s.cache.positions_open(instrument_id=ctx.instrument_id)
         position = positions[0] if positions else None
-        if position is None or position.is_closed:
+        if position is None or position.is_closed or s._spot_shorts.is_false(position):
             return
 
         trade_risk = s.config.risk.trade

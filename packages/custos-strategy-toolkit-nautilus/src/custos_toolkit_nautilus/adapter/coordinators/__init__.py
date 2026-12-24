@@ -19,6 +19,7 @@ from custos_toolkit_nautilus.adapter.coordinators.signal_execution import Signal
 from custos_toolkit_nautilus.adapter.coordinators.sizing import SizingCoordinator
 from custos_toolkit_nautilus.adapter.coordinators.sltp import SLTPCoordinator
 from custos_toolkit_nautilus.adapter.coordinators.snapshot import SnapshotCoordinator
+from custos_toolkit_nautilus.adapter.coordinators.spot_shorts import SpotShorts
 from custos_toolkit_nautilus.adapter.coordinators.startup_validator import StartupValidator
 from custos_toolkit_nautilus.adapter.coordinators.take_profits import TakeProfitCoordinator
 from custos_toolkit_nautilus.adapter.coordinators.trade_event_handler import TradeEventHandler
@@ -39,6 +40,7 @@ __all__ = [
     "SizingCoordinator",
     "SLTPCoordinator",
     "SnapshotCoordinator",
+    "SpotShorts",
     "StartupValidator",
     "TakeProfitCoordinator",
     "TradeEventHandler",

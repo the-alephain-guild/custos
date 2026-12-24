@@ -112,7 +112,7 @@ class ExecutionCoordinator:
         """
         s = self._strategy
         monitor = ctx.tick_monitor
-        if monitor is None:
+        if monitor is None or s._spot_shorts.at(ctx.instrument_id) is not None:
             return
         if monitor.lacks_atr:
             atr = protection_atr(ctx)

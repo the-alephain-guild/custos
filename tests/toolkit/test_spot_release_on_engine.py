@@ -125,6 +125,9 @@ class _Result:
             and o.side.name == "SELL"
             and o.filled_qty.as_double() > 0
         ]
+        self.bought = [
+            (o.order_type.name, o.quantity.as_decimal()) for o in orders if o.side.name == "BUY"
+        ]
         self.stops = [
             (o.trigger_price.as_decimal(), o.quantity.as_decimal())
             for o in orders
@@ -143,6 +146,7 @@ def _run(
     kind: type[_Spot] = _Spot,
     risk: str = "",
     ohlc=None,
+    coins: str = "0",
     prepare=lambda _engine, _strategy: None,
 ) -> _Result:
     _config(tmp_path, direction="both")
@@ -174,7 +178,7 @@ def _run(
         _VENUE,
         OmsType.NETTING,
         AccountType.CASH,
-        [Money(100_000, _USDT), Money(0, _BTC)],
+        [Money(100_000, _USDT), Money(Decimal(coins), _BTC)],
         latency_model=latency,
     )
     engine.add_instrument(_SPOT)

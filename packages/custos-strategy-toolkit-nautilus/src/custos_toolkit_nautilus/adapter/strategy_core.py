@@ -164,6 +164,16 @@ def read_cash_account(
     return None
 
 
+def is_false_spot_short(cache: "Cache", position: "Position") -> bool:
+    """Whether the engine shows ``position`` as a short on a cash account, which has none: it
+    books the sale of coins it had no position for as one that opens a position, as after a
+    start. An account that cannot be read makes none, since on a margin account a short is
+    real."""
+    if not position.is_short:
+        return False
+    return read_cash_account(cache, position.instrument_id, lambda _message: None) is True
+
+
 @dataclass(frozen=True, slots=True)
 class OrderForm:
     """How a close or a protective order goes out."""
@@ -835,6 +845,31 @@ class NautilusStrategyCore(Strategy, ABC):
         for position in self.cache.positions_open(instrument_id=instrument_id):
             self._close_position_with_fallback(position)
 
+    def close_position(self, position: Any, *args: Any, **kwargs: Any) -> None:
+        """Close one position; not a short on a cash account (``is_false_spot_short``)."""
+        if is_false_spot_short(self.cache, position):
+            self._leaves_false_spot_short(position)
+        else:
+            super().close_position(position, *args, **kwargs)
+
+    def close_all_positions(self, instrument_id: InstrumentId, *args: Any, **kwargs: Any) -> None:
+        """Close every position of the instrument; nothing where one is a short on a cash
+        account (``is_false_spot_short``)."""
+        for position in self.cache.positions_open(instrument_id=instrument_id):
+            if is_false_spot_short(self.cache, position):
+                self._leaves_false_spot_short(position)
+                return
+        super().close_all_positions(instrument_id, *args, **kwargs)
+
+    def _leaves_false_spot_short(self, position: "Position") -> None:
+        """Whoever asked for a close would have bought. The coins are sold and nothing is owed,
+        so there is nothing to close."""
+        self._log_error(
+            f"[{position.instrument_id}] false_spot_short_not_closed quantity="
+            f"{position.quantity}: a cash account has no short, and closing it would buy. Look "
+            "at the account for coins that are left"
+        )
+
     def rests_exchange_protection(self) -> bool:
         """Whether every position this strategy opens is protected by a stop resting at the
         venue, which a runner may then wait for before it says the strategy stopped.
@@ -854,7 +889,9 @@ class NautilusStrategyCore(Strategy, ABC):
 
     def _close_position_with_fallback(self, position: Any) -> None:
         """Submit one close, in the strongest form the evidence allows."""
-
+        if is_false_spot_short(self.cache, position):
+            self._leaves_false_spot_short(position)
+            return
         tracker, cash_account, attempt, form = plan_close(self, position, warn=self._log_warning)
         if form.spends_hatch:
             self._log_warning(
@@ -964,6 +1001,12 @@ class NautilusStrategyCore(Strategy, ABC):
 
     def _emergency_close_position(self, position: "Position") -> None:
         """Cancel ``position``'s instrument's orders, then close it. Never propagates."""
+        try:
+            if is_false_spot_short(self.cache, position):
+                self._leaves_false_spot_short(position)
+                return  # what rests there covers coins
+        except Exception as exc:
+            self._log_warning(f"emergency_close {position.instrument_id} not judged: {exc}")
         # Cancel and close use separate try blocks: cancel is a best-effort
         # step to lower -2022 risk; if it fails we must still attempt the
         # close and never skip it.

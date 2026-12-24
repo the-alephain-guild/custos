@@ -221,8 +221,8 @@ class TestEmergencyClose:
         from nautilus_trader.model import TimeInForce
 
         stub = _make_emergency_stub()
-        pos1 = SimpleNamespace(instrument_id="BTCUSDT-PERP.BINANCE")
-        pos2 = SimpleNamespace(instrument_id="ETHUSDT-PERP.BINANCE")
+        pos1 = SimpleNamespace(instrument_id="BTCUSDT-PERP.BINANCE", is_short=False)
+        pos2 = SimpleNamespace(instrument_id="ETHUSDT-PERP.BINANCE", is_short=False)
         stub.cache.positions_open.return_value = [pos1, pos2]
 
         stub.emergency_close()
@@ -237,8 +237,8 @@ class TestEmergencyClose:
     def test_emergency_close_failsafe_continues_on_error(self):
         """One position failing to close stops neither the others nor the method."""
         stub = _make_emergency_stub()
-        pos1 = SimpleNamespace(instrument_id="BTCUSDT-PERP.BINANCE")
-        pos2 = SimpleNamespace(instrument_id="ETHUSDT-PERP.BINANCE")
+        pos1 = SimpleNamespace(instrument_id="BTCUSDT-PERP.BINANCE", is_short=False)
+        pos2 = SimpleNamespace(instrument_id="ETHUSDT-PERP.BINANCE", is_short=False)
         stub.cache.positions_open.return_value = [pos1, pos2]
         # The first close is rejected, which must not block the second
         stub.close_position.side_effect = [RuntimeError("ReduceOnly rejected -2022"), None]
@@ -276,7 +276,7 @@ class TestEmergencyClose:
         still has to attempt the close; it cannot become a reason to skip flattening.
         """
         stub = _make_emergency_stub()
-        pos1 = SimpleNamespace(instrument_id="BTCUSDT-PERP.BINANCE")
+        pos1 = SimpleNamespace(instrument_id="BTCUSDT-PERP.BINANCE", is_short=False)
         stub.cache.positions_open.return_value = [pos1]
         stub.cancel_all_orders.side_effect = RuntimeError("cancel failed")
 

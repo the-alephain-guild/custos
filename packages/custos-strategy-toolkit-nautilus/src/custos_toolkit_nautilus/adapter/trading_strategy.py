@@ -99,6 +99,7 @@ from custos_toolkit_nautilus.adapter.coordinators.entry_reservation import unown
 from custos_toolkit_nautilus.adapter.coordinators.risk_control import PeakResetPreview
 from custos_toolkit_nautilus.adapter.coordinators.shutdown_repair import ShutdownRepair, is_dust
 from custos_toolkit_nautilus.adapter.coordinators.spot_release import SpotReleaseCoordinator
+from custos_toolkit_nautilus.adapter.coordinators.spot_shorts import FalseSpotShort, SpotShorts
 from custos_toolkit_nautilus.adapter.coordinators.trade_event_handler import observe_lifecycle
 from custos_toolkit_nautilus.adapter.coordinators.unprotected import UnprotectedPosition
 from custos_toolkit_nautilus.adapter.filter_manager import FilterManager
@@ -320,6 +321,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         #   SLTPCoordinator     <- SL/TP submission / cancellation / break-even relocation
         #   TakeProfitCoordinator <- keeps the resting take-profit (exchange mode)
         #   UnprotectedCoordinator <- what no stop covers and the venue takes none for
+        #   SpotShorts          <- a short the engine shows on a cash account
         #   ExecutionCoordinator <- tick routing + partial/trailing/full exit execution
         #   SizingCoordinator   <- position sizing: default notional + fixed-risk path
         #   FilterCoordinator   <- FilterManager wiring: global/per-pair init + check + MTF
@@ -339,6 +341,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         self._sltp_coordinator = SLTPCoordinator(self)
         self._take_profits = TakeProfitCoordinator(self)
         self._unprotected = UnprotectedCoordinator(self)
+        self._spot_shorts = SpotShorts(self)
         self._execution_coordinator = ExecutionCoordinator(self)
         self._sizing_coordinator = SizingCoordinator(self)
         self._filter_coordinator = FilterCoordinator(self)
@@ -685,8 +688,11 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         signal's included, that is not reduce-only and would do more than close what is held
         now. In that mode nothing goes out before the start has judged the stops it found,
         ``on_strategy_start`` included, except in a backtest or sandbox, where nothing is
-        judged."""
-        if self._checkpoint.refuses_order(order.instrument_id, order):
+        judged. No buy goes out for an instrument the engine shows a short of on a cash
+        account (``coordinators.spot_shorts``)."""
+        if self._spot_shorts.refuses(order) or self._checkpoint.refuses_order(
+            order.instrument_id, order
+        ):
             self._take_back(order)
             return False
         super().submit_order(order, position_id, client_id, params)
@@ -706,7 +712,8 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         plain sequence of orders or an object that holds one as ``orders``."""
         orders = getattr(order_list, "orders", order_list)
         if any(
-            self._checkpoint.refuses_order(order.instrument_id, order, listed=True)
+            self._spot_shorts.refuses(order)
+            or self._checkpoint.refuses_order(order.instrument_id, order, listed=True)
             for order in orders
         ):
             for order in orders:
@@ -1299,6 +1306,9 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         with self._checkpoint.event():
             self._spot_release.advance(ctx)
             self._reconciler.sweep_stale_orders_for_pair(ctx)
+            if self._spot_shorts.at(ctx.instrument_id) is not None:
+                self._unprotected.clear(ctx)
+                return
             self._reconciler.ensure_exchange_sl_protection(ctx)
             self._take_profits.maintain(ctx)
             self._reconciler.ensure_native_trailing_protection(ctx)
@@ -1558,6 +1568,20 @@ class NautilusTradingStrategy(NautilusStrategyCore):
             return self._unprotected.report()
         except Exception as exc:  # noqa: BLE001 — a question must not harm what is asked about
             self.log.error(f"unprotected_positions failed: error_type={type(exc).__name__}")
+            return ()
+
+    def false_spot_shorts(self) -> tuple[FalseSpotShort, ...]:
+        """The shorts the engine shows on a cash account, which there cannot be: coins were
+        sold that it had no position for. For whoever runs the strategy to ask at any time: it
+        reads only, sends nothing, and never raises.
+
+        While there is one, nothing buys that instrument through this strategy, nothing closes
+        that position and no entry goes out. It ends with a start, once somebody has looked at
+        the account."""
+        try:
+            return self._spot_shorts.report()
+        except Exception as exc:  # noqa: BLE001 — a question must not harm what is asked about
+            self.log.error(f"false_spot_shorts failed: error_type={type(exc).__name__}")
             return ()
 
     def preview_drawdown_reset(self) -> PeakResetPreview:

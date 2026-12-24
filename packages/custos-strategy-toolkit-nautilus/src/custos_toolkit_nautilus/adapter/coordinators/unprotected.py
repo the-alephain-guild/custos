@@ -125,8 +125,12 @@ class UnprotectedCoordinator:
         return tracker.sl_order_ids if exchange else tracker.exchange_sl_order_ids
 
     def _held(self, ctx: PairContext) -> Position | None:
-        positions = self._strategy.cache.positions_open(instrument_id=ctx.instrument_id)
-        return positions[0] if positions else None
+        positions: list[Position] = self._strategy.cache.positions_open(
+            instrument_id=ctx.instrument_id
+        )
+        if not positions or self._strategy._spot_shorts.is_false(positions[0]):
+            return None
+        return positions[0]
 
     def _confirmed(self, ctx: PairContext) -> Decimal:
         """What the venue is known to hold stops for."""

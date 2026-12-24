@@ -33,6 +33,7 @@ def _make_strategy(now_ns: int) -> SimpleNamespace:
         _position=position,
         _order_signal_map={},
         _exit_order_built=lambda _order: None,
+        _spot_shorts=SimpleNamespace(is_false=lambda _position: False),
     )
     strat.cache = SimpleNamespace(
         positions_open=lambda instrument_id=None: [] if position.is_closed else [position]
