@@ -56,6 +56,16 @@ become stricter for every strategy. Read these before upgrading:
   `runtime-admission-vectors-v1.json` holds 168 shared cases, 1011 single changes that
   must each be refused, and every reason code. The runner still reads the version 1
   promotion.
+- **Promotion from two signed acceptances, not used by the runner yet.** The promotion
+  workflow takes one input, the image digest. It verifies the deployed acceptance and the
+  runtime's own acceptance, waits for an approval, observes the published image before and
+  after it, and signs a promotion that carries both acceptances. The approval policy is a
+  file on main that only grows, and a looser version waits for a cooling period. The
+  runner still reads the version 1 promotion.
+- **Signed list of revoked runtime admissions, not used by the runner yet.**
+  `docs/authority/runtime-admission/revocations.json` holds the entries, and none is
+  revoked today. A script writes the list with a validity of 72 hours, checks a signed
+  one and publishes it. See `docs/authority/runtime-revocation-list.md`.
 - **Payout-account fact contract, `alephain.custos.payout_account_fact_batch.v1`,
   revision 1.** A separate signed contract for a payout observer that belongs to
   no deployment: one batch per payout account, one window fact per observation
