@@ -41,6 +41,12 @@ become stricter for every strategy. Read these before upgrading:
 
 ### Added
 
+- **Execution history can be archived, checked and restored.**
+  `arx-runner local history-export` copies one committed state of a local or CEX
+  recovery store, also while the runner writes to it, and records a digest of
+  every run's events. `history-verify` recomputes them, and `history-restore`
+  writes the store to a path that does not exist yet. An archive grants nothing:
+  a run whose registered revision is newer refuses the store restored from it.
 - **Contracts for admitting a runtime image to live, not used by the runner yet.**
   Five documents under `docs/gateway-contract/v1/`: the candidate declaration and
   the revocation list, both at version 1, and version 2 of the two runtime

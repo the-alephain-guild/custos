@@ -9,12 +9,17 @@ import os
 import signal
 import stat
 import sys
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from custos.core.toolkit_identity import TOOLKIT_IDENTITY_FILE
+
+if TYPE_CHECKING:
+    from custos.local.history_archive import HistoryArchive
 
 _MAX_LOCAL_INPUT_BYTES = 128 * 1024
 
@@ -165,6 +170,27 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     )
     preflight.set_defaults(handler=_cex_preflight)
 
+    history_export = actions.add_parser(
+        "history-export", help="Copy a run's execution history into a new archive."
+    )
+    history_export.add_argument("--store", required=True, type=Path)
+    history_verify = actions.add_parser(
+        "history-verify", help="Recheck every event of an execution history archive."
+    )
+    history_restore = actions.add_parser(
+        "history-restore", help="Write an archived store to a new path."
+    )
+    for archived in (history_verify, history_restore):
+        archived.add_argument("--archive", required=True, type=Path)
+        archived.add_argument(
+            "--expected-sha256", help="Manifest digest recorded when the archive was exported."
+        )
+    for written in (history_export, history_restore):
+        written.add_argument("--output", required=True, type=Path)
+    history_export.set_defaults(handler=_history_export)
+    history_verify.set_defaults(handler=_history_verify)
+    history_restore.set_defaults(handler=_history_restore)
+
 
 def _register_material(
     parser: argparse.ArgumentParser, *, allow_identity_override: bool = True
@@ -300,6 +326,56 @@ def _cex_seal(args: argparse.Namespace) -> int:
         print(f"local CEX credential sealing refused: {type(exc).__name__}", file=sys.stderr)
         return 1
     print("CEX Demo credential sealed")
+    return 0
+
+
+def _history_export(args: argparse.Namespace) -> int:
+    from custos.local.history_archive import export_history
+
+    return _history_command("export", "exported", lambda: export_history(args.store, args.output))
+
+
+def _history_verify(args: argparse.Namespace) -> int:
+    from custos.local.history_archive import verify_history
+
+    return _history_command(
+        "verify",
+        "verified",
+        lambda: verify_history(args.archive, expected_sha256=args.expected_sha256),
+    )
+
+
+def _history_restore(args: argparse.Namespace) -> int:
+    from custos.local.history_archive import restore_history
+
+    return _history_command(
+        "restore",
+        "restored",
+        lambda: restore_history(args.archive, args.output, expected_sha256=args.expected_sha256),
+    )
+
+
+def _history_command(name: str, status: str, action: Callable[[], HistoryArchive]) -> int:
+    from custos.core.runtime_authority import RuntimeAuthorityError
+
+    try:
+        archive = action()
+    except RuntimeAuthorityError as error:
+        print(f"local history {name} refused: {error}", file=sys.stderr)
+        return 1
+    print(
+        json.dumps(
+            {
+                "status": status,
+                "store_kind": archive.store_kind,
+                "store_id": str(archive.store_id),
+                "revision": archive.revision,
+                "runs": len(archive.runs),
+                "events": sum(run.head for run in archive.runs),
+                "manifest_sha256": archive.manifest_sha256,
+            }
+        )
+    )
     return 0
 
 

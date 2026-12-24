@@ -75,6 +75,16 @@ Output is one JSON line per instance, then one line with the overall result. An 
 - `credential rotate/revoke` require `--reason`. Standalone identities cannot use these remote lifecycle operations.
 - Release trust-policy issuance requires the expected authority key and Sigstore identity/root. See [deployment](/operator-guide/deployment).
 
+## Archiving execution history
+
+`local history-export` copies the execution history of an independent run into a new directory. It reads one committed state, so the runner may keep writing. The directory holds the store and a manifest with a digest of every run's events.
+
+1. Export, and keep the reported `manifest_sha256` somewhere other than the archive.
+2. Check a copy with `local history-verify --expected-sha256`. The manifest is not signed; without that digest the check finds damage, not a replacement.
+3. Write the store to a new path with `local history-restore`. It never overwrites a file.
+
+A restored store is a record. It does not show what happened at the venue after the export, and a run whose registered revision is newer refuses to continue from it. Reconcile the account before trading again. The archive contains orders, fills and balances, but no credentials; it is readable by its owner only.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -399,6 +409,28 @@ The following tables are generated from the actual parser. Defaults are shown wi
 | `--region` | optional | `global` | `global`, `eea`, `us` |
 | `--initialize` | optional | `False` | — |
 | `--watch` | optional | `False` | — |
+
+### local history-export
+
+| Option | Requirement | Default | Choices / repetition |
+|---|---|---|---|
+| `--store` | required | — | — |
+| `--output` | required | — | — |
+
+### local history-verify
+
+| Option | Requirement | Default | Choices / repetition |
+|---|---|---|---|
+| `--archive` | required | — | — |
+| `--expected-sha256` | optional | — | — |
+
+### local history-restore
+
+| Option | Requirement | Default | Choices / repetition |
+|---|---|---|---|
+| `--archive` | required | — | — |
+| `--expected-sha256` | optional | — | — |
+| `--output` | required | — | — |
 
 ### nats
 
