@@ -36,6 +36,7 @@ INTERNAL_SCHEMA_PREFIXES = ("toolkit_rc_", "runtime_candidate_")
 INTERNAL_SCHEMAS = frozenset(
     {
         "local_strategy_execution_context_v1.schema.json",
+        "runtime_admission_revocation_list_v1.schema.json",
         "strategy_local_context_support_v1.schema.json",
         "strategy_capital_view_v1.schema.json",
         "strategy_capital_contract_support_v1.schema.json",

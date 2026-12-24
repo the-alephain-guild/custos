@@ -1,0 +1,395 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://custos.alchymia.dev/contracts/v1/runtime_candidate_promotion_receipt_v2.schema.json",
+  "title": "RuntimeCandidatePromotionReceiptV2",
+  "x-contract-id": "alephain.custos.runtime_candidate_promotion_receipt.v2",
+  "x-contract-revision": 1,
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "receipt_id",
+    "status",
+    "issuer",
+    "approval",
+    "candidate",
+    "inputs",
+    "invariants",
+    "promoted_at",
+    "expires_at",
+    "artifact_runtime_ready",
+    "system_production_ready"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 2
+    },
+    "receipt_id": {
+      "const": "CUSTOS-RUNTIME-CANDIDATE-PROMOTION-V2"
+    },
+    "status": {
+      "const": "PROMOTED_UNCHANGED"
+    },
+    "issuer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profile",
+        "role",
+        "repository",
+        "revision",
+        "source_ref",
+        "run_id",
+        "run_attempt",
+        "runner_environment",
+        "oidc_issuer",
+        "workflow_file",
+        "workflow_identity",
+        "trigger",
+        "environment"
+      ],
+      "properties": {
+        "profile": {
+          "const": "github_oidc"
+        },
+        "role": {
+          "const": "custos_promotion"
+        },
+        "repository": {
+          "const": "the-alephain-guild/custos"
+        },
+        "revision": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "not": {
+            "pattern": "[\\r\\n]"
+          }
+        },
+        "source_ref": {
+          "const": "refs/heads/main"
+        },
+        "run_id": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,19}$",
+          "not": {
+            "pattern": "[\\r\\n]"
+          }
+        },
+        "run_attempt": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "runner_environment": {
+          "description": "The kind of machine that derived this receipt from its evidence.",
+          "enum": [
+            "github_hosted"
+          ]
+        },
+        "oidc_issuer": {
+          "const": "https://token.actions.githubusercontent.com"
+        },
+        "workflow_file": {
+          "const": ".github/workflows/promote-runtime-candidate.yml"
+        },
+        "workflow_identity": {
+          "const": "https://github.com/the-alephain-guild/custos/.github/workflows/promote-runtime-candidate.yml@refs/heads/main"
+        },
+        "trigger": {
+          "const": "workflow_dispatch"
+        },
+        "environment": {
+          "const": "v1-team-runtime-promotion"
+        }
+      }
+    },
+    "approval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "mechanism",
+        "policy_sha256",
+        "triggering_actor",
+        "approvers",
+        "same_person",
+        "approved_at"
+      ],
+      "properties": {
+        "mode": {
+          "enum": [
+            "separate",
+            "self"
+          ]
+        },
+        "mechanism": {
+          "const": "environment_review"
+        },
+        "policy_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "not": {
+            "pattern": "[\\r\\n]"
+          }
+        },
+        "triggering_actor": {
+          "type": "string",
+          "pattern": "^[^ \\t\\r\\n/]+$",
+          "not": {
+            "pattern": "[\\r\\n]"
+          }
+        },
+        "approvers": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[^ \\t\\r\\n/]+$",
+            "not": {
+              "pattern": "[\\r\\n]"
+            }
+          }
+        },
+        "same_person": {
+          "type": "boolean"
+        },
+        "approved_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,6})?Z$",
+          "not": {
+            "pattern": "[\\r\\n]"
+          }
+        }
+      }
+    },
+    "candidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "repository",
+        "digest",
+        "source_revision",
+        "publication_receipt_sha256",
+        "platforms"
+      ],
+      "properties": {
+        "repository": {
+          "const": "ghcr.io/the-alephain-guild/custos"
+        },
+        "digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "not": {
+            "pattern": "[\\r\\n]"
+          }
+        },
+        "source_revision": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "not": {
+            "pattern": "[\\r\\n]"
+          }
+        },
+        "publication_receipt_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "not": {
+            "pattern": "[\\r\\n]"
+          }
+        },
+        "platforms": {
+          "const": [
+            "linux/amd64",
+            "linux/arm64"
+          ]
+        }
+      }
+    },
+    "inputs": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "publication",
+        "crucible_acceptance",
+        "custos_runtime_acceptance"
+      ],
+      "properties": {
+        "publication": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "receipt_id",
+            "sha256",
+            "size_bytes"
+          ],
+          "properties": {
+            "receipt_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 500,
+              "not": {
+                "pattern": "[\\r\\n]"
+              }
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "not": {
+                "pattern": "[\\r\\n]"
+              }
+            },
+            "size_bytes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647
+            }
+          }
+        },
+        "crucible_acceptance": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "sha256",
+            "size_bytes",
+            "receipt_base64",
+            "sigstore_bundle_base64"
+          ],
+          "properties": {
+            "sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "not": {
+                "pattern": "[\\r\\n]"
+              }
+            },
+            "size_bytes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647
+            },
+            "receipt_base64": {
+              "type": "string",
+              "minLength": 4,
+              "maxLength": 400000,
+              "pattern": "^[A-Za-z0-9+/]+={0,2}$",
+              "not": {
+                "pattern": "[\\r\\n]"
+              }
+            },
+            "sigstore_bundle_base64": {
+              "type": "string",
+              "minLength": 4,
+              "maxLength": 400000,
+              "pattern": "^[A-Za-z0-9+/]+={0,2}$",
+              "not": {
+                "pattern": "[\\r\\n]"
+              }
+            }
+          }
+        },
+        "custos_runtime_acceptance": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "sha256",
+            "size_bytes",
+            "receipt_base64",
+            "sigstore_bundle_base64"
+          ],
+          "properties": {
+            "sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "not": {
+                "pattern": "[\\r\\n]"
+              }
+            },
+            "size_bytes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647
+            },
+            "receipt_base64": {
+              "type": "string",
+              "minLength": 4,
+              "maxLength": 400000,
+              "pattern": "^[A-Za-z0-9+/]+={0,2}$",
+              "not": {
+                "pattern": "[\\r\\n]"
+              }
+            },
+            "sigstore_bundle_base64": {
+              "type": "string",
+              "minLength": 4,
+              "maxLength": 400000,
+              "pattern": "^[A-Za-z0-9+/]+={0,2}$",
+              "not": {
+                "pattern": "[\\r\\n]"
+              }
+            }
+          }
+        }
+      }
+    },
+    "invariants": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "manifest_digest_before",
+        "manifest_digest_after",
+        "exact_digest_unchanged",
+        "image_rebuilt",
+        "tag_repointed",
+        "registry_mutated"
+      ],
+      "properties": {
+        "manifest_digest_before": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "not": {
+            "pattern": "[\\r\\n]"
+          }
+        },
+        "manifest_digest_after": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "not": {
+            "pattern": "[\\r\\n]"
+          }
+        },
+        "exact_digest_unchanged": {
+          "const": true
+        },
+        "image_rebuilt": {
+          "const": false
+        },
+        "tag_repointed": {
+          "const": false
+        },
+        "registry_mutated": {
+          "const": false
+        }
+      }
+    },
+    "promoted_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,6})?Z$",
+      "not": {
+        "pattern": "[\\r\\n]"
+      }
+    },
+    "expires_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,6})?Z$",
+      "not": {
+        "pattern": "[\\r\\n]"
+      }
+    },
+    "artifact_runtime_ready": {
+      "const": true
+    },
+    "system_production_ready": {
+      "const": false
+    }
+  }
+}

@@ -179,6 +179,21 @@ def test_internal_candidate_schemas_stay_out_of_public_inventory(
         checker.schema_table(False)
 
 
+def test_revocation_list_is_internal_without_preclassifying_other_admission_schemas(
+    isolated_checker: ModuleType,
+) -> None:
+    checker = isolated_checker
+    name = "runtime_admission_revocation_list_v1.schema.json"
+    directory = checker.ROOT / "docs/gateway-contract/v1"
+    assert (directory / name).is_file()
+    assert name in checker.INTERNAL_SCHEMAS
+    for zh in (False, True):
+        assert name not in checker.schema_table(zh)
+    (directory / "runtime_admission_unreviewed.schema.json").write_text("{}\n")
+    with pytest.raises(ValueError, match="runtime_admission_unreviewed"):
+        checker.schema_table(False)
+
+
 def test_capital_contract_only_schemas_have_exact_internal_visibility():
     checker = load_checker()
     table = checker.schema_table(False)
