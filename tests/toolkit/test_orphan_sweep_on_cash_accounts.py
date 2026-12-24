@@ -19,6 +19,7 @@ import sys
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace as NS
+from uuid import uuid4
 
 import pytest
 
@@ -55,7 +56,14 @@ def _harness(account_type: AccountType | None, *, flat: bool = True) -> Harness:
     return h
 
 
-def _working(h: Harness, kind: OrderType, side: OrderSide, *, reduce_only: bool = False) -> NS:
+def _working(
+    h: Harness,
+    kind: OrderType,
+    side: OrderSide,
+    *,
+    reduce_only: bool = False,
+    order_id: str | None = None,
+) -> NS:
     extra: dict[str, object] = {}
     if kind is OrderType.LIMIT:
         extra["price"] = Price.from_str("150.00")
@@ -66,6 +74,8 @@ def _working(h: Harness, kind: OrderType, side: OrderSide, *, reduce_only: bool 
         quantity=h.instrument.make_qty(Decimal("1")),
         order_side=side,
         reduce_only=reduce_only,
+        # As the engine makes them; an earlier run's stops and exits carry no mark either.
+        client_order_id=order_id or uuid4().hex,
         **extra,
     )
 
@@ -97,11 +107,13 @@ def test_cash_plain_orders_the_sweep_must_leave_alone() -> None:
     _working(flat, OrderType.LIMIT, OrderSide.BUY)
     foreign = _working(flat, OrderType.LIMIT, OrderSide.SELL)
     foreign.strategy_id = _SIBLING
+    # The engine books it under this strategy; its id is of a form nobody here gives.
+    _working(flat, OrderType.LIMIT, OrderSide.SELL, order_id="web_4f2Kd81x")
     young = _working(flat, OrderType.LIMIT, OrderSide.SELL)
     young.ts_init = flat.now_ns - STALE_ORDER_MIN_AGE_NS + 1
 
     assert _sweep(flat) == [], (
-        "an entry is not the sweep's, another strategy's sell is not ours, "
+        "an entry or a sale placed by hand is not the sweep's, another strategy's sell is not ours, "
         "and a young order may still be in flight"
     )
 

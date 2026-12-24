@@ -12,6 +12,7 @@ from typing import cast
 from custos_toolkit.signals.types import Signal, SignalDirection
 from nautilus_trader.model import Bar, InstrumentId, OrderSide, Price, TimeInForce
 
+from .entry_order_ids import new_entry_order_id
 from .runtime_types import Cache, Logger, Order, OrderFactory
 from .sizing import quantity_from_notional
 
@@ -136,6 +137,7 @@ class ExecutionManager:
                 quantity=quantity,
                 time_in_force=TimeInForce.IOC,
                 tags=tags,
+                client_order_id=new_entry_order_id(self._order_factory),
             )
         elif order_type == "limit":
             # Use price_offset if provided, otherwise fall back to slippage_tolerance
@@ -159,6 +161,7 @@ class ExecutionManager:
                 price=Price(cast(float, aligned_price), instrument.price_precision),
                 time_in_force=TimeInForce.GTC,
                 tags=tags,
+                client_order_id=new_entry_order_id(self._order_factory),
             )
 
         return None

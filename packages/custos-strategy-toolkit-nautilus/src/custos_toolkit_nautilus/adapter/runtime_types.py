@@ -136,6 +136,9 @@ class Logger(Protocol):
 
 
 class OrderFactory(Protocol):
+    @property
+    def trader_id(self) -> object: ...
+    def generate_client_order_id(self) -> ClientOrderId: ...
     def market(
         self,
         *,
@@ -157,6 +160,7 @@ class OrderFactory(Protocol):
         time_in_force: TimeInForce,
         reduce_only: bool = ...,
         tags: list[str] | None = ...,
+        client_order_id: ClientOrderId | None = ...,
     ) -> Order: ...
     def stop_market(
         self,

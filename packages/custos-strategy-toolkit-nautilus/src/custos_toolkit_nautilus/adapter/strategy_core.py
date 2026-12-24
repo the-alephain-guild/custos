@@ -512,10 +512,22 @@ class NautilusStrategyCore(Strategy, ABC):
         super().__init__(config)
         self._block_reasons = BlockReasons()
         self._shutdown_position_policy: str | None = None
+        self._new_exposure_held = False
         self._ready: bool = False
         self._ready_file: str = os.environ.get("STRATEGY_READY_FILE", "/tmp/strategy_ready")
 
     # ---- Control: pause/resume/is_paused + ready ----
+
+    @property
+    def new_exposure_held(self) -> bool:
+        """Whether the runner currently refuses every order that adds exposure."""
+        return self._new_exposure_held
+
+    def hold_new_exposure(self, held: bool) -> None:
+        """The runner says whether it refuses what adds exposure, so that nothing which
+        protects a position is withdrawn for an order that would not go out. This is not a
+        pause: the strategy goes on deciding, and closes go out."""
+        self._new_exposure_held = held
 
     @property
     def is_paused(self) -> bool:

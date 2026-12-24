@@ -7,7 +7,9 @@ reconciliation with none of what the earlier process knew about it.
 from __future__ import annotations
 
 from decimal import Decimal
+from hashlib import md5
 from types import SimpleNamespace as NS
+from uuid import UUID
 
 import pytest
 
@@ -19,16 +21,29 @@ from custos_toolkit_nautilus.adapter.coordinators import (  # noqa: E402
     SignalExecutionCoordinator,
     TradeEventHandler,
 )
+from custos_toolkit_nautilus.adapter.coordinators.entry_reservation import (  # noqa: E402
+    clear_settled_orders,
+)
+from custos_toolkit_nautilus.adapter.entry_order_ids import new_entry_order_id  # noqa: E402
 from custos_toolkit_nautilus.adapter.orders import NativeTrailingStopSubmitter  # noqa: E402
 from custos_toolkit_nautilus.adapter.sltp_mode import SLTPMode  # noqa: E402
 from custos_toolkit_nautilus.adapter.tick_monitor import TickMonitorManager  # noqa: E402
 from custos_toolkit_nautilus.adapter.trading_strategy import NautilusTradingStrategy  # noqa: E402
-from nautilus_trader.model import OrderSide, OrderType, StrategyId  # noqa: E402
+from nautilus_trader.model import ClientOrderId, OrderSide, OrderType, StrategyId  # noqa: E402
 
 from tests.toolkit._strategy_harness import Harness  # noqa: E402
 
 D = Decimal
 _MODES = [SLTPMode.EXCHANGE, SLTPMode.HYBRID, SLTPMode.NATIVE_TRAILING, SLTPMode.TICK]
+
+
+def _id(name: str) -> ClientOrderId:
+    """The id this deployment gave the entry a test calls ``name``."""
+    factory = NS(
+        trader_id="CUSTOS-harness",
+        generate_client_order_id=lambda: UUID(md5(name.encode()).hexdigest(), version=4).hex,
+    )
+    return new_entry_order_id(factory)
 
 
 def _started(mode: SLTPMode = SLTPMode.EXCHANGE, *, held: str | None = None) -> Harness:
@@ -60,10 +75,19 @@ def _hold(h: Harness, quantity: str, *, is_long: bool = True) -> None:
     h.positions = [h.position]
 
 
-def _entry(h: Harness, name: str, quantity: str, *, side=OrderSide.BUY, at: int = 0, filled="0"):
+def _entry(
+    h: Harness,
+    name: str,
+    quantity: str,
+    *,
+    side=OrderSide.BUY,
+    at: int = 0,
+    filled="0",
+    order_id=None,
+):
     order = h.order(
         OrderType.LIMIT,
-        client_order_id=name,
+        client_order_id=_id(name) if order_id is None else order_id,
         order_side=side,
         quantity=D(quantity),
         price=D("100"),
@@ -117,7 +141,7 @@ def test_the_entry_left_resting_is_followed_and_its_fills_are_protected(mode) ->
     h = _started(mode)
     entry = _entry(h, "entry-1", "3")
     h._reconciler.recover_from_existing_positions()
-    assert h.ctx.order_tracker.entry_order_id == "entry-1"
+    assert h.ctx.order_tracker.entry_order_id == _id("entry-1")
     assert _errors(h) == []
 
     _fill(h, entry, "1", held="1")
@@ -133,7 +157,7 @@ def test_the_next_entry_withdraws_the_one_left_resting_first() -> None:
     _entry(h, "entry-1", "3")
     h._reconciler.recover_from_existing_positions()
     assert _try_to_enter(h) == []
-    assert h.cancelled == ["entry-1"]
+    assert h.cancelled == [_id("entry-1")]
 
 
 def test_an_entry_the_venue_has_not_answered_is_followed_too() -> None:
@@ -165,7 +189,7 @@ def test_a_reversal_left_resting_covers_only_what_it_opens() -> None:
     TradeEventHandler(h).handle_order_filled(
         NS(
             instrument_id=h.instrument.id,
-            client_order_id="reversal",
+            client_order_id=_id("reversal"),
             order_side=OrderSide.SELL,
             last_qty=D("3"),
             last_px=D("100"),
@@ -181,9 +205,9 @@ def test_of_two_left_resting_one_is_followed_and_the_other_holds_entries_back(mo
     h = _started(mode)
     older, newer = _entry(h, "entry-1", "3", at=1), _entry(h, "entry-2", "3", at=2)
     h._reconciler.recover_from_existing_positions()
-    assert h.ctx.order_tracker.entry_order_id == "entry-2"
+    assert h.ctx.order_tracker.entry_order_id == _id("entry-2")
     (said,) = _errors(h)
-    assert "entry-1" in said and "cancel it at the venue" in said
+    assert str(_id("entry-1")) in said and "cancel it at the venue" in said
     unowned = NautilusTradingStrategy.unowned_entry_orders
     assert unowned(h) == [older]
 
@@ -228,6 +252,54 @@ def test_what_is_not_an_entry_of_this_strategy_is_not_taken_for_one(order) -> No
     assert NautilusTradingStrategy.unowned_entry_orders(h) == []
 
 
+# As the venue hands them back: typed on its site or in its app, sent by another program
+# without an id, or an order the engine numbered by the venue's own id.
+_BY_HAND = ["web_Zk3aP9", "ios_9fKq2", "6gCrw2kRUAF9CvJDGP16IP", "28141225091"]
+
+
+@pytest.mark.parametrize("mode", _MODES)
+@pytest.mark.parametrize("found", [_BY_HAND[:1], _BY_HAND], ids=["one", "several"])
+def test_an_order_placed_by_hand_is_left_alone(mode, found) -> None:
+    h = _started(mode)
+    for at, order_id in enumerate(found):
+        _entry(h, "", "3", at=at, order_id=order_id)
+    h._reconciler.recover_from_existing_positions()
+    assert h.ctx.order_tracker.entry_order_id is None
+    assert NautilusTradingStrategy.unowned_entry_orders(h) == [] and _errors(h) == []
+    said = [call.args[0] for call in h.log.warning.call_args_list]
+    assert all(any(order_id in line for line in said) for order_id in found)
+    # The entries of this strategy go on beside it, and none of them withdraws it.
+    assert len(_try_to_enter(h)) == 1
+    h.orders[h.ctx.order_tracker.entry_order_id].is_open = False
+    h.orders[h.ctx.order_tracker.entry_order_id].is_closed = True
+    assert len(_try_to_enter(h)) == 1
+    assert h.cancelled == []
+
+
+def test_an_order_placed_by_hand_does_not_hide_the_entry_left_resting() -> None:
+    h = _started()
+    _entry(h, "entry-1", "3", at=1)
+    _entry(h, "", "3", at=2, order_id="web_Zk3aP9")
+    h._reconciler.recover_from_existing_positions()
+    assert h.ctx.order_tracker.entry_order_id == _id("entry-1")
+    assert _errors(h) == []
+
+
+def test_an_order_that_may_be_this_strategys_is_not_followed_and_holds_entries_back() -> None:
+    """The bare UUID a toolkit before this one gave its entries says nothing about whose it is,
+    and another deployment's says no more."""
+    h = _started()
+    unmarked = _entry(h, "", "3", order_id="0f8fad5bd9cb469fa16570867728950e")
+    h._reconciler.recover_from_existing_positions()
+    assert h.ctx.order_tracker.entry_order_id is None
+    assert NautilusTradingStrategy.unowned_entry_orders(h) == [unmarked]
+    assert _try_to_enter(h) == [] and h.cancelled == []
+    (said, _held) = _errors(h)
+    assert "0f8fad5bd9cb469fa16570867728950e" in said and "cancel it at the venue" in said
+    _fill(h, unmarked, "3", held="3")
+    assert _covered(h) == [D("3")]
+
+
 def test_with_no_readable_account_no_order_is_taken_over() -> None:
     h = _started()
     h.cache.account_for_venue = lambda _venue: None
@@ -246,3 +318,60 @@ def test_a_position_left_without_protection_gets_it_at_the_start(mode) -> None:
     assert h.ctx.tick_monitor is None or h.ctx.tick_monitor.is_active
     if mode is not SLTPMode.TICK:
         assert any("protection short by 2" in c.args[0] for c in h.log.warning.call_args_list)
+
+
+def _unfollowed(h: Harness) -> list[str]:
+    s = NS(_contexts={"BTC-USDT": h.ctx})
+    return [str(order_id) for order_id, _ in NautilusTradingStrategy.take_unfollowed_fills(s)]
+
+
+@pytest.mark.parametrize("name", ["web_4f2Kd81x", None], ids=["placed by hand", "without a mark"])
+@pytest.mark.parametrize("mode", _MODES)
+def test_the_fill_of_an_order_not_followed_is_covered_at_once_and_said(mode, name) -> None:
+    """The account has one position per instrument: whoever sent it, this strategy holds it."""
+    h = _started(mode)
+    order = _entry(h, "", "3", order_id=ClientOrderId(name or UUID(int=5, version=4).hex))
+    h._reconciler.recover_from_existing_positions()
+    _fill(h, order, "3", held="3")
+    if mode.uses_tick_monitor and not mode.uses_exchange_sl:
+        assert h.ctx.tick_monitor.is_active
+    else:
+        assert _covered(h) == [D("3")]
+    assert "does not follow" in _errors(h)[-1] and str(order.client_order_id) in _errors(h)[-1]
+    assert _unfollowed(h) == [str(order.client_order_id)]
+    assert _unfollowed(h) == [], "each is handed over once"
+
+
+def test_a_sale_by_hand_that_only_takes_from_the_position_is_no_alarm() -> None:
+    h = _started(held="3")
+    h._reconciler.recover_from_existing_positions()
+    h.sent.clear()
+    by_hand = _entry(h, "", "1", side=OrderSide.SELL, order_id=ClientOrderId("web_4f2Kd81x"))
+    _fill(h, by_hand, "1", held="2")
+    assert (_covered(h), _unfollowed(h)) == ([], [])
+
+
+def test_two_deployments_of_one_strategy_on_one_account_do_not_take_each_others_entry() -> None:
+    """Both strategies have the same name. Only the deployment tells their orders apart."""
+    h = _started()
+    h.order_factory.trader_id = "CUSTOS-another"
+    theirs = _entry(h, "entry-1", "3")
+    h._reconciler.recover_from_existing_positions()
+    assert h.ctx.order_tracker.entry_order_id is None
+    assert theirs.client_order_id in h.ctx.unowned_entry_order_ids
+    assert _try_to_enter(h) == []
+    assert h.cancelled == []
+    theirs.is_open, theirs.is_closed = False, True
+    assert len(_try_to_enter(h)) == 1
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_forgetting_the_orders_of_a_position_keeps_an_entry_the_venue_still_has(live) -> None:
+    h = _started()
+    entry = _entry(h, "entry-1", "3")
+    entry.is_open, entry.is_closed = live, not live
+    h.ctx.order_tracker.set_sl_order(ClientOrderId("stop-1"), D("1"))
+    h.ctx.order_tracker.set_entry_order(entry.client_order_id, 1)
+    clear_settled_orders(h, h.ctx)
+    assert h.ctx.order_tracker.sl_order_ids == []
+    assert h.ctx.order_tracker.entry_order_id == (entry.client_order_id if live else None)

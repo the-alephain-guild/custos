@@ -27,6 +27,7 @@ from nautilus_trader.common import LogColor
 from nautilus_trader.model import (
     OrderCancelRejected,
     OrderDenied,
+    OrderFilled,
     OrderRejected,
     OrderSide,
     OrderType,
@@ -45,6 +46,7 @@ from custos_toolkit_nautilus.adapter.coordinators.trade_event_handler import (
     observe_lifecycle,
     protection_atr,
 )
+from custos_toolkit_nautilus.adapter.entry_order_ids import EntryOrigin, entry_origin
 from custos_toolkit_nautilus.adapter.orders import STALE_SWEEP_RETRY_COOLDOWN_NS, is_stale_order
 from custos_toolkit_nautilus.adapter.runtime_types import Order, Position
 from custos_toolkit_nautilus.adapter.sltp_mode import SLTPMode
@@ -163,17 +165,45 @@ class OrderReconciler:
         A restart begins with an empty tracker. An entry nobody follows would fill without
         protection at the fill, and the next signal would send a second one beside it. The
         newest is followed as if this run had sent it: its fill is protected, and the next
-        entry withdraws it first. The tracker holds one, so with any further one no entry
-        goes out until it is gone (``unowned_entry_orders``); it is not withdrawn here,
-        because the venue's streams are account-wide and it may be another deployment's.
+        entry withdraws it first.
+
+        The engine books every order it finds on this instrument under this strategy, one
+        placed by hand too, so whose an order is comes from its id (``entry_order_ids``):
+
+        - One that this deployment provably made is followed.
+        - One whose id has no form this toolkit gives was placed by somebody else. It is
+          left alone: not followed, not withdrawn, and entries go on beside it.
+        - One with the right form and no proof was sent by a version of this toolkit that
+          left no mark, or by another deployment. It is not followed and not withdrawn
+          either, but no entry goes out until it is gone (``unowned_entry_orders``): if it
+          is this strategy's, an entry beside it is the same position twice, and if it is
+          not, only somebody who looks at the account can say so.
+
+        The tracker holds one, so a second order of this deployment is held for as well.
         """
         s = self._strategy
-        entries = self._find_resting_entries(ctx)
+        entries = []
+        for order in self._find_resting_entries(ctx):
+            if entry_origin(s.order_factory, order.client_order_id) is not EntryOrigin.FOREIGN:
+                entries.append(order)
+                continue
+            s.log.warning(
+                f"[{ctx.pair}] Found an order this strategy did not place: {order.side} "
+                f"{order.leaves_qty} {order.client_order_id}. It is left alone",
+                color=LogColor.YELLOW,
+            )
         if not entries:
             return
         cash_account = read_cash_account(s.cache, ctx.instrument_id, s.log.warning)
+        own = [
+            order
+            for order in entries
+            if entry_origin(s.order_factory, order.client_order_id) is EntryOrigin.OWN
+        ]
         # Without a readable account a sale of what is held looks like an entry too.
-        adopted = None if cash_account is None else max(entries, key=lambda order: order.ts_init)
+        adopted = (
+            max(own, key=lambda order: order.ts_init) if own and cash_account is not None else None
+        )
         if adopted is not None:
             self._adopt_entry(ctx, adopted)
         unowned = [order for order in entries if order is not adopted]
@@ -187,8 +217,8 @@ class OrderReconciler:
             )
 
     def _find_resting_entries(self, ctx: PairContext) -> list[Order]:
-        """This strategy's live orders that could add exposure: neither what can only reduce,
-        nor a plain order that closes no more than the position held."""
+        """The live orders booked under this strategy that could add exposure: neither what can
+        only reduce, nor a plain order that closes no more than the position held."""
         s = self._strategy
         cash_account = read_cash_account(s.cache, ctx.instrument_id, s.log.warning)
         positions = s.cache.positions_open(instrument_id=ctx.instrument_id)
@@ -257,22 +287,29 @@ class OrderReconciler:
             color=LogColor.YELLOW,
         )
 
-    def protect_unowned_fill(self, ctx: PairContext, quantity: Decimal) -> None:
-        """An unowned entry filled: cover what it opened now, not at the next bar.
+    def protect_unowned_fill(self, ctx: PairContext, event: OrderFilled) -> None:
+        """An order not followed here filled: cover what it added now, not at the next bar,
+        and leave word of it for the runner's alert.
 
         Strategy-priced slots have accounted the fill already, by what it did to the
         position."""
         s = self._strategy
         unowned_entry_orders(s, ctx)  # lets go of the one that is done
+        quantity = Decimal(str(event.last_qty))
         positions = s.cache.positions_open(instrument_id=ctx.instrument_id)
-        if not positions or s._mode.uses_strategy_stops or self._holds_dust(ctx, positions[0]):
-            return
+        if not positions or positions[0].is_long != (event.order_side == OrderSide.BUY):
+            return  # it took something away; what is left keeps its cover
         position = positions[0]
-        s.log.warning(
-            f"[{ctx.pair}] An entry order from before the start filled {quantity}; "
-            f"protecting the position of {position.quantity}",
-            color=LogColor.YELLOW,
+        filled = (event.client_order_id, ctx.instrument_id)
+        if filled not in ctx.unfollowed_fills:
+            ctx.unfollowed_fills.append(filled)
+        s.log.error(
+            f"[{ctx.pair}] Order {event.client_order_id}, which this strategy does not follow, "
+            f"filled {quantity}; the position is {position.quantity} now",
+            color=LogColor.RED,
         )
+        if s._mode.uses_strategy_stops or self._holds_dust(ctx, position):
+            return
         if ctx.position_tracker.entry_count == 0:
             ctx.position_tracker.record_entry(
                 Decimal(str(position.avg_px_open)), Decimal(str(position.quantity))
@@ -673,6 +710,11 @@ class OrderReconciler:
                 strategy_id=strategy_id,
             ):
                 continue
+            if (
+                not order.is_reduce_only
+                and entry_origin(s.order_factory, order.client_order_id) is EntryOrigin.FOREIGN
+            ):
+                continue  # a sale placed by hand, which only the engine books under this one
             # rate guard — per-order cooldown between cancel attempts
             last_attempt = ctx.stale_cancel_attempts.get(order.client_order_id, 0)
             if now_ns - last_attempt < STALE_SWEEP_RETRY_COOLDOWN_NS:
@@ -812,7 +854,6 @@ class OrderReconciler:
             release_unfilled_entry(s, ctx)
             ctx.order_tracker.clear_entry_order()
             ctx.position_tracker.clear_pending_signal()
-            ctx.pending_entry_is_reversal = False
             s.log.warning(
                 f"[{ctx.pair}] Entry order rejected: {event.client_order_id} ({reason})",
                 color=LogColor.RED,
@@ -946,7 +987,6 @@ class OrderReconciler:
             release_unfilled_entry(s, ctx)
             ctx.order_tracker.clear_entry_order()
             ctx.position_tracker.clear_pending_signal()
-            ctx.pending_entry_is_reversal = False
             s.log.warning(
                 f"[{ctx.pair}] Entry order denied before dispatch: "
                 f"{event.client_order_id} ({reason})",
@@ -969,7 +1009,6 @@ class OrderReconciler:
             release_unfilled_entry(self._strategy, ctx)
             tracker.clear_entry_order()
             ctx.position_tracker.clear_pending_signal()
-            ctx.pending_entry_is_reversal = False
         if order_id in tracker.close_order_ids and not order.is_reduce_only:
             tracker.plain_close_withheld()
         tracker.remove_order(order_id)

@@ -250,8 +250,7 @@ class TestPairContext:
 
         assert ctx.filter_manager is mock_filter_manager
 
-    def test_sl_tp_submitted_for_reversal_defaults_false(self):
-        """SL/TP reversal guard starts False."""
+    def test_reset_forgets_an_entry_that_waits_for_a_close(self):
         from custos_toolkit_nautilus.adapter.pair_context import PairContext
         from nautilus_trader.model import BarType, InstrumentId
 
@@ -260,21 +259,10 @@ class TestPairContext:
             instrument_id=InstrumentId.from_str("BTCUSDT-PERP.BINANCE"),
             bar_type=BarType.from_str("BTCUSDT-PERP.BINANCE-1-HOUR-LAST-EXTERNAL"),
         )
-        assert ctx.sl_tp_submitted_for_reversal is False
-
-    def test_sl_tp_submitted_for_reversal_reset(self):
-        """reset() clears the SL/TP reversal guard flag."""
-        from custos_toolkit_nautilus.adapter.pair_context import PairContext
-        from nautilus_trader.model import BarType, InstrumentId
-
-        ctx = PairContext(
-            pair="BTC-USDT",
-            instrument_id=InstrumentId.from_str("BTCUSDT-PERP.BINANCE"),
-            bar_type=BarType.from_str("BTCUSDT-PERP.BINANCE-1-HOUR-LAST-EXTERNAL"),
-        )
-        ctx.sl_tp_submitted_for_reversal = True
+        assert ctx.entry_after_close is None
+        ctx.entry_after_close = MagicMock()
         ctx.reset()
-        assert ctx.sl_tp_submitted_for_reversal is False
+        assert ctx.entry_after_close is None
 
     def test_active_signal_id_defaults_none(self):
         """active_signal_id — the entry signal id of the open position — defaults to None."""

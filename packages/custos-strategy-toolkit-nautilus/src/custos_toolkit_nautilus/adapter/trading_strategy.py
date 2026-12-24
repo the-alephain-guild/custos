@@ -157,6 +157,13 @@ def _after_fill(strategy: "NautilusTradingStrategy", instrument_id: InstrumentId
     strategy._shutdown_repair.wake(ctx)
 
 
+def _enter_after_close(strategy: "NautilusTradingStrategy", instrument_id: InstrumentId) -> None:
+    """An order has ended without filling: it may be the close an entry waited for."""
+    ctx = strategy._get_context_from_instrument(instrument_id)
+    if ctx is not None:
+        strategy._signal_execution_coordinator.enter_after_close(ctx)
+
+
 def _wake_repair(strategy: "NautilusTradingStrategy", instrument_id: InstrumentId) -> None:
     """An order of ``instrument_id`` changed: while a shutdown preserves its position,
     whether the stops still cover it is looked at again soon. Nothing is sent here."""
@@ -1209,6 +1216,15 @@ class NautilusTradingStrategy(NautilusStrategyCore):
             order for ctx in self._contexts.values() for order in unowned_entry_orders(self, ctx)
         ]
 
+    def take_unfollowed_fills(self) -> list[tuple[ClientOrderId, InstrumentId]]:
+        """The orders not followed here whose fill added to a position since the last call.
+        The runner raises an alert for each; the position is protected already."""
+        taken = []
+        for ctx in self._contexts.values():
+            taken += ctx.unfollowed_fills
+            ctx.unfollowed_fills.clear()
+        return taken
+
     def _on_bar_risk_hygiene(self, bar: Bar) -> None:
         """Risk hygiene that runs even during soft pause and before warmup.
 
@@ -1526,6 +1542,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         """An order the venue let expire: a stop it was is no longer there."""
         try:
             with self._checkpoint.event():
+                _enter_after_close(self, event.instrument_id)
                 _wake_repair(self, event.instrument_id)
         except Exception as exc:  # noqa: BLE001 — engine doesn't guard callbacks; log and continue
             self.log.error(
@@ -1562,6 +1579,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
                     instrument_id=event.instrument_id,
                 )
                 self._trade_event_handler.handle_order_canceled(event)
+                _enter_after_close(self, event.instrument_id)
                 _wake_repair(self, event.instrument_id)
         except Exception as exc:  # noqa: BLE001 — engine doesn't guard callbacks; log and continue
             self.log.error(
@@ -1580,6 +1598,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         try:
             with self._checkpoint.event():
                 self._reconciler.handle_order_rejected(event)
+                _enter_after_close(self, event.instrument_id)
                 _wake_repair(self, event.instrument_id)
         except Exception as exc:  # noqa: BLE001 — engine doesn't guard callbacks; log and continue
             self.log.error(f"on_order_rejected handler failed: {exc}")
@@ -1594,6 +1613,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         try:
             with self._checkpoint.event():
                 self._reconciler.handle_order_denied(event)
+                _enter_after_close(self, event.instrument_id)
                 _wake_repair(self, event.instrument_id)
         except Exception as exc:  # noqa: BLE001 — engine doesn't guard callbacks; log and continue
             self.log.error(f"on_order_denied handler failed: {exc}")
