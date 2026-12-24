@@ -293,11 +293,17 @@ RUNNER_FACT_PROJECTOR_CONTRACTS: Final[Mapping[str, Mapping[str, object]]] = Map
                 "opening_release": "v1",
                 "opening_inventory": {
                     "schema_revision": 1,
-                    "source_models": ["unavailable", "sodex_public_account_v1"],
-                    "capture_apis": ["sodex_public_get_v1"],
-                    "mapping_revisions": [],
+                    "source_models": [
+                        "unavailable",
+                        "sodex_public_account_v1",
+                        "binance-usdm-single-asset-one-way-v1",
+                    ],
+                    "capture_apis": ["sodex_public_get_v1", "binance-usdm-rest-bracket-v1"],
+                    "mapping_revisions": ["binance_usdm_asset_codes_v1"],
+                    # Engine wheels of the native models. A Binance observation is
+                    # compared with the image of the manifest's own runtime instead.
                     "runtime_artifact_digests": [],
-                    "complete_models": [],
+                    "complete_models": ["binance-usdm-single-asset-one-way-v1"],
                 },
                 "position_snapshot": "v1",
                 "heartbeat": "v1",
@@ -629,24 +635,11 @@ QUALIFIED_PAPERTRADE_CASH_INVENTORY: Final[Mapping[str, object]] = {
 }
 
 
-QUALIFIED_BINANCE_PERPETUAL_INVENTORY: Final[Mapping[str, object]] = {
-    "schema_revision": 1,
-    "source_models": [
-        "unavailable",
-        "sodex_public_account_v1",
-        "binance-usdm-single-asset-one-way-v1",
-    ],
-    "capture_apis": ["sodex_public_get_v1", "binance-usdm-rest-bracket-v1"],
-    "mapping_revisions": ["binance_usdm_asset_codes_v1"],
-    "complete_models": ["binance-usdm-single-asset-one-way-v1"],
-}
+def declared_runtime_image_digest(manifest: Mapping[str, Any]) -> str | None:
+    """The image a capability declares as its runtime, in lowercase hexadecimal.
 
-
-def runtime_image_artifact_digest(manifest: Mapping[str, Any]) -> str | None:
-    """The hexadecimal digest of the image this capability declares, if it declares one.
-
-    The runner compares the declaration with its own process at startup, so this
-    names the running artifact. A development runtime has no artifact digest.
+    The deployment states this digest and the runner compares the declaration with its
+    own at startup; the image cannot measure itself. A development runtime has none.
     """
 
     runtime = manifest.get("runtime")
@@ -658,33 +651,12 @@ def runtime_image_artifact_digest(manifest: Mapping[str, Any]) -> str | None:
     return image.removeprefix("sha256:")
 
 
-def binance_opening_inventory_contract(manifest: Mapping[str, Any]) -> dict[str, object] | None:
-    """The only Binance opening inventory contract this manifest's runtime may declare."""
-
-    digest = runtime_image_artifact_digest(manifest)
-    if digest is None:
-        return None
-    return {**QUALIFIED_BINANCE_PERPETUAL_INVENTORY, "runtime_artifact_digests": [digest]}
-
-
 def _known_qualified_opening_contract(manifest: Mapping[str, Any]) -> bool:
     runtime = manifest.get("runtime")
     if not isinstance(runtime, dict):
         return False
     version = runtime.get("engine_version")
-    binance = binance_opening_inventory_contract(manifest)
-    declared = (
-        manifest["runner_fact_contracts"].get("risk")
-        if isinstance(manifest.get("runner_fact_contracts"), dict)
-        else None
-    )
-    if (
-        binance is not None
-        and isinstance(declared, dict)
-        and declared.get("opening_inventory") == binance
-    ):
-        qualified, release, route = binance, "v1", "risk"
-    elif version == "2.0.0rc5+papertrade.7":
+    if version == "2.0.0rc5+papertrade.7":
         qualified, release, route = QUALIFIED_NATIVE_CENSUS_INVENTORY, None, None
     elif isinstance(version, str) and version in PAPERTRADE_HOLD_RUNTIME_DIGESTS:
         qualified = {

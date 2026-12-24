@@ -11,12 +11,12 @@
   "strategy_id": "40000000-0000-4000-8000-000000000004",
   "capability_version_id": "50000000-0000-4000-8000-000000000005",
   "capability_version": 1,
-  "capability_manifest_digest": "6c20633e215b43e39dc3fedc458c42df3f3b3cb9b208eeb680b2fc7b14e6e173",
+  "capability_manifest_digest": "c20093e2fa5bb356ca7d93a6c4b38cbf646f1b2806ce4d180db80fc915b4b315",
   "key_id": "ed25519-65b60673d6ed884bf01c2c222d82ada0",
   "emitted_at": "2026-07-15T08:00:00Z",
   "source_seq_start": 1,
   "source_seq_end": 14,
-  "payload_digest": "81b959939a1ed3b81e0a83f0d7cd61fc52469c41dd72e1d55e373b1fb72429ed",
+  "payload_digest": "11e49a7e66f17dd41c4e9a919454158c23a1c71fb52ac41af495dbe87665c15a",
   "facts": [
     {
       "kind": "execution_fill",
@@ -95,7 +95,7 @@
         "capability_binding": {
           "capability_version_id": "50000000-0000-4000-8000-000000000005",
           "capability_version": 1,
-          "capability_manifest_digest": "6c20633e215b43e39dc3fedc458c42df3f3b3cb9b208eeb680b2fc7b14e6e173",
+          "capability_manifest_digest": "c20093e2fa5bb356ca7d93a6c4b38cbf646f1b2806ce4d180db80fc915b4b315",
           "inventory_schema_revision": 1,
           "capture_api_revision": null,
           "model_revision": null,
@@ -391,5 +391,5 @@
       "seq": 14
     }
   ],
-  "signature": "Y7cjQegO1fuX7kZh0vWwX7-acFNRpvxxMSCw3oaWd_wJFZwaSgHlkQ90EsAqNEcLpD55jj75HdfF7JvTLciFDQ"
+  "signature": "5kr1JY3dWK21GVXazHzrJTKEK36DaQu7shEv-J4vszyaS0ymYBBiMke76Zpz7YptFvnn5i1UBSjmHDW1bi4NAA"
 }

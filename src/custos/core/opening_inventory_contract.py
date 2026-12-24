@@ -18,6 +18,7 @@ from custos.core.runner_fact import (
     _canonical_json_bytes,
     _signed_decimal,
     _uuid,
+    declared_runtime_image_digest,
 )
 from custos.core.runtime_authority import PAPERTRADE_CHAIN_ID, PAPERTRADE_EXCHANGE
 
@@ -264,7 +265,17 @@ class CapabilityBinding(_Closed):
     capture_api_revision: Token | None
     model_revision: Token | None
     mapping_revision: Token | None
-    runtime_artifact_digest: Digest | None
+    runtime_artifact_digest: Annotated[
+        Digest | None,
+        Field(
+            description=(
+                "The model revision decides which artifact this names. Sandbox and Papertrade "
+                "models: the sha256 of the engine wheel. The Binance model: the image digest that "
+                "the capability declares in runtime.image_digest, without its sha256: prefix; the "
+                "deployment states it and the runner does not measure it."
+            )
+        ),
+    ]
 
 
 class ReportedIdentity(_Closed):
@@ -710,7 +721,7 @@ class OpeningInventory(_Closed):
                 capability.mapping_revision != BINANCE_CASH_MAPPING
                 or capability.runtime_artifact_digest is None
             ):
-                raise ValueError("Binance capture lacks its asset mapping or measured runtime")
+                raise ValueError("Binance capture lacks its asset mapping or runtime image")
             at = capture.observed_at
             token = native_capture_token(
                 source.model_dump(mode="json"), capture.model_dump(mode="json")
@@ -1253,6 +1264,7 @@ def require_opening_inventory_support(
             or inventory["inventory_complete"]
             or any(value is True for value in inventory["completeness"].values())
         ),
+        image_digest=declared_runtime_image_digest(manifest),
     )
 
 
@@ -1267,8 +1279,18 @@ def require_papertrade_cash_support(
 
 
 def _require_opening_model_support(
-    support: Mapping[str, Any], binding: Mapping[str, Any], *, complete: bool
+    support: Mapping[str, Any],
+    binding: Mapping[str, Any],
+    *,
+    complete: bool,
+    image_digest: str | None = None,
 ) -> None:
+    artifact = binding["runtime_artifact_digest"]
+    binance = binding["model_revision"] == BINANCE_CAPTURE_MODEL
+    if binance and artifact is not None and artifact != image_digest:
+        raise RunnerFactContractError(
+            "opening inventory image is not the runtime registered by the capability"
+        )
     for field, supported in (
         ("capture_api_revision", "capture_apis"),
         ("model_revision", "source_models"),
@@ -1283,6 +1305,8 @@ def _require_opening_model_support(
             ("mapping_revision", "mapping_revisions"),
             ("runtime_artifact_digest", "runtime_artifact_digests"),
         ):
+            if binance and field == "runtime_artifact_digest" and artifact is not None:
+                continue
             if binding[field] not in support.get(supported, ()):
                 raise RunnerFactContractError(
                     "complete opening model is not registered by the capability"

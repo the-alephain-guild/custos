@@ -18,9 +18,9 @@ pytest.importorskip("nautilus_trader")
 from custos.core.engine_protocol import EngineLifecycleAuthority
 from custos.core.platform_process_fence import PlatformProcessRegistry
 from custos.core.runner_fact import (
+    RunnerFactContractError,
     RunnerFactEmitter,
     _canonical_json_bytes,
-    binance_opening_inventory_contract,
     heartbeat,
     runner_fact_capability_shape,
 )
@@ -66,7 +66,6 @@ def manifest():
             "engine_version": "2.0.0rc5+sodex.3",
         },
     }
-    contracts["risk"]["opening_inventory"] = binance_opening_inventory_contract(value)
     return value
 
 
@@ -285,27 +284,37 @@ async def test_a_moving_account_is_read_once_more_after_five_seconds(binance_hos
     assert [equity(emission)["amount"] for emission in emitter.emissions] == ["1234.5", "1234.5"]
 
 
-def test_only_the_running_image_may_be_declared_for_binance_openings():
-    import copy
+@pytest.mark.parametrize(
+    ("change", "registered"),
+    [
+        (lambda _m: None, True),
+        (lambda m: m["runtime"].update(image_digest="sha256:" + "e" * 64), False),
+        (lambda m: m["runtime"].update(image_digest="c" * 64), False),
+        (lambda m: m["runtime"].update(distribution="development", image_digest=None), False),
+        (
+            lambda m: (
+                m["runtime"].update(distribution="development", image_digest=None),
+                m["runner_fact_contracts"]["risk"]["opening_inventory"].update(
+                    runtime_artifact_digests=["c" * 64]
+                ),
+            ),
+            False,
+        ),
+    ],
+)
+async def test_a_binance_inventory_names_the_image_its_own_capability_declares(
+    binance_host, change, registered
+):
+    from custos.core.opening_inventory_contract import require_opening_inventory_support
 
-    from custos.core.runner_fact import _known_qualified_opening_contract
-
+    result = await binance_host.host.read_opening_account_inventory(binance_host.authority)
     value = manifest()
-    assert _known_qualified_opening_contract(value) is True
-    for change in (
-        lambda m: m["runtime"].update(image_digest="sha256:" + "e" * 64),
-        lambda m: m["runtime"].update(distribution="development", image_digest=None),
-        lambda m: m["runner_fact_contracts"]["risk"].pop("opening_release"),
-        lambda m: m["runner_fact_contracts"]["risk"]["opening_inventory"].update(
-            schema_revision=True
-        ),
-        lambda m: m["runner_fact_contracts"]["risk"]["opening_inventory"]["complete_models"].append(
-            "sodex_public_account_v1"
-        ),
-    ):
-        changed = copy.deepcopy(value)
-        change(changed)
-        assert _known_qualified_opening_contract(changed) is False
+    change(value)
+    if registered:
+        require_opening_inventory_support(result.inventory, value)
+    else:
+        with pytest.raises(RunnerFactContractError, match="not the runtime"):
+            require_opening_inventory_support(result.inventory, value)
 
 
 class ReleasedAccount:

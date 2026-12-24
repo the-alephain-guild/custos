@@ -73,8 +73,8 @@ from custos.core.runner_fact import (
     RunnerStateStore,
     StartEquity,
     _canonical_json_bytes,
+    declared_runtime_image_digest,
     runner_fact_event_id,
-    runtime_image_artifact_digest,
 )
 from custos.core.runner_fact_producer import (
     OwnedOkxLedgerEvidence,
@@ -2559,7 +2559,7 @@ class NtTradingNodeHost:
         ledger: object | None,
     ) -> BinanceOpeningInventoryCollector | InventoryUnavailable:
         connector = deployment.connector
-        digest = runtime_image_artifact_digest(self._capability_receipt.capability_manifest)
+        digest = declared_runtime_image_digest(self._capability_receipt.capability_manifest)
         uid = (
             self._venue_account_uids.known(authority.trading_mode, credential)
             if self._venue_account_uids is not None
@@ -2571,7 +2571,7 @@ class NtTradingNodeHost:
         except BinanceAccountUidError:
             verified = False
         if digest is None:
-            reason = "runtime_artifact_unmeasured"
+            reason = "runtime_image_undeclared"
         elif not verified:
             reason = "opening_account_uid_unread"
         elif not isinstance(ledger, BinanceVenueLedgerSource):

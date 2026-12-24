@@ -161,29 +161,29 @@
       "revision_carrier": "schema",
       "schema_path": "docs/gateway-contract/v1/runner_fact_batch_v1.schema.json",
       "wire_sha256": "ea28f12b86723552ac1960306059c787a41905b62dc2ce00be45d1884f691da9",
-      "vectors_sha256": "e62b4d439d7d126be00cd83e61ebd45aea2d70ccb3a2ae17fbbf089db01e089d",
-      "sequences_sha256": "9101823fd703cf88a5d1a8bc1ea75e4ca1227b8682107287556c7dc0aa828781",
+      "vectors_sha256": "ea848b61e6d865c3245c3cd9e0bb692ac7827a6af70f83f62f0b2bc114270fa8",
+      "sequences_sha256": "cd275fa845c871fe741eab81074063ac5dee5fb9d82718f35363083899ac7d63",
       "vectors_path": "docs/authority/conformance/runner-fact-batch-v1.vectors.json",
       "assets": [
         {
           "path": "docs/gateway-contract/v1/runner_fact_batch_v1.schema.json",
-          "sha256": "2cca42d93854d5ff898f55f19500278880a37d62bea81349e3b77d4ebdebf8ba",
-          "size_bytes": 193955
+          "sha256": "e6d8f3a760af498cd8086cad048f409fd79178556c93a6d83321c09b9e9af2ef",
+          "size_bytes": 194279
         },
         {
           "path": "docs/authority/runner-fact-golden-v1.json",
-          "sha256": "c7b4a53744ba4ab6910ebb4f90305abfc3796bbfa2f24379ff02c4d73a26a018",
+          "sha256": "973ef9db1a6b8763d986a3d7bffc75d3cd7f1f3103e05ab11b5a18554fdb0672",
           "size_bytes": 12959
         },
         {
           "path": "docs/authority/runner-fact-capability-manifest-v1.json",
-          "sha256": "5c92be593a95f5d07e9a7040b27ff111f2dac07bc830ed416e73ba494c4ad8f4",
-          "size_bytes": 4585
+          "sha256": "e0d3da515c53a052c603fcfb896e5d6581147a31e0b78bc4003dcd6be0b37904",
+          "size_bytes": 4784
         },
         {
           "path": "docs/authority/runner-fact-capability-receipt-golden-v1.json",
-          "sha256": "2c7936271e9140c040f6dc7b0b95a6c9bb7a724357c21e01f5d2ae65b80ea26c",
-          "size_bytes": 7891
+          "sha256": "ab9f5548cda970d9546fbdf6529e575a239be24ff8bd31ec654b8110bcb5eb34",
+          "size_bytes": 8102
         },
         {
           "path": "docs/authority/runner-fact-parity-matrix-v1.json",
@@ -192,47 +192,47 @@
         },
         {
           "path": "docs/authority/runner-fact-signing-preimage-golden-v1.json",
-          "sha256": "a3f42d9c0e41e57858adde931920a21b989789114b0c75144bd4260df6d6c90a",
+          "sha256": "93b87828f86184dc47c58511a5ec334e899bb51c3d2ba16e6221d65650fbb04d",
           "size_bytes": 5434
         },
         {
           "path": "docs/authority/runner-fact-terminal-boundary-golden-v1.json",
-          "sha256": "dcfa105f6e0b4b69811ff17c97bf0c88cf29c8864d033f1ab700318a5d09797e",
+          "sha256": "ef114e53a7d5a7d49c238ea333975a21e3fc7c1f07454195b9226570cd92908a",
           "size_bytes": 9039
         },
         {
           "path": "docs/authority/runner-fact-lineage-golden-v1.json",
-          "sha256": "8b65d3ab08aed9f6104ee4f2b8674e5204107d372c026c561adbdc8a8c4f06e3",
-          "size_bytes": 10412
+          "sha256": "e2281226f2d274f676d19dd4bccc33e7016499038f15d4c6f2466058659e59e0",
+          "size_bytes": 10623
         },
         {
           "path": "docs/authority/runner-fact-opening-release-golden-v1.json",
-          "sha256": "601e524a1e8ba604c75b98cd15de37af3c49d287b65fd939a75ab49457e731c2",
-          "size_bytes": 10842
+          "sha256": "97e3f8c7a7b0930ea21184f9ea776bd60665569b39f4f1f592893bd9ae9db1d1",
+          "size_bytes": 11053
         },
         {
           "path": "docs/authority/runner-fact-contract-assets-v1.json",
-          "sha256": "f60a066b93c9889e894f13da20244323157191810404a9e822c42ba694096511",
+          "sha256": "b4ea884cbe8ffc16b0a8b515d55ca9242f5ecc9c934f80e4700c2f11b3a8e6ed",
           "size_bytes": 5220
         },
         {
           "path": "docs/authority/conformance/runner-fact-batch-v1.vectors.json",
-          "sha256": "e62b4d439d7d126be00cd83e61ebd45aea2d70ccb3a2ae17fbbf089db01e089d",
-          "size_bytes": 2677080
+          "sha256": "ea848b61e6d865c3245c3cd9e0bb692ac7827a6af70f83f62f0b2bc114270fa8",
+          "size_bytes": 2759271
         },
         {
           "path": "docs/authority/conformance/runner-fact-batch-v1.vectors.json.sha256",
-          "sha256": "d6741b29b1882d180da364f328f58169dc03b5cd5c11646d8044fead68c0ca9b",
+          "sha256": "a136d88a27c2384225c9f778138c83d11834f4bd12aa2c25b2fb00727d7c3d58",
           "size_bytes": 100
         },
         {
           "path": "docs/authority/conformance/runner-fact-batch-v1.sequences.json",
-          "sha256": "9101823fd703cf88a5d1a8bc1ea75e4ca1227b8682107287556c7dc0aa828781",
+          "sha256": "cd275fa845c871fe741eab81074063ac5dee5fb9d82718f35363083899ac7d63",
           "size_bytes": 183010
         },
         {
           "path": "docs/authority/conformance/runner-fact-batch-v1.sequences.json.sha256",
-          "sha256": "16bf1ea7580b5cdb92939244200b720b7df62b59e60f968f31ae30f105b5b025",
+          "sha256": "93deb070997be30c5d836b4488f9e929de004ead3f5ba1ff0bc838812fc04043",
           "size_bytes": 102
         }
       ],
@@ -306,8 +306,8 @@
         {
           "revision": 11,
           "wire_sha256": "ea28f12b86723552ac1960306059c787a41905b62dc2ce00be45d1884f691da9",
-          "vectors_sha256": "e62b4d439d7d126be00cd83e61ebd45aea2d70ccb3a2ae17fbbf089db01e089d",
-          "sequences_sha256": "9101823fd703cf88a5d1a8bc1ea75e4ca1227b8682107287556c7dc0aa828781",
+          "vectors_sha256": "ea848b61e6d865c3245c3cd9e0bb692ac7827a6af70f83f62f0b2bc114270fa8",
+          "sequences_sha256": "cd275fa845c871fe741eab81074063ac5dee5fb9d82718f35363083899ac7d63",
           "note": "raised"
         }
       ]

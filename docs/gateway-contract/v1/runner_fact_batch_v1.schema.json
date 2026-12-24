@@ -4750,6 +4750,7 @@
               "type": "null"
             }
           ],
+          "description": "The model revision decides which artifact this names. Sandbox and Papertrade models: the sha256 of the engine wheel. The Binance model: the image digest that the capability declares in runtime.image_digest, without its sha256: prefix; the deployment states it and the runner does not measure it.",
           "title": "Runtime Artifact Digest"
         }
       },

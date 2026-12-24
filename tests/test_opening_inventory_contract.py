@@ -733,7 +733,8 @@ def test_future_cash_shape_is_not_authorized_by_the_current_manifest(authority):
     )
     closed = normalize_opening_inventory(inventory, amount="1", currency="USDT")
     manifest = {"runner_fact_contracts": runner_fact_capability_shape()[1]}
-    assert manifest["runner_fact_contracts"]["risk"]["opening_inventory"]["complete_models"] == []
+    support = manifest["runner_fact_contracts"]["risk"]["opening_inventory"]
+    assert closed["capability_binding"]["model_revision"] not in support["complete_models"]
     with pytest.raises(RunnerFactContractError, match="registered"):
         require_opening_inventory_support(closed, manifest)
 

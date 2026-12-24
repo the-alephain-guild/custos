@@ -4,7 +4,7 @@
   "runner_id": "10000000-0000-4000-8000-000000000001",
   "capability_version_id": "50000000-0000-4000-8000-000000000005",
   "capability_version": 1,
-  "manifest_digest": "6c20633e215b43e39dc3fedc458c42df3f3b3cb9b208eeb680b2fc7b14e6e173",
+  "manifest_digest": "c20093e2fa5bb356ca7d93a6c4b38cbf646f1b2806ce4d180db80fc915b4b315",
   "key_id": "ed25519-65b60673d6ed884bf01c2c222d82ada0",
   "key_version": 1,
   "algorithm": "ed25519",
@@ -49,14 +49,20 @@
           "schema_revision": 1,
           "source_models": [
             "unavailable",
-            "sodex_public_account_v1"
+            "sodex_public_account_v1",
+            "binance-usdm-single-asset-one-way-v1"
           ],
           "capture_apis": [
-            "sodex_public_get_v1"
+            "sodex_public_get_v1",
+            "binance-usdm-rest-bracket-v1"
           ],
-          "mapping_revisions": [],
+          "mapping_revisions": [
+            "binance_usdm_asset_codes_v1"
+          ],
           "runtime_artifact_digests": [],
-          "complete_models": []
+          "complete_models": [
+            "binance-usdm-single-asset-one-way-v1"
+          ]
         },
         "position_snapshot": "v1",
         "heartbeat": "v1"

@@ -911,6 +911,16 @@ BINANCE_ACCOUNT_UID = 401234567
 BINANCE_SERVER_TIME_MS = 1793750400120
 
 
+# The runtime image of the capability at CAPABILITY_MANIFEST_PATH, as an inventory names it.
+DECLARED_IMAGE_DIGEST = "7" * 64
+
+
+def _registered_manifest() -> dict[str, Any]:
+    """The capability a consumer uses for a vector that brings none of its own."""
+
+    return json.loads(CAPABILITY_MANIFEST_PATH.read_text(encoding="utf-8"))
+
+
 def _binance_inventory(
     auth: RunnerFactAuthority,
     *,
@@ -941,7 +951,7 @@ def _binance_inventory(
         capture_api_revision=BINANCE_CAPTURE_API,
         model_revision=BINANCE_CAPTURE_MODEL,
         mapping_revision=BINANCE_CASH_MAPPING,
-        runtime_artifact_digest="e" * 64,
+        runtime_artifact_digest=DECLARED_IMAGE_DIGEST,
     )
     rows = {
         "identity": [{"kind": "binance_account", "network": network, "account_uid": uid}],
@@ -1051,6 +1061,28 @@ def _binance_inventory_vectors(vector: Callable[..., None]) -> None:
         auth=live,
     )
     vector("opening-binance-open-account", held, "accept", observed_at=held_time)
+    # The Binance model names the capability's own runtime image and no registered wheel.
+    wheel = "e" * 64
+    registered = _registered_manifest()
+    listed = copy.deepcopy(registered)
+    listed["runner_fact_contracts"]["risk"]["opening_inventory"]["runtime_artifact_digests"] = [
+        wheel
+    ]
+    development = copy.deepcopy(registered)
+    development["runtime"].update(
+        distribution="development", image_digest=None, source_revision=None
+    )
+    for name, digest, manifest in (
+        ("another-image", DECLARED_IMAGE_DIGEST[:-1] + "6", None),
+        ("registered-wheel", wheel, listed),
+        ("development-runtime", DECLARED_IMAGE_DIGEST, development),
+    ):
+        other = copy.deepcopy(flat)
+        other["capability_binding"]["runtime_artifact_digest"] = digest
+        vector(f"opening-binance-{name}", other, "unregistered", capability_manifest=manifest)
+    prefixed = copy.deepcopy(flat)
+    prefixed["capability_binding"]["runtime_artifact_digest"] = "sha256:" + DECLARED_IMAGE_DIGEST
+    vector("opening-binance-prefixed-image", prefixed, "reject")
     vector(
         "opening-binance-no-settlement-balance",
         _binance_inventory(auth, network="testnet", balances=()),
@@ -1140,7 +1172,7 @@ def _binance_inventory_vectors(vector: Callable[..., None]) -> None:
             True,
         ),
         (
-            "unmeasured-runtime",
+            "undeclared-image",
             flat,
             lambda i: i["capability_binding"].update(runtime_artifact_digest=None),
             True,
@@ -1264,6 +1296,7 @@ def _opening_inventory_vectors() -> list[dict[str, Any]]:
         risk_amount="1234.5",
         observed_at=None,
         emitted_at="2026-11-04T00:00:01Z",
+        capability_manifest=None,
     ):
         fact = _equity(risk_amount)
         if inventory["scope"]["connector"] == "papertrade":
@@ -1275,7 +1308,7 @@ def _opening_inventory_vectors() -> list[dict[str, Any]]:
             fact["observed_at"] = inventory["equity_binding"]["observed_at"]
         if observed_at is not None:
             fact["observed_at"] = observed_at
-        if outcome == "accept":
+        if outcome != "reject":
             fact = equity_snapshot(
                 event_id=fact["event_id"],
                 amount=fact["amount"],
@@ -1300,25 +1333,29 @@ def _opening_inventory_vectors() -> list[dict[str, Any]]:
         expected = (
             accept(batch, typed_roundtrip_equal=True)
             if outcome == "accept"
+            else reject("capability_mismatch", "admission")
+            if outcome == "unregistered"
             else reject(error, "decode")
         )
         if (
             outcome == "accept"
             and inventory["scope"]["source"] is not None
             and inventory["scope"]["source"]["kind"]
-            in {"sandbox_engine", "papertrade_venue_account", "binance_usdm_account"}
+            in {"sandbox_engine", "papertrade_venue_account"}
         ):
             expected = reject("capability_mismatch", "admission")
         if coarse:
             expected.update(SCHEMA_COARSE)
         result = {
             "id": name,
-            "origin": "producer-canonical" if outcome == "accept" else "tolerance",
+            "origin": "producer-canonical" if outcome != "reject" else "tolerance",
             "covers": ["closed opening inventory acceptance domain and preserved risk equity"],
             "raw": raw(batch),
             "expected": expected,
         }
-        if outcome == "accept":
+        if capability_manifest is not None:
+            result["capability_manifest"] = capability_manifest
+        if outcome != "reject":
             result["producer_input"] = {"opening_inventory": inventory}
         vectors.append(result)
 

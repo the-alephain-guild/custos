@@ -793,8 +793,15 @@ OPENING_VECTORS = _vectors(lambda v: v["id"].startswith("opening-"))
 
 @pytest.mark.parametrize("vector", OPENING_VECTORS, ids=_ids(OPENING_VECTORS))
 def test_opening_vectors_execute_the_actual_closed_producer_contract(vector):
-    from custos.core.opening_inventory_contract import normalize_opening_inventory
+    from custos.core.opening_inventory_contract import (
+        normalize_opening_inventory,
+        require_opening_inventory_support,
+    )
+    from custos.core.runner_fact import _require_binance_capture_emitted
 
+    manifest = vector.get("capability_manifest") or _json(
+        ROOT / "docs/authority/runner-fact-capability-manifest-v1.json"
+    )
     batch = _batch(vector)
     fact = batch["facts"][0]
 
@@ -814,6 +821,7 @@ def test_opening_vectors_execute_the_actual_closed_producer_contract(vector):
                 authority=_authority(batch),
                 **{k: v for k, v in fields.items() if k not in {"kind", "event_id"}},
             )
+        _require_binance_capture_emitted(batch["facts"], batch["emitted_at"])
         normalized = normalize_opening_inventory(
             fact.get("account_inventory"),
             amount=fact["amount"],
@@ -833,14 +841,12 @@ def test_opening_vectors_execute_the_actual_closed_producer_contract(vector):
         with pytest.raises(RunnerFactContractError, match="digest"):
             runner_fact_signing_preimage(batch)
     elif vector["expected"].get("stage") == "admission":
-        from custos.core.opening_inventory_contract import require_opening_inventory_support
-
         rebuilt = build()
-        manifest = _json(ROOT / "docs/authority/runner-fact-capability-manifest-v1.json")
         with pytest.raises(RunnerFactContractError, match="registered"):
             require_opening_inventory_support(rebuilt["account_inventory"], manifest)
     elif vector["expected"]["outcome"] == "accept":
         assert build() == {k: v for k, v in fact.items() if k != "seq"}
+        require_opening_inventory_support(fact["account_inventory"], manifest)
     else:
         with pytest.raises(RunnerFactContractError):
             build()
