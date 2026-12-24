@@ -75,6 +75,16 @@ Custos 目前还不能自行导出这份材料。请向部署管理员索取每�
 - `credential rotate/revoke` 要求 `--reason`。独立身份不能使用这些远端生命周期操作。
 - 发布信任策略签发需要匹配的 authority key 和 Sigstore 身份/根，详见[部署指南](/operator-guide/deployment)。
 
+## 归档执行历史
+
+`local history-export` 把独立运行的执行历史复制到一个新目录。它读取一个已提交的状态，runner 可以继续写入。目录中包含存储文件和清单，清单记录每个 run 全部事件的摘要。
+
+1. 导出后，把输出的 `manifest_sha256` 保存在归档之外的地方。
+2. 用 `local history-verify --expected-sha256` 检查副本。清单没有签名；不提供该摘要时，只能发现损坏，不能发现整体替换。
+3. 用 `local history-restore` 把存储写到新路径。该命令不会覆盖已有文件。
+
+恢复出的存储只是记录。它不包含导出之后交易所发生的变化；若已登记的版本更新，对应的 run 会拒绝从它继续。再次交易前必须先核对账户。归档包含订单、成交和余额，不包含凭据，且仅所有者可读。
+
 ## 退出码
 
 | 退出码 | 含义 |
@@ -399,6 +409,28 @@ Custos 目前还不能自行导出这份材料。请向部署管理员索取每�
 | `--region` | 可选 | `global` | `global`, `eea`, `us` |
 | `--initialize` | 可选 | `False` | — |
 | `--watch` | 可选 | `False` | — |
+
+### local history-export
+
+| 参数 | 要求 | 默认值 | 可选值 / 重复 |
+|---|---|---|---|
+| `--store` | 必填 | — | — |
+| `--output` | 必填 | — | — |
+
+### local history-verify
+
+| 参数 | 要求 | 默认值 | 可选值 / 重复 |
+|---|---|---|---|
+| `--archive` | 必填 | — | — |
+| `--expected-sha256` | 可选 | — | — |
+
+### local history-restore
+
+| 参数 | 要求 | 默认值 | 可选值 / 重复 |
+|---|---|---|---|
+| `--archive` | 必填 | — | — |
+| `--expected-sha256` | 可选 | — | — |
+| `--output` | 必填 | — | — |
 
 ### nats
 

@@ -257,7 +257,7 @@ def test_preflight_cli_uses_protected_profile_and_emits_no_trading_authority(
     async def observer(root, alias, pair, reader_, *, initialize, stop, report):
         assert root == tmp_path and alias == "okx-demo" and pair == "BTC-USDT"
         assert reader_ is source and initialize and stop is None
-        return local_cex_host.CexRecoveryStatus(BASE, True, False, 0, 1)
+        return local_cex_host.CexRecoveryStatus(BASE, True, False, 0, 1, BASE, 2)
 
     profile = object()
     monkeypatch.setattr(production_identity, "PRODUCTION_STATE_ROOT", tmp_path)
@@ -291,3 +291,5 @@ def test_preflight_cli_uses_protected_profile_and_emits_no_trading_authority(
     result = json.loads(capsys.readouterr().out)
     assert result["status"] == "reconciled" and result["execution_enabled"] is False
     assert result["wallet_movement_count"] == 1
+    assert result["funding_wallet_covered_through"] == BASE.isoformat()
+    assert result["funding_wallet_movement_count"] == 2
