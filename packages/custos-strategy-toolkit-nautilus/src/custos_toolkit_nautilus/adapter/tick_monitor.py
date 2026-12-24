@@ -263,6 +263,7 @@ class TickMonitorManager:
     - "fixed": Exit 100% when pnl_pct >= tp_fixed_pct
     - "scaled": Partial exits at multiple target levels
     - "trailing": Use TrailingStopManager for dynamic trailing take profit
+    - "none": No take profit
 
     Example:
         manager = TickMonitorManager(
@@ -293,7 +294,7 @@ class TickMonitorManager:
 
         Args:
             mode: Monitoring mode ("exchange", "tick", or "hybrid")
-            tp_method: Take profit method ("fixed", "scaled", or "trailing")
+            tp_method: Take profit method ("fixed", "scaled", "trailing" or "none")
             tp_fixed_pct: Target profit percentage for fixed method
             tp_levels: List of scaled TP level dicts with target_pct and exit_pct
             trailing_activation_pct: Activation threshold for trailing method
@@ -601,6 +602,9 @@ class TickMonitorManager:
                 trailing_activation_pct=Decimal(str(trailing_config.activation_pct)),
                 trailing_pct=Decimal(str(trailing_config.callback_pct)),
             )
+
+        if tp_method == "none":
+            return cls(mode=mode, tp_method="none")
 
         # Default to fixed with sensible default
         return cls(

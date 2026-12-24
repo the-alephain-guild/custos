@@ -87,6 +87,10 @@ class ScaledTakeProfitConfig(msgspec.Struct, frozen=True):
     )
 
 
+# Valid take-profit methods, in every sl_tp_mode that takes profits.
+TAKE_PROFIT_METHODS: tuple[str, ...] = ("atr", "fixed", "trailing", "scaled", "none")
+
+
 class TakeProfitConfig(msgspec.Struct, frozen=True):
     """Take profit configuration."""
 
@@ -95,6 +99,13 @@ class TakeProfitConfig(msgspec.Struct, frozen=True):
     fixed: TakeProfitFixedConfig = TakeProfitFixedConfig()
     trailing: TakeProfitTrailingConfig = TakeProfitTrailingConfig()
     scaled: ScaledTakeProfitConfig = ScaledTakeProfitConfig()
+
+    def __post_init__(self) -> None:
+        if self.method not in TAKE_PROFIT_METHODS:
+            raise ValueError(
+                f"risk.trade.take_profit.method={self.method!r} is invalid; "
+                f"valid values: {TAKE_PROFIT_METHODS}"
+            )
 
 
 class StopLossAtrConfig(msgspec.Struct, frozen=True):
