@@ -230,6 +230,7 @@ class PlatformReservationPort(Protocol):
     def has_order_reservation_sync(
         self, deployment_instance_id: UUID, client_order_id: str
     ) -> bool: ...
+    def load_bought_quantities_sync(self, deployment_instance_id: UUID) -> dict[str, Decimal]: ...
     def replace_order_reservation_sync(self, **kwargs: Any) -> Any: ...
     def release_order_reservation_sync(self, **kwargs: Any) -> Any: ...
     def record_order_fill_sync(self, **kwargs: Any) -> Any: ...
@@ -287,6 +288,9 @@ class PlatformReservationStore:
 
     def has_order_reservation_sync(self, runtime_id: UUID, client_order_id: str) -> bool:
         return self._store.has_order_reservation_sync(self._instance(runtime_id), client_order_id)
+
+    def load_bought_quantities_sync(self, runtime_id: UUID) -> dict[str, Decimal]:
+        return self._store.load_bought_quantities_sync(self._instance(runtime_id))
 
     def replace_order_reservation_sync(
         self, *, runtime_id: UUID, **fields: Any

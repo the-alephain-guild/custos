@@ -149,6 +149,27 @@ Whoever sent an order, when it fills and adds to the position, the strategy prot
 - **Run one deployment per account and instrument.** Two of them share one position, and each start of one waits for the entry the other has resting.
 - **Before you upgrade from a version without the mark,** cancel resting entry orders at the venue, or the first start waits for them. Upgrade all deployments of an account together: one that is not upgraded makes the others wait at every start.
 
+## Coins on a spot account that no position shows {#spot-coins-without-a-position}
+
+After a restart the engine starts without a position on a spot account, although the coins are there. On a spot account the runner therefore goes by the balance the exchange reports, up to what the deployment is recorded to have bought. Other coins in the account are not counted.
+
+- **A sell stop stays.** The runner does not withdraw it when it stops with policy `preserve`, nor when it closes at its own risk limits. The strategy can still move or replace its stop.
+- **A close does not buy.** Where the engine shows a short, no close of it goes out: the order is refused with `custos_runner_false_spot_short`. A buy that the strategy decides on goes out within its limits.
+- **With shutdown policy `flatten`,** the stop is carried out as `preserve` when the deployment has coins that no position shows: nothing is sold, the positions the engine does show included, and the sell stops stay. Sell by hand what you want closed.
+
+The runner signs these log facts, at level `ERROR` and component `custos.portfolio`:
+
+| Message | What it means | What to do |
+|---|---|---|
+| `spot_holding_needs_person` | The deployment still has coins that no position shows; the fact carries the instrument and the quantity | Look at the balance and the stop at the exchange. Sell the coins by hand if they are not wanted |
+| `false_spot_short_needs_person` | The engine shows a short that a spot account cannot have | Compare balance and orders at the exchange, then restart the strategy |
+
+The offline lane follows the same rules, on sandbox and testnet. It goes by the fills in its own state file, and what it has to say is in its log only: `nt_spot_holding_needs_person`, `nt_false_spot_short_needs_person` and, for a refused close, `spot_close_refused`.
+
+A strategy that is not built on `NautilusTradingStrategy` and rests stops of its own has to cancel them itself before it sells: the runner does not, and the exchange keeps the coins locked while a stop rests.
+
+A strategy that trades by the account's balance and not by the engine's positions gets neither at a start or a `preserve` stop: the coins are its own to handle.
+
 ## Vault check
 
 ```bash

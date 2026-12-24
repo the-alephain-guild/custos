@@ -44,6 +44,13 @@ Every signed testnet and live deployment on Binance, spot and perpetual, must na
 3. Upgrade the runner.
 4. Issue the deployment again with the UID.
 
+## Spot deployments on testnet
+
+On testnet a strategy that brings another version of the strategy toolkit still runs, with a warning. The runner's [rules for spot accounts](/operator-guide/troubleshooting#spot-coins-without-a-position) cover the toolkit's own emergency close only when the toolkit is the one in the runner image. So upgrade spot deployments in this order:
+
+1. Build the strategies against the toolkit of the target runner image.
+2. Upgrade the runner together with them, or after them. Do not upgrade the runner first.
+
 ## Signed and offline input
 
 Signed deployments continue to come from ARX. The local `deployment validate/publish` commands handle a distinct `OfflineDeploymentSpec`, only for sandbox/testnet. They do not validate or publish canonical signed deployment commands.
