@@ -82,3 +82,9 @@ sidebar_position: 3
 `strategy.false_spot_shorts()` 列出它们。解除的办法：停掉策略，到交易所核对账户，剩下的币手工卖掉或留着，再启动策略。
 
 直接基于 `NautilusStrategyCore` 的策略可能按账户余额计算，卖出之后再买入是正常操作。对它只拦平仓：`close_position`、`close_all_positions`、`close_all_positions_with_fallback` 和 `emergency_close` 不会买入。
+
+## 什么会让入场先不发
+
+- **runner。** runner 可以用 `declare_entry_admission(ask)` 交给策略一个问题：`ask()` 返回现在加仓会被拒绝的原因，没有就返回空元组。入场前、反手平旧仓前、平仓后发入场单前，以及现货账户移动保本止损前，都会问。有原因时，已有的持仓和止损保持不动。问不到答案，当作会被拒绝。runner 没有交这个问题时（例如回测），照常入场。自己发入场单的策略可以调 `entry_refusals()`。
+- **一个交易对上有不止一笔持仓。** 工具包只跟踪一笔，和单向持仓的账户一致。出现第二笔时，这个交易对不再发入场单，并记录 `several_positions`，发现时一次，之后每小时一次。其余的持仓没有工具包挂的止损：请手工平到只剩一笔，并把账户设为单向持仓。
+- **关掉反手。** `trading.allow_reversal: false` 时，有持仓期间忽略反方向的入场信号。默认是 `true`。
