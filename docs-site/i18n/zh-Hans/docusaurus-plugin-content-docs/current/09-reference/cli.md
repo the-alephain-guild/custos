@@ -18,6 +18,7 @@ sidebar_position: 1
 | `nats-transport enroll/rotate/revoke/resume/verify` | 管理签名通道传输授权 |
 | `publish-capability` | 使用已注册身份发布签名能力版本 |
 | `release-policy generate-development-authority/issue` | 创建本地发布信任策略材料；开发 authority 不构成生产批准 |
+| `revocation-list check` | 挂载新的撤销清单之前，像启动时那样判断它 |
 | `start` | 启动所选通道 |
 | `toolkit-identity check` | live runner 升级前，用目标镜像检查 live 发布材料 |
 | `health` | 读取本地就绪文档 |
@@ -37,6 +38,45 @@ sidebar_position: 1
 `publish-capability` 先把发布进程观测到的 `runtime`（`distribution`、`image_digest`、`source_revision`、`engine`、`engine_version`）加进清单，再签名。清单里不要写 `runtime`；与观测不一致的会被拒绝。在镜像中运行时，为该命令和 `start` 都设置 `CUSTOS_RUNTIME_IMAGE_DIGEST`，取值为发布版本的索引摘要。从源码仓库运行时不设置：运行时为 `development`，可以跑 sandbox，但永远不能作为实盘晋升的运行时依据。两个命令都需要安装 Nautilus extra，因为引擎版本取自已安装的包。
 
 能力回执声明的运行时与当前运行的不一致时，`start` 拒绝启动签名通道。更换镜像或引擎之后，在新的运行环境里重新发布能力并重启。详见[运行时身份](/operator-guide/production-preparation#runtime-identity)。
+
+## 挂载之前检查撤销清单 {#checking-a-revocation-list-before-mounting-it}
+
+`revocation-list check` 回答：新取回的[撤销清单](/operator-guide/production-preparation#runtime-approval)能不能换下挂载中的那一份。要在 runner 自己的镜像里、用容器用户运行，所有文件只读挂载。它用启动时的同一段代码判断清单：签名、由哪个工作流在哪种机器上签发、序号、有效期，以及有没有点名本镜像。它不写任何内容，不读取凭据，也不连接网络。
+
+```bash
+arx-runner revocation-list check \
+  --list <新清单> --bundle <它的验证材料> \
+  --trusted-root <Sigstore 验证根> \
+  --image-digest sha256:<被批准的摘要> \
+  --promotion-receipt <批准文件> --promotion-bundle <它的验证材料> \
+  --production-state-root <runner 的状态根目录>
+```
+
+验证根、镜像摘要、批准文件和它的验证材料，默认值取自 `start` 开启 live 所用的环境变量。清单和它的验证材料必须写明，免得误查挂载中的那一份。不给批准文件和它的验证材料时，只拿镜像摘要和源码提交与清单比对，不比对各份回执。
+
+退出码说明该做什么：
+
+| 退出码 | `outcome` | 含义 |
+|---|---|---|
+| `0` | `usable` | 换上这份清单 |
+| `3` | `revoked` | 清单是真的，并且点名了本镜像。同样要换上，runner 才看得到，并立即通知负责人 |
+| `4` | `unusable` | 保留挂载中的清单，并报告 `reason_code` |
+| 其他 | 无 | 命令本身没有执行成功，按 `4` 处理 |
+
+输出为一行 JSON，诊断信息写到标准错误。
+
+| 成员 | 内容 |
+|---|---|
+| `schema_version`、`check` | `1` 和 `revocation_list` |
+| `outcome`、`reason_code`、`reason_class` | 结论和原因；清单可用时 `reason_code` 为 `null` |
+| `revocation_sequence`、`revocation_issued_at`、`revocation_expires_at` | 清单的序号、签发时间和到期时间；验证不过时为 `null` |
+| `highest_seen_sequence` | 这个 runner 接受过的最大序号；还没有接受过时为 `0` |
+| `candidate_digest`、`source_revision` | 与清单比对的镜像 |
+| `checked_against` | 比对过的条目种类 |
+| `promotion_issue` | 回执没能比对的原因，或 `null`。清单照样判断，所以这一项也要报告 |
+| `checked_at` | 检查时间，UTC |
+
+序号与接受过的最新一份相同，算可用；更小则拒绝。状态根目录不存在时会拒绝，因为那是挂错了目录，不是 runner 还没见过清单。
 
 ## runner 升级前检查 live 策略 {#checking-live-strategies-before-a-runner-upgrade}
 
@@ -207,6 +247,20 @@ Custos 目前还不能自行导出这份材料。请向部署管理员索取每�
 | `--envelope-output` | 必填 | — | — |
 | `--receipt-output` | 必填 | — | — |
 | `--environment-output` | 必填 | — | — |
+
+### revocation-list
+
+### revocation-list check
+
+| 参数 | 要求 | 默认值 | 可选值 / 重复 |
+|---|---|---|---|
+| `--list` | 必填 | — | — |
+| `--bundle` | 必填 | — | — |
+| `--production-state-root` | 必填 | — | — |
+| `--trusted-root` | 可选 | — | — |
+| `--image-digest` | 可选 | — | — |
+| `--promotion-receipt` | 可选 | — | — |
+| `--promotion-bundle` | 可选 | — | — |
 
 ### health
 

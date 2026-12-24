@@ -212,7 +212,7 @@ jobs:
           docker run --rm --platform linux/arm64 --entrypoint cat "${CUSTOS_TEST_IMAGE}" \
             /usr/local/share/custos/toolkit-identity.json | cmp - toolkit-identity-amd64.json
           docker run --rm --platform linux/arm64 "${CUSTOS_TEST_IMAGE}" --help
-          for command in breaker credential deployment enroll health identity local nats nats-transport publish-capability release-policy start toolkit-identity vault; do
+          for command in breaker credential deployment enroll health identity local nats nats-transport publish-capability release-policy revocation-list start toolkit-identity vault; do
             docker run --rm --platform linux/arm64 "${CUSTOS_TEST_IMAGE}" "$command" --help
           done
           docker run --rm --platform linux/arm64 "${CUSTOS_TEST_IMAGE}" local prepare --help
@@ -384,7 +384,7 @@ jobs:
             test "$(docker image inspect "$IMAGE_REF" --format '{{json .Config.Cmd}}')" = \
               '["start","--production-state-root","/home/custos/.arx"]'
             docker run --rm --platform "$platform" "$IMAGE_REF" --help
-            for command in breaker credential deployment enroll health identity local nats nats-transport publish-capability release-policy start toolkit-identity vault; do
+            for command in breaker credential deployment enroll health identity local nats nats-transport publish-capability release-policy revocation-list start toolkit-identity vault; do
               docker run --rm --platform "$platform" "$IMAGE_REF" "$command" --help
             done
             docker run --rm --platform "$platform" "$IMAGE_REF" local prepare --help

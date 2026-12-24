@@ -77,7 +77,7 @@ runner 还需要 `--production-state-root`：它把接受过的撤销清单的�
 
 所以，没有有效文件就重启 runner，会让实盘部署停在原地，持仓也没有人看管。请保持文件有效，每次计划内重启之前都先检查。
 
-- **每天：** 替换撤销清单，它的有效期是 72 小时。
+- **每天：** 替换撤销清单，它的有效期是 72 小时。换上之前，先在 runner 的镜像里用 [`arx-runner revocation-list check`](/reference/cli#checking-a-revocation-list-before-mounting-it) 判断新的那一份。
 - **批准到期之前：** 在挂载目录里替换批准文件和它的验证材料。不需要重启，下一次启动就会用到。
 - **查看现状：** `arx-runner health --json` 会显示批准何时到期，以及现在重启是否会被拒绝，见[就绪与健康](/operator-guide/readiness-health#runtime-approval)。
 

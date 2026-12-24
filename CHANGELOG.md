@@ -199,6 +199,11 @@ become stricter for every strategy. Read these before upgrading:
 - **A strategy says why it takes no decisions.** `block_reasons` names each reason
   and its instrument: an operator's pause, refused orders, a quarantine, or a
   file that cannot be written.
+- **`arx-runner revocation-list check` judges a revocation list before it is mounted.** It
+  runs in the runner's image, with the code a start uses, and writes nothing. One JSON line
+  and the exit code say whether the host puts the list in place (0), puts it in place and
+  calls a person because it names this image (3), or keeps the mounted one (4). See the
+  [CLI reference](https://custos.alephain.com/reference/cli).
 
 ### Changed
 
