@@ -73,6 +73,8 @@ A spot exchange reports balances, not positions. After a restart the engine has 
 
 **A stop an earlier run left stays** as long as the account holds enough of the coin for an order to sell. The log names it once, `earlier_spot_stop_kept`. Exits, `emergency_close()` and the end of a run leave it as well. Exits and `emergency_close()` sell the position the engine shows, and no more. When the runner is set to close positions as it stops a strategy, it decides about such an account itself: it may sell nothing, leave every stop and ask for a person. `emergency_close()` logs `emergency_close_leaves_coins` with what is left; sell by hand what belongs to the strategy. `strategy.earlier_spot_stops()` lists those stops.
 
+**While such a stop rests, the strategy does not buy that coin.** The engine would take the sale of the old coins for a sale of the new ones, and as many would be left without a stop. An entry signal is ignored and logged as `earlier_spot_stop_holds_entry`, and an entry order from before the restart is cancelled. Exits, stops and other instruments go on. To enter again, cancel the stop at the exchange, then sell or keep its coins by hand. The hold ends by itself.
+
 **The engine may show a short that is not there.** It books the sale of coins it had no position for as one that opens a short. A spot account has none, and nothing is owed. The strategy then:
 
 - buys nothing on that instrument, and places no stop and no take-profit for that short,
