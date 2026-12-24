@@ -56,6 +56,7 @@ class Contract:
 
 RUNNER_FACT_VECTORS = "docs/authority/conformance/runner-fact-batch-v1.vectors.json"
 RUNNER_FACT_SEQUENCES = "docs/authority/conformance/runner-fact-batch-v1.sequences.json"
+ADMISSION_VECTORS = "docs/authority/runtime-admission-vectors-v1.json"
 STRATEGY_VECTORS = "docs/authority/conformance/strategy-canonical-json-v1.vectors.json"
 STRATEGY_SIGNAL_SCHEMA = "docs/gateway-contract/v1/strategy_signal_fact_v1.schema.json"
 STRATEGY_SIGNAL_VECTORS = "docs/authority/conformance/strategy-signal-fact-v1.vectors.json"
@@ -153,6 +154,22 @@ CONTRACTS = (
             "docs/gateway-contract/v1/"
             "strategy_artifact_pre_import_verification_receipt_v1.schema.json",
         ),
+    ),
+    Contract(
+        contract_id="alephain.custos.runtime_admission.v1",
+        vectors_path=ADMISSION_VECTORS,
+        index_revision=1,
+        assets=(ADMISSION_VECTORS, ADMISSION_VECTORS + ".sha256"),
+    ),
+    Contract(
+        contract_id="alephain.custos.runtime_candidate_declaration.v1",
+        schema_path="docs/gateway-contract/v1/runtime_candidate_declaration_v1.schema.json",
+        assets=("docs/gateway-contract/v1/runtime_candidate_declaration_v1.schema.json",),
+    ),
+    Contract(
+        contract_id="alephain.custos.runtime_admission_revocation_list.v1",
+        schema_path="docs/gateway-contract/v1/runtime_admission_revocation_list_v1.schema.json",
+        assets=("docs/gateway-contract/v1/runtime_admission_revocation_list_v1.schema.json",),
     ),
     Contract(
         contract_id="alephain.custos.runtime_candidate_acceptance.v1",

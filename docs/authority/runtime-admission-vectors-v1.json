@@ -1,0 +1,817 @@
+{
+  "schema_version": 1,
+  "contract_id": "alephain.custos.runtime_admission.v1",
+  "contract_revision": 1,
+  "scope": "Input parsing, binding and revocation decisions only. No signature or runtime verdict.",
+  "startup_reasons": {
+    "absent": [
+      "inputs_absent"
+    ],
+    "incomplete": [
+      "input_missing_promotion_receipt",
+      "input_missing_promotion_bundle",
+      "input_missing_sigstore_trusted_root",
+      "input_missing_image_digest",
+      "input_missing_source_revision",
+      "input_missing_revocation_list",
+      "input_missing_revocation_bundle"
+    ],
+    "invalid": [
+      "trusted_root_unreadable",
+      "trusted_root_malformed",
+      "trusted_root_duplicate_key",
+      "image_digest_malformed",
+      "source_revision_malformed",
+      "running_revision_unavailable",
+      "running_revision_mismatch",
+      "promotion_signature_invalid",
+      "promotion_identity_mismatch",
+      "receipt_a_signature_invalid",
+      "receipt_b_signature_invalid",
+      "receipt_a_identity_mismatch",
+      "receipt_b_identity_mismatch",
+      "acceptance_identities_not_distinct",
+      "document_duplicate_key",
+      "document_shape_differs",
+      "candidate_binding_mismatch",
+      "target_runtime_mismatch",
+      "engine_version_mismatch",
+      "platform_not_admitted",
+      "acceptance_run_mismatch",
+      "fixture_set_mismatch",
+      "receipt_validity_window_invalid",
+      "pairing_window_exceeded",
+      "timestamp_in_future",
+      "approval_invalid",
+      "revocation_signature_invalid",
+      "revocation_identity_mismatch",
+      "revocation_window_invalid",
+      "revocation_sequence_rollback",
+      "revocation_state_unreadable",
+      "production_state_root_required",
+      "runtime_identity_not_admitted",
+      "admission_internal_error"
+    ],
+    "aged": [
+      "promotion_receipt_expired",
+      "receipt_a_expired",
+      "receipt_b_expired",
+      "revocation_list_expired"
+    ],
+    "revoked": [
+      "revoked_candidate_digest",
+      "revoked_source_revision",
+      "revoked_receipt_a",
+      "revoked_receipt_b",
+      "revoked_promotion_receipt"
+    ]
+  },
+  "live_gate_codes": [
+    "admission_not_accepted",
+    "promotion_receipt_expired",
+    "revocation_list_expired",
+    "revoked_candidate_digest",
+    "revoked_source_revision",
+    "revoked_receipt_a",
+    "revoked_receipt_b",
+    "revoked_promotion_receipt",
+    "revocation_signature_invalid",
+    "revocation_identity_mismatch",
+    "revocation_window_invalid",
+    "revocation_sequence_rollback",
+    "revocation_state_unreadable",
+    "input_missing_revocation_list",
+    "input_missing_revocation_bundle",
+    "revocation_verifier_error"
+  ],
+  "revocation_order": [
+    "candidate_digest",
+    "source_revision",
+    "receipt_b",
+    "receipt_a",
+    "promotion_receipt"
+  ],
+  "vectors": [
+    {
+      "name": "declaration_valid",
+      "kind": "candidate_declaration",
+      "now": "2026-10-01T00:00:00Z",
+      "document_utf8": "{\"acceptance_run_id\":\"10000000-0000-4000-8000-000000000001\",\"candidate\":{\"digest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"platforms\":[\"linux/amd64\",\"linux/arm64\"],\"publication_receipt_sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"repository\":\"ghcr.io/the-alephain-guild/custos\",\"source_revision\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"fixture_set\":{\"digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"reference\":\"ghcr.io/example/fixtures@sha256:1111111111111111111111111111111111111111111111111111111111111111\"},\"publication_receipt\":{\"path\":\"docs/authority/publication.json\",\"sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"},\"target_runtime\":{\"capability_contract_digest\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"engine\":\"nautilus\",\"engine_version\":\"2.0.0rc5+sodex.3\",\"environment_id\":\"example\",\"platforms\":[\"linux/amd64\"],\"safety_policy_schema\":\"RunnerAggregateCapPolicyV1\",\"trading_modes\":[\"sandbox\",\"testnet\",\"live\"]}}",
+      "expected": {
+        "outcome": "valid_input",
+        "reason_class": null,
+        "reason_code": null
+      }
+    },
+    {
+      "name": "declaration_extra",
+      "kind": "candidate_declaration",
+      "now": "2026-10-01T00:00:00Z",
+      "document_utf8": "{\"acceptance_run_id\":\"10000000-0000-4000-8000-000000000001\",\"accepted\":true,\"candidate\":{\"digest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"platforms\":[\"linux/amd64\",\"linux/arm64\"],\"publication_receipt_sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"repository\":\"ghcr.io/the-alephain-guild/custos\",\"source_revision\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"fixture_set\":{\"digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"reference\":\"ghcr.io/example/fixtures@sha256:1111111111111111111111111111111111111111111111111111111111111111\"},\"publication_receipt\":{\"path\":\"docs/authority/publication.json\",\"sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"},\"target_runtime\":{\"capability_contract_digest\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"engine\":\"nautilus\",\"engine_version\":\"2.0.0rc5+sodex.3\",\"environment_id\":\"example\",\"platforms\":[\"linux/amd64\"],\"safety_policy_schema\":\"RunnerAggregateCapPolicyV1\",\"trading_modes\":[\"sandbox\",\"testnet\",\"live\"]}}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "invalid",
+        "reason_code": "document_shape_differs"
+      }
+    },
+    {
+      "name": "declaration_duplicate",
+      "kind": "candidate_declaration",
+      "now": "2026-10-01T00:00:00Z",
+      "document_utf8": "{\"acceptance_run_id\":\"10000000-0000-4000-8000-000000000001\",\"candidate\":{\"digest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"digest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"platforms\":[\"linux/amd64\",\"linux/arm64\"],\"publication_receipt_sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"repository\":\"ghcr.io/the-alephain-guild/custos\",\"source_revision\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"fixture_set\":{\"digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"reference\":\"ghcr.io/example/fixtures@sha256:1111111111111111111111111111111111111111111111111111111111111111\"},\"publication_receipt\":{\"path\":\"docs/authority/publication.json\",\"sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"},\"target_runtime\":{\"capability_contract_digest\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"engine\":\"nautilus\",\"engine_version\":\"2.0.0rc5+sodex.3\",\"environment_id\":\"example\",\"platforms\":[\"linux/amd64\"],\"safety_policy_schema\":\"RunnerAggregateCapPolicyV1\",\"trading_modes\":[\"sandbox\",\"testnet\",\"live\"]}}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "invalid",
+        "reason_code": "document_duplicate_key"
+      }
+    },
+    {
+      "name": "declaration_missing",
+      "kind": "candidate_declaration",
+      "now": "2026-10-01T00:00:00Z",
+      "document_utf8": "{\"acceptance_run_id\":\"10000000-0000-4000-8000-000000000001\",\"candidate\":{\"digest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"platforms\":[\"linux/amd64\",\"linux/arm64\"],\"publication_receipt_sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"repository\":\"ghcr.io/the-alephain-guild/custos\",\"source_revision\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"publication_receipt\":{\"path\":\"docs/authority/publication.json\",\"sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"},\"target_runtime\":{\"capability_contract_digest\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"engine\":\"nautilus\",\"engine_version\":\"2.0.0rc5+sodex.3\",\"environment_id\":\"example\",\"platforms\":[\"linux/amd64\"],\"safety_policy_schema\":\"RunnerAggregateCapPolicyV1\",\"trading_modes\":[\"sandbox\",\"testnet\",\"live\"]}}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "invalid",
+        "reason_code": "document_shape_differs"
+      }
+    },
+    {
+      "name": "digest_uppercase",
+      "kind": "candidate_declaration",
+      "now": "2026-10-01T00:00:00Z",
+      "document_utf8": "{\"acceptance_run_id\":\"10000000-0000-4000-8000-000000000001\",\"candidate\":{\"digest\":\"sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"platforms\":[\"linux/amd64\",\"linux/arm64\"],\"publication_receipt_sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"repository\":\"ghcr.io/the-alephain-guild/custos\",\"source_revision\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"fixture_set\":{\"digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"reference\":\"ghcr.io/example/fixtures@sha256:1111111111111111111111111111111111111111111111111111111111111111\"},\"publication_receipt\":{\"path\":\"docs/authority/publication.json\",\"sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"},\"target_runtime\":{\"capability_contract_digest\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"engine\":\"nautilus\",\"engine_version\":\"2.0.0rc5+sodex.3\",\"environment_id\":\"example\",\"platforms\":[\"linux/amd64\"],\"safety_policy_schema\":\"RunnerAggregateCapPolicyV1\",\"trading_modes\":[\"sandbox\",\"testnet\",\"live\"]}}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "invalid",
+        "reason_code": "document_shape_differs"
+      }
+    },
+    {
+      "name": "digest_prefix",
+      "kind": "candidate_declaration",
+      "now": "2026-10-01T00:00:00Z",
+      "document_utf8": "{\"acceptance_run_id\":\"10000000-0000-4000-8000-000000000001\",\"candidate\":{\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"platforms\":[\"linux/amd64\",\"linux/arm64\"],\"publication_receipt_sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"repository\":\"ghcr.io/the-alephain-guild/custos\",\"source_revision\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"fixture_set\":{\"digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"reference\":\"ghcr.io/example/fixtures@sha256:1111111111111111111111111111111111111111111111111111111111111111\"},\"publication_receipt\":{\"path\":\"docs/authority/publication.json\",\"sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"},\"target_runtime\":{\"capability_contract_digest\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"engine\":\"nautilus\",\"engine_version\":\"2.0.0rc5+sodex.3\",\"environment_id\":\"example\",\"platforms\":[\"linux/amd64\"],\"safety_policy_schema\":\"RunnerAggregateCapPolicyV1\",\"trading_modes\":[\"sandbox\",\"testnet\",\"live\"]}}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "invalid",
+        "reason_code": "document_shape_differs"
+      }
+    },
+    {
+      "name": "revision_length",
+      "kind": "candidate_declaration",
+      "now": "2026-10-01T00:00:00Z",
+      "document_utf8": "{\"acceptance_run_id\":\"10000000-0000-4000-8000-000000000001\",\"candidate\":{\"digest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"platforms\":[\"linux/amd64\",\"linux/arm64\"],\"publication_receipt_sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"repository\":\"ghcr.io/the-alephain-guild/custos\",\"source_revision\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"fixture_set\":{\"digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"reference\":\"ghcr.io/example/fixtures@sha256:1111111111111111111111111111111111111111111111111111111111111111\"},\"publication_receipt\":{\"path\":\"docs/authority/publication.json\",\"sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"},\"target_runtime\":{\"capability_contract_digest\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"engine\":\"nautilus\",\"engine_version\":\"2.0.0rc5+sodex.3\",\"environment_id\":\"example\",\"platforms\":[\"linux/amd64\"],\"safety_policy_schema\":\"RunnerAggregateCapPolicyV1\",\"trading_modes\":[\"sandbox\",\"testnet\",\"live\"]}}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "invalid",
+        "reason_code": "document_shape_differs"
+      }
+    },
+    {
+      "name": "fixture_tag",
+      "kind": "candidate_declaration",
+      "now": "2026-10-01T00:00:00Z",
+      "document_utf8": "{\"acceptance_run_id\":\"10000000-0000-4000-8000-000000000001\",\"candidate\":{\"digest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"platforms\":[\"linux/amd64\",\"linux/arm64\"],\"publication_receipt_sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"repository\":\"ghcr.io/the-alephain-guild/custos\",\"source_revision\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"fixture_set\":{\"digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"reference\":\"ghcr.io/example/fixtures:latest\"},\"publication_receipt\":{\"path\":\"docs/authority/publication.json\",\"sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"},\"target_runtime\":{\"capability_contract_digest\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"engine\":\"nautilus\",\"engine_version\":\"2.0.0rc5+sodex.3\",\"environment_id\":\"example\",\"platforms\":[\"linux/amd64\"],\"safety_policy_schema\":\"RunnerAggregateCapPolicyV1\",\"trading_modes\":[\"sandbox\",\"testnet\",\"live\"]}}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "invalid",
+        "reason_code": "document_shape_differs"
+      }
+    },
+    {
+      "name": "fixture_mismatch",
+      "kind": "candidate_declaration",
+      "now": "2026-10-01T00:00:00Z",
+      "document_utf8": "{\"acceptance_run_id\":\"10000000-0000-4000-8000-000000000001\",\"candidate\":{\"digest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"platforms\":[\"linux/amd64\",\"linux/arm64\"],\"publication_receipt_sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"repository\":\"ghcr.io/the-alephain-guild/custos\",\"source_revision\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"fixture_set\":{\"digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"reference\":\"ghcr.io/example/fixtures@sha256:9999999999999999999999999999999999999999999999999999999999999999\"},\"publication_receipt\":{\"path\":\"docs/authority/publication.json\",\"sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"},\"target_runtime\":{\"capability_contract_digest\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"engine\":\"nautilus\",\"engine_version\":\"2.0.0rc5+sodex.3\",\"environment_id\":\"example\",\"platforms\":[\"linux/amd64\"],\"safety_policy_schema\":\"RunnerAggregateCapPolicyV1\",\"trading_modes\":[\"sandbox\",\"testnet\",\"live\"]}}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "invalid",
+        "reason_code": "fixture_set_mismatch"
+      }
+    },
+    {
+      "name": "publication_mismatch",
+      "kind": "candidate_declaration",
+      "now": "2026-10-01T00:00:00Z",
+      "document_utf8": "{\"acceptance_run_id\":\"10000000-0000-4000-8000-000000000001\",\"candidate\":{\"digest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"platforms\":[\"linux/amd64\",\"linux/arm64\"],\"publication_receipt_sha256\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"repository\":\"ghcr.io/the-alephain-guild/custos\",\"source_revision\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"fixture_set\":{\"digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"reference\":\"ghcr.io/example/fixtures@sha256:1111111111111111111111111111111111111111111111111111111111111111\"},\"publication_receipt\":{\"path\":\"docs/authority/publication.json\",\"sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"},\"target_runtime\":{\"capability_contract_digest\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"engine\":\"nautilus\",\"engine_version\":\"2.0.0rc5+sodex.3\",\"environment_id\":\"example\",\"platforms\":[\"linux/amd64\"],\"safety_policy_schema\":\"RunnerAggregateCapPolicyV1\",\"trading_modes\":[\"sandbox\",\"testnet\",\"live\"]}}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "invalid",
+        "reason_code": "candidate_binding_mismatch"
+      }
+    },
+    {
+      "name": "platform_duplicate",
+      "kind": "candidate_declaration",
+      "now": "2026-10-01T00:00:00Z",
+      "document_utf8": "{\"acceptance_run_id\":\"10000000-0000-4000-8000-000000000001\",\"candidate\":{\"digest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"platforms\":[\"linux/amd64\",\"linux/arm64\"],\"publication_receipt_sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"repository\":\"ghcr.io/the-alephain-guild/custos\",\"source_revision\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"fixture_set\":{\"digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"reference\":\"ghcr.io/example/fixtures@sha256:1111111111111111111111111111111111111111111111111111111111111111\"},\"publication_receipt\":{\"path\":\"docs/authority/publication.json\",\"sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"},\"target_runtime\":{\"capability_contract_digest\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"engine\":\"nautilus\",\"engine_version\":\"2.0.0rc5+sodex.3\",\"environment_id\":\"example\",\"platforms\":[\"linux/amd64\",\"linux/amd64\"],\"safety_policy_schema\":\"RunnerAggregateCapPolicyV1\",\"trading_modes\":[\"sandbox\",\"testnet\",\"live\"]}}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "invalid",
+        "reason_code": "document_shape_differs"
+      }
+    },
+    {
+      "name": "run_id_uppercase",
+      "kind": "candidate_declaration",
+      "now": "2026-10-01T00:00:00Z",
+      "document_utf8": "{\"acceptance_run_id\":\"A0000000-0000-4000-8000-000000000001\",\"candidate\":{\"digest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"platforms\":[\"linux/amd64\",\"linux/arm64\"],\"publication_receipt_sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"repository\":\"ghcr.io/the-alephain-guild/custos\",\"source_revision\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"fixture_set\":{\"digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"reference\":\"ghcr.io/example/fixtures@sha256:1111111111111111111111111111111111111111111111111111111111111111\"},\"publication_receipt\":{\"path\":\"docs/authority/publication.json\",\"sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"},\"target_runtime\":{\"capability_contract_digest\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"engine\":\"nautilus\",\"engine_version\":\"2.0.0rc5+sodex.3\",\"environment_id\":\"example\",\"platforms\":[\"linux/amd64\"],\"safety_policy_schema\":\"RunnerAggregateCapPolicyV1\",\"trading_modes\":[\"sandbox\",\"testnet\",\"live\"]}}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "invalid",
+        "reason_code": "document_shape_differs"
+      }
+    },
+    {
+      "name": "list_empty",
+      "kind": "revocation_list",
+      "now": "2026-10-01T00:00:00Z",
+      "high_water": 0,
+      "bindings": {
+        "candidate_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "receipt_b": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "receipt_a": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "promotion_receipt": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "document_utf8": "{\"entries\":[],\"entries_author\":\"example\",\"entries_commit\":\"3333333333333333333333333333333333333333\",\"expires_at\":\"2026-10-04T00:00:00Z\",\"issued_at\":\"2026-10-01T00:00:00Z\",\"schema_version\":1,\"sequence\":17,\"triggering_actor\":\"operator\"}",
+      "expected": {
+        "outcome": "valid_input",
+        "reason_class": null,
+        "reason_code": null
+      }
+    },
+    {
+      "name": "window_72h",
+      "kind": "revocation_list",
+      "now": "2026-10-01T00:00:00Z",
+      "high_water": 16,
+      "bindings": {
+        "candidate_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "receipt_b": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "receipt_a": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "promotion_receipt": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "document_utf8": "{\"entries\":[],\"entries_author\":\"example\",\"entries_commit\":\"3333333333333333333333333333333333333333\",\"expires_at\":\"2026-10-04T00:00:00Z\",\"issued_at\":\"2026-10-01T00:00:00Z\",\"schema_version\":1,\"sequence\":17,\"triggering_actor\":\"operator\"}",
+      "expected": {
+        "outcome": "valid_input",
+        "reason_class": null,
+        "reason_code": null
+      }
+    },
+    {
+      "name": "window_over",
+      "kind": "revocation_list",
+      "now": "2026-10-01T00:00:00Z",
+      "high_water": 16,
+      "bindings": {
+        "candidate_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "receipt_b": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "receipt_a": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "promotion_receipt": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "document_utf8": "{\"entries\":[],\"entries_author\":\"example\",\"entries_commit\":\"3333333333333333333333333333333333333333\",\"expires_at\":\"2026-10-04T00:00:01Z\",\"issued_at\":\"2026-10-01T00:00:00Z\",\"schema_version\":1,\"sequence\":17,\"triggering_actor\":\"operator\"}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "invalid",
+        "reason_code": "revocation_window_invalid"
+      }
+    },
+    {
+      "name": "window_empty",
+      "kind": "revocation_list",
+      "now": "2026-10-01T00:00:00Z",
+      "high_water": 16,
+      "bindings": {
+        "candidate_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "receipt_b": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "receipt_a": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "promotion_receipt": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "document_utf8": "{\"entries\":[],\"entries_author\":\"example\",\"entries_commit\":\"3333333333333333333333333333333333333333\",\"expires_at\":\"2026-10-01T00:00:00Z\",\"issued_at\":\"2026-10-01T00:00:00Z\",\"schema_version\":1,\"sequence\":17,\"triggering_actor\":\"operator\"}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "invalid",
+        "reason_code": "revocation_window_invalid"
+      }
+    },
+    {
+      "name": "expiry_equal",
+      "kind": "revocation_list",
+      "now": "2026-10-04T00:00:00Z",
+      "high_water": 16,
+      "bindings": {
+        "candidate_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "receipt_b": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "receipt_a": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "promotion_receipt": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "document_utf8": "{\"entries\":[],\"entries_author\":\"example\",\"entries_commit\":\"3333333333333333333333333333333333333333\",\"expires_at\":\"2026-10-04T00:00:00Z\",\"issued_at\":\"2026-10-01T00:00:00Z\",\"schema_version\":1,\"sequence\":17,\"triggering_actor\":\"operator\"}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "aged",
+        "reason_code": "revocation_list_expired"
+      }
+    },
+    {
+      "name": "expiry_before",
+      "kind": "revocation_list",
+      "now": "2026-10-03T23:59:59Z",
+      "high_water": 16,
+      "bindings": {
+        "candidate_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "receipt_b": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "receipt_a": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "promotion_receipt": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "document_utf8": "{\"entries\":[],\"entries_author\":\"example\",\"entries_commit\":\"3333333333333333333333333333333333333333\",\"expires_at\":\"2026-10-04T00:00:00Z\",\"issued_at\":\"2026-10-01T00:00:00Z\",\"schema_version\":1,\"sequence\":17,\"triggering_actor\":\"operator\"}",
+      "expected": {
+        "outcome": "valid_input",
+        "reason_class": null,
+        "reason_code": null
+      }
+    },
+    {
+      "name": "issued_300",
+      "kind": "revocation_list",
+      "now": "2026-09-30T23:55:00Z",
+      "high_water": 16,
+      "bindings": {
+        "candidate_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "receipt_b": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "receipt_a": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "promotion_receipt": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "document_utf8": "{\"entries\":[],\"entries_author\":\"example\",\"entries_commit\":\"3333333333333333333333333333333333333333\",\"expires_at\":\"2026-10-04T00:00:00Z\",\"issued_at\":\"2026-10-01T00:00:00Z\",\"schema_version\":1,\"sequence\":17,\"triggering_actor\":\"operator\"}",
+      "expected": {
+        "outcome": "valid_input",
+        "reason_class": null,
+        "reason_code": null
+      }
+    },
+    {
+      "name": "issued_301",
+      "kind": "revocation_list",
+      "now": "2026-09-30T23:54:59Z",
+      "high_water": 16,
+      "bindings": {
+        "candidate_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "receipt_b": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "receipt_a": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "promotion_receipt": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "document_utf8": "{\"entries\":[],\"entries_author\":\"example\",\"entries_commit\":\"3333333333333333333333333333333333333333\",\"expires_at\":\"2026-10-04T00:00:00Z\",\"issued_at\":\"2026-10-01T00:00:00Z\",\"schema_version\":1,\"sequence\":17,\"triggering_actor\":\"operator\"}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "invalid",
+        "reason_code": "timestamp_in_future"
+      }
+    },
+    {
+      "name": "rollback",
+      "kind": "revocation_list",
+      "now": "2026-10-01T00:00:00Z",
+      "high_water": 18,
+      "bindings": {
+        "candidate_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "receipt_b": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "receipt_a": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "promotion_receipt": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "document_utf8": "{\"entries\":[],\"entries_author\":\"example\",\"entries_commit\":\"3333333333333333333333333333333333333333\",\"expires_at\":\"2026-10-04T00:00:00Z\",\"issued_at\":\"2026-10-01T00:00:00Z\",\"schema_version\":1,\"sequence\":17,\"triggering_actor\":\"operator\"}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "invalid",
+        "reason_code": "revocation_sequence_rollback"
+      }
+    },
+    {
+      "name": "equal_sequence",
+      "kind": "revocation_list",
+      "now": "2026-10-01T00:00:00Z",
+      "high_water": 17,
+      "bindings": {
+        "candidate_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "receipt_b": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "receipt_a": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "promotion_receipt": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "document_utf8": "{\"entries\":[],\"entries_author\":\"example\",\"entries_commit\":\"3333333333333333333333333333333333333333\",\"expires_at\":\"2026-10-04T00:00:00Z\",\"issued_at\":\"2026-10-01T00:00:00Z\",\"schema_version\":1,\"sequence\":17,\"triggering_actor\":\"operator\"}",
+      "expected": {
+        "outcome": "valid_input",
+        "reason_class": null,
+        "reason_code": null
+      }
+    },
+    {
+      "name": "list_extra",
+      "kind": "revocation_list",
+      "now": "2026-10-01T00:00:00Z",
+      "high_water": 16,
+      "bindings": {
+        "candidate_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "receipt_b": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "receipt_a": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "promotion_receipt": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "document_utf8": "{\"accepted\":true,\"entries\":[],\"entries_author\":\"example\",\"entries_commit\":\"3333333333333333333333333333333333333333\",\"expires_at\":\"2026-10-04T00:00:00Z\",\"issued_at\":\"2026-10-01T00:00:00Z\",\"schema_version\":1,\"sequence\":17,\"triggering_actor\":\"operator\"}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "invalid",
+        "reason_code": "document_shape_differs"
+      }
+    },
+    {
+      "name": "list_missing",
+      "kind": "revocation_list",
+      "now": "2026-10-01T00:00:00Z",
+      "high_water": 16,
+      "bindings": {
+        "candidate_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "receipt_b": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "receipt_a": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "promotion_receipt": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "document_utf8": "{\"entries\":[],\"entries_author\":\"example\",\"expires_at\":\"2026-10-04T00:00:00Z\",\"issued_at\":\"2026-10-01T00:00:00Z\",\"schema_version\":1,\"sequence\":17,\"triggering_actor\":\"operator\"}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "invalid",
+        "reason_code": "document_shape_differs"
+      }
+    },
+    {
+      "name": "list_duplicate",
+      "kind": "revocation_list",
+      "now": "2026-10-01T00:00:00Z",
+      "high_water": 16,
+      "bindings": {
+        "candidate_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "receipt_b": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "receipt_a": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "promotion_receipt": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "document_utf8": "{\"entries\":[],\"entries_author\":\"example\",\"entries_commit\":\"3333333333333333333333333333333333333333\",\"expires_at\":\"2026-10-04T00:00:00Z\",\"issued_at\":\"2026-10-01T00:00:00Z\",\"schema_version\":1,\"sequence\":17,\"sequence\":17,\"triggering_actor\":\"operator\"}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "invalid",
+        "reason_code": "document_duplicate_key"
+      }
+    },
+    {
+      "name": "sequence_float",
+      "kind": "revocation_list",
+      "now": "2026-10-01T00:00:00Z",
+      "high_water": 16,
+      "bindings": {
+        "candidate_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "receipt_b": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "receipt_a": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "promotion_receipt": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "document_utf8": "{\"entries\":[],\"entries_author\":\"example\",\"entries_commit\":\"3333333333333333333333333333333333333333\",\"expires_at\":\"2026-10-04T00:00:00Z\",\"issued_at\":\"2026-10-01T00:00:00Z\",\"schema_version\":1,\"sequence\":17.0,\"triggering_actor\":\"operator\"}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "invalid",
+        "reason_code": "document_shape_differs"
+      }
+    },
+    {
+      "name": "sequence_boolean",
+      "kind": "revocation_list",
+      "now": "2026-10-01T00:00:00Z",
+      "high_water": 16,
+      "bindings": {
+        "candidate_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "receipt_b": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "receipt_a": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "promotion_receipt": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "document_utf8": "{\"entries\":[],\"entries_author\":\"example\",\"entries_commit\":\"3333333333333333333333333333333333333333\",\"expires_at\":\"2026-10-04T00:00:00Z\",\"issued_at\":\"2026-10-01T00:00:00Z\",\"schema_version\":1,\"sequence\":true,\"triggering_actor\":\"operator\"}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "invalid",
+        "reason_code": "document_shape_differs"
+      }
+    },
+    {
+      "name": "sequence_string",
+      "kind": "revocation_list",
+      "now": "2026-10-01T00:00:00Z",
+      "high_water": 16,
+      "bindings": {
+        "candidate_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "receipt_b": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "receipt_a": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "promotion_receipt": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "document_utf8": "{\"entries\":[],\"entries_author\":\"example\",\"entries_commit\":\"3333333333333333333333333333333333333333\",\"expires_at\":\"2026-10-04T00:00:00Z\",\"issued_at\":\"2026-10-01T00:00:00Z\",\"schema_version\":1,\"sequence\":\"17\",\"triggering_actor\":\"operator\"}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "invalid",
+        "reason_code": "document_shape_differs"
+      }
+    },
+    {
+      "name": "sequence_negative",
+      "kind": "revocation_list",
+      "now": "2026-10-01T00:00:00Z",
+      "high_water": 16,
+      "bindings": {
+        "candidate_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "receipt_b": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "receipt_a": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "promotion_receipt": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "document_utf8": "{\"entries\":[],\"entries_author\":\"example\",\"entries_commit\":\"3333333333333333333333333333333333333333\",\"expires_at\":\"2026-10-04T00:00:00Z\",\"issued_at\":\"2026-10-01T00:00:00Z\",\"schema_version\":1,\"sequence\":-1,\"triggering_actor\":\"operator\"}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "invalid",
+        "reason_code": "document_shape_differs"
+      }
+    },
+    {
+      "name": "sequence_zero",
+      "kind": "revocation_list",
+      "now": "2026-10-01T00:00:00Z",
+      "high_water": 16,
+      "bindings": {
+        "candidate_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "receipt_b": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "receipt_a": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "promotion_receipt": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "document_utf8": "{\"entries\":[],\"entries_author\":\"example\",\"entries_commit\":\"3333333333333333333333333333333333333333\",\"expires_at\":\"2026-10-04T00:00:00Z\",\"issued_at\":\"2026-10-01T00:00:00Z\",\"schema_version\":1,\"sequence\":0,\"triggering_actor\":\"operator\"}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "invalid",
+        "reason_code": "document_shape_differs"
+      }
+    },
+    {
+      "name": "unknown_kind",
+      "kind": "revocation_list",
+      "now": "2026-10-01T00:00:00Z",
+      "high_water": 16,
+      "bindings": {
+        "candidate_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "receipt_b": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "receipt_a": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "promotion_receipt": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "document_utf8": "{\"entries\":[{\"kind\":\"all\",\"value\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}],\"entries_author\":\"example\",\"entries_commit\":\"3333333333333333333333333333333333333333\",\"expires_at\":\"2026-10-04T00:00:00Z\",\"issued_at\":\"2026-10-01T00:00:00Z\",\"schema_version\":1,\"sequence\":17,\"triggering_actor\":\"operator\"}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "invalid",
+        "reason_code": "document_shape_differs"
+      }
+    },
+    {
+      "name": "wrong_digest_kind",
+      "kind": "revocation_list",
+      "now": "2026-10-01T00:00:00Z",
+      "high_water": 16,
+      "bindings": {
+        "candidate_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "receipt_b": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "receipt_a": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "promotion_receipt": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "document_utf8": "{\"entries\":[{\"kind\":\"receipt_b\",\"value\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}],\"entries_author\":\"example\",\"entries_commit\":\"3333333333333333333333333333333333333333\",\"expires_at\":\"2026-10-04T00:00:00Z\",\"issued_at\":\"2026-10-01T00:00:00Z\",\"schema_version\":1,\"sequence\":17,\"triggering_actor\":\"operator\"}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "invalid",
+        "reason_code": "document_shape_differs"
+      }
+    },
+    {
+      "name": "entry_duplicate",
+      "kind": "revocation_list",
+      "now": "2026-10-01T00:00:00Z",
+      "high_water": 16,
+      "bindings": {
+        "candidate_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "receipt_b": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "receipt_a": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "promotion_receipt": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "document_utf8": "{\"entries\":[{\"kind\":\"candidate_digest\",\"kind\":\"candidate_digest\",\"value\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}],\"entries_author\":\"example\",\"entries_commit\":\"3333333333333333333333333333333333333333\",\"expires_at\":\"2026-10-04T00:00:00Z\",\"issued_at\":\"2026-10-01T00:00:00Z\",\"schema_version\":1,\"sequence\":17,\"triggering_actor\":\"operator\"}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "invalid",
+        "reason_code": "document_duplicate_key"
+      }
+    },
+    {
+      "name": "entry_repeated",
+      "kind": "revocation_list",
+      "now": "2026-10-01T00:00:00Z",
+      "high_water": 16,
+      "bindings": {
+        "candidate_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "receipt_b": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "receipt_a": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "promotion_receipt": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "document_utf8": "{\"entries\":[{\"kind\":\"candidate_digest\",\"value\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},{\"kind\":\"candidate_digest\",\"value\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}],\"entries_author\":\"example\",\"entries_commit\":\"3333333333333333333333333333333333333333\",\"expires_at\":\"2026-10-04T00:00:00Z\",\"issued_at\":\"2026-10-01T00:00:00Z\",\"schema_version\":1,\"sequence\":17,\"triggering_actor\":\"operator\"}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "invalid",
+        "reason_code": "document_shape_differs"
+      }
+    },
+    {
+      "name": "match_candidate_digest",
+      "kind": "revocation_list",
+      "now": "2026-10-01T00:00:00Z",
+      "high_water": 16,
+      "bindings": {
+        "candidate_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "receipt_b": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "receipt_a": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "promotion_receipt": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "document_utf8": "{\"entries\":[{\"kind\":\"candidate_digest\",\"value\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}],\"entries_author\":\"example\",\"entries_commit\":\"3333333333333333333333333333333333333333\",\"expires_at\":\"2026-10-04T00:00:00Z\",\"issued_at\":\"2026-10-01T00:00:00Z\",\"schema_version\":1,\"sequence\":17,\"triggering_actor\":\"operator\"}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "revoked",
+        "reason_code": "revoked_candidate_digest"
+      }
+    },
+    {
+      "name": "match_source_revision",
+      "kind": "revocation_list",
+      "now": "2026-10-01T00:00:00Z",
+      "high_water": 16,
+      "bindings": {
+        "candidate_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "receipt_b": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "receipt_a": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "promotion_receipt": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "document_utf8": "{\"entries\":[{\"kind\":\"source_revision\",\"value\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}],\"entries_author\":\"example\",\"entries_commit\":\"3333333333333333333333333333333333333333\",\"expires_at\":\"2026-10-04T00:00:00Z\",\"issued_at\":\"2026-10-01T00:00:00Z\",\"schema_version\":1,\"sequence\":17,\"triggering_actor\":\"operator\"}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "revoked",
+        "reason_code": "revoked_source_revision"
+      }
+    },
+    {
+      "name": "match_receipt_b",
+      "kind": "revocation_list",
+      "now": "2026-10-01T00:00:00Z",
+      "high_water": 16,
+      "bindings": {
+        "candidate_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "receipt_b": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "receipt_a": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "promotion_receipt": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "document_utf8": "{\"entries\":[{\"kind\":\"receipt_b\",\"value\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"}],\"entries_author\":\"example\",\"entries_commit\":\"3333333333333333333333333333333333333333\",\"expires_at\":\"2026-10-04T00:00:00Z\",\"issued_at\":\"2026-10-01T00:00:00Z\",\"schema_version\":1,\"sequence\":17,\"triggering_actor\":\"operator\"}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "revoked",
+        "reason_code": "revoked_receipt_b"
+      }
+    },
+    {
+      "name": "match_receipt_a",
+      "kind": "revocation_list",
+      "now": "2026-10-01T00:00:00Z",
+      "high_water": 16,
+      "bindings": {
+        "candidate_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "receipt_b": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "receipt_a": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "promotion_receipt": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "document_utf8": "{\"entries\":[{\"kind\":\"receipt_a\",\"value\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"}],\"entries_author\":\"example\",\"entries_commit\":\"3333333333333333333333333333333333333333\",\"expires_at\":\"2026-10-04T00:00:00Z\",\"issued_at\":\"2026-10-01T00:00:00Z\",\"schema_version\":1,\"sequence\":17,\"triggering_actor\":\"operator\"}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "revoked",
+        "reason_code": "revoked_receipt_a"
+      }
+    },
+    {
+      "name": "match_promotion_receipt",
+      "kind": "revocation_list",
+      "now": "2026-10-01T00:00:00Z",
+      "high_water": 16,
+      "bindings": {
+        "candidate_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "receipt_b": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "receipt_a": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "promotion_receipt": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "document_utf8": "{\"entries\":[{\"kind\":\"promotion_receipt\",\"value\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"}],\"entries_author\":\"example\",\"entries_commit\":\"3333333333333333333333333333333333333333\",\"expires_at\":\"2026-10-04T00:00:00Z\",\"issued_at\":\"2026-10-01T00:00:00Z\",\"schema_version\":1,\"sequence\":17,\"triggering_actor\":\"operator\"}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "revoked",
+        "reason_code": "revoked_promotion_receipt"
+      }
+    },
+    {
+      "name": "revoked_all",
+      "kind": "revocation_list",
+      "now": "2026-10-01T00:00:00Z",
+      "high_water": 16,
+      "bindings": {
+        "candidate_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "receipt_b": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "receipt_a": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "promotion_receipt": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "document_utf8": "{\"entries\":[{\"kind\":\"promotion_receipt\",\"value\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"},{\"kind\":\"receipt_a\",\"value\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"},{\"kind\":\"receipt_b\",\"value\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"},{\"kind\":\"source_revision\",\"value\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},{\"kind\":\"candidate_digest\",\"value\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}],\"entries_author\":\"example\",\"entries_commit\":\"3333333333333333333333333333333333333333\",\"expires_at\":\"2026-10-04T00:00:00Z\",\"issued_at\":\"2026-10-01T00:00:00Z\",\"schema_version\":1,\"sequence\":17,\"triggering_actor\":\"operator\"}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "revoked",
+        "reason_code": "revoked_candidate_digest"
+      }
+    },
+    {
+      "name": "receipts_only",
+      "kind": "revocation_list",
+      "now": "2026-10-01T00:00:00Z",
+      "high_water": 16,
+      "bindings": {
+        "candidate_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "receipt_b": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "receipt_a": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "promotion_receipt": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "document_utf8": "{\"entries\":[{\"kind\":\"promotion_receipt\",\"value\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"},{\"kind\":\"receipt_a\",\"value\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"},{\"kind\":\"receipt_b\",\"value\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"}],\"entries_author\":\"example\",\"entries_commit\":\"3333333333333333333333333333333333333333\",\"expires_at\":\"2026-10-04T00:00:00Z\",\"issued_at\":\"2026-10-01T00:00:00Z\",\"schema_version\":1,\"sequence\":17,\"triggering_actor\":\"operator\"}",
+      "expected": {
+        "outcome": "refused",
+        "reason_class": "revoked",
+        "reason_code": "revoked_receipt_b"
+      }
+    },
+    {
+      "name": "other_release",
+      "kind": "revocation_list",
+      "now": "2026-10-01T00:00:00Z",
+      "high_water": 16,
+      "bindings": {
+        "candidate_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "receipt_b": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "receipt_a": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "promotion_receipt": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "document_utf8": "{\"entries\":[{\"kind\":\"source_revision\",\"value\":\"1111111111111111111111111111111111111111\"}],\"entries_author\":\"example\",\"entries_commit\":\"3333333333333333333333333333333333333333\",\"expires_at\":\"2026-10-04T00:00:00Z\",\"issued_at\":\"2026-10-01T00:00:00Z\",\"schema_version\":1,\"sequence\":17,\"triggering_actor\":\"operator\"}",
+      "expected": {
+        "outcome": "valid_input",
+        "reason_class": null,
+        "reason_code": null
+      }
+    },
+    {
+      "name": "same_hash_other_role",
+      "kind": "revocation_list",
+      "now": "2026-10-01T00:00:00Z",
+      "high_water": 16,
+      "bindings": {
+        "candidate_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "receipt_b": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "receipt_a": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "promotion_receipt": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "document_utf8": "{\"entries\":[{\"kind\":\"receipt_a\",\"value\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"}],\"entries_author\":\"example\",\"entries_commit\":\"3333333333333333333333333333333333333333\",\"expires_at\":\"2026-10-04T00:00:00Z\",\"issued_at\":\"2026-10-01T00:00:00Z\",\"schema_version\":1,\"sequence\":17,\"triggering_actor\":\"operator\"}",
+      "expected": {
+        "outcome": "valid_input",
+        "reason_class": null,
+        "reason_code": null
+      }
+    }
+  ]
+}

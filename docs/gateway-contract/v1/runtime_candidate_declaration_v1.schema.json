@@ -1,0 +1,191 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://custos.alchymia.dev/contracts/v1/runtime_candidate_declaration_v1.schema.json",
+  "title": "RuntimeCandidateDeclarationV1",
+  "x-contract-id": "alephain.custos.runtime_candidate_declaration.v1",
+  "x-contract-revision": 1,
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "candidate",
+    "publication_receipt",
+    "acceptance_run_id",
+    "fixture_set",
+    "target_runtime"
+  ],
+  "properties": {
+    "candidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "repository",
+        "digest",
+        "source_revision",
+        "publication_receipt_sha256",
+        "platforms"
+      ],
+      "properties": {
+        "repository": {
+          "const": "ghcr.io/the-alephain-guild/custos"
+        },
+        "digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "not": {
+            "pattern": "[\\r\\n]"
+          }
+        },
+        "source_revision": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "not": {
+            "pattern": "[\\r\\n]"
+          }
+        },
+        "publication_receipt_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "not": {
+            "pattern": "[\\r\\n]"
+          }
+        },
+        "platforms": {
+          "const": [
+            "linux/amd64",
+            "linux/arm64"
+          ]
+        }
+      }
+    },
+    "publication_receipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "sha256"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "^([a-zA-Z0-9_-][a-zA-Z0-9._-]*/)*[a-zA-Z0-9_-][a-zA-Z0-9._-]*$",
+          "not": {
+            "pattern": "[\\r\\n]"
+          }
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "not": {
+            "pattern": "[\\r\\n]"
+          }
+        }
+      }
+    },
+    "acceptance_run_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+      "not": {
+        "pattern": "[\\r\\n]"
+      },
+      "allOf": [
+        {
+          "not": {
+            "const": "00000000-0000-0000-0000-000000000000"
+          }
+        }
+      ]
+    },
+    "fixture_set": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "reference",
+        "digest"
+      ],
+      "properties": {
+        "reference": {
+          "type": "string",
+          "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:[0-9]+)?(/[a-z0-9]+(([._]|__|-+)[a-z0-9]+)*)+@sha256:[0-9a-f]{64}$",
+          "not": {
+            "pattern": "[\\r\\n]"
+          }
+        },
+        "digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "not": {
+            "pattern": "[\\r\\n]"
+          }
+        }
+      }
+    },
+    "target_runtime": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "trading_modes",
+        "engine",
+        "engine_version",
+        "platforms",
+        "capability_contract_digest",
+        "safety_policy_schema",
+        "environment_id"
+      ],
+      "properties": {
+        "trading_modes": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "sandbox",
+              "testnet",
+              "live"
+            ]
+          },
+          "contains": {
+            "const": "live"
+          }
+        },
+        "engine": {
+          "const": "nautilus"
+        },
+        "engine_version": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9.+!_-]{1,64}$",
+          "not": {
+            "pattern": "[\\r\\n]"
+          }
+        },
+        "platforms": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "linux/amd64",
+              "linux/arm64"
+            ]
+          }
+        },
+        "capability_contract_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "not": {
+            "pattern": "[\\r\\n]"
+          }
+        },
+        "safety_policy_schema": {
+          "const": "RunnerAggregateCapPolicyV1"
+        },
+        "environment_id": {
+          "type": "string",
+          "pattern": "^[^ \\t\\r\\n]+$",
+          "not": {
+            "pattern": "[\\r\\n]"
+          }
+        }
+      }
+    }
+  }
+}
