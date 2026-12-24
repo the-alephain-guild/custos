@@ -9919,6 +9919,31 @@ class RunnerStateStore:
                 is not None
             )
 
+    def load_bought_quantities_sync(self, deployment_instance_id: UUID) -> dict[str, Decimal]:
+        """What this deployment bought and has not been seen to sell, by instrument id.
+
+        Kept over a restart, unlike what the engine knows of a spot account."""
+
+        instance = _uuid(deployment_instance_id, "deployment_instance_id")
+        with self._outbox.scoped_connection(instance=instance, write=False) as connection:
+            rows = connection.execute(
+                """
+                SELECT lot.instrument_id, reservation.filled_quantity
+                FROM runner_position_exposure_lot AS lot
+                JOIN order_reservation AS reservation
+                USING (deployment_instance_id, client_order_id)
+                WHERE lot.deployment_instance_id = ? AND lot.side = 'buy'
+                """,
+                (instance,),
+            ).fetchall()
+        bought: dict[str, Decimal] = {}
+        for row in rows:
+            quantity = Decimal(str(row["filled_quantity"]))
+            if quantity > 0:
+                name = str(row["instrument_id"])
+                bought[name] = bought.get(name, Decimal(0)) + quantity
+        return bought
+
     def _load_order_reservation(
         self,
         deployment_instance_id: UUID,

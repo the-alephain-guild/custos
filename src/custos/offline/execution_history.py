@@ -6,6 +6,7 @@ import json
 import re
 import sqlite3
 from contextlib import closing
+from decimal import Decimal
 from pathlib import Path
 from uuid import UUID, uuid5
 
@@ -71,6 +72,37 @@ class OfflineExecutionHistory:
             configuration_digest=trading.digest,
         )
         self._runs[instance_id] = (run, desired_digest, spec.generation)
+
+    def bought(self, instance_id: str) -> dict[str, Decimal]:
+        """What was bought on this deployment's connector and not seen to be sold, by
+        instrument id, over every run this store knows of.
+
+        A sale of coins that were not bought here takes nothing off a later purchase."""
+        run = self._runs[instance_id][0]
+        held: dict[str, Decimal] = {}
+        seen: set[str] = set()
+        with closing(self._connect()) as connection:
+            rows = connection.execute(
+                "SELECT e.event_id, e.payload, r.identity FROM execution_event e "
+                "JOIN execution_run r ON r.run_id=e.run_id "
+                "WHERE e.kind='execution_fill' ORDER BY e.sequence"
+            )
+            for event_id, payload, identity in rows:
+                known = json.loads(identity)
+                if (known["connector"], known["mode"]) != (run.connector, run.mode):
+                    continue
+                if event_id in seen:  # The venue told a later run of it once more.
+                    continue
+                seen.add(event_id)
+                fill = json.loads(payload)
+                quantity = Decimal(fill["quantity"])
+                before = held.get(fill["instrument"], Decimal(0))
+                held[fill["instrument"]] = (
+                    before + quantity
+                    if fill["side"] == "buy"
+                    else max(Decimal(0), before - quantity)
+                )
+        return {name: quantity for name, quantity in held.items() if quantity}
 
     def record(self, instance_id: str, kind: str, data: dict[str, str]) -> None:
         capture = self._runs.get(instance_id)

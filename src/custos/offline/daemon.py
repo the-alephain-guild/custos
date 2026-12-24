@@ -195,6 +195,9 @@ async def run_offline_lane(
             record_history=history.record,
         )
         telemetry.attach(engine)
+        bind_bought = getattr(engine, "bind_bought_quantities", None)
+        if callable(bind_bought):
+            bind_bought(history.bought)
         try:
             await _run_together(
                 reconciler.run(subscription, stop_event),

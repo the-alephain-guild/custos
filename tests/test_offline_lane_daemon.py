@@ -220,6 +220,37 @@ async def test_unsigned_fill_is_durable_before_daemon_telemetry(tmp_path: Path) 
     assert json.loads(history.events[0].payload_json)["venue_trade_id"] == "T-1"
 
 
+async def test_the_engine_can_ask_what_a_deployment_bought(tmp_path: Path) -> None:
+    """After a restart too: the engine then knows no position for the coins on a spot account."""
+    from tests.test_offline_telemetry import OrderFilled, _fill
+
+    answers = []
+    fill = OrderFilled(**{**_fill().fields, "order_side": "BUY"})
+
+    class AskingEngine(_FakeEngine):
+        fills = True
+
+        def add_observation_sinks(self, *, order, position):
+            self.order_sink = order
+
+        def bind_bought_quantities(self, read):
+            self.read = read
+
+        async def deploy(self, spec, credential, artifact):
+            if self.fills:
+                self.order_sink(spec["deployment_instance_id"], fill)
+            answers.append(self.read(spec["deployment_instance_id"]))
+            return await super().deploy(spec, credential, artifact)
+
+    message = OfflineDeploymentMessage.create(
+        tenant_id=TENANT, strategy_id=STRATEGY, spec=_spec()
+    ).to_bytes()
+    await _run(tmp_path, [message], engine=AskingEngine())
+    AskingEngine.fills = False
+    await _run(tmp_path, [message], engine=AskingEngine())
+    assert len(answers) == 2 and answers[0] == answers[1] != {}
+
+
 def test_offline_history_cannot_reinitialize_a_missing_upgraded_store(tmp_path: Path) -> None:
     from custos.core.execution_history import HISTORY_PRODUCER_DDL
     from custos.core.runtime_authority import RuntimeStorageUnavailable

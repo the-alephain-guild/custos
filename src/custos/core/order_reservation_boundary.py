@@ -136,6 +136,13 @@ class NewExposureHeld(OrderGateRefusal):
     """What became of an earlier order is not known: nothing may add exposure until it is."""
 
 
+FALSE_SPOT_SHORT_REFUSAL = "custos_runner_false_spot_short"
+
+
+class FalseSpotShort(OrderGateRefusal):
+    """The engine shows a spot account short: a close would buy back what nobody owes."""
+
+
 class OrderModificationPending(OrderGateRefusal):
     """The order already has an amendment the venue has not answered."""
 
@@ -170,6 +177,11 @@ def _closed_reason(verdict: str) -> str:
     if verdict == "awaiting_release":
         return "awaiting_opening_release"
     return "opening_gate_revoked"
+
+
+def _side(order: Any) -> str:
+    raw = str(getattr(order, "side", "") or getattr(order, "order_side", "")).lower()
+    return raw.rpartition(".")[2]
 
 
 def runner_command_id(command: Any) -> Any:
@@ -452,6 +464,37 @@ class RunnerReservationBoundary:
             _log.warning("runner_account_model_unreadable", error_type=type(error).__name__)
             return "margin"
 
+    def is_spot(self) -> bool:
+        """Whether the account settles as spot: a sale takes only coins that are there."""
+        reader = getattr(self._semantics, "is_spot", None)
+        return reader is not None and reader() is True
+
+    def bought_quantities(self) -> Mapping[str, Decimal]:
+        """What the deployment bought and was not seen to sell, over all its runs."""
+        return self._store.load_bought_quantities_sync(self._runtime_id)
+
+    def false_spot_short(self, instrument_id: Any) -> bool:
+        """Whether the engine shows a short here that a spot account cannot hold."""
+        reader = getattr(self._semantics, "false_spot_short", None)
+        return reader is not None and reader(instrument_id) is True
+
+    def refuse_false_spot_buy(self, instrument_id: Any) -> None:
+        """Turn down a buy that would close the short the engine shows on a spot account.
+
+        The short is a sale of coins the engine did not know the account held, so there is
+        nothing to buy back. A buy that does not call itself a close is the strategy's own
+        decision and is judged as one that adds, like any buy on a spot account."""
+        if self.false_spot_short(instrument_id):
+            raise FalseSpotShort(FALSE_SPOT_SHORT_REFUSAL)
+
+    def _refuse_false_buy_back(self, order: Any) -> None:
+        if (
+            hasattr(self._semantics, "false_spot_short")
+            and bool(order.is_reduce_only)
+            and _side(order) != "sell"
+        ):
+            self.refuse_false_spot_buy(order.instrument_id)
+
     def _claims_for(self, instrument_id: str, *, exclude: str | None = None) -> ReductionClaims:
         """The closes this gate let out on ``instrument_id``, for the capacity rule.
 
@@ -559,6 +602,7 @@ class RunnerReservationBoundary:
             self._unsettled_reductions.pop(client_order_id, None)
 
     def before_submit_order(self, command: Any) -> tuple[_Reservation, ...]:
+        self._refuse_false_buy_back(command.order)
         if self.has_platform_risk_observation and self._has_reservation(
             str(command.order.client_order_id)
         ):
@@ -660,6 +704,8 @@ class RunnerReservationBoundary:
     def before_submit_order_list(self, command: Any) -> tuple[_Reservation, ...]:
         if self._durable_reductions is not None:
             raise RuntimeAuthorityError("local execution does not admit order lists")
+        for order in command.order_list.orders:
+            self._refuse_false_buy_back(order)
         if self._verdicts.current in SUPERSEDED_VERDICTS:
             # Legs are booked one at a time, so a list refused halfway would leave the
             # earlier legs' claims behind. After a later command none is booked at all.
@@ -693,6 +739,7 @@ class RunnerReservationBoundary:
             # Said here rather than arrived at further down. Judging an order the
             # engine does not hold would be judging the caller's description of it.
             raise RuntimeError("modified order is absent from the canonical Nautilus cache")
+        self._refuse_false_buy_back(order)
 
         # Two outcomes of two amendments in flight are not modelled, so one at a time.
         if client_order_id in self._pending_modifications or semantics.order_is_pending_update(

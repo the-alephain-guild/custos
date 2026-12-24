@@ -147,6 +147,7 @@ from custos.engines.nautilus.venues import (
 if TYPE_CHECKING:
     from custos.core.runner_command_intake import VerifiedRunnerCommand
     from custos.core.runner_command_runtime import RunnerCredentialResolverV1
+    from custos.engines.nautilus.spot_close_gate import SpotAccountView
 
 
 class ExternalSourceLineageUnavailable(RuntimeError):
@@ -849,6 +850,17 @@ class NtTradingNodeHost:
         # deployment_instance_id -> the unpriced dust last signed as a runtime log, so
         # the log says when it changes rather than on every valuation it blocks.
         self._signed_unpriced_dust: dict[str, tuple[tuple[str, str, str], ...]] = {}
+        # deployment_instance_id -> the instruments whose impossible short was reported.
+        self._false_spot_shorts_said: dict[str, set[str]] = {}
+        # deployment_instance_id -> the instruments whose coins no position explains, once
+        # reported. A stop or a containment looks this long before it says so: a fill and the
+        # balance it leaves do not arrive together.
+        self._loose_coins_said: dict[str, set[str]] = {}
+        # deployment_instance_id -> what judges its spot account, for a run without a
+        # reservation boundary.
+        self._spot_views: dict[str, SpotAccountView] = {}
+        self._bought_quantities: Callable[[str], Mapping[str, Decimal]] | None = None
+        self._loose_coins_settle_secs = 2.0
         # deployment_instance_id -> the dust read just before its node was released:
         # what a stop leaves behind, asked for once the node is gone.
         self._dust_at_stop: dict[str, list[dict[str, str | None]] | None] = {}
@@ -2282,7 +2294,37 @@ class NtTradingNodeHost:
                 forwarding_failure=forwarding_failure,
                 connector=connector,
             )
+        elif connector is not None:
+            self._install_spot_close_gate(deployment_instance_id, strategy, cache, connector)
         return fact_bridge
+
+    def _install_spot_close_gate(
+        self, deployment_instance_id: str, strategy: Any, cache: Any, connector: str
+    ) -> None:
+        """What a run that books no reservations still has to know of a spot account."""
+        from custos.engines.nautilus.runner_safety import NautilusCachedOrderSemantics
+        from custos.engines.nautilus.spot_close_gate import SpotAccountView, install_spot_close_gate
+        from custos.engines.nautilus.venues import order_gate_account_binding
+
+        account_model, venue = order_gate_account_binding(connector)
+        if account_model != "spot":
+            return
+        read = self._bought_quantities
+        view = SpotAccountView(
+            NautilusCachedOrderSemantics(cache, account_model=account_model, venue=venue),
+            None if read is None else functools.partial(read, deployment_instance_id),
+        )
+        install_spot_close_gate(strategy, view, cache)
+        self._spot_views[deployment_instance_id] = view
+
+    def bind_bought_quantities(self, read: Callable[[str], Mapping[str, Decimal]]) -> None:
+        """Where a lane without a runner store keeps what each deployment bought."""
+        self._bought_quantities = read
+
+    def _spot_judge(self, deployment_instance_id: str) -> Any:
+        return self._runner_safety_boundaries.get(deployment_instance_id) or self._spot_views.get(
+            deployment_instance_id
+        )
 
     def _record_external_source_order_event(
         self, deployment_instance_id: str, authority: EngineLifecycleAuthority, event: Any
@@ -3216,6 +3258,8 @@ class NtTradingNodeHost:
             self._opening_fact_reads.pop(deployment_instance_id, None)
         self._runner_safety_boundaries.pop(deployment_instance_id, None)
         self._cancel_disciplines.pop(deployment_instance_id, None)
+        self._false_spot_shorts_said.pop(deployment_instance_id, None)
+        self._loose_coins_said.pop(deployment_instance_id, None)
         self._signed_unpriced_dust.pop(deployment_instance_id, None)
         self._drop_unsigned_toolkit_difference(deployment_instance_id)
         self._event_forwarding_failures.pop(deployment_instance_id, None)
@@ -3248,6 +3292,9 @@ class NtTradingNodeHost:
         self._retire_opening_observation(deployment_instance_id)
         self._active_nodes.pop(deployment_instance_id, None)
         self._containment_confirmed.discard(deployment_instance_id)
+        self._spot_views.pop(deployment_instance_id, None)
+        self._false_spot_shorts_said.pop(deployment_instance_id, None)
+        self._loose_coins_said.pop(deployment_instance_id, None)
         self._runner_fact_contexts.pop(deployment_instance_id, None)
         self._opening_inventory_providers.pop(deployment_instance_id, None)
         read_entry = self._opening_fact_reads.get(deployment_instance_id)
@@ -3327,11 +3374,15 @@ class NtTradingNodeHost:
         policy: _ShutdownPolicy,
     ) -> None:
         strategies = runtime.strategies
-        reason_code = (
-            self._close_out_of_reach(deployment_instance_id, runtime)
-            if policy.position_policy == "flatten"
-            else None
-        )
+        reason_code = None
+        if policy.position_policy == "flatten":
+            reason_code = self._close_out_of_reach(deployment_instance_id, runtime)
+            if reason_code is None and await self._settled_loose_coins(
+                deployment_instance_id, runtime
+            ):
+                # No position says what to sell, and to withdraw the stops would leave the
+                # coins with nothing.
+                reason_code = "spot_holding_needs_person"
         if reason_code is not None:
             # What is remembered of an earlier flatten stays: this run could place no stop.
             _log.warning(
@@ -3558,11 +3609,19 @@ class NtTradingNodeHost:
         protect the position, then every other plain order; within each group the cache's
         order. So a plain stop claims the position before a take-profit does.
 
+        On a spot account a sale takes only coins that are there, with a position that explains
+        them or without one, as after a restart that did not recognise them. So no stop that
+        sells is withdrawn there, nor any other sale but one that has to make room for a stop;
+        and where the engine shows a short, which cannot be, every buy is.
+
         On an instrument in ``unprotected``, every plain closing order that is not a stop is
         withdrawn as well, to leave room for the stop the strategy has yet to place.
         """
         from custos.core.order_reservation_boundary import ReductionClaims
-        from custos.engines.nautilus.runner_safety import NautilusCachedOrderSemantics
+        from custos.engines.nautilus.runner_safety import (
+            NautilusCachedOrderSemantics,
+            _order_side,
+        )
 
         semantics = NautilusCachedOrderSemantics(runtime.cache)
         boundary = self._runner_safety_boundaries.get(deployment_instance_id)
@@ -3579,6 +3638,7 @@ class NtTradingNodeHost:
             except Exception:  # noqa: BLE001 - judged last; its own judgement says the rest
                 return 2
 
+        spot = self._is_spot(deployment_instance_id)
         kept: dict[str, set[str]] = {}
         risk_increasing = []
         ranked = sorted(enumerate(orders), key=lambda item: (rank(item[1]), item[0]))
@@ -3586,6 +3646,13 @@ class NtTradingNodeHost:
             try:
                 instrument_id = semantics.order_instrument_id(order)
                 ahead = kept.setdefault(instrument_id, set())
+                if spot:
+                    makes_room = instrument_id in unprotected and "STOP" not in str(
+                        order.order_type
+                    )
+                    if _order_side(order) != "sell" or makes_room:
+                        risk_increasing.append(order)
+                    continue
                 if bool(order.is_reduce_only):
                     ahead.add(str(order.client_order_id))
                     continue
@@ -3649,7 +3716,10 @@ class NtTradingNodeHost:
             if declares:
                 self._repair_protection(deployment_instance_id, strategies)
             positions, orders = self._open_venue_state(runtime)
-            held = self._without_dust(deployment_instance_id, runtime, positions)
+            held = self._off(
+                self._false_spot_shorts(deployment_instance_id, runtime, positions),
+                self._without_dust(deployment_instance_id, runtime, positions),
+            )
             unprotected = (
                 self._uncovered_to_protect(deployment_instance_id, runtime, strategies, held)
                 if declares and held
@@ -3677,11 +3747,21 @@ class NtTradingNodeHost:
                     self._warn_protection_unchecked(deployment_instance_id, runtime, held)
                 # Confirmed, also where no stop could be placed for reasons that are certain.
                 self._uncovered_preserves.discard(deployment_instance_id)
-                _log.info(
-                    "nt_shutdown_preserve_confirmed",
-                    deployment_instance_id=deployment_instance_id,
-                    protective_order_count=len(orders),
+                by_position = self._trades_by_position(strategies)
+                loose_coins = await self._settled_loose_coins(
+                    deployment_instance_id, runtime, report=by_position
                 )
+                # Coins no position explains stay as they are, and are never called kept
+                # without a word. To a strategy that trades by the balance they are its own.
+                fields = {
+                    "deployment_instance_id": deployment_instance_id,
+                    "protective_order_count": len(orders),
+                    **({"coins_without_position": loose_coins} if loose_coins else {}),
+                }
+                if loose_coins and by_position:
+                    _log.warning("nt_shutdown_preserve_left_for_a_person", **fields)
+                else:
+                    _log.info("nt_shutdown_preserve_confirmed", **fields)
                 return
             elif runtime.task.done():
                 break
@@ -3703,7 +3783,10 @@ class NtTradingNodeHost:
                     discipline.cancel(canceler, order)
             await asyncio.sleep(self._shutdown_poll_secs)
         positions, orders = self._open_venue_state(runtime)
-        held = self._without_dust(deployment_instance_id, runtime, positions)
+        held = self._off(
+            self._false_spot_shorts(deployment_instance_id, runtime, positions),
+            self._without_dust(deployment_instance_id, runtime, positions),
+        )
         unprotected = (
             self._uncovered_to_protect(deployment_instance_id, runtime, strategies, held)
             if declares and held
@@ -3892,10 +3975,20 @@ class NtTradingNodeHost:
             now = asyncio.get_running_loop().time()
             over = runtime.task.done()
             positions, orders = self._open_venue_state(runtime)
-            positions = self._without_dust(deployment_instance_id, runtime, positions)
+            positions = self._off(
+                self._false_spot_shorts(deployment_instance_id, runtime, positions),
+                self._without_dust(deployment_instance_id, runtime, positions),
+            )
             if over and (positions or orders):
                 raise EngineFlattenUnfinished
             if not positions and not orders:
+                if self._loose_coins(deployment_instance_id, runtime):
+                    # The balance may be behind the fill that sold them. If it is not, the
+                    # time runs out and the account is not called flat.
+                    if over:
+                        raise EngineFlattenUnfinished
+                    await asyncio.sleep(self._shutdown_poll_secs)
+                    continue
                 stable_polls = self._shutdown_stable_polls if over else stable_polls + 1
                 if stable_polls >= self._shutdown_stable_polls:
                     self._log_flatten_confirmed(deployment_instance_id)
@@ -3956,10 +4049,15 @@ class NtTradingNodeHost:
                 last_close_request = now
             await asyncio.sleep(self._shutdown_poll_secs)
         positions, orders = self._open_venue_state(runtime)
-        positions = self._without_dust(deployment_instance_id, runtime, positions)
-        if runtime.task.done() and not positions and not orders:
+        positions = self._off(
+            self._false_spot_shorts(deployment_instance_id, runtime, positions),
+            self._without_dust(deployment_instance_id, runtime, positions),
+        )
+        loose_coins = self._loose_coins(deployment_instance_id, runtime)
+        if runtime.task.done() and not positions and not orders and not loose_coins:
             self._log_flatten_confirmed(deployment_instance_id)
             return
+        self._report_loose_coins(deployment_instance_id, loose_coins)
         _log.error(
             "nt_shutdown_flatten_unconfirmed",
             deployment_instance_id=deployment_instance_id,
@@ -4162,6 +4260,133 @@ class NtTradingNodeHost:
             )
             return None
         return [holding.row() for holding in dust.values()]
+
+    @staticmethod
+    def _trades_by_position(strategies: tuple) -> bool:
+        """Whether a strategy goes by the engine's positions, and so stops buying where they
+        are wrong. One that goes by the account's balance goes on, and needs nobody."""
+        return any(callable(getattr(row, "false_spot_shorts", None)) for row in strategies)
+
+    def _false_spot_shorts(
+        self, deployment_instance_id: str, runtime: _NodeRuntime, positions: list
+    ) -> frozenset[str]:
+        """The instruments of ``positions`` where the engine shows a short that a spot account
+        cannot hold. There is nothing to buy back, so no close is asked for.
+
+        A strategy that trades by position buys nothing there until a person settled it; that
+        is said, and signed, once a run."""
+        judge = getattr(self._spot_judge(deployment_instance_id), "false_spot_short", None)
+        if not callable(judge):
+            return frozenset()
+        shorts = set()
+        for instrument_id in {position.instrument_id for position in positions}:
+            try:
+                if judge(instrument_id) is True:
+                    shorts.add(str(instrument_id))
+            except Exception as exc:  # noqa: BLE001 - the order gate refuses the close as well
+                _log.error(
+                    "nt_false_spot_short_unjudged",
+                    deployment_instance_id=deployment_instance_id,
+                    error_type=type(exc).__name__,
+                )
+        if not self._trades_by_position(runtime.strategies):
+            return frozenset(shorts)
+        said = self._false_spot_shorts_said.setdefault(deployment_instance_id, set())
+        for instrument_id in sorted(shorts - said):
+            said.add(instrument_id)
+            self._ask_for_a_person(
+                deployment_instance_id, "false_spot_short_needs_person", said, instrument_id
+            )
+        return frozenset(shorts)
+
+    def _ask_for_a_person(
+        self,
+        deployment_instance_id: str,
+        message: str,
+        said: set[str],
+        instrument_id: str,
+        **fields: str,
+    ) -> None:
+        """Say, and sign, that a person has to look. Taken out of ``said`` if not signed."""
+        fields = {"instrument_id": instrument_id, "action": "needs_person", **fields}
+        _log.error(f"nt_{message}", deployment_instance_id=deployment_instance_id, **fields)
+        logs = self._runtime_log()
+        context = self._runner_fact_contexts.get(deployment_instance_id)
+        if logs is None or context is None:
+            return
+        authority = context[0].authority
+        try:
+            logs.emit_sync(
+                authority,
+                level="ERROR",
+                component="custos.portfolio",
+                message=message,
+                structured_fields=fields,
+                correlation_id=runner_fact_event_id(authority.stream_key, message, instrument_id),
+            )
+        except Exception as exc:  # noqa: BLE001 - asked again on the next look
+            said.discard(instrument_id)
+            _log.error(
+                "nt_needs_person_fact_failed",
+                deployment_instance_id=deployment_instance_id,
+                error_type=type(exc).__name__,
+            )
+
+    def _is_spot(self, deployment_instance_id: str) -> bool:
+        asked = getattr(self._spot_judge(deployment_instance_id), "is_spot", None)
+        return callable(asked) and asked() is True
+
+    def _loose_coins(self, deployment_instance_id: str, runtime: _NodeRuntime) -> dict[str, str]:
+        """The coins of this deployment that no position of the engine shows, by instrument.
+
+        After a restart the engine does not know the coins a spot account has, so that it
+        shows no position does not say that nothing is held. What does is the balance the
+        venue reports, up to what this deployment is recorded to have bought: other coins of
+        the account are none of its business. What cannot be read may hide any."""
+        if not self._is_spot(deployment_instance_id):
+            return {}
+        try:
+            bought = self._spot_judge(deployment_instance_id).bought_quantities()
+            found = self._portfolio_snapshot_provider.coins_without_position(runtime, bought)
+        except Exception as exc:  # noqa: BLE001 - not read is not empty
+            _log.error(
+                "nt_spot_holding_unread",
+                deployment_instance_id=deployment_instance_id,
+                error_type=type(exc).__name__,
+            )
+            return {"": "unread"}
+        return {name: format(quantity, "f") for name, quantity in found.items()}
+
+    async def _settled_loose_coins(
+        self, deployment_instance_id: str, runtime: _NodeRuntime, *, report: bool = True
+    ) -> dict[str, str]:
+        """:meth:`_loose_coins`, once a fill and its balance have had time to agree. What is
+        still there then is reported, if ``report`` says so."""
+        loop = asyncio.get_running_loop()
+        ends = loop.time() + self._loose_coins_settle_secs
+        while found := self._loose_coins(deployment_instance_id, runtime):
+            if loop.time() >= ends or runtime.task.done():
+                if report:
+                    self._report_loose_coins(deployment_instance_id, found)
+                break
+            await asyncio.sleep(self._shutdown_poll_secs)
+        return found
+
+    def _report_loose_coins(self, deployment_instance_id: str, found: Mapping[str, str]) -> None:
+        said = self._loose_coins_said.setdefault(deployment_instance_id, set())
+        for instrument_id in sorted(found.keys() - said):
+            said.add(instrument_id)
+            self._ask_for_a_person(
+                deployment_instance_id,
+                "spot_holding_needs_person",
+                said,
+                instrument_id,
+                quantity=found[instrument_id],
+            )
+
+    @staticmethod
+    def _off(instrument_ids: frozenset[str], positions: list) -> list:
+        return [p for p in positions if str(p.instrument_id) not in instrument_ids]
 
     def _without_dust(self, deployment_instance_id: str, runtime: _NodeRuntime, positions: list):
         """The positions an order could still close: dust counts as flat.
@@ -4930,10 +5155,13 @@ class NtTradingNodeHost:
         # the position's own protection, which containment wants kept.
         working = self._cancel_risk_increasing_orders(deployment_instance_id, runtime, reason)
         held = list(runtime.cache.positions_open())
-        closable = self._without_dust(deployment_instance_id, runtime, held)
+        closable = self._off(
+            self._false_spot_shorts(deployment_instance_id, runtime, held),
+            self._without_dust(deployment_instance_id, runtime, held),
+        )
         instrument_ids = {position.instrument_id for position in closable}
         if not instrument_ids:
-            if working or held:
+            if working or held or self._loose_coins(deployment_instance_id, runtime):
                 # Nothing to close, but something that could reopen, or dust no order
                 # can take. The cancel above was a request like any other, and the
                 # dust is what reconciliation delivered; confirm against both.
@@ -5018,6 +5246,7 @@ class NtTradingNodeHost:
         """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._containment_confirm_secs
+        settles = loop.time() + self._loose_coins_settle_secs
         last_request = loop.time()
         positions: list = []
         risk_increasing: list = []
@@ -5038,11 +5267,23 @@ class NtTradingNodeHost:
                     error_type=type(exc).__name__,
                 )
                 return
-            positions = self._without_dust(deployment_instance_id, runtime, positions)
+            false_spot_shorts = self._false_spot_shorts(deployment_instance_id, runtime, positions)
+            positions = self._off(
+                false_spot_shorts, self._without_dust(deployment_instance_id, runtime, positions)
+            )
             risk_increasing = (
                 self._risk_increasing_orders(deployment_instance_id, runtime, resting) + on_the_way
             )
             if not positions and not risk_increasing:
+                loose_coins = self._loose_coins(deployment_instance_id, runtime)
+                said = self._loose_coins_said.get(deployment_instance_id, set())
+                if loose_coins and not loose_coins.keys() <= said and loop.time() < settles:
+                    await asyncio.sleep(self._shutdown_poll_secs)
+                    continue
+                self._report_loose_coins(deployment_instance_id, loose_coins)
+                if loose_coins:
+                    # Nothing is left to ask for, and it is not clear: a person was asked for.
+                    return
                 self._containment_confirmed.add(deployment_instance_id)
                 _log.info(
                     "nt_containment_confirmed",
@@ -5219,7 +5460,10 @@ class NtTradingNodeHost:
         # What the cache holds open, dust included, whatever the valuation made of it:
         # a status that could not be valued must not report the account as empty.
         try:
-            position_count = len(runtime.cache.positions_open())
+            positions = list(runtime.cache.positions_open())
+            position_count = len(positions)
+            # Asked for at every look, so that a person hears of it before a breaker trips.
+            self._false_spot_shorts(deployment_instance_id, runtime, positions)
         except AttributeError:
             position_count = len(snapshot.positions)
         if forwarding_failure is not None:

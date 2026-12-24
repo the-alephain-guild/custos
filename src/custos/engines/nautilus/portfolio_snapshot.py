@@ -15,7 +15,7 @@ prices it, while a signed valuation cannot leave out an asset without being wron
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -282,6 +282,44 @@ class NautilusPortfolioSnapshotProvider:
         cache = runtime.cache
         holdings = self._position_dust(cache, tuple(cache.positions_open()), every_venue=True)
         return frozenset(holding.instrument_id for holding in holdings)
+
+    def coins_without_position(
+        self, runtime: Any, bought: Mapping[str, Decimal]
+    ) -> dict[str, Decimal]:
+        """Of the coins this deployment ``bought``, by instrument id, what the cash account
+        still has and no open position shows.
+
+        The account may hold more of a coin than the deployment ever bought. That is not its
+        business and is left out, and so is an amount no order could sell. Raises where the
+        account or a pair cannot be read."""
+        cache = runtime.cache
+        held: dict[str, Decimal] = {}
+        for position in cache.positions_open():
+            if position.is_long:
+                name = str(position.instrument_id)
+                held[name] = held.get(name, Decimal(0)) + _decimal(position.quantity)
+        ids = {str(instrument_id): instrument_id for instrument_id in cache.instrument_ids()}
+        coins: dict[str, list[str]] = {}
+        for name in sorted(bought):
+            coin = str(cache.instrument(ids[name]).base_currency).upper()
+            coins.setdefault(coin, []).append(name)
+        found: dict[str, Decimal] = {}
+        for names in coins.values():
+            instrument_id = ids[names[0]]
+            instrument = cache.instrument(instrument_id)
+            if cache.account_for_venue(instrument_id.venue) is None:
+                raise ValueError("the cash account cannot be read")
+            # A coin the account does not list is one it has none of.
+            balance = _base_balance(cache, instrument_id, instrument) or Decimal(0)
+            owned = sum((bought[name] for name in names), Decimal(0))
+            shown = sum((held.get(name, Decimal(0)) for name in names), Decimal(0))
+            loose = min(balance, owned) - shown
+            price = self._price(cache, instrument_id)
+            if loose > 0 and not below_tradable_minimum(
+                loose, _tradable_minimum(instrument), None if price is None else _decimal(price)
+            ):
+                found[names[0]] = loose
+        return found
 
     def _dust_exempt(self, venue: object) -> bool:
         return self._dust_counts_as_flat is not None and self._dust_counts_as_flat(str(venue))

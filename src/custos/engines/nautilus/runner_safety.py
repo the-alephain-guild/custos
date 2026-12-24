@@ -373,17 +373,47 @@ class NautilusCachedOrderSemantics:
         wherever the cache can be read."""
         if self._account_model != "spot":
             return "margin"
+        observed, is_cash = self._cache_account_type()
+        if is_cash:
+            return "spot"
+        self._report_account_model_differs(observed)
+        return "margin"
+
+    def _cache_account_type(self) -> tuple[Any, bool | None]:
+        """The type of the venue's account in the cache, and whether that is cash; ``None``
+        where the cache has no account or cannot say."""
         try:
             from nautilus_trader.model import AccountType, Venue
 
             account = self._cache.account_for_venue(Venue(str(self._venue)))
-            observed = None if account is None else account.account_type
-            if observed == AccountType.CASH:
-                return "spot"
+            if account is None:
+                return None, None
+            return account.account_type, account.account_type == AccountType.CASH
         except Exception:  # noqa: BLE001 - an unreadable account is never cash
-            observed = "unavailable"
-        self._report_account_model_differs(observed)
-        return "margin"
+            return "unavailable", None
+
+    def false_spot_short(self, instrument_id: Any) -> bool:
+        """Whether the cache shows a short on this instrument that the account cannot hold.
+
+        A cash account sells only what it has. The engine books a short there when a sale
+        fills that it had no position for, as after a restart that did not recognise the
+        coins."""
+        return (
+            self._account_model == "spot"
+            and any(
+                bool(position.is_short)
+                for position in self._cache.positions_open(instrument_id=instrument_id)
+            )
+            and self.is_spot()
+        )
+
+    def is_spot(self) -> bool:
+        """Whether a sale here can only take coins the account has.
+
+        Unlike :meth:`effective_account_model`, an account the cache cannot show is taken
+        for the cash account the connector says it is: what is asked with this is whether a
+        buy may go out and whether a sale may stay."""
+        return self._account_model == "spot" and self._cache_account_type()[1] is not False
 
     def _report_account_model_differs(self, observed: Any) -> None:
         text = "unavailable" if observed is None else str(observed)
@@ -465,6 +495,8 @@ class NautilusCachedOrderSemantics:
         """Whether a plain order of ``quantity`` fits in the room the others leave."""
         if self.order_is_reduce_only(order):
             return True
+        if _order_side(order) == "buy" and self.is_spot():
+            return False  # Whatever short the engine shows, coins are added.
         if bool(order.is_quote_quantity):
             return False
         positions = tuple(self._cache.positions_open(instrument_id=order.instrument_id))
@@ -663,6 +695,8 @@ class NautilusCachedOrderSemantics:
         if bool(order.is_reduce_only):
             return True
         if bool(order.is_quote_quantity):
+            return False
+        if _order_side(order) == "buy" and self.is_spot():
             return False
         positions = tuple(self._cache.positions_open(instrument_id=order.instrument_id))
         if len(positions) != 1:
@@ -1243,7 +1277,16 @@ class RunnerSafetyOrderGate:
         """Let a reduce-only native close out, and see whether the cache now shows it.
 
         Its order never passes ``submit_order``, so it is counted by the cache alone; if
-        the cache cannot show it, the room on that instrument stays unprovable."""
+        the cache cannot show it, the room on that instrument stays unprovable. One that
+        would buy back a short a spot account cannot hold does not go out."""
+        if instrument_id is not None:
+            try:
+                self._boundary.refuse_false_spot_buy(instrument_id)
+            except Exception as exc:  # noqa: BLE001 - a short that cannot be judged stays
+                reason = self._reservation_refusal_reason(exc)
+                _log.warning("runner_native_close_refused", reason_code=reason)
+                self._report(OrderRefusal("", str(instrument_id), "buy", reason))
+                return None
         before = (
             self._boundary.native_close_snapshot(instrument_id)
             if instrument_id is not None
