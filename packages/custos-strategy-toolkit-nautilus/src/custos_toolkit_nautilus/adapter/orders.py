@@ -53,6 +53,9 @@ class OrderTracker:
     _close_order_ids: list[ClientOrderId] = field(default_factory=list, repr=False)
     _exchange_sl_order_ids: list[ClientOrderId] = field(default_factory=list, repr=False)
     _protection_quantities: dict[ClientOrderId, Decimal] = field(default_factory=dict, repr=False)
+    # Protective orders whose submission raised while the cache could not be read: they
+    # may have left, and are judged again once the cache can say whether it holds them.
+    _submission_unknown: set[ClientOrderId] = field(default_factory=set, repr=False)
     _entry_order_id: ClientOrderId | None = field(default=None, repr=False)
     # Direction of the pending entry order: 1 = long, -1 = short, 0 = none. Lets callers
     # tell a trend-aligned pending entry from a stale opposite one.
@@ -85,8 +88,16 @@ class OrderTracker:
     # Set only on positive evidence that the venue refused reduce-only itself, and only
     # this may drop reduce_only from the next close. Cleared on a confirmed close.
     _reduce_only_refused: bool = field(default=False, repr=False)
+    # The lifecycle the refusal was recorded in (see ``observe_position``): a refusal is
+    # the evidence of the position it was recorded for and of no later one.
+    _reduce_only_refused_in: int | None = field(default=None, repr=False)
     # The plain close is one attempt per position, so this records that it was spent.
     _plain_close_submitted: bool = field(default=False, repr=False)
+    # When the position now held began, on the strategy's clock; None before one is seen.
+    # A netting position closed and opened again keeps its id, and only its ts_opened
+    # changes; an add changes neither.
+    _lifecycle_start_ns: int | None = field(default=None, repr=False)
+    _lifecycle_opened_ns: int | None = field(default=None, repr=False)
 
     @staticmethod
     def _protection_quantity(quantity: Quantity | Decimal | None) -> Decimal:
@@ -254,6 +265,7 @@ class OrderTracker:
         self._close_order_ids = []
         self._exchange_sl_order_ids = []
         self._protection_quantities = {}
+        self._submission_unknown = set()
         self._closing_deadline_ns = 0
 
     # Full-close in-flight / cooldown gate.
@@ -296,24 +308,57 @@ class OrderTracker:
         """
         self._close_reject_count = 0
         self._reduce_only_refused = False
+        self._reduce_only_refused_in = None
         self._plain_close_submitted = False
+
+    # The position's lifecycle: from no position (or the other side) to one, until it is
+    # confirmed closed.
+
+    def observe_position(self, ts_opened: int | None, now_ns: int) -> None:
+        """What the cache holds now: the open position's ``ts_opened``, or None for none.
+
+        A position seen for the first time, or with another ``ts_opened`` than the last
+        one seen (a flip, or a netting position closed and opened again), begins a new
+        lifecycle at ``now_ns``. An add changes nothing. Nothing else is reset here: the
+        one plain close attempt stays spent until the position is confirmed closed.
+        """
+        if ts_opened is None:
+            self._lifecycle_opened_ns = None
+            return
+        if ts_opened != self._lifecycle_opened_ns:
+            self._lifecycle_opened_ns = ts_opened
+            self._lifecycle_start_ns = now_ns
+
+    @property
+    def lifecycle_start_ns(self) -> int | None:
+        """When the position now held began; None before one was seen."""
+        return self._lifecycle_start_ns
 
     # Escape hatch for a venue that refuses reduce-only on a position that is really
     # there. Kept separate from the reject count above, because that count also rises on
     # rejections whose reason is unknown, and an unknown reason is not evidence.
 
     def record_reduce_only_refusal(self) -> None:
-        """Record that the venue specifically refused the reduce-only form."""
+        """Record that the venue specifically refused the reduce-only form, for the
+        position whose lifecycle is current."""
         self._reduce_only_refused = True
+        self._reduce_only_refused_in = self._lifecycle_start_ns
 
     @property
     def reduce_only_refused(self) -> bool:
-        """Whether reduce-only was refused for the position currently open."""
-        return self._reduce_only_refused
+        """Whether reduce-only was refused for the position currently open: a refusal
+        recorded in an earlier lifecycle is not evidence about this one."""
+        return self._reduce_only_refused and (
+            self._reduce_only_refused_in == self._lifecycle_start_ns
+        )
 
     def mark_plain_close_submitted(self) -> None:
         """Record that the one permitted plain close order has gone out."""
         self._plain_close_submitted = True
+
+    def plain_close_withheld(self) -> None:
+        """The plain close never left the process, so the one attempt is still there."""
+        self._plain_close_submitted = False
 
     @property
     def plain_close_submitted(self) -> bool:
@@ -342,8 +387,22 @@ class OrderTracker:
         if order_id in self._exchange_sl_order_ids:
             self._exchange_sl_order_ids.remove(order_id)
         self._protection_quantities.pop(order_id, None)
+        self._submission_unknown.discard(order_id)
         if self._entry_order_id is not None and self._entry_order_id == order_id:
             self.clear_entry_order()
+
+    def mark_submission_unknown(self, order_id: ClientOrderId) -> None:
+        """The submission of a tracked protective order raised, and whether it left could
+        not be read: it stays tracked until the cache can say."""
+        self._submission_unknown.add(order_id)
+
+    def submission_unknown(self, order_id: ClientOrderId) -> bool:
+        """Whether it is still to be judged if ``order_id`` left."""
+        return order_id in self._submission_unknown
+
+    def submission_judged(self, order_id: ClientOrderId) -> None:
+        """The cache holds ``order_id``: it left, or may have, and counts as any other."""
+        self._submission_unknown.discard(order_id)
 
     @property
     def sl_order_id(self) -> ClientOrderId | None:
@@ -629,6 +688,7 @@ class StopLossSubmitter:
         quantity: Quantity | Decimal,
         stop_price: Decimal,
         tags: list[str] | None = None,
+        client_order_id: ClientOrderId | None = None,
     ) -> Order | None:
         """Build a protective stop-market order at a given (pre-computed) stop price.
 
@@ -646,6 +706,8 @@ class StopLossSubmitter:
             quantity: Stop quantity (usually position.quantity)
             stop_price: Pre-computed trigger price (not yet aligned)
             tags: Pass-through signal_id tag
+            client_order_id: The order's id when the caller names it; else the
+                factory's next one
 
         Returns:
             Stop market order; None when the instrument is missing.
@@ -669,6 +731,7 @@ class StopLossSubmitter:
             time_in_force=TimeInForce.GTC,
             reduce_only=read_order_form(self._cache, instrument_id, self._log.warning).reduce_only,
             tags=tags,
+            client_order_id=client_order_id,
         )
 
 

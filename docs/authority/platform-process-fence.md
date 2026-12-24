@@ -111,6 +111,18 @@ recomputes its subject-bound fingerprint. A stopped, paused, replaced or corrupt
 desired cannot supply the former context. This read relies on the durable
 authenticated intake record; it is not a new public-key verification API.
 
+One exception serves the order gate alone. After a newer signed command for the
+same instance and the same spec id/digest is recorded, and until it takes effect,
+`PlatformProcessLease.retiring_dispatch_control` lets the original lease hold one
+order action of the node being retired: a cancel or an order that only reduces.
+It keeps the context the lease was claimed with
+(`RunnerStateStore.retiring_snapshot_on_control`), proves that the newer command
+keeps the spec and has not been applied, and checks owner, epoch, claim, account
+alias heads and lock files exactly as the ordinary hold does, before and after the
+action. `assert_current` and `checkpoint` stay strict and still fail, and so does
+the ordinary `dispatch_control`. The exception ends once the newer command or a
+later one is applied, or a newer command names another spec.
+
 ## Claim, checkpoint, and cleanup
 
 `register_store` accepts the concrete `RunnerStateStore`; caller-provided
@@ -163,7 +175,10 @@ A consistent rollback of all trusted state after every process exits is likewise
 outside this machine-local protocol. These limits are explicit and must not be
 described as complete rollback detection or economic recovery.
 
-The existing opening gate remains `awaiting_release` or `revoked`. Native queue,
-spawn and rate-limit boundaries, pause/resume account continuity, actual economic
-restart recovery, signed release intake and atomic acknowledgment remain required
-separate implementation and acceptance work.
+The opening gate stores only `awaiting_release` or `revoked`. A process is released
+by a permission bound to its lease owner and epoch, committed together with the
+signed acknowledgement; see the
+[Nautilus host contract](nautilus-host-contract.md#signed-opening-preparation). A
+recovered process has a new owner and starts unreleased. Native queue, spawn and
+rate-limit boundaries, pause/resume account continuity and actual economic restart
+recovery remain required separate implementation and acceptance work.

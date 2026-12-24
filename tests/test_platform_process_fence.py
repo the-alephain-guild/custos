@@ -923,3 +923,141 @@ async def test_opening_control_reuses_the_writer_and_rejects_retired_process(tmp
     finally:
         lease.close()
         registry.close()
+
+
+# A released node retiring under a later command still proves its whole lease.
+
+from tests._retiring_order_gate import (  # noqa: E402
+    Cache,
+    boundary_for,
+    order_gate,
+    record,
+    release,
+    signed_successor,
+)
+from tests.test_opening_release_ack_transaction import opening as opening  # noqa: E402
+
+
+def _drop_guards(connection, table):
+    for (name,) in connection.execute(
+        "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name=? AND sql LIKE '%BEFORE%'",
+        (table,),
+    ).fetchall():
+        connection.execute(f"DROP TRIGGER {name}")
+
+
+def _registry_write(registry, table, statement):
+    """Damage a registry row past its guards, then put the guards back as they were."""
+    connection = sqlite3.connect(registry.binding.authority_root / "registry.sqlite3")
+    try:
+        guards = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND tbl_name=? "
+            "AND sql LIKE '%BEFORE%'",
+            (table,),
+        ).fetchall()
+        _drop_guards(connection, table)
+        connection.execute(statement)
+        for (sql,) in guards:
+            connection.execute(sql)
+        connection.commit()
+    finally:
+        connection.close()
+
+
+# Each damage returns how to undo it, so the fixture can still retire the owner.
+
+
+def _closed(_store, _registry, lease):
+    lease.close()
+    return lambda: None
+
+
+def _head_moved(store, _registry, lease):
+    def point(owner):
+        with store._outbox._connect() as connection:
+            connection.execute("PRAGMA foreign_keys=OFF")
+            guards = connection.execute(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' "
+                "AND tbl_name='platform_process_heads' AND sql LIKE '%BEFORE%'"
+            ).fetchall()
+            _drop_guards(connection, "platform_process_heads")
+            connection.execute(f"UPDATE platform_process_heads SET owner_id='{owner}'")
+            for (sql,) in guards:
+                connection.execute(sql)
+
+    point(uuid4())
+    return lambda: point(lease.owner_id)
+
+
+def _wrong_epoch(_store, _registry, lease):
+    lease._process_epoch += 1
+
+    def undo():
+        lease._process_epoch -= 1
+
+    return undo
+
+
+def _claim_retired(_store, registry, _lease):
+    _registry_write(
+        registry, "platform_process_claims", "UPDATE platform_process_claims SET phase='retired'"
+    )
+    return lambda: _registry_write(
+        registry,
+        "platform_process_claims",
+        "UPDATE platform_process_claims SET phase='claimed_closed'",
+    )
+
+
+def _alias_taken(_store, registry, lease):
+    _registry_write(
+        registry, "platform_alias_heads", f"UPDATE platform_alias_heads SET owner_id='{uuid4()}'"
+    )
+    return lambda: _registry_write(
+        registry,
+        "platform_alias_heads",
+        f"UPDATE platform_alias_heads SET owner_id='{lease.owner_id}'",
+    )
+
+
+def _lock_replaced(_store, registry, lease):
+    (alias, _descriptor), *_ = lease._locks
+    path = registry.binding.authority_root / "locks" / (alias.digest + ".lock")
+    saved = path.with_name(path.name + ".saved")
+    path.rename(saved)
+    path.write_bytes(b"")
+    path.chmod(saved.stat().st_mode & 0o777)
+    return lambda: saved.replace(path)
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [_closed, _head_moved, _wrong_epoch, _claim_retired, _alias_taken, _lock_replaced],
+)
+async def test_a_retiring_node_needs_its_whole_lease_to_cancel(opening, damage):
+    store, registry, lease, gate, *_ = opening
+    await release(opening)
+    boundary = boundary_for(store, gate, Cache())
+    refusals: list = []
+    gate_for_orders = order_gate(boundary, refusals)
+    await record(store, signed_successor(2, "stopped"))
+    with boundary.dispatch_control() as verdict:
+        assert verdict == "superseded_released", "precondition: untouched, the node retires"
+    undo = damage(store, registry, lease)
+    try:
+        sent: list = []
+        gate_for_orders.cancel(sent.append, "resting-entry")
+        assert sent == []
+        assert boundary.close_refusal() == "execution_control_unavailable"
+    finally:
+        undo()
+
+
+async def test_a_newer_command_still_fails_the_strict_lease_checks(opening):
+    store, _, lease, _, *_ = opening
+    await release(opening)
+    await record(store, signed_successor(2, "stopped"))
+    with pytest.raises(PlatformFenceError):
+        lease.assert_current()
+    with pytest.raises(PlatformFenceError):
+        lease.checkpoint()

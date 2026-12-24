@@ -16,14 +16,17 @@ from custos_toolkit.position.tracker import PositionTracker
 from custos_toolkit.risk.orders import OrderPriceCalculator
 from custos_toolkit_nautilus.adapter.config import TickMonitoringConfig
 from custos_toolkit_nautilus.adapter.coordinators import (
+    CheckpointKeeper,
     ExecutionCoordinator,
     PairContextCoordinator,
 )
+from custos_toolkit_nautilus.adapter.coordinators.shutdown_repair import ShutdownRepair
 from custos_toolkit_nautilus.adapter.orders import (
     OrderTracker,
     StopLossSubmitter,
     TakeProfitSubmitter,
 )
+from custos_toolkit_nautilus.adapter.protective_slots import ProtectiveSlots
 from custos_toolkit_nautilus.adapter.sltp_mode import SLTPMode
 from custos_toolkit_nautilus.adapter.tick_monitor import TickMonitorManager
 from nautilus_trader.model import (
@@ -82,6 +85,8 @@ class Harness:
             is_closed=False,
             side="LONG",
             instrument_id=self.instrument.id,
+            ts_opened=0,
+            strategy_id=StrategyId("Harness-000"),
         )
         self.positions = [self.position]
         self.orders: dict[str, NS] = {}
@@ -93,8 +98,13 @@ class Harness:
         self.bars: list[NS] = [NS(close=Decimal("105"))]
         self.cache = NS(
             instrument=lambda _: self.instrument,
-            positions_open=lambda **kw: self.positions,
-            orders_open=lambda **kw: [o for o in self.orders.values() if o.is_open],
+            positions_open=lambda instrument_id=None, **kw: self.of(instrument_id, self.positions),
+            orders_open=lambda instrument_id=None, **kw: self.of(
+                instrument_id, [o for o in self.orders.values() if o.is_open]
+            ),
+            # In flight to the venue or held by the emulator: none unless a test says so.
+            orders_inflight=lambda **kw: [],
+            orders_emulated=lambda **kw: [],
             order=lambda oid: self.orders.get(oid),
             # Newest first, the way the real cache stores them: NautilusTrader's
             # add_bar does push_front, and its own docs say "Index 0 is the most
@@ -111,6 +121,8 @@ class Harness:
         self.clock = NS(timestamp_ns=lambda: self.now_ns)
         self.strategy_id = StrategyId("Harness-000")
         self._mode = mode
+        # What the runner's prepare_shutdown declared, if anything.
+        self._shutdown_position_policy: str | None = None
         self._order_signal_map: dict[str, str] = {}
         self._capital_allocator = None
         self._risk_controller = MagicMock()
@@ -132,6 +144,7 @@ class Harness:
             instrument_id=self.instrument.id,
             bar_type="fixture",
             order_tracker=OrderTracker(),
+            protective_slots=ProtectiveSlots(),
             position_tracker=tracker,
             tick_monitor=monitor,
             indicators={"atr": NS(initialized=True, value=Decimal("2"))},
@@ -161,20 +174,42 @@ class Harness:
 
         self._sltp_coordinator = SLTPCoordinator(self)
         self._pair_context_coordinator = PairContextCoordinator(self)
+        # Inactive until a test opens it on a directory: nothing is written.
+        self._checkpoint = CheckpointKeeper(self)
         self.pause = MagicMock()
+        self.lift_block = MagicMock()
         self.on_trade_closed = MagicMock()
+        self._shutdown_repair = ShutdownRepair(self)
+        # The position began before any order a test builds (their ts_init is 0), so a
+        # refusal of one of its closes is evidence about it.
+        self.ctx.order_tracker.observe_position(self.position.ts_opened, -1)
+
+    def rests_exchange_protection(self) -> bool:
+        return self._mode is not SLTPMode.TICK
+
+    def of(self, instrument_id: object, found: list[NS]) -> list[NS]:
+        """Those of ``found`` that are ``instrument_id``'s. With one instrument traded
+        everything is its own, whatever a test made of the instrument meanwhile."""
+        if instrument_id is None or len(self._contexts) == 1:
+            return found
+        return [each for each in found if each.instrument_id == instrument_id]
 
     def order(self, kind, **kw) -> NS:
-        oid = f"O-{len(self.orders) + 1}"
+        oid = kw.get("client_order_id") or f"O-{len(self.orders) + 1}"
         order = NS(
             client_order_id=oid,
             strategy_id=self.strategy_id,
+            instrument_id=kw.get("instrument_id", self.instrument.id),
             order_type=kind,
             quantity=kw["quantity"],
             side=kw["order_side"],
             is_reduce_only=kw.get("reduce_only", False),
             is_open=True,
             is_closed=False,
+            is_pending_cancel=False,
+            is_pending_update=False,
+            is_quote_quantity=False,
+            leaves_qty=kw["quantity"],
             ts_init=0,
             trigger_price=kw.get("trigger_price"),
             price=kw.get("price"),
@@ -193,10 +228,13 @@ class Harness:
             reduce_only=False,
         )
 
+    def _exit_order_built(self, order) -> None:
+        self._checkpoint.exit_built(order)
+
     def submit_order(self, order) -> None:
         self.sent.append(order)
 
-    def cancel_order(self, order) -> None:
+    def cancel_order(self, order, *_args) -> None:
         self.cancelled.append(order.client_order_id)
 
     def cancel_all_orders(self, *args) -> None:

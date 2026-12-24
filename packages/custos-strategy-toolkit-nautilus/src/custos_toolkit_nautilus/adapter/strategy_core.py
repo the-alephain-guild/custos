@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, cast
 
 from nautilus_trader.model import (
     Bar,
@@ -196,6 +196,39 @@ def decide_order_form(*, cash_account: bool | None, attempt: CloseAttempt) -> Or
     return OrderForm(reduce_only=True, submitted=False, spends_hatch=False)
 
 
+class ClosePlan(NamedTuple):
+    """What a close of one position would be, and the evidence it was decided on."""
+
+    tracker: "OrderTracker | None"
+    cash_account: bool | None
+    attempt: CloseAttempt
+    form: OrderForm
+
+
+def plan_close(strategy: Any, position: Any, *, warn: Callable[[str], None]) -> ClosePlan:
+    """What ``strategy``'s close of ``position`` would be now, by the evidence it holds:
+    the venue's refusals the instrument's tracker recorded (``order_tracker_for``) and the
+    account. Reads only; ``warn`` is told what could not be read."""
+    try:
+        tracker = strategy.order_tracker_for(position.instrument_id)
+    except Exception as exc:
+        # No readable evidence is no evidence, and no evidence means the protective
+        # form. This close runs on shutdown and containment paths that must not raise.
+        warn(f"close fallback: could not read order state: error_type={type(exc).__name__}")
+        tracker = None
+    cash_account = read_cash_account(strategy.cache, position.instrument_id, warn)
+    attempt = plan_close_attempt(
+        reduce_only_refused=bool(tracker is not None and tracker.reduce_only_refused),
+        plain_close_submitted=bool(tracker is not None and tracker.plain_close_submitted),
+    )
+    return ClosePlan(
+        tracker,
+        cash_account,
+        attempt,
+        decide_order_form(cash_account=cash_account, attempt=attempt),
+    )
+
+
 def read_order_form(
     cache: "Cache", instrument_id: InstrumentId, warn: Callable[[str], None]
 ) -> OrderForm:
@@ -228,9 +261,7 @@ def build_close_order(
     )
 
 
-def order_only_reduces(
-    order: "Order", *, cash_account: bool | None, strategy_id: object
-) -> bool:
+def order_only_reduces(order: "Order", *, cash_account: bool | None, strategy_id: object) -> bool:
     """Whether a working order can only take exposure away, by what the venue records.
 
     This is the evidence that survives a restart, when the order tracker is empty. On
@@ -244,6 +275,59 @@ def order_only_reduces(
     return (
         cash_account is True and order.side == OrderSide.SELL and order.strategy_id == strategy_id
     )
+
+
+class BlockReason(Enum):
+    """Why new risk is paused.
+
+    ``MANUAL`` is an operator's ``pause()`` or a prepared shutdown. ``REJECTIONS`` is
+    an instrument whose protective or closing orders the venue kept refusing.
+    ``UNRECLAIMED`` is an instrument whose slot stops could not be taken back after a
+    restart. ``QUARANTINED`` is an instrument whose slot state failed closed in the
+    checkpoint; it is the one reason kept across a restart. ``PERSISTENCE_UNAVAILABLE``
+    is a checkpoint that could not be written.
+    """
+
+    MANUAL = "manual"
+    REJECTIONS = "rejections"
+    UNRECLAIMED = "unreclaimed"
+    QUARANTINED = "quarantined"
+    PERSISTENCE_UNAVAILABLE = "persistence_unavailable"
+
+
+# What ``resume()`` lifts: what lifted a pause before reasons were kept apart.
+_RESUMABLE = frozenset({BlockReason.MANUAL, BlockReason.REJECTIONS, BlockReason.UNRECLAIMED})
+
+
+class BlockReasons:
+    """The reasons new risk is paused, each for an instrument or for the whole strategy.
+
+    The strategy is paused while any reason is active. Lifting a reason lifts it only
+    for the instrument it names, so one instrument's recovery does not lift another's.
+    """
+
+    def __init__(self) -> None:
+        self._active: dict[tuple[BlockReason, str | None], str] = {}
+
+    def add(
+        self, reason: BlockReason, instrument_id: object | None = None, detail: str = ""
+    ) -> None:
+        key = (reason, None if instrument_id is None else str(instrument_id))
+        self._active.setdefault(key, detail)
+
+    def discard(self, reason: BlockReason, instrument_id: object | None = None) -> None:
+        self._active.pop((reason, None if instrument_id is None else str(instrument_id)), None)
+
+    def clear_resumable(self) -> None:
+        """Lift what ``resume()`` lifts; a quarantine and an unwritable checkpoint stay."""
+        for key in [k for k in self._active if k[0] in _RESUMABLE]:
+            del self._active[key]
+
+    def active(self) -> frozenset[tuple[BlockReason, str | None]]:
+        return frozenset(self._active)
+
+    def __bool__(self) -> bool:
+        return bool(self._active)
 
 
 def _instrument_for_record(cache: Any, order: Any, order_id: Any) -> Any:
@@ -426,7 +510,7 @@ class NautilusStrategyCore(Strategy, ABC):
 
     def __init__(self, config: StrategyConfig) -> None:
         super().__init__(config)
-        self._paused: bool = False
+        self._block_reasons = BlockReasons()
         self._shutdown_position_policy: str | None = None
         self._ready: bool = False
         self._ready_file: str = os.environ.get("STRATEGY_READY_FILE", "/tmp/strategy_ready")
@@ -435,14 +519,39 @@ class NautilusStrategyCore(Strategy, ABC):
 
     @property
     def is_paused(self) -> bool:
-        return self._paused
+        """Whether new risk is paused, for any reason."""
+        return bool(self._block_reasons)
 
-    def pause(self) -> None:
-        self._paused = True
+    @property
+    def block_reasons(self) -> frozenset[tuple[BlockReason, str | None]]:
+        """Why new risk is paused: each reason with its instrument, or None for all."""
+        return self._block_reasons.active()
+
+    def pause(
+        self,
+        reason: BlockReason = BlockReason.MANUAL,
+        instrument_id: InstrumentId | None = None,
+        detail: str = "",
+    ) -> None:
+        """Pause new risk. Without arguments this is an operator's pause."""
+        self._block_reasons.add(reason, instrument_id, detail)
+
+    def lift_block(self, reason: BlockReason, instrument_id: InstrumentId | None = None) -> None:
+        """Lift one reason, for the instrument it was given for."""
+        self._block_reasons.discard(reason, instrument_id)
 
     def resume(self) -> None:
-        super().resume()
-        self._paused = False
+        """Lift an operator's pause and the pauses after refused orders. A quarantined
+        instrument and a checkpoint that cannot be written stay paused.
+
+        These pauses leave the engine running, and it refuses to resume a strategy that
+        runs, so its own transition is asked for only where there is one to make."""
+        if self.is_stopped() or self.is_degraded():
+            super().resume()
+        self._lift_on_resume()
+
+    def _lift_on_resume(self) -> None:
+        self._block_reasons.clear_resumable()
 
     def prepare_shutdown(self, position_policy: str) -> None:
         """Freeze strategy decisions under the owner-declared shutdown policy."""
@@ -450,7 +559,17 @@ class NautilusStrategyCore(Strategy, ABC):
         if position_policy not in {"preserve", "flatten"}:
             raise ValueError("shutdown position policy must be preserve or flatten")
         self._shutdown_position_policy = position_policy
-        self._paused = True
+        self._block_reasons.add(BlockReason.MANUAL)
+
+    def shutdown_incomplete(self) -> None:
+        """The owner gave up on the ``flatten`` it had declared: time ran out, or it failed.
+
+        The strategy goes on as one told to preserve its positions: it decides nothing and
+        takes on no new risk, and what protects a position is no longer in a close's way.
+        Another ``prepare_shutdown`` may follow. Without a flatten under way this changes
+        nothing."""
+        if self._shutdown_position_policy == "flatten":
+            self.prepare_shutdown("preserve")
 
     def is_ready(self) -> bool:
         return self._ready
@@ -477,13 +596,15 @@ class NautilusStrategyCore(Strategy, ABC):
     # Engine callbacks: NautilusTrader does NOT shield strategy callbacks from
     # exceptions — an uncaught error here exits the strategy process and can strand
     # an open position. The three callbacks below swallow, log, and skip the current
-    # bar/tick so the engine keeps delivering the next one.
+    # bar/tick so the engine keeps delivering the next one. A subclass that keeps a
+    # checkpoint commits a bar's hygiene and its decision as two events.
     def on_bar(self, bar: Bar) -> None:
         try:
             if self._shutdown_position_policy is not None:
+                self._on_bar_in_shutdown(bar)
                 return
             self._on_bar_risk_hygiene(bar)
-            if self._paused:
+            if self._block_reasons:
                 return
             self.on_core_bar(bar)
         except Exception as exc:
@@ -518,6 +639,9 @@ class NautilusStrategyCore(Strategy, ABC):
     def on_core_quote_tick(self, tick: QuoteTick) -> None: ...
 
     def _on_bar_risk_hygiene(self, bar: Bar) -> None: ...
+
+    def _on_bar_in_shutdown(self, bar: Bar) -> None:
+        """A bar after ``prepare_shutdown``: no decision is taken on it."""
 
     # ---- Framework state persistence (native on_save/on_load) ----
 
@@ -699,23 +823,27 @@ class NautilusStrategyCore(Strategy, ABC):
         for position in self.cache.positions_open(instrument_id=instrument_id):
             self._close_position_with_fallback(position)
 
+    def rests_exchange_protection(self) -> bool:
+        """Whether every position this strategy opens is protected by a stop resting at the
+        venue, which a runner may then wait for before it says the strategy stopped.
+
+        Core places no protection of its own, so it promises none."""
+        return False
+
+    def plans_plain_close(self, instrument_id: Any) -> bool:
+        """Whether ``close_all_positions_with_fallback(instrument_id)``, asked now, would
+        send a close without reduce_only: on a cash account, or as the one plain attempt a
+        refusal of the reduce-only form earned. It is decided as that close decides, and
+        nothing is changed by asking. With no open position nothing would be sent."""
+        return any(
+            not plan_close(self, position, warn=lambda _message: None).form.reduce_only
+            for position in self.cache.positions_open(instrument_id=instrument_id)
+        )
+
     def _close_position_with_fallback(self, position: Any) -> None:
         """Submit one close, in the strongest form the evidence allows."""
 
-        try:
-            tracker = self.order_tracker_for(position.instrument_id)
-        except Exception as exc:
-            # No readable evidence is no evidence, and no evidence means the protective
-            # form. This close runs on shutdown and containment paths that must not raise.
-            self._log_warning(f"close fallback: could not read order state: {exc}")
-            tracker = None
-
-        cash_account = read_cash_account(self.cache, position.instrument_id, self._log_warning)
-        attempt = plan_close_attempt(
-            reduce_only_refused=bool(tracker is not None and tracker.reduce_only_refused),
-            plain_close_submitted=bool(tracker is not None and tracker.plain_close_submitted),
-        )
-        form = decide_order_form(cash_account=cash_account, attempt=attempt)
+        tracker, cash_account, attempt, form = plan_close(self, position, warn=self._log_warning)
         if form.spends_hatch:
             self._log_warning(
                 f"Closing {position.instrument_id} without reduce_only: the venue refused "
@@ -758,6 +886,7 @@ class NautilusStrategyCore(Strategy, ABC):
                 return
             quantity = sized.quantity
         order = build_close_order(self.order_factory, instrument, position, form, quantity)
+        self._close_order_built(order)
         if tracker is not None:
             tracker.add_close_order(order.client_order_id)
         if cast(bool | None, self.submit_order(order)) is False:
@@ -770,6 +899,14 @@ class NautilusStrategyCore(Strategy, ABC):
             return
         if form.spends_hatch and tracker is not None:
             tracker.mark_plain_close_submitted()
+
+    def _close_order_built(self, order: "Order") -> None:
+        """``order`` closes a position and is submitted next. A subclass that refuses
+        orders at ``submit_order`` lets this one pass by it."""
+
+    def _exit_order_built(self, order: "Order") -> None:
+        """``order`` does what an exit signal asks and is submitted next. A subclass whose
+        position may be gone by the time the order is sent on measures it then."""
 
     # ---- Emergency close (Crucible graceful-close layer) ----
 
@@ -804,17 +941,21 @@ class NautilusStrategyCore(Strategy, ABC):
             return
 
         for pos in positions:
-            # Cancel and close use separate try blocks: cancel is a best-effort
-            # step to lower -2022 risk; if it fails we must still attempt the
-            # close and never skip it.
-            try:
-                self.cancel_all_orders(pos.instrument_id)
-            except Exception as exc:
-                self._log_warning(f"emergency_close cancel {pos.instrument_id} failed: {exc}")
-            try:
-                self._close_position_with_fallback(pos)
-            except Exception as exc:
-                self._log_warning(f"emergency_close {pos.instrument_id} failed: {exc}")
+            self._emergency_close_position(pos)
+
+    def _emergency_close_position(self, position: "Position") -> None:
+        """Cancel ``position``'s instrument's orders, then close it. Never propagates."""
+        # Cancel and close use separate try blocks: cancel is a best-effort
+        # step to lower -2022 risk; if it fails we must still attempt the
+        # close and never skip it.
+        try:
+            self.cancel_all_orders(position.instrument_id)
+        except Exception as exc:
+            self._log_warning(f"emergency_close cancel {position.instrument_id} failed: {exc}")
+        try:
+            self._close_position_with_fallback(position)
+        except Exception as exc:
+            self._log_warning(f"emergency_close {position.instrument_id} failed: {exc}")
 
     # ---- Logging helpers (self.log may be unavailable in tests) ----
 

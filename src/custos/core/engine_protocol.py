@@ -47,6 +47,73 @@ class EngineDeploymentRefused(RuntimeError):
         self.reason_code = reason_code
 
 
+class EngineFlattenUnfinished(RuntimeError):
+    """A stop that was to close every position lost its node before that was confirmed.
+
+    The protective orders were withdrawn for the close, or may have been, and no node is
+    left that could send either again. Another stop finds nothing running and closes
+    nothing: what guards or closes the position is the instance's next run, or somebody at
+    the venue.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            "the node's run ended before the flatten of its stop was confirmed: a position "
+            "may be open at the venue without a protective stop until the instance runs again"
+        )
+
+
+class EngineStopUnprotected(RuntimeError):
+    """A stop that keeps the positions was not confirmed: what is held was not covered by
+    stops resting at the venue within the confirmation time.
+
+    The strategy declared that it rests stops at the venue, so a stop that leaves its
+    positions waits until they are covered. The command is tried again; meanwhile the
+    strategy keeps placing the stops it is missing. ``node_ended`` says the node's run ended
+    while it waited, so nothing is left that could place them."""
+
+    def __init__(self, *, node_ended: bool = False) -> None:
+        super().__init__(
+            "the positions kept by this stop are not covered by stops resting at the venue"
+            + ("; the node's run ended while the stop waited for them" if node_ended else "")
+        )
+        self.node_ended = node_ended
+
+
+class EngineFlattenNotAdmitted(RuntimeError):
+    """A stop that was to close every position was given up, for the order gate would have
+    let no close out. The node runs on.
+
+    ``position_protected`` says how the position is left: whether stops for all of it rested
+    at the venue when the stop was given up. It is read then, and not concluded from what
+    this stop did: an earlier one may have withdrawn them, also in a process that is gone.
+    ``protection_withdrawn`` says only whether this stop withdrew any order that protects the
+    position before the gate shut. The strategy is asked to protect the position again, and
+    the gate may refuse that too.
+    """
+
+    def __init__(
+        self, reason_code: str, *, protection_withdrawn: bool, position_protected: bool
+    ) -> None:
+        super().__init__(
+            f"the order gate lets no close out ({reason_code}): the position stays open, and "
+            + (
+                "stops for all of it rest at the venue"
+                if position_protected
+                else "no stops for all of it rest at the venue, nor can any be placed until the "
+                "gate opens"
+            )
+            + (
+                "; this stop had withdrawn protective orders before the gate shut"
+                if protection_withdrawn
+                else ""
+            )
+        )
+        self.reason_code = reason_code
+        self.protection_withdrawn = protection_withdrawn
+        self.position_protected = position_protected
+
+
 # Runtime invariant: every Decimal-declared money field on the snapshot
 # dataclasses must be a real ``Decimal`` — a float slipping through breaks
 # money math (red line 0.4). Non-money fields (identifier strings, phase

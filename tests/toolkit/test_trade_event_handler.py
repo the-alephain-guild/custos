@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from custos_toolkit_nautilus.adapter.sltp_mode import SLTPMode
 
 requires_nautilus = pytest.mark.skipif(
     __import__("importlib").util.find_spec("nautilus_trader") is None,
@@ -30,6 +31,7 @@ _DELEGATIONS = [
 @requires_nautilus
 @pytest.mark.parametrize("callback,handler_method", _DELEGATIONS)
 def test_callback_delegates_to_component(callback, handler_method):
+    from custos_toolkit_nautilus.adapter.coordinators import CheckpointKeeper
     from custos_toolkit_nautilus.adapter.trading_strategy import NautilusTradingStrategy
 
     delegate = MagicMock()
@@ -37,6 +39,7 @@ def test_callback_delegates_to_component(callback, handler_method):
         _trade_event_handler=SimpleNamespace(**{handler_method: delegate}),
         log=MagicMock(),
     )
+    stub._checkpoint = CheckpointKeeper(stub)
     event = MagicMock()
 
     getattr(NautilusTradingStrategy, callback)(stub, event)
@@ -117,6 +120,7 @@ def test_handle_position_closed_resets_close_reject_count():
         tick_monitor=None,
     )
     strategy = SimpleNamespace(
+        _mode=SLTPMode.EXCHANGE,
         _get_context_from_instrument=lambda _iid: ctx,
         log=MagicMock(),
         cache=SimpleNamespace(positions_open=lambda **_kw: [], order=lambda _oid: None),
@@ -175,6 +179,7 @@ def test_position_close_preserves_partial_reversal_entry_before_new_exposure():
         return 1
 
     strategy = SimpleNamespace(
+        _mode=SLTPMode.EXCHANGE,
         _get_context_from_instrument=lambda _iid: ctx,
         log=MagicMock(),
         cache=SimpleNamespace(positions_open=lambda **_kw: [], order=lambda _oid: None),
@@ -256,9 +261,11 @@ def test_position_close_keeps_new_protection_during_nonterminal_reversal_fill():
     assert ctx.sl_tp_submitted_for_reversal is False
 
 
-# accepted/opened had no body once the retired event lane went: their whole job was
-# publishing. Asserted here so a reader does not take their absence for an oversight.
-_CALLBACKS_WITHOUT_A_BODY = ["on_order_accepted", "on_position_opened"]
+# opened had no body once the retired event lane went: its whole job was publishing.
+# Asserted here so a reader does not take its absence for an oversight. (accepted has a
+# body again: an accepted replacing slot stop takes over its slot, which the
+# strategy-priced stop tests on the engine show.)
+_CALLBACKS_WITHOUT_A_BODY = ["on_position_opened"]
 
 
 @requires_nautilus

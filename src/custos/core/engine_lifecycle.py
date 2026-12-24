@@ -15,10 +15,13 @@ from custos.core.engine_protocol import (
     ActivatedEngineArtifactV1,
     EngineDependencyUnavailable,
     EngineDeploymentRefused,
+    EngineFlattenNotAdmitted,
+    EngineFlattenUnfinished,
     EngineLifecycleAuthority,
     EngineNodeCapacity,
     EngineReadyReceipt,
     EngineStopBoundary,
+    EngineStopUnprotected,
     EngineTerminalEvent,
     ExecutionEngineProtocol,
 )
@@ -146,14 +149,25 @@ class EngineStopIncomplete(EngineLifecycleBlocked):
     had not returned by ``refusal_stop_timeout_secs``, and ``node_still_held`` when
     a quarantine found the instance still holding the engine's node.
     ``cleanup_stop_failed`` means the host raised during cleanup, so the node's
-    final state is unknown. ``cleanup`` marks the stop
+    final state is unknown. ``flatten_unfinished`` means the node is gone and the
+    flatten its stop declared was not confirmed before that: a position may be open
+    at the venue. ``flatten_not_admitted`` means the node runs on: the order gate
+    would have let no close out. ``position_unprotected`` means a stop that keeps the
+    positions found them not covered by stops resting at the venue, or a run of the
+    instance ended while its stop waited for that. ``cleanup`` marks the stop
     of a start that failed, as opposed to the stop a command asked for.
     """
 
     def __init__(
         self,
         reason_code: Literal[
-            "node_still_reaping", "stop_timeout", "node_still_held", "cleanup_stop_failed"
+            "node_still_reaping",
+            "stop_timeout",
+            "node_still_held",
+            "cleanup_stop_failed",
+            "flatten_unfinished",
+            "flatten_not_admitted",
+            "position_unprotected",
         ],
         *,
         cleanup: bool = False,
@@ -438,6 +452,7 @@ class EngineLifecycleSupervisor:
             lease_until_ns=self._lease_deadline_ns(),
         )
         await self._stop_within_bound(str(authority.deployment_instance_id))
+        self._require_no_unfinished_flatten(str(authority.deployment_instance_id))
         await self._store.commit_applied_and_enqueue_lifecycle(
             delivery_id=delivery_id,
             verified=verified,
@@ -484,6 +499,7 @@ class EngineLifecycleSupervisor:
             boundary, causes = remembered
         else:
             boundary = await self._bounded_stop_boundary(instance_id, verified)
+            self._require_no_unfinished_flatten(instance_id)
             causes = boundary.stop_causes()
             if not boundary.node_was_running and (
                 state.in_progress_before
@@ -1264,6 +1280,29 @@ class EngineLifecycleSupervisor:
             )
         except TimeoutError as error:
             raise EngineStopIncomplete("stop_timeout") from error
+        except EngineFlattenUnfinished as error:
+            raise EngineStopIncomplete("flatten_unfinished") from error
+        except EngineFlattenNotAdmitted as error:
+            raise EngineStopIncomplete("flatten_not_admitted") from error
+        except EngineStopUnprotected as error:
+            raise EngineStopIncomplete("position_unprotected") from error
+
+    def _require_no_unfinished_flatten(self, instance_id: str) -> None:
+        """Before a stop, pause or archive is applied: no run of the instance lost its node
+        while its stop was closing the position, or while it waited for the positions it
+        keeps to be covered by stops.
+
+        That stop failed, and the one tried after it finds nothing running and succeeds,
+        having closed or covered nothing. Applied, it would record the instance as one that
+        was stopped as its policy asks. A command that runs the instance is not held back by
+        this: its start is what guards the position.
+        """
+        unfinished = getattr(self._engine, "flatten_unfinished", None)
+        if callable(unfinished) and unfinished(instance_id):
+            raise EngineStopIncomplete("flatten_unfinished")
+        unprotected = getattr(self._engine, "preserve_unprotected", None)
+        if callable(unprotected) and unprotected(instance_id):
+            raise EngineStopIncomplete("position_unprotected")
 
     async def _stop_within_bound(self, instance_id: str) -> None:
         """Stop the instance's node for a command, or raise EngineStopIncomplete.

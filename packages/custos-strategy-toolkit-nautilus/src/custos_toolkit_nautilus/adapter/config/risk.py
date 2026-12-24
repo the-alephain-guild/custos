@@ -149,7 +149,7 @@ class StopLossConfig(msgspec.Struct, frozen=True):
 
 # Valid SL/TP execution modes (single source of truth for __post_init__ validation
 # and external references).
-SL_TP_MODES: tuple[str, ...] = ("exchange", "tick", "hybrid", "native_trailing")
+SL_TP_MODES: tuple[str, ...] = ("exchange", "tick", "hybrid", "native_trailing", "strategy")
 
 
 class TradeRiskConfig(msgspec.Struct, frozen=True):
@@ -178,6 +178,19 @@ class TradeRiskConfig(msgspec.Struct, frozen=True):
             raise ValueError(
                 f"max_loss_pct must be a ratio in (0, 1] (e.g. 0.02 = 2%), got {self.max_loss_pct}"
             )
+        # In strategy mode the strategy alone moves its stops; a framework rule that
+        # also moves them would fight it, so asking for one is a configuration error.
+        if self.sl_tp_mode == "strategy":
+            if self.stop_loss.trailing.enabled:
+                raise ValueError(
+                    "sl_tp_mode=strategy prices its own stops; "
+                    "risk.trade.stop_loss.trailing.enabled must be false"
+                )
+            if self.stop_loss.break_even.enabled:
+                raise ValueError(
+                    "sl_tp_mode=strategy prices its own stops; "
+                    "risk.trade.stop_loss.break_even.enabled must be false"
+                )
 
 
 class TickMonitoringConfig(msgspec.Struct, frozen=True):

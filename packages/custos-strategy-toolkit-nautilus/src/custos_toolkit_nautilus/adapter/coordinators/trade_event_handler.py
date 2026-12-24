@@ -28,7 +28,26 @@ from nautilus_trader.model import (
 )
 
 if TYPE_CHECKING:
+    from custos_toolkit_nautilus.adapter.pair_context import PairContext
     from custos_toolkit_nautilus.adapter.trading_strategy import NautilusTradingStrategy
+
+
+def observe_lifecycle(strategy: NautilusTradingStrategy, ctx: PairContext) -> None:
+    """Tell ``ctx``'s tracker what position the cache holds now, so a new lifecycle (a
+    position opened, flipped, or closed and opened again) begins when it is first seen.
+
+    Called on every fill (NautilusTrader updates the position before it publishes the
+    fill), at a restart's recovery, and before a refusal of the reduce-only form is
+    recorded. Seen late, a lifecycle begins late, which only keeps an earlier refusal from
+    counting for it. More than one open position for the instrument is no single
+    lifecycle."""
+    positions = [
+        position
+        for position in strategy.cache.positions_open(instrument_id=ctx.instrument_id)
+        if not position.is_closed
+    ]
+    ts_opened = int(positions[0].ts_opened) if len(positions) == 1 else None
+    ctx.order_tracker.observe_position(ts_opened, strategy.clock.timestamp_ns())
 
 
 class TradeEventHandler:
@@ -46,6 +65,11 @@ class TradeEventHandler:
         ctx = s._get_context_from_instrument(event.instrument_id)
         if ctx is None:
             return
+
+        # Slot stops are accounted before the entry-ownership gate below: their fills
+        # are not entries, and the position-wide slot follows every fill.
+        if s._mode.uses_strategy_stops:
+            s._protective_stops.on_fill(ctx, event)
 
         # A scaled take-profit level is spent by its fill, not by the price that
         # triggered it. This is settled before the entry-ownership gate below, which
@@ -218,6 +242,8 @@ class TradeEventHandler:
             # target-direction exposure. Cancel the old position's protection, but
             # preserve the source entry correlation and pending signal for those lots.
             cancelled = s._sltp_coordinator.cancel_sl_tp_orders(ctx, preserve_entry=True)
+            if s._mode.uses_strategy_stops:
+                cancelled += s._protective_stops.on_position_closed(ctx)
             ctx.pending_entry_is_reversal = False
             if cancelled > 0:
                 s.log.info(
@@ -228,6 +254,8 @@ class TradeEventHandler:
         else:
             ctx.pending_entry_is_reversal = False
             cancelled = s._sltp_coordinator.cancel_sl_tp_orders(ctx)
+            if s._mode.uses_strategy_stops:
+                cancelled += s._protective_stops.on_position_closed(ctx)
             if cancelled > 0:
                 s.log.info(
                     f"[{ctx.pair}] Cancelled {cancelled} SL/TP orders on position close",
@@ -264,9 +292,18 @@ class TradeEventHandler:
 
         # Business hook: trade-result feedback (realized PnL) for martingale / adaptive
         # strategies to retune, without overriding the heavy on_position_closed callback.
-        # Run after close cleanup -- if the hook raises, the on_position_closed top-level
-        # guard catches it, never disturbing SL/TP cancellation or tracker reset.
-        s.on_trade_closed(ctx, realized_pnl)
+        # Run after close cleanup, and a failure of it is the strategy's own: it is
+        # logged here, so the close the cleanup settled is not taken for an event that
+        # failed half way. What the hook itself changed is judged all the same: an
+        # instrument whose slot state it changed before failing is quarantined.
+        try:
+            with s._checkpoint.judged("on_trade_closed"):
+                s.on_trade_closed(ctx, realized_pnl)
+        except Exception as exc:  # noqa: BLE001 — the hook is strategy code; the close is settled
+            s.log.error(
+                f"[{ctx.pair}] on_trade_closed failed: {type(exc).__name__}: {exc}",
+                color=LogColor.RED,
+            )
 
     def handle_order_canceled(self, event: OrderCanceled) -> None:
         """Handle order canceled event - clean up entry order tracker."""
@@ -277,6 +314,8 @@ class TradeEventHandler:
 
         # A canceled order will never fill, so its signal link goes here.
         s._order_signal_map.pop(str(event.client_order_id), None)
+        if s._mode.uses_strategy_stops:
+            s._protective_stops.on_canceled(ctx, event.client_order_id)
 
         # Likewise it took no quantity, so any scaled level it carried is still owed.
         if ctx.tick_monitor is not None:

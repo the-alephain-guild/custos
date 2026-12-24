@@ -445,6 +445,7 @@ def _build_host(
             platform_process_fence=platform_process_fence,
             native_runtime_artifact_identity=native_runtime_artifact_identity,
             state_store=state_store,
+            state_root=getattr(args, "production_state_root", None),
             ledger_credential_resolver=ledger_credential_resolver,
             papertrade_stop_credential_resolver=papertrade_stop_credential_resolver,
             venue_proxy=venue_proxy,

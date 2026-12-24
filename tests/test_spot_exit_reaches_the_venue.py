@@ -29,6 +29,7 @@ from custos_toolkit_nautilus.adapter.coordinators import (  # noqa: E402
 )
 from custos_toolkit_nautilus.adapter.execution import ExecutionManager  # noqa: E402
 from custos_toolkit_nautilus.adapter.orders import OrderTracker  # noqa: E402
+from custos_toolkit_nautilus.adapter.protective_slots import ProtectiveSlots  # noqa: E402
 from custos_toolkit_nautilus.adapter.strategy_core import NautilusStrategyCore  # noqa: E402
 from custos_toolkit_nautilus.adapter.trading_config import (  # noqa: E402
     NautilusTradingStrategyConfig,
@@ -355,6 +356,7 @@ class _LeavesAnOrphan(NautilusStrategyCore):
                 instrument_id=_SPOT.id,
                 pair="BTC-USDT",
                 order_tracker=OrderTracker(),
+                protective_slots=ProtectiveSlots(),
                 stale_cancel_attempts={},
             )
             OrderReconciler(self).sweep_stale_orders_for_pair(ctx)

@@ -27,6 +27,10 @@ sidebar_position: 6
 | `portfolio_prices_missing:<instrument>` | 缺失标的及其标记/计价资产 | 检查名称、网络和行情可用性，不以零代替 |
 | `portfolio_equity_missing:<currency>` | 账户与结算币种 | 检查账户余额和估值所需价格 |
 | `asset_conversion_unavailable:<asset>/<currency>` | 该资产的账户余额，以及按结算币种为它定价的现货交易对 | 为该交易对订阅价格，或把余额移出该账户；达到或超过最小下单量的余额是真实库存，不会按零估值 |
+| 以 `protective_checkpoint_directory_unsafe` 被隔离 | 日志 `engine_deployment_refused`：它指出状态根目录、其下或其上的哪一级目录是符号链接、属于其他用户，或可以被其他用户写入 | 改正那一级目录，然后发送新的指令。这项检查适用于 testnet 与 live 上所有基于工具包的策略，见[权限要求](/operator-guide/strategy-priced-stops#permissions) |
+| 策略日志出现 `Slot stops quarantined`，或重启后策略不做决策 | 该行里的原因，以及交易所上的持仓与挂单 | 见[品种被隔离](/operator-guide/strategy-priced-stops#a-quarantined-instrument) |
+| 策略日志出现 `The slot checkpoint could not be written` | 状态根目录所在磁盘的剩余空间与状态 | 修复磁盘后策略会自行恢复，见[文件写不进](/operator-guide/strategy-priced-stops#the-file-cannot-be-written) |
+| `engine_stop_incomplete` 的原因是 `flatten_not_admitted`、`flatten_unfinished` 或 `position_unprotected` | 立即查看交易所上的持仓与止损 | 见[停止失败时](/operator-guide/emergency-playbook#when-a-stop-fails) |
 | 状态中出现 `dust` | 该持有、其数量及它低于的最小值 | 无需处理：任何订单都卖不出它，因此视为已平；详见[尘埃](/operator-guide/offline-testnet#状态与停止报告中的尘埃) |
 | 签名估值因 `portfolio_dust_unpriced` 停止 | 同名运行日志中列出的无价尘埃 | 为该交易对订阅价格；尘埃有价后签名估值恢复 |
 | `stop_summary.residual_orders` 不为空 | 按原因计数的每张交易所订单 | 详见[撤单被拒](/operator-guide/offline-testnet#交易所拒绝撤单时)；结束监督前在交易所处理这些订单 |

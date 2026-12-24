@@ -6,12 +6,14 @@ holds a back-reference to the strategy; they are wired together in
 thin orchestrator and the individual slices are easy to locate.
 """
 
+from custos_toolkit_nautilus.adapter.coordinators.checkpoint_keeper import CheckpointKeeper
 from custos_toolkit_nautilus.adapter.coordinators.config_summary_logger import ConfigSummaryLogger
 from custos_toolkit_nautilus.adapter.coordinators.equity_provider import EquityProvider
 from custos_toolkit_nautilus.adapter.coordinators.execution import ExecutionCoordinator
 from custos_toolkit_nautilus.adapter.coordinators.filter import FilterCoordinator
 from custos_toolkit_nautilus.adapter.coordinators.order_reconciler import OrderReconciler
 from custos_toolkit_nautilus.adapter.coordinators.pair_context import PairContextCoordinator
+from custos_toolkit_nautilus.adapter.coordinators.protective_stops import ProtectiveStopCoordinator
 from custos_toolkit_nautilus.adapter.coordinators.risk_control import RiskControlCoordinator
 from custos_toolkit_nautilus.adapter.coordinators.signal_execution import SignalExecutionCoordinator
 from custos_toolkit_nautilus.adapter.coordinators.sizing import SizingCoordinator
@@ -22,12 +24,14 @@ from custos_toolkit_nautilus.adapter.coordinators.trade_event_handler import Tra
 from custos_toolkit_nautilus.adapter.coordinators.warmup import WarmupCoordinator
 
 __all__ = [
+    "CheckpointKeeper",
     "ConfigSummaryLogger",
     "EquityProvider",
     "ExecutionCoordinator",
     "FilterCoordinator",
     "OrderReconciler",
     "PairContextCoordinator",
+    "ProtectiveStopCoordinator",
     "RiskControlCoordinator",
     "SignalExecutionCoordinator",
     "SizingCoordinator",

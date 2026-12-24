@@ -14,6 +14,13 @@ from typing import TYPE_CHECKING
 
 from nautilus_trader.common import LogColor
 
+from custos_toolkit_nautilus.adapter.protective_replacement import (
+    RunEnvironment,
+    reduce_only_close_measured,
+)
+from custos_toolkit_nautilus.adapter.sltp_mode import SLTPMode
+from custos_toolkit_nautilus.adapter.utils import is_futures_connector
+
 if TYPE_CHECKING:
     from custos_toolkit_nautilus.adapter.trading_strategy import NautilusTradingStrategy
 
@@ -36,6 +43,7 @@ class StartupValidator:
         validation_warnings).
         """
         s = self._strategy
+        self.warn_close_with_stops_unmeasured()
         self.validate_initial_capital_vs_balance()
         for level, message in s.config.validation_warnings():
             if level == "error":
@@ -44,6 +52,38 @@ class StartupValidator:
                 s.log.warning(message, color=LogColor.YELLOW)
             else:
                 s.log.info(message)
+
+    def warn_close_with_stops_unmeasured(self) -> None:
+        """Say so when a mode that rests stops on the venue starts on a testnet or live
+        margin account where a reduce-only close with stops resting has not been measured
+        (``protective_replacement.REDUCE_ONLY_CLOSE_WITH_STOPS_RESTING``).
+
+        It starts all the same. If the venue refuses a close for a logical reason, every
+        order of the instrument is cancelled and the stops are put back by the repair that
+        follows. ``sl_tp_mode: strategy`` is refused at its declaration instead; a cash
+        account, a backtest, a sandbox and an undeclared run are not looked up."""
+        s = self._strategy
+        mode = s._mode
+        declaration = s.run_declaration
+        if mode not in (SLTPMode.EXCHANGE, SLTPMode.HYBRID, SLTPMode.NATIVE_TRAILING):
+            return
+        if declaration is None or declaration.environment not in (
+            RunEnvironment.TESTNET,
+            RunEnvironment.LIVE,
+        ):
+            return
+        if not is_futures_connector(str(s.config.trading.connector)):
+            return
+        key = s._close_capability_key(declaration, margin_account=True)
+        if reduce_only_close_measured(key):
+            return
+        s.log.warning(
+            f"venue_close_with_stops_unmeasured venue={key.describe()} "
+            f"sl_tp_mode={mode.value}: a reduce-only close with stops resting has not been "
+            "measured on this venue; a close it refuses for a logical reason cancels every "
+            "order of the instrument until the stops are put back",
+            color=LogColor.YELLOW,
+        )
 
     def validate_initial_capital_vs_balance(self) -> None:
         """Check initial_capital vs actual account balance at startup.

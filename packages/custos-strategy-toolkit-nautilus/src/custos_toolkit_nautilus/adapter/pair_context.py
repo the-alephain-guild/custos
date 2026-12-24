@@ -12,6 +12,7 @@ from custos_toolkit.position import PositionTracker
 from nautilus_trader.model import BarType, InstrumentId
 
 from custos_toolkit_nautilus.adapter.orders import OrderTracker
+from custos_toolkit_nautilus.adapter.protective_slots import ProtectiveSlots
 from custos_toolkit_nautilus.adapter.tick_monitor import TickMonitorManager
 
 if TYPE_CHECKING:
@@ -55,6 +56,8 @@ class PairContext:
     position_tracker: PositionTracker = field(default_factory=PositionTracker)
     order_tracker: OrderTracker = field(default_factory=OrderTracker)
     tick_monitor: TickMonitorManager | None = None
+    # Strategy-priced stops, per slot of the position (strategy SL/TP mode only)
+    protective_slots: ProtectiveSlots = field(default_factory=ProtectiveSlots)
 
     # Execution components (initialized by strategy)
     execution_manager: "ExecutionManager | None" = None
@@ -112,6 +115,7 @@ class PairContext:
         """Reset context state to initial values."""
         self.position_tracker = PositionTracker()
         self.order_tracker = OrderTracker()
+        self.protective_slots = ProtectiveSlots()
         self.indicators.clear()
         self.warmed_up = False
         self.break_even_applied = False

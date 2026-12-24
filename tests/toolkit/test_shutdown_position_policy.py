@@ -9,8 +9,18 @@ import pytest
 
 pytest.importorskip("nautilus_trader")
 
-from custos_toolkit_nautilus.adapter.coordinators import PairContextCoordinator  # noqa: E402
-from custos_toolkit_nautilus.adapter.strategy_core import NautilusStrategyCore  # noqa: E402
+from custos_toolkit_nautilus.adapter.coordinators import (  # noqa: E402
+    CheckpointKeeper,
+    PairContextCoordinator,
+)
+from custos_toolkit_nautilus.adapter.coordinators.shutdown_repair import (  # noqa: E402
+    ShutdownRepair,
+)
+from custos_toolkit_nautilus.adapter.strategy_core import (  # noqa: E402
+    BlockReason,
+    BlockReasons,
+    NautilusStrategyCore,
+)
 from custos_toolkit_nautilus.adapter.trading_strategy import (  # noqa: E402
     NautilusTradingStrategy,
 )
@@ -19,30 +29,56 @@ from custos_toolkit_nautilus.adapter.trading_strategy import (  # noqa: E402
 def test_prepare_shutdown_freezes_bar_hygiene_and_new_decisions() -> None:
     strategy = SimpleNamespace(
         _shutdown_position_policy=None,
-        _paused=False,
+        _block_reasons=BlockReasons(),
         _on_bar_risk_hygiene=MagicMock(),
+        _on_bar_in_shutdown=MagicMock(),
         on_core_bar=MagicMock(),
         _log_error=MagicMock(),
     )
+    bar = object()
 
     NautilusStrategyCore.prepare_shutdown(strategy, "flatten")
-    NautilusStrategyCore.on_bar(strategy, object())
+    NautilusStrategyCore.on_bar(strategy, bar)
+
+    strategy._on_bar_in_shutdown.assert_called_once_with(bar)
+    strategy._log_error.assert_not_called()
 
     assert strategy._shutdown_position_policy == "flatten"
-    assert strategy._paused is True
+    assert strategy._block_reasons.active() == frozenset({(BlockReason.MANUAL, None)})
     strategy._on_bar_risk_hygiene.assert_not_called()
     strategy.on_core_bar.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("declared", "then"), [("flatten", "preserve"), ("preserve", "preserve"), (None, None)]
+)
+def test_a_flatten_given_up_goes_on_as_a_preserving_shutdown(declared, then) -> None:
+    strategy = SimpleNamespace(
+        _shutdown_position_policy=declared,
+        _block_reasons=BlockReasons(),
+        prepare_shutdown=lambda policy: NautilusStrategyCore.prepare_shutdown(strategy, policy),
+    )
+
+    NautilusStrategyCore.shutdown_incomplete(strategy)
+
+    assert strategy._shutdown_position_policy == then
+    # Lifted by an operator meanwhile or not, the pause is there after a flatten.
+    assert bool(strategy._block_reasons) is (declared == "flatten")
 
 
 def _stop_stub(tmp_path, position_policy: str):
     instrument_id = "BTCUSDT-PERP.BINANCE"
     context = SimpleNamespace(instrument_id=instrument_id, bar_type="bar-type")
-    entry = SimpleNamespace(is_reduce_only=False)
-    protection = SimpleNamespace(is_reduce_only=True)
+    entry = SimpleNamespace(client_order_id="entry", is_reduce_only=False)
+    protection = SimpleNamespace(client_order_id="protection", is_reduce_only=True)
     strategy = SimpleNamespace(
         _shutdown_position_policy=position_policy,
         _contexts={"BTC-USDT": context},
-        cache=SimpleNamespace(orders_open=MagicMock(return_value=[entry, protection])),
+        cache=SimpleNamespace(
+            orders_open=MagicMock(return_value=[entry, protection]),
+            orders_inflight=MagicMock(return_value=[]),
+            orders_emulated=MagicMock(return_value=[]),
+        ),
         cancel_order=MagicMock(),
         cancel_all_orders=MagicMock(),
         unsubscribe_bars=MagicMock(),
@@ -55,6 +91,8 @@ def _stop_stub(tmp_path, position_policy: str):
         log=SimpleNamespace(info=MagicMock(), warning=MagicMock()),
     )
     strategy._pair_context_coordinator = PairContextCoordinator(strategy)
+    strategy._checkpoint = CheckpointKeeper(strategy)
+    strategy._shutdown_repair = ShutdownRepair(strategy)
     return strategy, entry, protection
 
 

@@ -86,7 +86,14 @@ ORDER_BACKOFF_SECS: Final = (2.0, 60.0)
 RETRY_LIMITS: Final = {TRANSPORT: 10, REFUSED: 5, UNKNOWN: 5}
 
 _HANDLED_EVENTS: Final = frozenset(
-    {"OrderPendingCancel", "OrderCancelRejected", "OrderCanceled", "OrderRejected", "OrderFilled"}
+    {
+        "OrderAccepted",
+        "OrderPendingCancel",
+        "OrderCancelRejected",
+        "OrderCanceled",
+        "OrderRejected",
+        "OrderFilled",
+    }
 )
 
 _log = get_logger("custos.nautilus_host.cancel_discipline")
@@ -286,8 +293,9 @@ class CancelDiscipline:
             self._orders.pop(order_id, None)
             self._partition.answered()
         else:
-            # A fill is the venue speaking about the order: whatever made it look
-            # missing is void, and its cancel starts over from what it is now.
+            # An acceptance or a fill is the venue speaking about the order: whatever made
+            # it look missing is void, and its cancel starts over from what it is now. The
+            # cancel of an order still on its way can overtake it, and is then not found.
             state = self._orders.get(order_id)
             if state is not None and state.kind == NOT_FOUND:
                 self._orders.pop(order_id, None)

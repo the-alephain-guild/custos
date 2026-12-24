@@ -53,6 +53,8 @@ Use the key id recorded in the generated policy output. For a private registry, 
 
 Persist identity metadata, machine/venue vaults, age identity, capability, transport authority and the fact database. Keep artifact cache, quarantine and activation paths on suitable local storage. `--production-state-root` can bind mutable signed-lane paths beneath one persistent root; it rejects offline selection and unsafe roots.
 
+On testnet and live the runner checks the state root and every directory above it before it starts a strategy built on the toolkit. They must belong to the runner's user or to root and must not be writable for others, or the deployment is refused. See [permissions](/operator-guide/strategy-priced-stops#permissions).
+
 Do not share a state root between runner processes. The offline lane uses its own SQLite database through `--offline-state`; it does not use that database as signed business authority.
 
 ## One instance per runner process

@@ -176,6 +176,23 @@ def test_preserve_elsewhere_reads_the_flag_as_before(account_type) -> None:
     assert stop.client_order_id not in h.cancelled
 
 
+def test_preserve_judges_every_order_that_may_still_reach_the_market_once() -> None:
+    """Resting, not answered by the venue yet, or held by the emulator."""
+    h = _stopping(_on(Harness(mode=SLTPMode.HYBRID), AccountType.CASH))
+    entry, sent, sale, held, taken = (
+        _resting(h, OrderType.LIMIT, side, reduce_only=False)
+        for side in (OrderSide.BUY, OrderSide.BUY, OrderSide.SELL, OrderSide.BUY, OrderSide.SELL)
+    )
+    for order in (sent, sale, held, taken):
+        order.is_open = False
+    h.cache.orders_inflight = lambda **_kw: [entry, sent, sale]  # the first is being changed
+    h.cache.orders_emulated = lambda **_kw: [held, taken]
+
+    h.on_stop()
+
+    assert h.cancelled == [each.client_order_id for each in (entry, sent, held)]
+
+
 # ---------------------------------------------------------------------------
 # A restart recognises the strategy's own stops
 # ---------------------------------------------------------------------------

@@ -88,6 +88,7 @@ _RETAINED_SYMBOLS = (
     "pause",
     "resume",
     "prepare_shutdown",
+    "shutdown_incomplete",
     "is_paused",
 )
 
@@ -108,7 +109,7 @@ def test_retained_contract():
     )
 
     init_src = inspect.getsource(NautilusStrategyCore.__init__)
-    assert "self._paused" in init_src, "__init__ should still set up the soft-pause flag"
+    assert "self._block_reasons" in init_src, "__init__ should still set up the soft pause"
 
 
 def test_ready_file_orphan_constant_removed():
@@ -196,6 +197,7 @@ def _make_emergency_stub():
     # fail-safe swallow the resulting AttributeError and report a green no-op.
     for name in (
         "emergency_close",
+        "_emergency_close_position",
         "_close_position_with_fallback",
         "order_tracker_for",
         "_log_warning",

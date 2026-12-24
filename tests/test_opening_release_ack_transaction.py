@@ -179,6 +179,42 @@ async def test_successful_ack_commits_signed_bytes_before_the_outbound_gate_open
     )
 
 
+async def test_a_reduce_only_close_goes_out_from_the_release_and_under_a_newer_command(opening):
+    from custos.core.order_reservation_boundary import RunnerReservationBoundary
+    from tests.engines.nautilus.test_runner_safety_execution_boundary import POLICY_ID, _breaker
+
+    store, _, lease, gate, auth, event, manifest, bundle = opening
+    boundary = RunnerReservationBoundary(
+        store=store,
+        runtime_id=gate.authority.deployment_instance_id,
+        policy_id=POLICY_ID,
+        fallback_breaker=_breaker(),
+        trading_mode=gate.authority.trading_mode,
+        platform_opening_gate=gate,
+    )
+    assert boundary.close_refusal() == "awaiting_opening_release"
+    await store.commit_acknowledged_opening_release(
+        auth,
+        release_id=UUID(event["payload"]["release_id"]),
+        process_lease=lease,
+        capability_manifest=manifest,
+        observation=bundle,
+        observation_owner=store._test_observation_owner,
+    )
+    assert boundary.close_refusal() is None
+
+    stop = signed_generation(generation=2, lifecycle="stopped")
+    await store.record_desired_command(
+        command=stop.command,
+        command_fingerprint=stop.command_fingerprint,
+        verification_receipt=stop.verification_receipt,
+    )
+    # The stop that is to close the position is such a command itself: the released
+    # node keeps its reduce-only close, but no plain one on a margin account.
+    assert boundary.close_refusal() is None
+    assert boundary.close_refusal(plain=True) == "superseded_plain_order"
+
+
 async def test_a_process_retired_during_signing_cannot_commit_an_ack(opening, monkeypatch):
     store, _, lease, gate, auth, event, manifest, bundle = opening
     original = store._identity.sign_batch_payload

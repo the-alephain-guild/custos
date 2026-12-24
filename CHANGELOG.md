@@ -21,6 +21,24 @@ the bytes it signed before. Revisions 4 and 5 are in the revision index but were
 never released; revision 6 keeps their wire shape and replaces their vectors and
 sequences.
 
+A strategy can now price the stops it rests at the exchange, and the runner keeps
+what it knows of them over a restart. What a stop of an instance confirms has
+become stricter for every strategy. Read these before upgrading:
+
+- The runner's state root and every directory above it are checked for every
+  strategy built on the new toolkit, on testnet and live, whichever stop mode it
+  uses. One that others can write to stops the deployment (see Changed).
+- A stop that did not close the position is no longer recorded as applied, and a
+  `preserve` stop in a mode that rests stops at the exchange is not applied until
+  they cover what it keeps (see Changed). Plan to look at the exchange after a stop.
+- `sl_tp_mode: strategy` is deployed on testnet and live only where a close with
+  its stops resting was measured; today that is `binance_perpetual` in one-way
+  mode on testnet. Live and other exchanges refuse the deployment (see Changed).
+- `sl_tp_mode: strategy` is new and in no earlier release. A stop placed by a
+  development build of it under the earlier order id format is not recognised:
+  the instrument is quarantined at the next start, and its position has to be
+  closed. Close such positions before moving to this version.
+
 ### Added
 
 - **Payout-account fact contract, `alephain.custos.payout_account_fact_batch.v1`,
@@ -104,9 +122,143 @@ sequences.
   that every member but `signature` is signed. Revision 2 listed only the fields
   of revision 1, so a consumer verifying from that list would refuse a valid
   decided signal.
+- **A strategy can price its own stops: `risk.trade.sl_tp_mode: strategy`.** One
+  stop covers the whole position, and the strategy may add stops for parts of it,
+  each at its own price for the quantity its own entries filled. A stop may be
+  tightened, loosened only with a stated reason, and never placed further from the
+  average entry than `max_loss_pct`. A price the market has already passed takes
+  the quantity out at the market. The mode needs a perpetual connector that can
+  hold a stop order, and on testnet and live an exchange where a close with its
+  stops resting was measured (see Changed). See
+  [strategy-priced stops](https://custos.alephain.com/toolkit/strategy-priced-stops).
+  - A resting stop is moved by placing the new one before cancelling the old one,
+    and only where that was shown to be safe. **Today that is `binance_perpetual`
+    with a margin account in one-way mode, in a backtest and on testnet. On live a
+    request to move a resting stop is refused, and the stop stays where it was
+    first placed.** The testnet entry was measured on 2026-12-22 on Binance's USD-M
+    futures demo exchange, which takes the same API key as the testnet and shows
+    the same account; nothing has been measured on the production exchange yet. On
+    testnet a move also needs the runner's state root, so the offline lane refuses
+    it too.
+  - A backtest has to declare itself with `declare_run_environment` before it
+    starts, or no stop moves in it either.
+- **Stops are recognised after a restart.** On testnet and live the runner gives
+  each deployment instance a directory under its state root, and the toolkit keeps
+  a file of the positions, stops and prices there. At the next start each
+  instrument is compared with it. If everything is as recorded the strategy goes on;
+  a difference quarantines the instrument: its stops stay, what they do not cover
+  gets another stop, and the strategy decides nothing until the position is closed.
+  A part stop that filled while the runner was down is such a difference. How to
+  recognise and end a quarantine is in the operator guide,
+  [strategy-priced stops in operation](https://custos.alephain.com/operator-guide/strategy-priced-stops).
+  - A run without a state root, the offline lane included, has no such file. A
+    position or a stop it finds at a testnet start is quarantined for that run.
+  - Only `binance_perpetual` is known to fail its start when it could not read the
+    account. At another exchange a position that closed while the runner was down
+    stays quarantined for the rest of that deployment instance.
+  - Whether a real Binance account returns the order id of a conditional stop
+    unchanged after a restart has not been verified. If it does not, positions are
+    quarantined.
+- **A strategy says why it takes no decisions.** `block_reasons` names each reason
+  and its instrument: an operator's pause, refused orders, a quarantine, or a
+  file that cannot be written.
 
 ### Changed
 
+- **Breaking: the state root is checked before a strategy starts on testnet or
+  live.** This holds for every strategy built on the new toolkit, whatever its stop
+  mode. Each level of
+  `<state root>/state/protective-checkpoints/<deployment instance id>` and every
+  directory above the state root has to be a real directory, owned by the runner's
+  user or root and writable by nobody else; a sticky directory owned by root is
+  accepted above it. One that breaks a rule quarantines the instance at once with
+  `protective_checkpoint_directory_unsafe`. One that is missing or cannot be read is
+  tried again.
+- **Breaking: a stop that did not close the position is not recorded as applied.**
+  - If the node ends while a `flatten` stop is closing the position, that stop and
+    every later stop, pause or archive of the instance fails with
+    `engine_stop_incomplete` and reason `flatten_unfinished`, until the instance has
+    run again or the runner was restarted. The position may be without a stop. The
+    offline lane now reports such a stop as unhealthy and tries it again; its
+    deployments have no way to ask for `flatten`, so their stops preserve positions.
+  - A `flatten` stop asks whether a close may go out, in the form the strategy would
+    send it, before it cancels a protective order. If not, it fails at once with
+    reason `flatten_not_admitted` and leaves the protective orders. Before, they were
+    cancelled first and the position was left with neither. A stop that guards the
+    position is asked about first even where it cannot be shown to only reduce, and a
+    close on its way is waited for: no second close is asked for while it may still
+    fill.
+  - On the signed lane a stop, pause, archive or replacement is a newer signed
+    command, and the running node goes on cancelling its orders and closing or
+    keeping its position under it, as long as the node holds its process lease and
+    the newer command keeps the deployment spec. On a futures account it then sends
+    only cancels and reduce-only orders; on a spot account also plain closes that fit
+    in what is left of the position. A node never released before the newer command
+    may only cancel, and its `flatten` is carried out as `preserve`. Where the close
+    would have to be a plain order on a futures account, as after the exchange
+    refused a reduce-only close of this position, `flatten` cancels no protective
+    order and fails with `flatten_not_admitted` (`superseded_plain_order`): close the
+    position at the exchange. New order refusals say why: `opening_gate_superseded`,
+    `superseded_plain_order`, `superseded_risk_increasing` and, in any state,
+    `order_modification_pending` for an amendment while another is unanswered. See
+    [emergency recovery](https://custos.alephain.com/operator-guide/emergency-playbook).
+  - **Breaking: a `preserve` stop waits for stops to cover what it keeps**, where the
+    strategy rests stops at the exchange (`strategy`, `hybrid`, `exchange` with a
+    `fixed` or `atr` stop-loss, `native_trailing` within the exchange's trailing
+    range). Meanwhile the strategy places what is missing and the runner cancels
+    take-profits that leave no room for a stop. Not covered within the confirmation
+    time, the stop fails with `position_unprotected` and is tried again. If the node
+    ends before a stop has been confirmed -- while it waits, or later, before the stop
+    is tried again -- every later stop, pause or archive fails the same way until
+    the instance has run again, or a `flatten` of the same run is confirmed with
+    nothing held; a runner restart is no way to clear it. The offline
+    lane reports such a stop unhealthy with the outcome `position_unprotected`, and no
+    longer reports a stop that failed as stopped because its node is gone. A holding
+    the strategy finds too small for any order to sell gets no stop and is not waited
+    for, where the runner, at its own price and against the venue's minimums, finds it
+    too small as well; otherwise it is waited for and
+    `nt_shutdown_preserve_dust_not_confirmed` says so. The stop does
+    not wait where the instance can send no order at all (never released, or waiting
+    for its release), and logs `nt_shutdown_preserve_unprotected` at ERROR. A strategy
+    that promises no stop at the exchange is not waited for and gets a WARNING,
+    `nt_shutdown_preserve_protection_unchecked`.
+  - While a shutdown keeps a position, the strategy places missing stops in every stop
+    mode that rests them at the exchange, on every bar, on the runner's poll and on a
+    timer of each instrument, at most every ten seconds per instrument and backing off
+    to five minutes while its own order gate keeps refusing them, back to ten seconds
+    once one leaves or the exchange accepts one. A stop whose submission failed before
+    the engine held it is placed again, also where the engine could not be asked just
+    then and is asked again later; one the engine holds is not sent twice. A flatten given up
+    covers the position again at once in all these modes, not only in
+    `sl_tp_mode: strategy`.
+  - In `exchange`, `hybrid` and `native_trailing` the cover of a position is counted
+    from the stops the exchange holds now, not from what was once sent.
+  - A refusal of a reduce-only close by the exchange counts only for the position the
+    refused order was built for. A refusal of the close of an earlier position, or one
+    that arrives once the position is gone, no longer earns the next position a plain
+    close; `reduce_only_refusal_not_attributed` is logged instead.
+  - **Breaking: on testnet and live `sl_tp_mode: strategy` is deployed only where a
+    reduce-only close with its stops resting was measured.** Today that is
+    `binance_perpetual`, margin account, one-way mode, testnet. Anywhere else the
+    deployment is refused with `strategy_venue_capability_not_registered` before the
+    node is built, and what rests at the exchange is left alone. `exchange`, `hybrid`
+    and `native_trailing` start as before and log `venue_close_with_stops_unmeasured`
+    at WARNING on a futures account where nothing was measured.
+  - After a stop that failed the strategy takes no decision any more, until it is
+    deployed again.
+  - A stop of a run that had not come up yet confirms neither a flat account nor a
+    preserved one. It ends the run, logs `nt_shutdown_policy_not_carried_out` and
+    signs no valuation. A run that was never ready is stopped as under `preserve`
+    where no close could go out.
+  - A stop also judges orders the exchange has not answered yet, and measures an
+    order that filled in part by what is left of it.
+- **`resume()` lifts an operator's pause and the pauses after refused orders, not a
+  quarantine or the pause for a file that cannot be written.** It also works on a strategy
+  that is running, which the engine refused before.
+- **The base configuration describes the risk fields as they are checked.**
+  `sl_tp_mode` lists `strategy`, `max_loss_pct` is described as above 0 and at most
+  1, `max_daily_loss` and `max_drawdown` as 0 to 1, and `consecutive_loss_pause` from
+  0 with no upper end. The checks and the defaults are as they were.
 - **The documentation describes the live toolkit and engine check.** The
   [strategy toolkit](https://custos.alephain.com/toolkit/overview) page says
   which toolkit a strategy runs on and what live, testnet and sandbox do when a
@@ -353,6 +505,39 @@ sequences.
 
 ### Fixed
 
+- **A strategy hears that a `flatten` stop was given up.** The stop cancels the
+  protective orders before it closes, and one that timed out or failed left the strategy
+  as one that is being flattened. A strategy in a stop mode that rests stops at the
+  exchange now covers what is still held again, at once; what still rests is kept if the
+  node ends later.
+- **A close counts every order that may still close the same position.** Whether a plain
+  close only reduces is judged against every open order the engine holds on the closing
+  side, also one restored from the exchange after a restart, one a native close has just
+  built, and one with a smaller amendment not answered yet. An order sized in quote
+  currency, more than one position on the instrument, or a native close that cannot be
+  found afterwards leaves the room unproven, and the close is then treated as one that
+  could add risk. Before, such a close could pass beside closes that already claimed the
+  position and open the other side.
+- **An amendment counts at the larger of its two outcomes until its answer is known.** The
+  engine's amendment reports name no request, so a report ends the wait only where it can
+  belong to no other request; until then, and until the order ends where that cannot be
+  shown, the order counts at the larger quantity and cannot be amended again. This holds
+  also for an amendment that turns a close into an order that adds risk: its notional is
+  reserved, and it still claims the larger quantity against the position.
+- **A stop withdraws plain orders that could reverse the position, and keeps stops
+  first.** A stop and containment judge the orders at work by the same rule as the order
+  gate, a stop before a take-profit, and cancel what does not fit.
+- **A node is disposed of however its run ends.** Only a stop did so; a run that ended
+  by itself was dropped without it. A run that ended during a stop, or a stop whose caller
+  was cancelled, could also keep the account taken until the runner was restarted.
+- **An order the strategy turns down is not counted as sent.** The runner's order gate
+  told the caller that it went and kept the notional it had reserved. It now passes the
+  answer on, returns the reservation and logs `runner_order_declined_by_strategy`.
+- **A stop or containment also cancels an entry the exchange has not answered yet.** It
+  looked at resting orders only, so such an entry could fill after the node was gone.
+  A cancel that overtakes its order is sent again once the exchange accepted the order.
+- **A failing `on_trade_closed` hook is logged as the strategy's own failure**, and the
+  close it follows counts as settled.
 - **Shutdown checks both publication queues.** A strategy signal left without
   a broker acknowledgement now gets the same bounded retry rounds as a runner
   fact batch. If either queue still has work, the warning reports both counts.

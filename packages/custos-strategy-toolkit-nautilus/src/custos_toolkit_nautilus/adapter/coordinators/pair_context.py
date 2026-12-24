@@ -92,9 +92,7 @@ class PairContextCoordinator:
 
             # Initialize execution components
             ctx.execution_manager = ExecutionManager(s.order_factory, s.cache, s.log)
-            ctx.sl_submitter = StopLossSubmitter(
-                s.order_factory, s.cache, s.log, s._order_calculator
-            )
+            ctx.sl_submitter = self._stop_submitter()
             ctx.tp_submitter = TakeProfitSubmitter(
                 s.order_factory, s.cache, s.log, s._order_calculator
             )
@@ -120,6 +118,33 @@ class PairContextCoordinator:
             s.subscribe_bars(ctx.bar_type)
 
             s.log.info(f"Initialized context for {pair}: instrument={ctx.instrument_id}")
+
+    def _stop_submitter(self) -> StopLossSubmitter:
+        s = self._strategy
+        return StopLossSubmitter(s.order_factory, s.cache, s.log, s._order_calculator)
+
+    def contexts_to_protect(self) -> list[PairContext]:
+        """Every configured pair's context, able to place a stop, whatever a failed start
+        had set up of it. Nothing is subscribed and no filter is built for one made here:
+        the strategy decides nothing any more. One that cannot be made is said and left out."""
+        s = self._strategy
+        known = {ctx.pair for ctx in s._contexts.values()}
+        for pair in s.config.trading.pairs:
+            if pair in known:
+                continue
+            try:
+                ctx = self.create_context(pair)
+            except Exception as exc:  # noqa: BLE001 — the others must be protected too
+                s.log.error(
+                    f"[{pair}] No stop can be placed for it after the failed start "
+                    f"({type(exc).__name__}: {exc})"
+                )
+                continue
+            s._contexts[ctx.instrument_id] = ctx
+        for ctx in s._contexts.values():
+            if ctx.sl_submitter is None:
+                ctx.sl_submitter = self._stop_submitter()
+        return list(s._contexts.values())
 
     def record_spot_reserves(self) -> None:
         """Note, per pair, the base a cash account held below one step before this run.

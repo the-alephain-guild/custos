@@ -36,7 +36,11 @@ from custos_toolkit_nautilus.adapter.config import (
     build_snapshot_config,
     build_trading_config,
 )
-from custos_toolkit_nautilus.adapter.utils import NO_EXCHANGE_STOP_CONNECTORS, instrument_id_str
+from custos_toolkit_nautilus.adapter.utils import (
+    NO_EXCHANGE_STOP_CONNECTORS,
+    instrument_id_str,
+    is_futures_connector,
+)
 
 # Valid level values in the (level, message) tuples returned by validation_warnings();
 # they map one-to-one onto the strategy's _validate_startup_config log-dispatch branches.
@@ -164,9 +168,7 @@ class NautilusTradingStrategyConfig(StrategyConfig):
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, NautilusTradingStrategyConfig):
             return NotImplemented
-        return all(
-            getattr(self, name) == getattr(other, name) for name in self._SECTIONS
-        )
+        return all(getattr(self, name) == getattr(other, name) for name in self._SECTIONS)
 
     # Sections are not hashable and nothing hashes a config; stay unhashable
     # rather than inventing an identity that equality would contradict.
@@ -225,6 +227,14 @@ class NautilusTradingStrategyConfig(StrategyConfig):
                 "would leave every position without the stop that mode relies on. "
                 "Set risk.trade.sl_tp_mode to 'tick' and accept what it means: tick mode "
                 "has no stop loss; it monitors take-profit and the trailing exit on ticks."
+            )
+
+        if sl_tp_mode == "strategy" and not is_futures_connector(str(connector)):
+            raise ValueError(
+                f"[STARTUP] sl_tp_mode='strategy' needs a margin account, and "
+                f"connector={connector!r} trades spot: a stop on a cash account cannot be "
+                "reduce-only, so the strategy's stops could not be guaranteed to only "
+                "reduce the position."
             )
 
     def validation_warnings(self) -> list[tuple[WarningLevel, str]]:

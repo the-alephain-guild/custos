@@ -443,23 +443,22 @@ risk:
       value: 0.05
       type: number
       title: "Maximum daily loss"
-      minimum: 0.01
-      maximum: 0.2
-      description: "Daily loss ratio that pauses trading"
+      minimum: 0
+      maximum: 1.0
+      description: "Daily loss ratio that pauses trading (0.05 = 5%; 0 = no limit)"
     max_drawdown:
       value: 0.10
       type: number
       title: "Maximum drawdown"
-      minimum: 0.05
-      maximum: 0.5
-      description: "Drawdown ratio that pauses trading"
+      minimum: 0
+      maximum: 1.0
+      description: "Drawdown ratio that pauses trading (0.10 = 10%; 0 = no limit)"
     consecutive_loss_pause:
       value: 3
       type: integer
       title: "Pause after consecutive losses"
-      minimum: 1
-      maximum: 10
-      description: "Pause trading after N consecutive losses"
+      minimum: 0
+      description: "Pause trading after N consecutive losses (0 = never)"
     max_daily_trades:
       value: 0
       type: integer
@@ -493,19 +492,20 @@ risk:
       value: "hybrid"
       type: string
       title: "SL/TP execution mode"
-      enum: ["exchange", "tick", "hybrid", "native_trailing"]
+      enum: ["exchange", "tick", "hybrid", "native_trailing", "strategy"]
       description: |
         exchange: SL and TP both as exchange orders
         tick: TP and trailing exit monitored on ticks; NO stop loss
         hybrid: SL on the exchange + TP and trailing stop on ticks (recommended)
         native_trailing: exchange-native trailing stop (TrailingStopMarketOrder)
+        strategy: stops on the exchange at prices the strategy sets; perpetuals only
     max_loss_pct:
       value: 0.02
       type: number
       title: "Maximum loss per trade"
-      minimum: 0.005
-      maximum: 0.1
-      description: "Maximum loss per trade, as a percentage"
+      exclusiveMinimum: 0
+      maximum: 1.0
+      description: "Ratio of the entry price (0.02 = 2%); the hybrid safety stop rests there, and no strategy stop is placed further away"
     time_limit:
       value: 604800
       type: integer
