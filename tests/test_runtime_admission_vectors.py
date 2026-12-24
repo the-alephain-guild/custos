@@ -14,6 +14,15 @@ from custos.contracts.runtime_admission_inputs import (
     parse_declaration,
     parse_revocation_list,
 )
+from custos.contracts.runtime_candidate_receipts import (
+    CertificateSigner,
+    KeySigner,
+    acceptance_clock_issue,
+    issuer_issue,
+    pair_issue,
+    parse_acceptance,
+    parse_promotion,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 PATH = ROOT / "docs/authority/runtime-admission-vectors-v1.json"
@@ -29,13 +38,13 @@ def test_registry_and_code_sets():
     assert {k: len(v) for k, v in reasons.items()} == {
         "absent": 1,
         "incomplete": 7,
-        "invalid": 34,
+        "invalid": 35,
         "aged": 4,
         "revoked": 5,
     }
     codes = [code for group in reasons.values() for code in group]
     gate = SUITE["live_gate_codes"]
-    assert len(set(codes)) == len(codes) == 51
+    assert len(set(codes)) == len(codes) == 52
     assert len(set(gate)) == len(gate) == 16
     assert set(gate) - set(codes) == {"admission_not_accepted", "revocation_verifier_error"}
     assert not set(gate) & {"receipt_a_expired", "receipt_b_expired"}
@@ -87,9 +96,36 @@ def test_required_boundaries_and_raw_duplicates():
     assert rows["revoked_all"]["expected"]["reason_code"] == "revoked_candidate_digest"
 
 
-def evaluate(row):
+def proven(row):
+    fields = dict(row["signer"])
+    return {"certificate": CertificateSigner, "key": KeySigner}[fields.pop("kind")](**fields)
+
+
+def evaluate_receipts(row):
+    now = datetime.fromisoformat(row["now"])
+    if row["kind"] == "acceptance_pair":
+        return pair_issue(
+            parse_acceptance(row["receipt_a_utf8"].encode(), "receipt_a"),
+            parse_acceptance(row["receipt_b_utf8"].encode(), "receipt_b"),
+        )
     raw = row["document_utf8"].encode()
+    if row["kind"] == "candidate_acceptance":
+        slot = row["slot"]
+        receipt = parse_acceptance(raw, slot)
+        return issuer_issue(
+            receipt.value["issuer"], proven(row), slot + "_identity_mismatch"
+        ) or acceptance_clock_issue(receipt, now)
+    promotion = parse_promotion(raw)
+    return issuer_issue(
+        promotion.value["issuer"], proven(row), "promotion_identity_mismatch"
+    ) or promotion.clock_issue(now)
+
+
+def evaluate(row):
     try:
+        if row["kind"] in ("candidate_acceptance", "acceptance_pair", "promotion_receipt"):
+            return evaluate_receipts(row)
+        raw = row["document_utf8"].encode()
         if row["kind"] == "candidate_declaration":
             parse_declaration(raw)
             return None

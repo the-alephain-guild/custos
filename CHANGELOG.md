@@ -41,6 +41,17 @@ become stricter for every strategy. Read these before upgrading:
 
 ### Added
 
+- **Contracts for admitting a runtime image to live, not used by the runner yet.**
+  Five documents under `docs/gateway-contract/v1/`: the candidate declaration and
+  the revocation list, both at version 1, and version 2 of the two runtime
+  acceptances and of the promotion that joins them. An acceptance now states when
+  it expires, what was read from the registry, who approved it, and who signed it.
+  The promotion carries both acceptances with their signature bundles, so that
+  each can be verified again when the runner starts. A signer is either a GitHub
+  workflow identity or a team key. Only the first is trusted: a document signed by
+  a team key is well formed and always refused, with `issuer_profile_not_trusted`.
+  `runtime-admission-vectors-v1.json` holds 139 shared cases and every reason code.
+  The runner still reads the version 1 promotion.
 - **Payout-account fact contract, `alephain.custos.payout_account_fact_batch.v1`,
   revision 1.** A separate signed contract for a payout observer that belongs to
   no deployment: one batch per payout account, one window fact per observation

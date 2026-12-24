@@ -378,17 +378,17 @@
       "revision_carrier": "index",
       "schema_path": null,
       "wire_sha256": null,
-      "vectors_sha256": "23655722aeba96f6879cd417c351386ed0716b348a1828a620275e3b0133a53b",
+      "vectors_sha256": "f4f8d2bb196be1fbfa023ba6d4cd617244bce824072419a7bbfd420657f50200",
       "vectors_path": "docs/authority/runtime-admission-vectors-v1.json",
       "assets": [
         {
           "path": "docs/authority/runtime-admission-vectors-v1.json",
-          "sha256": "23655722aeba96f6879cd417c351386ed0716b348a1828a620275e3b0133a53b",
-          "size_bytes": 54433
+          "sha256": "f4f8d2bb196be1fbfa023ba6d4cd617244bce824072419a7bbfd420657f50200",
+          "size_bytes": 707014
         },
         {
           "path": "docs/authority/runtime-admission-vectors-v1.json.sha256",
-          "sha256": "32e7e14e94740237b7e530f7cc3b38160f144d44ce1476809324aa10a329bce1",
+          "sha256": "da5a96666447bd1dc2f81e226535c02cbcf80d1544bb09e09e6a402cc3807edb",
           "size_bytes": 100
         }
       ],
@@ -396,7 +396,7 @@
         {
           "revision": 1,
           "wire_sha256": null,
-          "vectors_sha256": "23655722aeba96f6879cd417c351386ed0716b348a1828a620275e3b0133a53b",
+          "vectors_sha256": "f4f8d2bb196be1fbfa023ba6d4cd617244bce824072419a7bbfd420657f50200",
           "note": "first revision; earlier versions of the contract carried no revision"
         }
       ]
@@ -442,6 +442,52 @@
         {
           "revision": 1,
           "wire_sha256": "5446140fb33c5f8a0226809dffd6cdfb7d52fec15457766f2f9e0591671dec40",
+          "vectors_sha256": null,
+          "note": "first revision; earlier versions of the contract carried no revision"
+        }
+      ]
+    },
+    "alephain.custos.runtime_candidate_acceptance.v2": {
+      "revision": 1,
+      "revision_carrier": "schema",
+      "schema_path": "docs/gateway-contract/v1/runtime_candidate_acceptance_v2.schema.json",
+      "wire_sha256": "a3c32cf29ccf5621719a3180cdd4d7aeccacd21717112ca879eb0366bb5a15c6",
+      "vectors_sha256": null,
+      "vectors_path": null,
+      "assets": [
+        {
+          "path": "docs/gateway-contract/v1/runtime_candidate_acceptance_v2.schema.json",
+          "sha256": "27c28fc42724b85af35ce9f88c1d060812febb1b902fd0c4b8dd57440158e687",
+          "size_bytes": 39888
+        }
+      ],
+      "history": [
+        {
+          "revision": 1,
+          "wire_sha256": "a3c32cf29ccf5621719a3180cdd4d7aeccacd21717112ca879eb0366bb5a15c6",
+          "vectors_sha256": null,
+          "note": "first revision; earlier versions of the contract carried no revision"
+        }
+      ]
+    },
+    "alephain.custos.runtime_candidate_promotion_receipt.v2": {
+      "revision": 1,
+      "revision_carrier": "schema",
+      "schema_path": "docs/gateway-contract/v1/runtime_candidate_promotion_receipt_v2.schema.json",
+      "wire_sha256": "1540d1f1e310a40a12e8400aaff2c696218868bdc548fc5007959eb2e5e7ffd8",
+      "vectors_sha256": null,
+      "vectors_path": null,
+      "assets": [
+        {
+          "path": "docs/gateway-contract/v1/runtime_candidate_promotion_receipt_v2.schema.json",
+          "sha256": "a1d4cceca15a0902b9093777845449444102a150d2bd63e376d72838c6e2a894",
+          "size_bytes": 12919
+        }
+      ],
+      "history": [
+        {
+          "revision": 1,
+          "wire_sha256": "1540d1f1e310a40a12e8400aaff2c696218868bdc548fc5007959eb2e5e7ffd8",
           "vectors_sha256": null,
           "note": "first revision; earlier versions of the contract carried no revision"
         }

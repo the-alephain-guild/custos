@@ -157,6 +157,16 @@
       "contract_only": true
     },
     {
+      "role": "runtime_candidate_acceptance_schema_v2",
+      "path": "docs/gateway-contract/v1/runtime_candidate_acceptance_v2.schema.json",
+      "contract_only": true
+    },
+    {
+      "role": "runtime_candidate_promotion_receipt_schema_v2",
+      "path": "docs/gateway-contract/v1/runtime_candidate_promotion_receipt_v2.schema.json",
+      "contract_only": true
+    },
+    {
       "role": "runtime_candidate_promotion_runner",
       "path": "scripts/runtime_candidate_promote.py",
       "contract_only": false,

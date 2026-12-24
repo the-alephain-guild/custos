@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 
 from custos.contracts.runtime_admission_inputs import declaration_schema, revocation_schema
+from custos.contracts.runtime_candidate_receipts import acceptance_schema, promotion_schema
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -16,7 +17,12 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
-    for schema in (declaration_schema(), revocation_schema()):
+    for schema in (
+        declaration_schema(),
+        revocation_schema(),
+        acceptance_schema(),
+        promotion_schema(),
+    ):
         name = schema["$id"].split("/")[-1]
         path = ROOT / "docs/gateway-contract/v1" / name
         expected = (json.dumps(schema, ensure_ascii=False, indent=2) + "\n").encode()

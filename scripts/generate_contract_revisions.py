@@ -172,6 +172,16 @@ CONTRACTS = (
         assets=("docs/gateway-contract/v1/runtime_admission_revocation_list_v1.schema.json",),
     ),
     Contract(
+        contract_id="alephain.custos.runtime_candidate_acceptance.v2",
+        schema_path="docs/gateway-contract/v1/runtime_candidate_acceptance_v2.schema.json",
+        assets=("docs/gateway-contract/v1/runtime_candidate_acceptance_v2.schema.json",),
+    ),
+    Contract(
+        contract_id="alephain.custos.runtime_candidate_promotion_receipt.v2",
+        schema_path="docs/gateway-contract/v1/runtime_candidate_promotion_receipt_v2.schema.json",
+        assets=("docs/gateway-contract/v1/runtime_candidate_promotion_receipt_v2.schema.json",),
+    ),
+    Contract(
         contract_id="alephain.custos.runtime_candidate_acceptance.v1",
         schema_path="docs/gateway-contract/v1/runtime_candidate_acceptance_v1.schema.json",
         assets=("docs/gateway-contract/v1/runtime_candidate_acceptance_v1.schema.json",),

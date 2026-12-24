@@ -67,9 +67,11 @@ TERMS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("decision reference", re.compile(r"\bDS\d-\d+[a-z]?\b")),
 )
 # Terms a change under review must not add, though files it does not touch may
-# still hold them until they are cleaned up.
+# still hold them until they are cleaned up. The repository's full name is allowed:
+# a signer's identity can only be checked against the exact name, which the
+# promotion workflow already states.
 ACCEPTANCE_TERMS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("internal service name", re.compile(r"\bcrucible-rust\b")),
+    ("internal service name", re.compile(r"(?<!\btesseract-trading-ltd/)\bcrucible-rust\b")),
 )
 # Lines left as they are, by (path, term label), each group with its reason. A
 # line is exempt only while its text, stripped, is exactly one of these, and only
@@ -255,6 +257,8 @@ def self_test() -> None:
         for harmless in ("plan15.json", "us-east-1", "VS1", "S10", "S1.5"):
             clean.write_text(harmless, encoding="utf-8")
             assert not scan(root, {Path("clean.json")}, TERMS), harmless
+        clean.write_text("tesseract-trading-ltd/crucible-rust", encoding="utf-8")
+        assert not scan(root, {Path("clean.json")}, ACCEPTANCE_TERMS), "the signer's full name"
         notes = root / "notes.md"
         exempt = {("notes.md", "planning reference"): ("kept", ("see plan 18",))}
         notes.write_text("see plan 18\n", encoding="utf-8")
