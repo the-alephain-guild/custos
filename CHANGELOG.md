@@ -47,6 +47,12 @@ become stricter for every strategy. Read these before upgrading:
   every run's events. `history-verify` recomputes them, and `history-restore`
   writes the store to a path that does not exist yet. An archive grants nothing:
   a run whose registered revision is newer refuses the store restored from it.
+- **`local cex-preflight` records the OKX funding wallet.** Its changes are kept
+  beside the trading wallet's, with a coverage time of their own:
+  `funding_wallet_covered_through`. When OKX does not answer for that wallet, the
+  trading account still reconciles, the reported time stays behind, and the next
+  read starts there. Transfers are not matched between the two wallets yet, so
+  the cash flows are still not reported as complete.
 - **Contracts for admitting a runtime image to live, not used by the runner yet.**
   Five documents under `docs/gateway-contract/v1/`: the candidate declaration and
   the revocation list, both at version 1, and version 2 of the two runtime
