@@ -194,14 +194,6 @@ class BinanceVenueLedgerSource:
     def server_time_ms(self) -> int:
         return self._server_time_ms()
 
-    def signed_read(self, path: str, parameters: Mapping[str, Any]) -> Any:
-        """One signed GET with this deployment's key; it can read the account, not change it."""
-        return self._signed_get(path, parameters)
-
-    @property
-    def futures(self) -> bool:
-        return self._futures
-
     @property
     def recovery_connector(self) -> str:
         return "binance_perpetual" if self._futures else "binance"
