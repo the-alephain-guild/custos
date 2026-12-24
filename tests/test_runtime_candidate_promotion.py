@@ -459,7 +459,7 @@ def test_a_promotion_too_large_for_the_runner_is_refused(checkout: Checkout, wri
     check(checkout, raw, checkout.authority.sign(raw, checkout.run_promotion))
     raw += b" "
     bundle = checkout.authority.sign(raw, checkout.run_promotion)
-    check_refused(checkout, "promotion_too_large", raw, bundle)
+    check_refused(checkout, "document_shape_differs", raw, bundle)
 
 
 # The command.

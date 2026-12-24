@@ -29,12 +29,9 @@ from custos.contracts.runtime_admission_inputs import (
     parse_revocation_list,
     revocation_schema,
 )
-from custos.contracts.runtime_candidate_receipts import (
-    CUSTOS,
-    GITHUB_ISSUER,
-    MAIN,
-    CertificateSigner,
-)
+from custos.contracts.runtime_candidate_receipts import CUSTOS
+from custos.core.signed_admission import AdmissionRefused as RevocationRefused
+from custos.core.signed_admission import read_revocation_list
 from scripts.runtime_acceptance_approval import (
     ApprovalRefused,
     Fetch,
@@ -42,7 +39,7 @@ from scripts.runtime_acceptance_approval import (
     git,
     github,
 )
-from scripts.runtime_signature import SignatureRefused, production_trusted_root, signer_of
+from scripts.runtime_signature import SignatureRefused, production_trusted_root
 from scripts.toolkit_rc_oci import (
     OCI_MANIFEST_MEDIA_TYPE,
     OCI_TITLE_ANNOTATION,
@@ -57,9 +54,6 @@ ENTRIES = Path("docs/authority/runtime-admission/revocations.json")
 ENTRIES_SCHEMA = closed(
     schema_version={"const": 1}, entries=revocation_schema()["properties"]["entries"]
 )
-WORKFLOW = ".github/workflows/revoke-runtime-admission.yml"
-IDENTITY = f"https://github.com/{CUSTOS}/{WORKFLOW}@{MAIN}"
-TRIGGERS = ("workflow_dispatch", "schedule")
 VALIDITY = timedelta(hours=72)
 REGISTRY = "ghcr.io"
 REPOSITORY = f"{CUSTOS}-runtime-revocations"
@@ -69,14 +63,6 @@ BUNDLE_NAME = "runtime-revocations.sigstore.json"
 CURRENT = "current"
 EMPTY_TYPE = "application/vnd.oci.empty.v1+json"
 EMPTY = b"{}"
-
-
-class RevocationRefused(ValueError):
-    """The list may not be signed or published. The code says why."""
-
-    def __init__(self, code: str, detail: str = ""):
-        self.code = code
-        super().__init__(f"{code}: {detail}" if detail else code)
 
 
 def _account(fetch: Fetch, commit: str) -> str:
@@ -120,27 +106,8 @@ def write_list(*, environment: dict[str, str], now: datetime, fetch: Fetch) -> b
     return document
 
 
-def may_revoke(signer: CertificateSigner) -> bool:
-    """The list names no signer, so the only one that may sign it is named here."""
-    return signer.trigger in TRIGGERS and signer == CertificateSigner(
-        issuer=GITHUB_ISSUER,
-        identity=IDENTITY,
-        repository=CUSTOS,
-        revision=signer.revision,
-        source_ref=MAIN,
-        trigger=signer.trigger,
-        runner_environment="github-hosted",
-    )
-
-
 def check_list(raw: bytes, bundle: bytes, trusted_root: bytes, now: datetime) -> RevocationList:
-    try:
-        signer = signer_of(raw, bundle, trusted_root)
-    except SignatureRefused as error:
-        raise RevocationRefused("revocation_signature_invalid", str(error)) from error
-    if not may_revoke(signer):
-        raise RevocationRefused("revocation_identity_mismatch")
-    parsed = parse_revocation_list(raw)
+    parsed = read_revocation_list(raw, bundle, trusted_root)
     if issue := parsed.current_issue(now=now, high_water=0):
         raise RevocationRefused(issue)
     return parsed

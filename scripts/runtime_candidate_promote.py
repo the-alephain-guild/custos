@@ -30,35 +30,20 @@ from custos.contracts.runtime_candidate_receipts import (
     Promotion,
     acceptance_clock_issue,
     approval,
-    issuer_issue,
-    parse_acceptance,
     parse_promotion,
 )
+from custos.core.signed_admission import MAX_PROMOTION_BYTES, read_acceptance, read_promotion
+from custos.core.signed_admission import AdmissionRefused as RuntimeCandidatePromotionError
 from scripts.check_main_ancestry import HistoryUnavailable
 from scripts.check_main_ancestry import check as check_source
 from scripts.runtime_candidate_inputs import Candidate, load, read_file
-from scripts.runtime_signature import (
-    SignatureRefused,
-    production_trusted_root,
-    signer_of,
-    unique_members,
-)
+from scripts.runtime_signature import SignatureRefused, production_trusted_root, unique_members
 
-# The runner reads no larger promotion.
-MAX_PROMOTION_BYTES = 1024 * 1024
 INDEXES = (
     "application/vnd.oci.image.index.v1+json",
     "application/vnd.docker.distribution.manifest.list.v2+json",
 )
 SLOTS = {"receipt_a": "crucible-acceptance", "receipt_b": "custos-acceptance"}
-
-
-class RuntimeCandidatePromotionError(ValueError):
-    """The candidate may not be promoted. The code says which rule it failed."""
-
-    def __init__(self, code: str, detail: str = ""):
-        self.code = code
-        super().__init__(f"{code}: {detail}" if detail else code)
 
 
 def _hold(issue: str | None) -> None:
@@ -81,15 +66,11 @@ class SignedReceipt:
         }
 
 
-def read_acceptance(raw: bytes, bundle: bytes, kind: str, trusted_root: bytes) -> SignedReceipt:
-    """An acceptance counts by its signature, its content and its signer, in this order."""
-    try:
-        signer = signer_of(raw, bundle, trusted_root)
-    except SignatureRefused as error:
-        raise RuntimeCandidatePromotionError(f"{kind}_signature_invalid", str(error)) from error
-    receipt = parse_acceptance(raw, kind)
-    _hold(issuer_issue(receipt.value["issuer"], signer, f"{kind}_identity_mismatch"))
-    return SignedReceipt(receipt, raw, bundle)
+def _committed(inputs: Candidate, kind: str, trusted_root: bytes) -> SignedReceipt:
+    path = inputs.receipts / SLOTS[kind]
+    raw = read_file(Path.cwd(), path.with_name(path.name + ".json"))
+    bundle = read_file(Path.cwd(), path.with_name(path.name + ".sigstore.json"))
+    return SignedReceipt(read_acceptance(raw, bundle, kind, trusted_root), raw, bundle)
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,15 +196,7 @@ def promote_runtime_candidate(
     """Check both acceptances and the candidate, and return the promotion to sign."""
     inputs = load(candidate)
     _check_source(inputs, revision)
-    signed = {
-        kind: read_acceptance(
-            read_file(Path.cwd(), inputs.receipts / f"{name}.json"),
-            read_file(Path.cwd(), inputs.receipts / f"{name}.sigstore.json"),
-            kind,
-            trusted_root,
-        )
-        for kind, name in SLOTS.items()
-    }
+    signed = {kind: _committed(inputs, kind, trusted_root) for kind in SLOTS}
     deployed, tested = signed["receipt_a"].receipt, signed["receipt_b"].receipt
     for receipt in (deployed, tested):
         _check_declared(inputs, receipt)
@@ -262,7 +235,9 @@ def promote_runtime_candidate(
             "system_production_ready": False,
         }
     )
-    _hold(_read(raw).clock_issue(now))
+    if len(raw) > MAX_PROMOTION_BYTES:
+        raise RuntimeCandidatePromotionError("promotion_too_large")
+    _hold(parse_promotion(raw).clock_issue(now))
     return raw
 
 
@@ -270,24 +245,11 @@ def _encode(document: dict[str, Any]) -> bytes:
     return (json.dumps(document, indent=2, sort_keys=True) + "\n").encode()
 
 
-def _read(raw: bytes) -> Promotion:
-    if len(raw) > MAX_PROMOTION_BYTES:
-        raise RuntimeCandidatePromotionError("promotion_too_large")
-    return parse_promotion(raw)
-
-
 def check_signed_promotion(
     raw: bytes, bundle: bytes, trusted_root: bytes, now: datetime
 ) -> Promotion:
     """Verify all three signatures and every rule that does not need the registry."""
-    try:
-        signer = signer_of(raw, bundle, trusted_root)
-    except SignatureRefused as error:
-        raise RuntimeCandidatePromotionError("promotion_signature_invalid", str(error)) from error
-    promotion = _read(raw)
-    _hold(issuer_issue(promotion.value["issuer"], signer, "promotion_identity_mismatch"))
-    read_acceptance(promotion.deployed_raw, promotion.deployed_bundle, "receipt_a", trusted_root)
-    read_acceptance(promotion.tested_raw, promotion.tested_bundle, "receipt_b", trusted_root)
+    promotion = read_promotion(raw, bundle, trusted_root)
     _hold(promotion.clock_issue(now))
     return promotion
 

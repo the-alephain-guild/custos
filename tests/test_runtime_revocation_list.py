@@ -16,6 +16,7 @@ from custos.contracts.runtime_admission_inputs import (
     parse_revocation_list,
     revocation_schema,
 )
+from custos.core.signed_admission import REVOCATION_IDENTITY
 from scripts import runtime_revocation_list as subject
 from scripts.runtime_acceptance_approval import ApprovalRefused
 from scripts.runtime_revocation_list import (
@@ -120,7 +121,7 @@ def test_the_committed_entries_are_valid_and_revoke_nothing_yet() -> None:
 def test_the_guide_names_every_kind_and_the_exact_signer() -> None:
     guide = (ROOT / "docs/authority/runtime-revocation-list.md").read_text()
     assert all(f"| `{kind}` |" in guide for kind in PRIORITY)
-    assert subject.IDENTITY in guide
+    assert REVOCATION_IDENTITY in guide
     assert f"{subject.REGISTRY}/{REPOSITORY}" in guide
     assert revocation_schema()["x-contract-id"] in guide
     assert subject.LIST_NAME in guide
@@ -283,7 +284,7 @@ def test_a_list_signed_by_the_workflow_is_accepted(authority: Authority) -> None
         workflow_run(
             subject.CUSTOS,
             WORKFLOW,
-            identity=subject.IDENTITY.replace("refs/heads/main", "refs/heads/other"),
+            identity=REVOCATION_IDENTITY.replace("refs/heads/main", "refs/heads/other"),
         ),
     ],
     ids=lambda run: "|".join(run.values())[-60:],

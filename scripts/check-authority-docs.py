@@ -1107,7 +1107,6 @@ def verify_runtime_candidate_promotion(manifest: dict[str, Any], errors: list[st
 
     runner_source = resolved["promotion runner"].read_text(encoding="utf-8")
     for marker in (
-        "class RuntimeCandidatePromotionError",
         "def promote_runtime_candidate(",
         '"PROMOTED_UNCHANGED"',
         '"system_production_ready": False',
