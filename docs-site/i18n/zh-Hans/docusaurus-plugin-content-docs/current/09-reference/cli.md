@@ -11,6 +11,7 @@ sidebar_position: 1
 |---|---|
 | `enroll` | 获取 ARX 认证的机器身份 |
 | `credential verify/rotate/revoke` | 管理注册后的凭据 |
+| `control show/enter-reduce-only/release-reduce-only/reset-drawdown-peak/plan-restart` | 查看或改变运行中的部署可以做什么 |
 | `identity standalone` | 创建离线使用的本地未认证身份 |
 | `vault put/verify/list` | 存储和检查本地交易所凭据 |
 | `nats bootstrap` | 通过 `--profile standalone` 初始化自有离线 stream |
@@ -18,6 +19,7 @@ sidebar_position: 1
 | `nats-transport enroll/rotate/revoke/resume/verify` | 管理签名通道传输授权 |
 | `publish-capability` | 使用已注册身份发布签名能力版本 |
 | `release-policy generate-development-authority/issue` | 创建本地发布信任策略材料；开发 authority 不构成生产批准 |
+| `restart check` | 重启 runner 之前，检查重启后能否获准运行 live |
 | `start` | 启动所选通道 |
 | `toolkit-identity check` | live runner 升级前，用目标镜像检查 live 发布材料 |
 | `health` | 读取本地就绪文档 |
@@ -37,6 +39,49 @@ sidebar_position: 1
 `publish-capability` 先把发布进程观测到的 `runtime`（`distribution`、`image_digest`、`source_revision`、`engine`、`engine_version`）加进清单，再签名。清单里不要写 `runtime`；与观测不一致的会被拒绝。在镜像中运行时，为该命令和 `start` 都设置 `CUSTOS_RUNTIME_IMAGE_DIGEST`，取值为发布版本的索引摘要。从源码仓库运行时不设置：运行时为 `development`，可以跑 sandbox，但永远不能作为实盘晋升的运行时依据。两个命令都需要安装 Nautilus extra，因为引擎版本取自已安装的包。
 
 能力回执声明的运行时与当前运行的不一致时，`start` 拒绝启动签名通道。更换镜像或引擎之后，在新的运行环境里重新发布能力并重启。详见[运行时身份](/operator-guide/production-preparation#runtime-identity)。
+
+## 控制运行中的部署 {#controlling-a-running-deployment}
+
+`control` 通过本机 socket 与运行中的守护进程通信。要在 runner 的容器里、以 runner 自己的用户运行。守护进程没有运行时，什么也不会改变。
+
+| 命令 | 作用 |
+|---|---|
+| `control show` | 列出运行中的部署：`new_exposure_refused_by` 说明是什么在阻止加仓，`reduce_only` 给出当前生效的接管，`drawdown_stop` 给出当前生效的回撤停手 |
+| `control enter-reduce-only` | 不再让该部署加仓。平仓单和止损照常 |
+| `control release-reduce-only` | 结束上述状态，或结束接管留下的只减仓状态。账户、账目和引擎三者对不上时拒绝 |
+| `control reset-drawdown-peak` | 策略因最大回撤停止开新仓之后，重新允许开仓。账户的当前价值成为新的峰值，所以可能再亏掉一整段回撤 |
+| `control plan-restart` | 预告一次维护重启，使它不占用部署可重启的次数。它不会停止任何东西 |
+
+执行 `release-reduce-only` 之前，先到交易所确认仓位的止损还在。放开之后，策略就可以加仓。
+
+`release-reduce-only` 和 `reset-drawdown-peak` 要写明代次和所针对的事件，取值以 `control show` 给出的为准。为更早事件准备的命令会被拒绝。每次改变都会连同 `--operator` 和 `--reason` 一起记录，并以签名事实上报。`--operator` 只是署名，不是身份验证：能在容器里执行命令的人都能使用它。
+
+预告的重启由 12 小时内的下一次启动用掉，每个代次最多三次。`restart check` 通不过，或某个部署重启后无法再接管时，预告会被拒绝。
+
+| 退出码 | 含义 |
+|---|---|
+| `0` | 已完成，结果以 JSON 写到标准输出 |
+| `1` | 什么也没有改变，原因写到标准错误 |
+| `2` | 没有收到答复，改变可能已经生效；重复执行之前先看 `control show`。参数不可用时也以 `2` 退出，且不会改变任何东西 |
+
+## 重启前检查 {#checking-before-a-restart}
+
+`restart check` 回答：重启这个 runner 后能否获准运行 live。要在 runner 的容器里运行，因为答案取决于镜像、环境变量和挂载。它按下一次启动的方式评估[运行时批准](/operator-guide/production-preparation#runtime-approval)，并要求批准和撤销清单都至少还有一天有效期。它不写任何东西，不读取凭据，也不访问网络。
+
+```bash
+arx-runner restart check --production-state-root <runner 的状态目录>
+```
+
+其他输入默认取自 `start` 使用的环境变量。
+
+| 退出码 | `outcome` | 怎么做 |
+|---|---|---|
+| `0` | `usable` | 重启会获准 |
+| `3` | `revoked` | 已挂载的清单点名了这个镜像。不要重启，找人处理 |
+| `4` | `unusable` | 不要重启，先处理 `reason_code` |
+| 其他 | 无 | 调用本身失败，按 `4` 处理 |
+
+输出是一行 JSON，包含结果、原因、镜像与源码版本、撤销清单编号，以及两个到期时间。诊断信息写到标准错误。这项检查只覆盖批准：它不说明交易所、凭据或账户是否允许部署继续。
 
 ## runner 升级前检查 live 策略 {#checking-live-strategies-before-a-runner-upgrade}
 
@@ -107,6 +152,54 @@ Custos 目前还不能自行导出这份材料。请向部署管理员索取每�
 | `--runner-fact-outbox` | 可选 | `~/.arx/state/runner-fact-outbox.db` | — |
 | `--operator` | 必填 | — | — |
 | `--reason` | 必填 | — | — |
+
+### control
+
+### control show
+
+| 参数 | 要求 | 默认值 | 可选值 / 重复 |
+|---|---|---|---|
+| `--runner-fact-outbox` | 可选 | `~/.arx/state/runner-fact-outbox.db` | — |
+
+### control enter-reduce-only
+
+| 参数 | 要求 | 默认值 | 可选值 / 重复 |
+|---|---|---|---|
+| `--deployment-instance-id` | 必填 | — | — |
+| `--operator` | 必填 | — | — |
+| `--reason` | 必填 | — | — |
+| `--runner-fact-outbox` | 可选 | `~/.arx/state/runner-fact-outbox.db` | — |
+
+### control release-reduce-only
+
+| 参数 | 要求 | 默认值 | 可选值 / 重复 |
+|---|---|---|---|
+| `--deployment-instance-id` | 必填 | — | — |
+| `--generation` | 必填 | — | — |
+| `--takeover-id` | 必填 | — | — |
+| `--operator` | 必填 | — | — |
+| `--reason` | 必填 | — | — |
+| `--runner-fact-outbox` | 可选 | `~/.arx/state/runner-fact-outbox.db` | — |
+
+### control reset-drawdown-peak
+
+| 参数 | 要求 | 默认值 | 可选值 / 重复 |
+|---|---|---|---|
+| `--deployment-instance-id` | 必填 | — | — |
+| `--generation` | 必填 | — | — |
+| `--stopped-at` | 必填 | — | — |
+| `--operator` | 必填 | — | — |
+| `--reason` | 必填 | — | — |
+| `--runner-fact-outbox` | 可选 | `~/.arx/state/runner-fact-outbox.db` | — |
+
+### control plan-restart
+
+| 参数 | 要求 | 默认值 | 可选值 / 重复 |
+|---|---|---|---|
+| `--cause` | 必填 | — | `host_maintenance` |
+| `--operator` | 必填 | — | — |
+| `--reason` | 必填 | — | — |
+| `--runner-fact-outbox` | 可选 | `~/.arx/state/runner-fact-outbox.db` | — |
 
 ### credential
 
@@ -207,6 +300,22 @@ Custos 目前还不能自行导出这份材料。请向部署管理员索取每�
 | `--envelope-output` | 必填 | — | — |
 | `--receipt-output` | 必填 | — | — |
 | `--environment-output` | 必填 | — | — |
+
+### restart
+
+### restart check
+
+| 参数 | 要求 | 默认值 | 可选值 / 重复 |
+|---|---|---|---|
+| `--production-state-root` | 必填 | — | — |
+| `--runner-capability` | 可选 | — | — |
+| `--runtime-promotion-receipt` | 可选 | — | — |
+| `--runtime-promotion-bundle` | 可选 | — | — |
+| `--runtime-sigstore-trusted-root` | 可选 | — | — |
+| `--runtime-image-digest` | 可选 | — | — |
+| `--runtime-source-revision` | 可选 | — | — |
+| `--runtime-revocation-list` | 可选 | — | — |
+| `--runtime-revocation-bundle` | 可选 | — | — |
 
 ### health
 

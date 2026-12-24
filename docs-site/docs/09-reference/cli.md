@@ -11,6 +11,7 @@ sidebar_position: 1
 |---|---|
 | `enroll` | Obtain an ARX-attested machine identity |
 | `credential verify/rotate/revoke` | Manage that enrolled credential |
+| `control show/enter-reduce-only/release-reduce-only/reset-drawdown-peak/plan-restart` | Ask the running daemon what a deployment may do, or change it |
 | `identity standalone` | Create a local unattested identity for offline work |
 | `vault put/verify/list` | Store and inspect local exchange credentials |
 | `nats bootstrap` | Provision owned offline streams with `--profile standalone` |
@@ -18,6 +19,7 @@ sidebar_position: 1
 | `nats-transport enroll/rotate/revoke/resume/verify` | Manage signed-lane transport authority |
 | `publish-capability` | Publish a signed capability revision using an enrolled identity |
 | `release-policy generate-development-authority/issue` | Create local trust-policy material; development authorities are not production approval |
+| `restart check` | Ask whether a restart of this runner would be admitted for live, before restarting it |
 | `start` | Start the selected lane |
 | `toolkit-identity check` | Before a live runner upgrade, check live release material against the target image |
 | `health` | Read the local readiness document |
@@ -37,6 +39,49 @@ See [signed sandbox](/getting-started/first-sandbox-run), [standalone sandbox](/
 `publish-capability` signs the manifest after adding the `runtime` the publishing process observes: `distribution`, `image_digest`, `source_revision`, `engine` and `engine_version`. Leave `runtime` out of the manifest; one that differs from the observed runtime is refused. In an image, set `CUSTOS_RUNTIME_IMAGE_DIGEST` to the release's index digest for both this command and `start`. From a source checkout, leave it unset: the runtime is `development`, which runs sandbox but never qualifies a runtime for live promotion. Both commands need the Nautilus extra installed, because the engine version comes from the installed package.
 
 `start` refuses the signed lane when the capability receipt declares a different runtime from the one running. After changing the image or the engine, publish the capability again from the new runtime and restart. See [runtime identity](/operator-guide/production-preparation#runtime-identity).
+
+## Controlling a running deployment
+
+`control` talks to the running daemon over a local socket. Run it inside the runner's container, as the runner's own user. When the daemon is not running, nothing changes.
+
+| Command | Effect |
+|---|---|
+| `control show` | Lists the running deployments: `new_exposure_refused_by` says what keeps each one from adding to its position, `reduce_only` names the takeover in force and `drawdown_stop` the stop in force |
+| `control enter-reduce-only` | Stops the deployment from adding to its position. Closing orders and stops go on |
+| `control release-reduce-only` | Ends that, or the reduce-only state that a takeover left. Refused while the account, the books and the engine disagree |
+| `control reset-drawdown-peak` | Allows new entries again after the strategy's maximum drawdown stopped them. The account's present value becomes the new peak, so the whole drawdown may be lost once more |
+| `control plan-restart` | Announces a restart for maintenance, so that it uses up none of the restarts a deployment may make. It stops nothing |
+
+Before `release-reduce-only`, look at the venue: the position's stop has to be there. Once released, the strategy may add to the position.
+
+`release-reduce-only` and `reset-drawdown-peak` name the generation and the event they answer to, as `control show` gives them. A command prepared for an earlier event is refused. Every change is recorded with `--operator` and `--reason` and reported in a signed fact. `--operator` is attribution, not authentication: whoever can run a command in the container can use it.
+
+An announced restart is used up by the next start within 12 hours, and a generation may have three. The announcement is refused when `restart check` would not pass, or when a deployment could not be taken over again.
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Done; the answer is on standard output as JSON |
+| `1` | Nothing was changed; the reason is on standard error |
+| `2` | The answer did not arrive, so the change may have taken effect; look at `control show` before repeating it. Unusable arguments also exit with `2`, and change nothing |
+
+## Checking before a restart
+
+`restart check` answers whether a restart of this runner would be admitted for live. Run it in the runner's container, because the answer depends on its image, its environment and its mounts. It evaluates the [runtime approval](/operator-guide/production-preparation#runtime-approval) as the next start would, and requires the approval and the revocation list to be valid for at least another day. It writes nothing, reads no credential and does not reach the network.
+
+```bash
+arx-runner restart check --production-state-root <the runner's state root>
+```
+
+The other inputs default to the environment variables that `start` takes.
+
+| Exit code | `outcome` | What to do |
+|---|---|---|
+| `0` | `usable` | A restart would be admitted |
+| `3` | `revoked` | The mounted list names this image. Do not restart, and call a person |
+| `4` | `unusable` | Do not restart. See to `reason_code` first |
+| any other | none | The call itself failed. Treat it as `4` |
+
+Output is one JSON line with the outcome, the reason, the image and source revision, the number of the revocation list and both expiry times. Diagnostics go to standard error. The check covers the approval only: it does not say whether the venue, the credentials or the account would let the deployment continue.
 
 ## Checking live strategies before a runner upgrade
 
@@ -107,6 +152,54 @@ The following tables are generated from the actual parser. Defaults are shown wi
 | `--runner-fact-outbox` | optional | `~/.arx/state/runner-fact-outbox.db` | — |
 | `--operator` | required | — | — |
 | `--reason` | required | — | — |
+
+### control
+
+### control show
+
+| Option | Requirement | Default | Choices / repetition |
+|---|---|---|---|
+| `--runner-fact-outbox` | optional | `~/.arx/state/runner-fact-outbox.db` | — |
+
+### control enter-reduce-only
+
+| Option | Requirement | Default | Choices / repetition |
+|---|---|---|---|
+| `--deployment-instance-id` | required | — | — |
+| `--operator` | required | — | — |
+| `--reason` | required | — | — |
+| `--runner-fact-outbox` | optional | `~/.arx/state/runner-fact-outbox.db` | — |
+
+### control release-reduce-only
+
+| Option | Requirement | Default | Choices / repetition |
+|---|---|---|---|
+| `--deployment-instance-id` | required | — | — |
+| `--generation` | required | — | — |
+| `--takeover-id` | required | — | — |
+| `--operator` | required | — | — |
+| `--reason` | required | — | — |
+| `--runner-fact-outbox` | optional | `~/.arx/state/runner-fact-outbox.db` | — |
+
+### control reset-drawdown-peak
+
+| Option | Requirement | Default | Choices / repetition |
+|---|---|---|---|
+| `--deployment-instance-id` | required | — | — |
+| `--generation` | required | — | — |
+| `--stopped-at` | required | — | — |
+| `--operator` | required | — | — |
+| `--reason` | required | — | — |
+| `--runner-fact-outbox` | optional | `~/.arx/state/runner-fact-outbox.db` | — |
+
+### control plan-restart
+
+| Option | Requirement | Default | Choices / repetition |
+|---|---|---|---|
+| `--cause` | required | — | `host_maintenance` |
+| `--operator` | required | — | — |
+| `--reason` | required | — | — |
+| `--runner-fact-outbox` | optional | `~/.arx/state/runner-fact-outbox.db` | — |
 
 ### credential
 
@@ -207,6 +300,22 @@ The following tables are generated from the actual parser. Defaults are shown wi
 | `--envelope-output` | required | — | — |
 | `--receipt-output` | required | — | — |
 | `--environment-output` | required | — | — |
+
+### restart
+
+### restart check
+
+| Option | Requirement | Default | Choices / repetition |
+|---|---|---|---|
+| `--production-state-root` | required | — | — |
+| `--runner-capability` | optional | — | — |
+| `--runtime-promotion-receipt` | optional | — | — |
+| `--runtime-promotion-bundle` | optional | — | — |
+| `--runtime-sigstore-trusted-root` | optional | — | — |
+| `--runtime-image-digest` | optional | — | — |
+| `--runtime-source-revision` | optional | — | — |
+| `--runtime-revocation-list` | optional | — | — |
+| `--runtime-revocation-bundle` | optional | — | — |
 
 ### health
 
