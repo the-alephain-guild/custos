@@ -23,14 +23,6 @@ pytest.importorskip("custos_toolkit_nautilus")
 
 from custos_toolkit.config import load_config  # noqa: E402
 from custos_toolkit.signals.types import Signal  # noqa: E402
-from custos_toolkit_nautilus.adapter.coordinators import (  # noqa: E402
-    OrderReconciler,
-    SignalExecutionCoordinator,
-)
-from custos_toolkit_nautilus.adapter.execution import ExecutionManager  # noqa: E402
-from custos_toolkit_nautilus.adapter.orders import OrderTracker  # noqa: E402
-from custos_toolkit_nautilus.adapter.protective_slots import ProtectiveSlots  # noqa: E402
-from custos_toolkit_nautilus.adapter.strategy_core import NautilusStrategyCore  # noqa: E402
 from custos_toolkit_nautilus.adapter.trading_config import (  # noqa: E402
     NautilusTradingStrategyConfig,
     build_nautilus_base_config,
@@ -123,26 +115,27 @@ def _quotes(count: int, price: float = 80_000.0) -> list[QuoteTick]:
 # ---------------------------------------------------------------------------
 
 
-class _BuysThenExits(NautilusStrategyCore):
+class _BuysThenExits(NautilusTradingStrategy):
     """Buy on the first quote, then exit through the toolkit's own bar-exit path.
 
-    The exit is the real ``SignalExecutionCoordinator.execute_exit_for_pair`` with the
-    real ``ExecutionManager``, reading this strategy's real cache -- so the account it
-    decides from is the engine's, not one a test wrote down.
+    The exit is the strategy's own ``SignalExecutionCoordinator.execute_exit_for_pair``,
+    reading its real cache -- so the account it decides from is the engine's, not one a test
+    wrote down.
     """
-
-    def __new__(cls, config: NautilusTradingStrategyConfig, **kwargs: object):
-        return super().__new__(cls, config)
 
     def __init__(self, config: NautilusTradingStrategyConfig) -> None:
         super().__init__(config)
-        self._order_signal_map: dict[str, str] = {}
         self._quotes = 0
         self.exit_order_ids: list = []
         self.position_sides: list[PositionSide] = []
 
-    def on_start(self) -> None:
+    def on_strategy_start(self) -> None:
         self.subscribe_quotes(_SPOT.id)
+
+    def on_strategy_stop(self) -> None: ...
+
+    def calculate_signal(self, ctx, bar) -> Signal:
+        return Signal.neutral(float(bar.close), pair=ctx.pair)
 
     def on_core_quote_tick(self, tick) -> None:
         self._quotes += 1
@@ -158,16 +151,11 @@ class _BuysThenExits(NautilusStrategyCore):
                 )
             )
         elif self._quotes == 3:
-            ctx = NS(
-                instrument_id=_SPOT.id,
-                pair="BTC-USDT",
-                order_tracker=OrderTracker(),
-                execution_manager=ExecutionManager(self.order_factory, self.cache, self.log),
-                spot_reserved_remainder=None,
-            )
             before = {order.client_order_id for order in self.cache.orders()}
-            SignalExecutionCoordinator(self).execute_exit_for_pair(
-                ctx, Signal.exit_long(Decimal("80000"), pair="BTC-USDT"), bar=None
+            self._signal_execution_coordinator.execute_exit_for_pair(
+                self._contexts[_SPOT.id],
+                Signal.exit_long(Decimal("80000"), pair="BTC-USDT"),
+                bar=None,
             )
             self.exit_order_ids = [
                 order.client_order_id
@@ -175,12 +163,8 @@ class _BuysThenExits(NautilusStrategyCore):
                 if order.client_order_id not in before
             ]
 
-    # Required by the base class; nothing here needs them.
     def get_indicator_history(self) -> dict[str, object]:
         return {}
-
-    def on_core_bar(self, bar) -> None: ...
-    def _on_bar_risk_hygiene(self, bar) -> None: ...
 
 
 def test_a_cash_exit_closes_the_position_at_the_venue(tmp_path) -> None:
@@ -304,7 +288,7 @@ def test_the_engine_delivers_denials_to_the_strategy(tmp_path) -> None:
 _SWEEP_AT_QUOTE = 125
 
 
-class _LeavesAnOrphan(NautilusStrategyCore):
+class _LeavesAnOrphan(NautilusTradingStrategy):
     """Buy, rest a plain take-profit far above, close with a market sell, then sweep.
 
     The take-profit is left behind untracked, the shape a fire-and-forget cancel that
@@ -314,16 +298,18 @@ class _LeavesAnOrphan(NautilusStrategyCore):
     account.
     """
 
-    def __new__(cls, config: NautilusTradingStrategyConfig, **kwargs: object):
-        return super().__new__(cls, config)
-
     def __init__(self, config: NautilusTradingStrategyConfig) -> None:
         super().__init__(config)
         self._quotes = 0
         self.take_profit_id = None
 
-    def on_start(self) -> None:
+    def on_strategy_start(self) -> None:
         self.subscribe_quotes(_SPOT.id)
+
+    def on_strategy_stop(self) -> None: ...
+
+    def calculate_signal(self, ctx, bar) -> Signal:
+        return Signal.neutral(float(bar.close), pair=ctx.pair)
 
     def _market(self, side: OrderSide) -> None:
         self.submit_order(
@@ -352,20 +338,10 @@ class _LeavesAnOrphan(NautilusStrategyCore):
         elif self._quotes == 3:
             self._market(OrderSide.SELL)
         elif self._quotes == _SWEEP_AT_QUOTE:
-            ctx = NS(
-                instrument_id=_SPOT.id,
-                pair="BTC-USDT",
-                order_tracker=OrderTracker(),
-                protective_slots=ProtectiveSlots(),
-                stale_cancel_attempts={},
-            )
-            OrderReconciler(self).sweep_stale_orders_for_pair(ctx)
+            self._reconciler.sweep_stale_orders_for_pair(self._contexts[_SPOT.id])
 
     def get_indicator_history(self) -> dict[str, object]:
         return {}
-
-    def on_core_bar(self, bar) -> None: ...
-    def _on_bar_risk_hygiene(self, bar) -> None: ...
 
 
 def test_an_orphan_plain_take_profit_is_cancelled_at_the_venue(tmp_path) -> None:

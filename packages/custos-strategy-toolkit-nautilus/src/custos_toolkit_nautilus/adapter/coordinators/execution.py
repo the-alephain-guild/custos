@@ -185,6 +185,15 @@ class ExecutionCoordinator:
             return
         form = read_order_form(s.cache, ctx.instrument_id, s.log.warning)
         if form.submitted:
+            if s._spot_release.begin(
+                ctx,
+                min(raw_exit_qty, remaining),
+                lambda: self._execute_partial_exit_for_pair(
+                    ctx, position, exit_pct, reason, level, price
+                ),
+                abandon_level,
+            ):
+                return
             # A cash account: sell no more than is free above the starting remainder.
             sized = size_spot_exit(
                 s.cache, ctx.instrument_id, raw_exit_qty, ctx.spot_reserved_remainder, price
@@ -254,6 +263,15 @@ class ExecutionCoordinator:
             return
 
         position = positions[0]
+
+        # A cash account sells nothing its stops hold: they come down first, and this is
+        # called again once their coins are free.
+        if s._spot_release.begin(
+            ctx,
+            Decimal(str(position.quantity)),
+            lambda: self._execute_trailing_stop_exit_for_pair(ctx, current_price, reason),
+        ):
+            return
 
         # Protection 2: decide from the venue's actual open-order state whether
         # protection is still resting. If so, cancel first, skip the close this tick,

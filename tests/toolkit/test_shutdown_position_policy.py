@@ -93,6 +93,7 @@ def _stop_stub(tmp_path, position_policy: str):
     strategy._pair_context_coordinator = PairContextCoordinator(strategy)
     strategy._checkpoint = CheckpointKeeper(strategy)
     strategy._shutdown_repair = ShutdownRepair(strategy)
+    strategy._spot_release = MagicMock()
     return strategy, entry, protection
 
 
@@ -111,5 +112,6 @@ def test_flatten_shutdown_retains_full_cancel_cleanup(tmp_path) -> None:
 
     NautilusTradingStrategy.on_stop(strategy)
 
+    strategy._spot_release.clear.assert_called_once_with()
     strategy.cancel_all_orders.assert_called_once_with("BTCUSDT-PERP.BINANCE")
     strategy.cancel_order.assert_not_called()

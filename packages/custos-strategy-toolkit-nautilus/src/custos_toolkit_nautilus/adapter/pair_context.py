@@ -17,6 +17,7 @@ from custos_toolkit_nautilus.adapter.tick_monitor import TickMonitorManager
 
 if TYPE_CHECKING:
     from custos_toolkit_nautilus.adapter.coordinators.signal_execution import EntryAfterClose
+    from custos_toolkit_nautilus.adapter.coordinators.spot_release import SpotRelease
     from custos_toolkit_nautilus.adapter.execution import ExecutionManager
     from custos_toolkit_nautilus.adapter.filter_manager import FilterManager
     from custos_toolkit_nautilus.adapter.orders import (
@@ -96,6 +97,8 @@ class PairContext:
     break_even_due: bool = False
     # An entry on the other side that waits for the open position to be closed.
     entry_after_close: "EntryAfterClose | None" = None
+    # Own stops being taken down so that a cash account can sell the coins they hold.
+    spot_release: "SpotRelease | None" = None
 
     # Entry signal id of the current position (set on entry), used to link subsequent
     # SL/TP orders back to that signal -- both as an order tag and in
@@ -129,6 +132,7 @@ class PairContext:
         self.break_even_applied = False
         self.break_even_due = False
         self.entry_after_close = None
+        self.spot_release = None
         self.active_signal_id = None
         self.allocated_capital = Decimal("0")
         self.stale_cancel_attempts.clear()
