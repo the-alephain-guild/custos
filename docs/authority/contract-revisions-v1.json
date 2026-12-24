@@ -446,6 +446,104 @@
         }
       ]
     },
+    "alephain.custos.payout_account_fact_batch.v1": {
+      "revision": 1,
+      "revision_carrier": "schema",
+      "schema_path": "docs/gateway-contract/v1/payout_account_fact_batch_v1.schema.json",
+      "wire_sha256": "8a391ce4622bc32cb921ede9deb1809a4481d7e4b17dc597a8525d6efbac90bd",
+      "vectors_sha256": "8f1cbbf6c9b54a5d3404693c231e646bfa745a08c00df4a7f9c4a88f95b8dac8",
+      "sequences_sha256": "363c2236f954864ea51ba9f51efc6572f0f778de96b0d71d8d02950211406d90",
+      "vectors_path": "docs/authority/conformance/payout-account-fact-batch-v1.vectors.json",
+      "assets": [
+        {
+          "path": "docs/gateway-contract/v1/payout_account_fact_batch_v1.schema.json",
+          "sha256": "59ac22d690d701dcb9afffb2458d43b43bc9c8af2b77738399382b66712fe449",
+          "size_bytes": 66915
+        },
+        {
+          "path": "docs/authority/payout-account-fact-golden-v1.json",
+          "sha256": "352dfd6999698367eeac3d67546326be2659fb0a2034b5e55d85b3d0d72f67ae",
+          "size_bytes": 10499
+        },
+        {
+          "path": "docs/authority/payout-account-fact-signing-preimage-golden-v1.json",
+          "sha256": "daadb41dd1bb074466da0db5e87e13ff5aa71b92f613ba728753d0a7da454449",
+          "size_bytes": 5078
+        },
+        {
+          "path": "docs/authority/payout-account-fact-contract-assets-v1.json",
+          "sha256": "315a54dfe76665d8574629cc31916371817e80a640f7b8e5656d2cc1af127051",
+          "size_bytes": 11076
+        },
+        {
+          "path": "docs/authority/conformance/payout-account-fact-batch-v1.vectors.json",
+          "sha256": "8f1cbbf6c9b54a5d3404693c231e646bfa745a08c00df4a7f9c4a88f95b8dac8",
+          "size_bytes": 537895
+        },
+        {
+          "path": "docs/authority/conformance/payout-account-fact-batch-v1.vectors.json.sha256",
+          "sha256": "9dfcb68bc32b999d15c0046fa68475eaed3ae92ac37d0cc8e7617d16ae6df42a",
+          "size_bytes": 108
+        },
+        {
+          "path": "docs/authority/conformance/payout-account-fact-batch-v1.sequences.json",
+          "sha256": "363c2236f954864ea51ba9f51efc6572f0f778de96b0d71d8d02950211406d90",
+          "size_bytes": 113075
+        },
+        {
+          "path": "docs/authority/conformance/payout-account-fact-batch-v1.sequences.json.sha256",
+          "sha256": "fd32ce8ae1ebb044219f6b59af91021304aa1675db8f80725ceca65f381353fc",
+          "size_bytes": 110
+        }
+      ],
+      "history": [
+        {
+          "revision": 1,
+          "wire_sha256": "8a391ce4622bc32cb921ede9deb1809a4481d7e4b17dc597a8525d6efbac90bd",
+          "vectors_sha256": "8f1cbbf6c9b54a5d3404693c231e646bfa745a08c00df4a7f9c4a88f95b8dac8",
+          "sequences_sha256": "363c2236f954864ea51ba9f51efc6572f0f778de96b0d71d8d02950211406d90",
+          "note": "first revision; earlier versions of the contract carried no revision"
+        }
+      ]
+    },
+    "alephain.custos.payout_account_collection_list.v1": {
+      "revision": 1,
+      "revision_carrier": "schema",
+      "schema_path": "docs/gateway-contract/v1/payout_account_collection_list_v1.schema.json",
+      "wire_sha256": "e07b6cf880e46bd66ced3a6c59a38192ffbc0a955cd9e9cf2b42664ed514aaef",
+      "vectors_sha256": "4833dd236733b9fae1c249f2f8427a98cbe9c79bf828bb3ef9cca668a747f2f1",
+      "vectors_path": "docs/authority/conformance/payout-account-collection-list-v1.vectors.json",
+      "assets": [
+        {
+          "path": "docs/gateway-contract/v1/payout_account_collection_list_v1.schema.json",
+          "sha256": "22c13a6f12b4a0760a6935fe007a322f63f7815f67ddccf2caa331fdac686da2",
+          "size_bytes": 9551
+        },
+        {
+          "path": "docs/authority/payout-account-collection-list-golden-v1.json",
+          "sha256": "0c628e1a7168b47b89eab957f6fcfd8328c0336fe9a30814c9a106ccfc6e137d",
+          "size_bytes": 985
+        },
+        {
+          "path": "docs/authority/conformance/payout-account-collection-list-v1.vectors.json",
+          "sha256": "4833dd236733b9fae1c249f2f8427a98cbe9c79bf828bb3ef9cca668a747f2f1",
+          "size_bytes": 76752
+        },
+        {
+          "path": "docs/authority/conformance/payout-account-collection-list-v1.vectors.json.sha256",
+          "sha256": "56fcbe1f2aa67772bd8a3700ef34c523aae6654dd804cbcee4e3c675c955449e",
+          "size_bytes": 113
+        }
+      ],
+      "history": [
+        {
+          "revision": 1,
+          "wire_sha256": "e07b6cf880e46bd66ced3a6c59a38192ffbc0a955cd9e9cf2b42664ed514aaef",
+          "vectors_sha256": "4833dd236733b9fae1c249f2f8427a98cbe9c79bf828bb3ef9cca668a747f2f1",
+          "note": "first revision; earlier versions of the contract carried no revision"
+        }
+      ]
+    },
     "alephain.custos.strategy_canonical_json.v1": {
       "revision": 1,
       "revision_carrier": "index",
