@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-RECEIPT = ROOT / "docs/authority/receipts/custos-toolkit-rc10-authority-v1.json"
+RECEIPT = ROOT / "docs/authority/receipts/custos-toolkit-rc11-authority-v1.json"
 
 
 def _load() -> ModuleType:
@@ -41,10 +41,10 @@ def _wheel(path: Path, name: str, version: str, requires: list[str]) -> None:
 def test_both_toolkit_pins_are_rewritten_to_the_rc() -> None:
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
 
-    rewritten = release.rewrite_toolkit_pins(pyproject, "0.1.0rc10")
+    rewritten = release.rewrite_toolkit_pins(pyproject, "0.1.0rc11")
 
-    assert '"custos-strategy-toolkit==0.1.0rc10"' in rewritten
-    assert '"custos-strategy-toolkit-nautilus==0.1.0rc10"' in rewritten
+    assert '"custos-strategy-toolkit==0.1.0rc11"' in rewritten
+    assert '"custos-strategy-toolkit-nautilus==0.1.0rc11"' in rewritten
     assert '"custos-strategy-toolkit==0.1.0"' not in rewritten
     assert '"custos-strategy-toolkit-nautilus==0.1.0"' not in rewritten
 
@@ -52,7 +52,7 @@ def test_both_toolkit_pins_are_rewritten_to_the_rc() -> None:
 def test_a_missing_pin_is_refused_rather_than_skipped() -> None:
     with pytest.raises(release.ReleaseDistError, match="exactly once"):
         release.rewrite_toolkit_pins(
-            'dependencies = ["custos-strategy-toolkit==0.1.0"]', "0.1.0rc10"
+            'dependencies = ["custos-strategy-toolkit==0.1.0"]', "0.1.0rc11"
         )
 
 
@@ -62,10 +62,10 @@ def test_the_receipt_names_both_wheels_with_their_digests() -> None:
     wheels = release.receipt_wheels(receipt)
 
     assert wheels["base_contracts_wheel"]["filename"] == (
-        "custos_strategy_toolkit-0.1.0rc10-py3-none-any.whl"
+        "custos_strategy_toolkit-0.1.0rc11-py3-none-any.whl"
     )
     assert wheels["nautilus_wheel"]["filename"] == (
-        "custos_strategy_toolkit_nautilus-0.1.0rc10-py3-none-any.whl"
+        "custos_strategy_toolkit_nautilus-0.1.0rc11-py3-none-any.whl"
     )
     assert all(len(wheel["sha256"]) == 64 for wheel in wheels.values())
 
@@ -112,24 +112,24 @@ def _three_wheels(tmp_path: Path, runner_pin: str) -> None:
         ],
     )
     _wheel(
-        tmp_path / "custos_strategy_toolkit_nautilus-0.1.0rc10-py3-none-any.whl",
+        tmp_path / "custos_strategy_toolkit_nautilus-0.1.0rc11-py3-none-any.whl",
         "custos-strategy-toolkit-nautilus",
-        "0.1.0rc10",
-        ["custos-strategy-toolkit==0.1.0rc10"],
+        "0.1.0rc11",
+        ["custos-strategy-toolkit==0.1.0rc11"],
     )
 
 
 def test_runner_and_rc_wheels_naming_the_same_toolkit_agree(tmp_path: Path) -> None:
-    _three_wheels(tmp_path, "0.1.0rc10")
+    _three_wheels(tmp_path, "0.1.0rc11")
 
-    release.check_pins_agree(tmp_path, "0.1.0rc10")
+    release.check_pins_agree(tmp_path, "0.1.0rc11")
 
 
 def test_a_runner_still_pinned_to_the_source_version_is_refused(tmp_path: Path) -> None:
     _three_wheels(tmp_path, "0.1.0")
 
     with pytest.raises(release.ReleaseDistError, match="not the rc"):
-        release.check_pins_agree(tmp_path, "0.1.0rc10")
+        release.check_pins_agree(tmp_path, "0.1.0rc11")
 
 
 def test_the_release_build_pins_fetches_checks_and_records_the_authority(
@@ -146,7 +146,7 @@ def test_the_release_build_pins_fetches_checks_and_records_the_authority(
         calls.append(args)
         if args[:2] == ["uv", "build"]:
             pyproject = (Path(kwargs["cwd"]) / "pyproject.toml").read_text(encoding="utf-8")
-            pin = "0.1.0rc10" if '"custos-strategy-toolkit==0.1.0rc10"' in pyproject else "0.1.0"
+            pin = "0.1.0rc11" if '"custos-strategy-toolkit==0.1.0rc11"' in pyproject else "0.1.0"
             _wheel(
                 out / "custos_runner-0.8.0-py3-none-any.whl",
                 "custos-runner",
@@ -163,8 +163,8 @@ def test_the_release_build_pins_fetches_checks_and_records_the_authority(
                     _wheel(
                         out / wheel["filename"],
                         "custos-strategy-toolkit-nautilus",
-                        "0.1.0rc10",
-                        ["custos-strategy-toolkit==0.1.0rc10"],
+                        "0.1.0rc11",
+                        ["custos-strategy-toolkit==0.1.0rc11"],
                     )
                     content = (out / wheel["filename"]).read_bytes()
                 else:
@@ -184,7 +184,7 @@ def test_the_release_build_pins_fetches_checks_and_records_the_authority(
     monkeypatch.setenv("TOOLKIT_REGISTRY_TOKEN", "test")
     document = release.build_release_dist(ROOT, out, runner)
 
-    assert document["candidate_version"] == "0.1.0rc10"
+    assert document["candidate_version"] == "0.1.0rc11"
     written = json.loads((out / release.AUTHORITY_FILE).read_text(encoding="utf-8"))
     assert written == document
     assert written["wheels"]["nautilus_wheel"]["sha256"] == registered["nautilus_wheel"]["sha256"]
