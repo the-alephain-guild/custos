@@ -45,7 +45,6 @@ from typing import Literal, cast
 FORMAT_VERSION = 1
 CHECKPOINT_NAME = "protective-slots.json"
 LOCK_NAME = "protective-slots.lock"
-_TEMPORARY_PREFIX = ".protective-slots."
 _TEMPORARY_SUFFIX = ".tmp"
 
 # Venues whose adapter fails the node's start when the start-up reconciliation query
@@ -688,17 +687,15 @@ def _path_of(directory: CheckpointDirectory | Path) -> Path:
 
 
 def read_checkpoint_file(
-    directory: CheckpointDirectory | Path, *, uid: int | None = None
+    directory: CheckpointDirectory | Path, *, uid: int | None = None, name: str = CHECKPOINT_NAME
 ) -> bytes | None:
     """The checkpoint's bytes, None when there is no file. Raises
     ``CheckpointDirectoryError`` for a file that fails the checks."""
     owner = os.geteuid() if uid is None else uid
-    path = _path_of(directory) / CHECKPOINT_NAME
+    path = _path_of(directory) / name
     with _descriptor(directory) as directory_fd:
         try:
-            fd = os.open(
-                CHECKPOINT_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd
-            )
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
         except FileNotFoundError:
             return None
         except OSError as exc:
@@ -716,7 +713,9 @@ def read_checkpoint_file(
         os.close(fd)
 
 
-def write_checkpoint_file(directory: CheckpointDirectory | Path, data: bytes) -> None:
+def write_checkpoint_file(
+    directory: CheckpointDirectory | Path, data: bytes, *, name: str = CHECKPOINT_NAME
+) -> None:
     """Replace the checkpoint with ``data`` atomically.
 
     Raises ``OSError`` on failure. Up to the rename, the old file is untouched. If
@@ -724,7 +723,7 @@ def write_checkpoint_file(directory: CheckpointDirectory | Path, data: bytes) ->
     ``CheckpointNotDurable`` is raised: the file already reads as ``data``.
     """
     with _descriptor(directory) as directory_fd:
-        temporary = f"{_TEMPORARY_PREFIX}{secrets.token_hex(8)}{_TEMPORARY_SUFFIX}"
+        temporary = f".{Path(name).stem}.{secrets.token_hex(8)}{_TEMPORARY_SUFFIX}"
         fd = os.open(
             temporary,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
@@ -740,9 +739,7 @@ def write_checkpoint_file(directory: CheckpointDirectory | Path, data: bytes) ->
                 os.fsync(fd)
             finally:
                 os.close(fd)
-            os.replace(
-                temporary, CHECKPOINT_NAME, src_dir_fd=directory_fd, dst_dir_fd=directory_fd
-            )
+            os.replace(temporary, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
         except BaseException:
             try:
                 os.unlink(temporary, dir_fd=directory_fd)
@@ -770,14 +767,18 @@ class CheckpointLock:
 
     @classmethod
     def acquire(
-        cls, directory: CheckpointDirectory | Path, *, uid: int | None = None
+        cls,
+        directory: CheckpointDirectory | Path,
+        *,
+        uid: int | None = None,
+        name: str = LOCK_NAME,
     ) -> CheckpointLock:
         owner = os.geteuid() if uid is None else uid
-        path = _path_of(directory) / LOCK_NAME
+        path = _path_of(directory) / name
         with _descriptor(directory) as directory_fd:
             try:
                 fd = os.open(
-                    LOCK_NAME, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=directory_fd
+                    name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=directory_fd
                 )
             except OSError as exc:
                 raise _not_shown(path, "opened", exc) from None
@@ -799,6 +800,19 @@ class CheckpointLock:
     @property
     def held(self) -> bool:
         return self._fd is not None
+
+    @property
+    def marked(self) -> bool:
+        """Whether an earlier holder left its mark in the lock file."""
+        return self._fd is not None and os.fstat(self._fd).st_size > 0
+
+    def mark(self) -> None:
+        """Note in the lock file that the file it guards was written once, so that a later
+        holder that does not find it knows it was lost."""
+        if self._fd is None or self.marked:
+            return
+        os.write(self._fd, b"written\n")
+        os.fsync(self._fd)
 
     def release(self) -> None:
         if self._fd is None:

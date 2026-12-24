@@ -130,6 +130,7 @@ def test_handle_position_closed_resets_close_reject_count():
         log=MagicMock(),
         cache=SimpleNamespace(positions_open=lambda **_kw: [], order=lambda _oid: None),
         _risk_controller=MagicMock(),
+        _risk_control_coordinator=MagicMock(),
         _capital_allocator=None,
         _sltp_coordinator=SimpleNamespace(cancel_sl_tp_orders=lambda _c, **_kw: 0),
         on_trade_closed=MagicMock(),
@@ -191,6 +192,7 @@ def test_position_close_keeps_an_entry_that_may_still_fill():
             positions_open=lambda **_kw: [], order=lambda _oid: SimpleNamespace(is_closed=False)
         ),
         _risk_controller=MagicMock(),
+        _risk_control_coordinator=MagicMock(),
         _capital_allocator=None,
         _sltp_coordinator=SimpleNamespace(cancel_sl_tp_orders=cancel_sl_tp_orders),
         on_trade_closed=MagicMock(),
@@ -252,6 +254,7 @@ def test_a_fill_that_crosses_over_keeps_the_new_sides_protection():
             order=lambda _oid: SimpleNamespace(is_closed=False),
         ),
         _risk_controller=MagicMock(),
+        _risk_control_coordinator=MagicMock(),
         _capital_allocator=None,
         _sltp_coordinator=SimpleNamespace(cancel_sl_tp_orders=cancel),
         on_trade_closed=MagicMock(),
