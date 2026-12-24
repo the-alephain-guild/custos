@@ -539,6 +539,21 @@ become stricter for every strategy. Read these before upgrading:
   a direct successor that names another predecessor) is refused and stops every
   order that adds risk in that trading mode, until a later revision is recorded. Orders
   that reduce risk stay allowed.
+- **New exposure is allowed again after a fill went over a cap.** A fill that went over the
+  per-order or the total cap, by however little, stopped every new position of the runner
+  in that trading mode for good: closing the position, restarting and a new policy all
+  left it so. All releases from 0.3.0 to 0.8.0 are affected. It now ends by itself, for the
+  per-order cap when that order's position is closed or back within the cap, for the total
+  when positions and waiting orders are. Until then closing and reducing go on, and a
+  restart keeps it. Every running deployment of the mode signs a runtime log fact of the
+  component `custos.new_exposure` at the start and at the end.
+  - Such a fill no longer freezes the breaker of its deployment as well. Only an operator
+    lifts that freeze, and it said that the fill could not be accounted for, which it was.
+  - A runner that is stopped this way continues after the upgrade with its records as they
+    are. A breaker frozen by an earlier release stays frozen: check the position, then run
+    `arx-runner breaker clear`.
+  - The breaker itself is as it was: it still closes and freezes a deployment whose own
+    positions are worth more than the total cap at the current price.
 - **A policy message that can never be accepted no longer blocks the ones behind it.**
   The runner put an out-of-date or conflicting policy back on the control stream, which
   delivers one message at a time, so a stop or an undeploy waited behind it. An

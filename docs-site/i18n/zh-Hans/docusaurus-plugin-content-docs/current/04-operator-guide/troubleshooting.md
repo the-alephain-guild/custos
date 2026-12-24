@@ -35,6 +35,8 @@ sidebar_position: 6
 | 签名估值因 `portfolio_dust_unpriced` 停止 | 同名运行日志中列出的无价尘埃 | 为该交易对订阅价格；尘埃有价后签名估值恢复 |
 | `stop_summary.residual_orders` 不为空 | 按原因计数的每张交易所订单 | 详见[撤单被拒](/operator-guide/offline-testnet#交易所拒绝撤单时)；结束监督前在交易所处理这些订单 |
 | `offline_exposure_stop_failed` 反复出现 | `attempt`、重试间隔及停止自身的错误 | 守卫按 15、30、60、120 秒、之后每 300 秒重试；检查停止未能撤下的内容 |
+| 新增敞口的订单被拒，日志为 `runner risk latch is active` | 该行中的原因：`per-order_fill_cap_exceeded`、`aggregate_fill_cap_exceeded` 或 `runner_policy_conflict` | 成交超过限额的，持仓回到限额以内后自动解除，见[成交超过限额时](/trust-model/safety-survives-disconnect#fill-over-a-cap)。策略冲突的，下一个策略 revision 到达后解除 |
+| 在 0.8.0 或更早版本上成交超过限额后，订单被拒，日志为 `runner fallback breaker is frozen` | `arx-runner breaker status` 显示 `runner_order_fill_accounting_failed`，同名日志行的错误类型为 `RunnerPostTradeRiskBreach` | 升级会解除限额造成的停止，但不会解除这个冻结：核对持仓后，对该部署执行 `arx-runner breaker clear` |
 | 熔断后拒绝离线 generation | 熔断锁存与近期风险控制日志 | 核对持仓/订单，处理原因后再主动重启 |
 | SoDEX testnet 无法提供账户字段 | 离线 spec 契约 | 使用支持的 sandbox 路径，详见[SoDEX](/engines/sodex) |
 

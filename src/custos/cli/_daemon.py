@@ -119,6 +119,7 @@ from custos.core.runner_fact_producer import (
     RunnerFactProductionLoop,
     observe_pending_opening_release,
 )
+from custos.core.runner_fill_cap_report import RunnerFillCapReporter
 from custos.core.runner_material_authority import RunnerMaterialAuthorityClient
 from custos.core.runner_safety_policy import (
     DurableRunnerSafetyPolicyResolver,
@@ -1050,6 +1051,19 @@ async def _run_safety_policy_reports(
             continue
 
 
+async def _run_fill_cap_reports(
+    stop: asyncio.Event, *, reporter: RunnerFillCapReporter, interval_secs: float
+) -> None:
+    """Lift what fills over a cap latched once it no longer holds, and report both ends."""
+
+    while not stop.is_set():
+        await reporter.observe()
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=interval_secs)
+        except TimeoutError:
+            continue
+
+
 async def _synchronize_runner_safety_policies(
     *,
     authority: RunnerSafetyPolicyAuthorityClient,
@@ -1699,12 +1713,27 @@ async def run_daemon(args: argparse.Namespace) -> int:
                     ),
                 )
             )
+            runtime_logs = RunnerRuntimeLogEmitter(
+                emitter=fact_emitter, capability=capability, redactor=RuntimeLogRedactor()
+            )
             policy_reporter = RunnerSafetyPolicyReporter(
                 deployments=host.runner_fact_deployments,
-                logs=RunnerRuntimeLogEmitter(
-                    emitter=fact_emitter, capability=capability, redactor=RuntimeLogRedactor()
-                ),
+                logs=runtime_logs,
                 policies=state_store,
+            )
+            tasks.append(
+                asyncio.create_task(
+                    _run_fill_cap_reports(
+                        stop,
+                        reporter=RunnerFillCapReporter(
+                            deployments=host.runner_fact_deployments,
+                            logs=runtime_logs,
+                            latches=state_store,
+                        ),
+                        interval_secs=args.runner_fact_snapshot_interval_secs,
+                    ),
+                    name="runner-fill-cap-reports",
+                )
             )
             tasks.append(
                 asyncio.create_task(
