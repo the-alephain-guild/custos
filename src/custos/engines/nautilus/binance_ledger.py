@@ -28,9 +28,10 @@ from custos.engines.nautilus.external_target_flat_observation import VenueFlatOb
 from custos.engines.nautilus.ledger_http import USER_AGENT, venue_opener
 
 _SPOT_LIVE = "https://api.binance.com"
-_SPOT_TESTNET = "https://testnet.binance.vision"
+# What the testnet mode reads: Binance Demo Trading, the environment it trades in.
+_SPOT_DEMO = "https://demo-api.binance.com"
 _FUTURES_LIVE = "https://fapi.binance.com"
-_FUTURES_TESTNET = "https://demo-fapi.binance.com"
+_FUTURES_DEMO = "https://demo-fapi.binance.com"
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _PAGE_SIZE = 1000
 
@@ -78,7 +79,7 @@ class BinanceVenueLedgerSource:
         # route the engine's own clients to this venue take.
         self._opener = venue_opener(proxy)
         self._base_url = (
-            (_FUTURES_TESTNET if self._futures else _SPOT_TESTNET)
+            (_FUTURES_DEMO if self._futures else _SPOT_DEMO)
             if mode == "testnet"
             else (_FUTURES_LIVE if self._futures else _SPOT_LIVE)
         )
@@ -121,7 +122,7 @@ class BinanceVenueLedgerSource:
 
     @property
     def recovery_mode(self) -> str:
-        return "testnet" if self._base_url in {_FUTURES_TESTNET, _SPOT_TESTNET} else "live"
+        return "testnet" if self._base_url in {_FUTURES_DEMO, _SPOT_DEMO} else "live"
 
     @property
     def recovery_credential(self) -> str:

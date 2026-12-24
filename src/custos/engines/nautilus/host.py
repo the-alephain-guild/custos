@@ -5,7 +5,7 @@ Two hosts satisfy ExecutionEngineProtocol:
 - SandboxSimulationHost: deterministic sandbox execution simulator.
 - NtTradingNodeHost: real NautilusTrader host. deploy dispatches on
   spec.trading_mode: sandbox (real-time data + locally simulated execution),
-  testnet (real Binance exec on the testnet endpoint), and live (real exchange,
+  testnet (real Binance exec on Binance Demo Trading), and live (real exchange,
   gated by verified artifact, credential, promotion and local live admission).
 
 NautilusTrader is an optional runtime (`nautilus` extra, Python 3.12+). This
