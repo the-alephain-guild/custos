@@ -12,6 +12,10 @@ position the engine shows, and the coins under such a stop are none of it. An em
 says how many it leaves. What the runner cancels by itself, it asks ``earlier_spot_stops()``
 of the strategy first.
 
+While one rests, this strategy buys nothing more of the coin. The engine does not know the
+coins under the stop, so it would take their sale for a sale of the new ones: it would show no
+position, and what was bought would lie there without a stop. Exits and stops go on.
+
 One this run sent is judged as before: the engine has seen its position, so without one it
 covers nothing, whatever else the account holds.
 """
@@ -82,6 +86,26 @@ class EarlierSpotStops:
             for order in s.cache.orders_open(instrument_id=ctx.instrument_id)
             if order.strategy_id == s.strategy_id and self._is_left(ctx, order)
         ]
+
+    def holds_entry(self, ctx: PairContext) -> bool:
+        """Whether such a stop keeps this strategy from buying the coin. Said each time."""
+        resting = self.resting(ctx)
+        if not resting:
+            return False
+        ids = ", ".join(str(order.client_order_id) for order in resting)
+        self._strategy.log.warning(
+            f"[{ctx.pair}] earlier_spot_stop_holds_entry {ids}: an earlier run left this stop, "
+            "and the engine has no position for its coins. If it filled, coins bought now would "
+            "be left without a stop, so nothing is bought. To enter again, cancel the stop at "
+            "the exchange and sell or keep its coins by hand; no restart is needed",
+            color=LogColor.YELLOW,
+        )
+        return True
+
+    def cancel_resting_entry(self, ctx: PairContext) -> None:
+        """An entry order an earlier run left beside such a stop could still fill: cancel it."""
+        if ctx.order_tracker.entry_order_id is not None and self.resting(ctx):
+            self._strategy._signal_execution_coordinator._cancel_pending_entry_order(ctx)
 
     def unsold(self) -> list[str]:
         """What an emergency close leaves, in words: the coins each cash account holds beside

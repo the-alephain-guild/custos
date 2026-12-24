@@ -622,6 +622,7 @@ become stricter for every strategy. Read these before upgrading:
   stop. It now stays as long as the account holds enough of the coin to sell. Exits,
   `emergency_close()` and the end of a run leave it too. `emergency_close()` sells the position
   the engine shows and logs what else the account holds.
+  While it rests the strategy buys nothing more of that coin, and the log says how to go on.
 - **On a spot account, nothing is bought to close a short that is not there.** When such a stop
   filled, or the coins were sold by hand, the engine showed a short, and the toolkit treated it
   as real. It could rest a buy stop above the price, buy in `emergency_close()` and in the

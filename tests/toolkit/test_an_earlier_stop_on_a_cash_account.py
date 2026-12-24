@@ -36,7 +36,7 @@ def _leave(*, earlier: bool, listed: bool = False):
         )
         s.submit_order_list([stop]) if listed else s.submit_order(stop)
         if earlier:  # as a start finds it: this run never sent it
-            s._earlier_spot_stops._sent.clear()
+            s._earlier_spot_stops._sent.discard(stop.client_order_id)
 
     return then
 
@@ -77,7 +77,7 @@ def test_no_way_out_of_a_new_position_takes_it_down(tmp_path, mode, way) -> None
     ran = _run(
         tmp_path,
         mode,
-        {0: _leave(earlier=True), 1: _enter("8000"), 3: way},
+        {0: _enter("8000"), 1: _leave(earlier=True), 3: way},
         kind=_Spot,
         ohlc=[_FLAT] * 6,
         coins="0.06",
@@ -119,7 +119,7 @@ def test_the_end_of_a_run_leaves_it(tmp_path, policy) -> None:
         last["resting"] = [o.client_order_id for o in s.cache.orders_open()]
         del s.cancel_order, s.cancel_all_orders
 
-    script = {0: _leave(earlier=True), 1: _enter("8000"), 3: end}
+    script = {0: _enter("8000"), 1: _leave(earlier=True), 3: end}
     _run(tmp_path, "exchange", script, kind=_Spot, ohlc=[_FLAT] * 5, coins="0.06")
     (left,) = told
     assert "all" not in last and left in last["resting"] and len(last["resting"]) == 2
@@ -127,7 +127,85 @@ def test_the_end_of_a_run_leaves_it(tmp_path, policy) -> None:
     assert left not in cancelled and len(cancelled) == (0 if policy == "preserve" else 1)
 
 
+# ---- what it keeps the strategy from ---------------------------------------------------
+
+
+def _held_back(ran) -> list[str]:
+    return [line for line in ran.strategy.said if "earlier_spot_stop_holds_entry" in line]
+
+
+def _cancel_stops(s, _ctx, _bar) -> None:
+    for order in s.cache.orders_open():
+        s.cancel_order(order)
+
+
+@pytest.mark.parametrize("mode", _MODES)
+def test_nothing_is_bought_beside_it(tmp_path, mode) -> None:
+    """Were 0.1 bought, the sale of the 0.06 would leave the engine with 0.04, and a sale of
+    as much as was bought with nothing: coins without a stop."""
+    script = {0: _leave(earlier=True), 1: _enter("8000"), 2: _enter("8000")}
+    ran = _run(tmp_path, mode, script, kind=_Spot, ohlc=[_FLAT] * 5, coins="0.06")
+    assert ran.bought == [] and ran.rested[-1] == [_STOP]
+    first, _second = _held_back(ran)
+    assert "cancel the stop at the exchange" in first
+
+
+def test_once_it_is_cancelled_the_strategy_enters_without_a_restart(tmp_path) -> None:
+    script = {
+        0: _leave(earlier=True),
+        1: _enter("8000"),
+        2: _cancel_stops,
+        3: _enter("8000"),
+    }
+    ran = _run(tmp_path, "exchange", script, kind=_Spot, ohlc=[_FLAT] * 6, coins="0.06")
+    assert len(ran.bought) == 1 and ran.held == D("0.1")
+    assert len(_held_back(ran)) == 1
+    assert [quantity for _, quantity in ran.rested[-1]] == [D("0.1")]
+
+
+@pytest.mark.parametrize("earlier", [True, False])
+def test_an_entry_order_that_rests_beside_it_is_cancelled(tmp_path, earlier) -> None:
+    """As a start finds both: the one could fill while the other rests."""
+    resting: list[list] = []
+
+    def rest(s, ctx, _bar) -> None:
+        buy = s.order_factory.limit(
+            instrument_id=ctx.instrument_id,
+            order_side=OrderSide.BUY,
+            quantity=_SPOT.make_qty(D("0.1")),
+            price=_SPOT.make_price(D("50000")),
+        )
+        s.submit_order(buy)
+        ctx.order_tracker.set_entry_order(buy.client_order_id, 1)
+        if earlier:
+            _leave(earlier=True)(s, ctx, _bar)
+
+    def look(s, _ctx, _bar) -> None:
+        resting.append([o.side for o in s.cache.orders_open()])
+
+    _run(tmp_path, "exchange", {0: rest, 2: look}, kind=_Spot, ohlc=[_FLAT] * 5, coins="0.06")
+    assert resting == [[OrderSide.SELL] if earlier else [OrderSide.BUY]]
+
+
 # ---- on the harness --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("coins", "account", "held"),
+    [("1", "CASH", True), ("0", "CASH", False), (None, "CASH", False), ("1", "MARGIN", False)],
+)
+def test_what_holds_an_entry(coins, account, held) -> None:
+    h, _, _ = _left(coins, account)
+    assert h._earlier_spot_stops.holds_entry(h.ctx) is held
+
+
+def test_a_stop_of_another_instrument_holds_nothing_here() -> None:
+    h, stop, _ = _left("1")
+    stop.instrument_id = "ETHUSDT.BINANCE"
+    h.cache.orders_open = lambda *, instrument_id: [
+        order for order in h.orders.values() if order.instrument_id == instrument_id
+    ]
+    assert h._earlier_spot_stops.holds_entry(h.ctx) is False
 
 
 def _left(coins: str | None, account: str = "CASH", **kw) -> tuple[Harness, NS, NS]:

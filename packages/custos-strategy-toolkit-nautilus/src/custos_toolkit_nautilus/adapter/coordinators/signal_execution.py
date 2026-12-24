@@ -154,6 +154,11 @@ class SignalExecutionCoordinator:
         ctx.entry_after_close = None  # the newest signal decides
         if self._strategy._spot_shorts.at(ctx.instrument_id) is not None:
             return
+        if (
+            signal.direction == SignalDirection.ENTER_LONG
+            and self._strategy._earlier_spot_stops.holds_entry(ctx)
+        ):
+            return
         positions = self._strategy.cache.positions_open(instrument_id=ctx.instrument_id)
         if positions and positions[0].is_long != (signal.direction == SignalDirection.ENTER_LONG):
             if not self._strategy.config.trading.allow_reversal:
