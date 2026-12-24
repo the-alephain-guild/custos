@@ -570,6 +570,15 @@ become stricter for every strategy. Read these before upgrading:
   given and exits non-zero when any instance would be refused or the image is
   not admitted. Passing it means the toolkit and engine check passes, not that
   every other start condition does.
+- **On a spot account the runner goes by the balance the exchange reports**, up to what the
+  deployment is recorded to have bought. A `preserve` stop and a close at the runner's own
+  limits keep every sell stop. They call an account flat, or its position kept, only when
+  no coins of the deployment are left that no position shows; otherwise they ask for a
+  person in a signed log fact. A `flatten` stop then sells nothing and is carried out as
+  `preserve`. Where the engine shows a short, no close of it goes out, and
+  every buy counts as one that adds. The offline lane does the same, except that it does not
+  count a buy against a limit, and says it in its log only. See
+  [troubleshooting](https://custos.alephain.com/operator-guide/troubleshooting#spot-coins-without-a-position).
 
 ### Fixed
 

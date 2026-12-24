@@ -44,6 +44,13 @@ Binance 上每个签名的 testnet 和 live 部署，现货和永续都一样，
 3. 升级 runner。
 4. 写明 UID，重新签发部署。
 
+## testnet 上的现货部署
+
+在 testnet 上，策略自带的工具包与 runner 镜像里的版本不同时仍可运行，只有警告。只有版本一致时，runner 的[现货账户规则](/operator-guide/troubleshooting#spot-coins-without-a-position)才覆盖工具包自己的紧急平仓。所以现货部署请按这个次序升级：
+
+1. 用目标 runner 镜像里的工具包版本构建策略。
+2. runner 和策略一起升级，或在策略之后升级。不要先升级 runner。
+
 ## 签名与离线输入
 
 签名部署仍由 ARX 提供。本地 `deployment validate/publish` 处理独立的 `OfflineDeploymentSpec`，仅支持 sandbox/testnet，不能校验或发布正式签名部署指令。
