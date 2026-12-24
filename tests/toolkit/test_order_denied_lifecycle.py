@@ -198,7 +198,7 @@ def test_a_rejected_close_is_read_as_a_close_whatever_its_form(account_type) -> 
 # ---------------------------------------------------------------------------
 
 
-def test_a_denied_stop_pauses_new_risk() -> None:
+def test_a_denied_stop_holds_new_entries_and_nothing_else() -> None:
     h = Harness(mode=SLTPMode.HYBRID)
     stop = h.order(
         OrderType.STOP_MARKET,
@@ -213,7 +213,8 @@ def test_a_denied_stop_pauses_new_risk() -> None:
     _deny(h, stop, "StopMarket orders is not supported by SoDEX")
 
     assert stop.client_order_id not in h.ctx.order_tracker.exchange_sl_order_ids
-    h.pause.assert_called()
+    h.pause.assert_not_called()
+    assert h._unprotected.any()
     assert h.ctx.exchange_sl_rebuild_deadline_ns == 0, "repair may run again at once"
     assert h.cancelled == [], "other protection stays in place"
 

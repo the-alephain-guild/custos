@@ -358,6 +358,8 @@ async def test_a_preserve_stop_under_a_newer_command_waits_for_the_stop_it_place
     runs, opening
 ) -> None:
     strategy = await _entered(runs, policy=_policy("preserve"))
+    # The toolkit's own timer would place the stop first; here only the case does.
+    strategy._unprotected._look = lambda _ctx: None
     _uncovered(runs, strategy)
     store, _gate = _signed(runs, opening)
     await release(opening)

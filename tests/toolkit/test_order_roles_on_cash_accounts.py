@@ -205,11 +205,12 @@ def _recovering(account_type: AccountType | None, mode: SLTPMode) -> Harness:
             take_profit=NS(method="none", scaled=None),
             max_loss_pct=Decimal("0.05"),
             stop_loss=NS(
+                method="atr",
                 trailing=NS(
                     trailing_pct=Decimal("0.01"),
                     activation_pct=Decimal("0.01"),
                     trigger_price_type="last",
-                )
+                ),
             ),
         )
     )
@@ -268,14 +269,14 @@ def test_recovery_on_a_margin_account_ignores_a_plain_trailing_stop() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_a_rejected_margin_hatch_close_is_counted_and_takes_the_protection_with_it() -> None:
+def test_a_rejected_margin_hatch_close_is_counted_and_leaves_the_stop_alone() -> None:
     """The one change on a margin account, pinned with its full consequence.
 
     The hatch's plain close carries no reduce-only flag, so a venue rejection of it used
     to fall through as unknown: no count, no back-off. The tracker now knows it as a
     close, so it is handled like any other rejected close on the logic tier -- counted,
-    backed off, and every open order on the instrument cancelled. That includes the
-    position's own stop: the tracker forgets it and the per-bar repair rebuilds it.
+    backed off, and the open orders on the instrument cancelled, except the position's
+    own stop.
     """
     from custos_toolkit.signals.types import Signal
     from custos_toolkit_nautilus.adapter.coordinators import SignalExecutionCoordinator
@@ -308,8 +309,8 @@ def test_a_rejected_margin_hatch_close_is_counted_and_takes_the_protection_with_
     assert tracker.close_reject_count == 1, "counted towards the halt"
     assert tracker.can_submit_close(h.now_ns) is False
     assert tracker.can_submit_close(h.now_ns + _CLOSE_REJECT_COOLDOWN_NS) is True
-    assert stop.client_order_id in h.cancelled, "the logic tier cancels the stop as well"
-    assert tracker.exchange_sl_order_ids == [], "and the tracker no longer holds it"
+    assert stop.client_order_id not in h.cancelled
+    assert tracker.exchange_sl_order_ids == [stop.client_order_id]
 
     stop.is_open, stop.is_closed = False, True  # the venue confirms the cancel
     OrderReconciler(h).ensure_exchange_sl_protection(h.ctx)
@@ -356,12 +357,10 @@ def _confirm_cancels(h: Harness) -> None:
 
 
 def test_a_rejected_hatch_close_loses_an_exchange_take_profit_for_good() -> None:
-    """Exchange mode: the stop comes back on the next repair, the take-profit does not.
+    """Exchange mode: the stop stays, the take-profit goes and does not come back.
 
-    The cancel-all takes both. The per-bar repair (``ensure_exchange_sl_protection``)
-    rebuilds stop coverage only; an exchange take-profit is placed once, when the entry
-    fills (``SLTPMode.on_entry_filled``), and nothing places it again while this
-    position lives.
+    It gives way for as long as this position lives, since a close of it was
+    refused (``coordinators.take_profits``).
     """
     h, stop = _hatch_rejected(SLTPMode.EXCHANGE)
     take_profit = _resting(h, OrderType.LIMIT, OrderSide.SELL, reduce_only=True)
@@ -371,47 +370,17 @@ def test_a_rejected_hatch_close_loses_an_exchange_take_profit_for_good() -> None
 
     _reject(h, hatch)
 
-    assert {stop.client_order_id, take_profit.client_order_id} <= set(h.cancelled)
-    assert h.ctx.order_tracker.sl_order_ids == []
+    assert take_profit.client_order_id in h.cancelled
+    assert stop.client_order_id not in h.cancelled
+    assert h.ctx.order_tracker.sl_order_ids == [stop.client_order_id]
     assert h.ctx.order_tracker.tp_order_ids == []
 
     _confirm_cancels(h)
-    OrderReconciler(h).ensure_exchange_sl_protection(h.ctx)
+    h._reconciler = OrderReconciler(h)
+    h._reconciler.ensure_exchange_sl_protection(h.ctx)
+    h.config.risk.trade.take_profit.method = "atr"
+    h.cache.account_for_venue = lambda _venue: NS(account_type="MARGIN")
+    h.ctx.order_tracker.clear_closing()
+    h._take_profits.maintain(h.ctx)
 
-    placed = h.sent[sent_before:]
-    assert [o.order_type for o in placed] == [OrderType.STOP_MARKET], (
-        "the repair puts back a stop and nothing else"
-    )
-
-
-def test_the_stop_can_be_missing_for_the_repair_cool_down_after_a_rejected_hatch_close() -> None:
-    """How long the gap lasts when the repair runs before the cancel is confirmed.
-
-    The repair on the bar of the rejection finds the stop still open (its cancel is in
-    flight), claims it back, and arms the 60-second rebuild cool-down. Once the cancel
-    is confirmed the position has no stop, and the next repair inside that minute does
-    nothing; the first one after it rebuilds.
-    """
-    from custos_toolkit_nautilus.adapter.coordinators.order_reconciler import (
-        _NATIVE_TRAILING_REBUILD_COOLDOWN_NS,
-    )
-
-    h, stop = _hatch_rejected(SLTPMode.HYBRID)
-    _reject(h, h.sent[-1])
-    assert stop.client_order_id in h.cancelled
-
-    OrderReconciler(h).ensure_exchange_sl_protection(h.ctx)  # cancel not yet confirmed
-    assert h.ctx.order_tracker.exchange_sl_order_ids == [stop.client_order_id], (
-        "the stop being cancelled is claimed back as coverage"
-    )
-    rejected_at = h.now_ns
-    _confirm_cancels(h)
-    sent_before = len(h.sent)
-
-    h.now_ns = rejected_at + _NATIVE_TRAILING_REBUILD_COOLDOWN_NS - 1
-    OrderReconciler(h).ensure_exchange_sl_protection(h.ctx)
-    assert h.sent[sent_before:] == [], "inside the cool-down the position has no stop"
-
-    h.now_ns = rejected_at + _NATIVE_TRAILING_REBUILD_COOLDOWN_NS
-    OrderReconciler(h).ensure_exchange_sl_protection(h.ctx)
-    assert [o.order_type for o in h.sent[sent_before:]] == [OrderType.STOP_MARKET]
+    assert h.sent[sent_before:] == []

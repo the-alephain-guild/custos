@@ -286,6 +286,7 @@ class ExecutionCoordinator:
             if o.client_order_id in protection or o.is_reduce_only
         ]
         if resting_protection:
+            ctx.exit_expected_until_ns = now_ns + _CLOSE_INFLIGHT_TIMEOUT_NS
             s._sltp_coordinator.cancel_sl_tp_orders(ctx)
             s.log.info(
                 f"[{ctx.pair}] TICK EXIT pending: cancelling "

@@ -506,6 +506,16 @@ risk:
       exclusiveMinimum: 0
       maximum: 1.0
       description: "Ratio of the entry price (0.02 = 2%); the hybrid safety stop rests there, and no strategy stop is placed further away"
+    unprotected_close_after:
+      value: 0
+      type: integer
+      title: "Close a position without a stop after"
+      minimum: 0
+      description: |
+        Seconds, 0 = never, else at least 60. A stop the venue refuses or loses is placed
+        again, and no new position is opened until it rests. If that takes longer than this,
+        what no stop covers is closed at the market, reduce-only. Not for a sl_tp_mode or a
+        stop_loss.method that places no stop at the venue.
     time_limit:
       value: 604800
       type: integer
@@ -670,6 +680,15 @@ risk:
           minimum: 0.005
           maximum: 0.05
           description: "Price pullback that triggers the stop"
+      close_if_passed:
+        value: true
+        type: boolean
+        title: "Close at the market if the stop price was passed"
+        description: |
+          exchange and hybrid modes. When the venue refuses a stop because the market is past
+          its price already, what it was for is closed at the market, reduce-only. If false,
+          and for a stop at a max_loss_pct nobody wrote down, nothing is closed: no new
+          position is opened and it is said.
       indicator:
         type:
           value: "supertrend"

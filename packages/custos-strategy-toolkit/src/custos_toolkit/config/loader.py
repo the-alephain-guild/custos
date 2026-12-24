@@ -299,9 +299,13 @@ def deep_merge(base: dict[str, object], override: dict[str, object]) -> dict[str
         override: Override dictionary (values take precedence)
 
     Returns:
-        Merged dictionary
+        Merged dictionary. A config item (``value`` and ``type``) whose value the override
+        gives is marked ``_written``: some defaults are not acted on as if somebody had
+        chosen them.
     """
     result = base.copy()
+    if "value" in override and "type" in base:
+        result["_written"] = True
     for key, value in override.items():
         if key in result and isinstance(result[key], dict) and isinstance(value, dict):
             result[key] = deep_merge(

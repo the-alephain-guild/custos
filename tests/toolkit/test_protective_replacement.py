@@ -489,14 +489,18 @@ def test_a_stop_refused_as_triggering_at_once_leaves_at_the_market() -> None:
     assert h.ctx.protective_slots.owner_of(market.client_order_id) == POSITION_SLOT
 
 
-def test_a_slot_refused_again_and_again_pauses_new_risk() -> None:
-    h = slot_harness()
-    fill_entry(h, "1")
+@pytest.mark.parametrize(("slot", "pauses"), [("addon", 1), (None, 0)])
+def test_a_part_refused_again_and_again_pauses_new_risk(slot, pauses) -> None:
+    """Without the position-wide stop only entries wait, and exits go on."""
+    h = slot_harness({"addon": Decimal("95")})
+    fill_entry(h, "1", slot=slot)
     for _ in range(3):
-        reject(h, stops(h)[-1], "-1111 precision is over the maximum defined for this asset")
+        refused = [s for s in stops(h) if (s.trigger_price == Decimal("95")) is (slot is not None)]
+        reject(h, refused[-1], "-1111 precision is over the maximum defined for this asset")
         h.now_ns += 31 * _SECOND
         h._protective_stops.maintain(h.ctx)
-    h.pause.assert_called_once()
+    assert h.pause.call_count == pauses
+    assert h._unprotected.any() is (slot is None)
 
 
 def test_an_accepted_stop_resets_the_refusals_in_a_row() -> None:

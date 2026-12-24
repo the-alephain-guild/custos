@@ -34,8 +34,10 @@ unanswered is queried, never answered by a third order.
 
 A refused slot stop is placed again after a cooldown of its own slot. A stop the
 venue refuses because it would trigger at once is not placed again: the slot's
-quantity leaves at the market, where the stop would have filled. A slot refused
-several times in a row pauses new risk.
+quantity leaves at the market, where the stop would have filled. While the position-wide
+stop is missing no new entry goes out and it is placed again by a timer too
+(``coordinators.unprotected``); a part's stop refused several times in a row pauses new
+risk.
 
 An order no slot owns any more but that may still be live -- a stop of a part that is
 gone, or anything open when the position went flat -- is cancelled and kept as
@@ -65,6 +67,7 @@ from typing import TYPE_CHECKING, Concatenate, ParamSpec, TypeVar, cast
 from nautilus_trader.common import LogColor
 from nautilus_trader.model import ClientOrderId, OmsType, OrderSide, OrderType, Quantity
 
+from custos_toolkit.risk.exchange_errors import is_stop_passed
 from custos_toolkit_nautilus.adapter.coordinators.slot_quarantine import (
     GUARD,
     REPAIR_COOLDOWN_NS,
@@ -133,8 +136,6 @@ _CANCEL_RETRY_NS = 5_000_000_000
 _CANCEL_RETRY_MAX_NS = 300_000_000_000
 # Refusals of one slot's stops in a row before new risk is paused.
 _REFUSALS_BEFORE_PAUSE = 3
-# How venues word a refusal of a stop that would trigger at once.
-_IMMEDIATE_TRIGGER_MARKERS = ("-2021", "immediately trigger")
 
 
 _P = ParamSpec("_P")
@@ -172,11 +173,6 @@ def slot_name_of(signal: Signal) -> str:
 
 def _cancel_interval_ns(sends: int) -> int:
     return min(_CANCEL_RETRY_NS << max(sends - 1, 0), _CANCEL_RETRY_MAX_NS)
-
-
-def _would_trigger_at_once(reason: str) -> bool:
-    lowered = reason.lower()
-    return any(marker in lowered for marker in _IMMEDIATE_TRIGGER_MARKERS)
 
 
 class ProtectiveStopCoordinator:
@@ -464,7 +460,7 @@ class ProtectiveStopCoordinator:
         """
         if self._quarantined(ctx):
             return self.quarantine.on_refused(
-                ctx, client_order_id, reason=reason, at_once=_would_trigger_at_once(reason)
+                ctx, client_order_id, reason=reason, at_once=is_stop_passed(reason)
             )
         s = self._strategy
         slots = ctx.protective_slots
@@ -491,7 +487,9 @@ class ProtectiveStopCoordinator:
                 f"{replacement.price} was refused ({reason}); the resting stop stays",
                 color=LogColor.RED,
             )
-        if _would_trigger_at_once(reason):
+        if owner == POSITION_SLOT and not replacing:
+            s._unprotected.refused(ctx, reason)
+        if is_stop_passed(reason):
             self._exit_at_market(ctx, owner, reason)
             return True
         if replacing and replacement is not None:
@@ -508,7 +506,8 @@ class ProtectiveStopCoordinator:
             f"(refusals in a row: {refusals})",
             color=LogColor.RED,
         )
-        if refusals >= _REFUSALS_BEFORE_PAUSE:
+        # Without the position-wide stop only new entries wait (``coordinators.unprotected``).
+        if owner != POSITION_SLOT and refusals >= _REFUSALS_BEFORE_PAUSE:
             s.pause(BlockReason.REJECTIONS, ctx.instrument_id)
             s.log.error(
                 f"[{ctx.pair}] Slot {owner}'s stops were refused {refusals} times in a row; "
@@ -1170,6 +1169,21 @@ class ProtectiveStopCoordinator:
         if missing > 0:
             self._send(ctx, name, missing, slot.stop_price or Decimal("0"), at_market=True)
 
+    def close_uncovered(self, ctx: PairContext, quantity: Decimal, why: str) -> bool:
+        """Close ``quantity`` of the position at the market, as the position-wide stop would
+        have. Whether a close was sent. Not where the stops of the position were found and
+        could not be told apart: they may still rest."""
+        slots = ctx.protective_slots
+        if slots.unreclaimed:
+            return False
+        self._strategy.log.error(
+            f"[{ctx.pair}] {why}: closing {quantity} at the market", color=LogColor.RED
+        )
+        price = slots.position.stop_price or Decimal("0")
+        guard = self._quarantined(ctx)
+        sent = self._send(ctx, POSITION_SLOT, quantity, price, at_market=True, guard=guard)
+        return isinstance(sent, ClientOrderId)
+
     def _refresh_position(self, ctx: PairContext, position: Position) -> None:
         slots = ctx.protective_slots
         previous = slots.position.quantity
@@ -1311,6 +1325,18 @@ class ProtectiveStopCoordinator:
             if order is not None and not order.is_closed:
                 covered += Decimal(str(order.leaves_qty))
         return covered
+
+    def position_stop_ids(self, ctx: PairContext) -> list[ClientOrderId]:
+        """The orders that cover the whole position; a part's stop comes on top of them."""
+        slots = ctx.protective_slots
+        return [oid for oid in slots.order_ids(POSITION_SLOT) if oid not in slots.superseded]
+
+    def uncovered(self, ctx: PairContext, position: Position) -> Decimal:
+        """How much of the position no position-wide stop covers, sent ones counted."""
+        if self._quarantined(ctx):
+            return self.quarantine.uncovered(ctx)
+        held = Decimal(str(position.quantity))
+        return max(held - self._covered(ctx, POSITION_SLOT), Decimal("0"))
 
     def _cover(self, ctx: PairContext, name: str) -> None:
         """Give slot ``name`` a price if it has none, then cover what is missing.
@@ -1490,6 +1516,8 @@ class ProtectiveStopCoordinator:
         s._shutdown_repair.before_submit(ctx.instrument_id)
         refused = cast(bool | None, s.submit_order(order)) is False
         s._shutdown_repair.after_submit(ctx.instrument_id, refused=refused)
+        if guard or (name == POSITION_SLOT and replacing is None):
+            s._unprotected.dispatched(ctx, sent=not refused)
         if refused:
             slots.detach_order(order_id)
             if guard:

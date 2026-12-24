@@ -28,6 +28,45 @@ if TYPE_CHECKING:
 
 
 @dataclass
+class TakeProfitState:
+    """What is known about the take-profit of one position."""
+
+    # The position it is about: a netting position opened again keeps its id, not this.
+    opened_ns: int | None = None
+    price: Decimal | None = None
+    refusals: int = 0
+    next_try_ns: int = 0
+    missing: bool = False
+
+
+@dataclass
+class Unprotected:
+    """Since when and why a position has less of a stop at the venue than it needs."""
+
+    since_ns: int
+    reason: str
+    code: str | None = None
+    attempts: int = 0
+    next_try_ns: int = 0
+    # From when the time after which the position is closed counts: since it is without, or
+    # since the runner's order gate last let nothing through.
+    counted_from_ns: int = 0
+    # The closes sent for that, with nothing gone since the first, and for how much.
+    closes: int = 0
+    close_quantity: Decimal | None = None
+    next_close_ns: int = 0
+
+
+@dataclass(frozen=True)
+class LastStop:
+    """The price of the stop that was sent or taken up last, for the position it guards."""
+
+    opened_ns: int
+    price: Decimal
+    at_loss_bound: bool = False
+
+
+@dataclass
 class PairContext:
     """
     Encapsulates all state for a single trading pair.
@@ -115,6 +154,18 @@ class PairContext:
     # Stale-order sweep rate guard: client_order_id -> last cancel attempt (ns)
     stale_cancel_attempts: dict[object, int] = field(default_factory=dict)
 
+    # Set while a stop is missing (``coordinators.unprotected``).
+    unprotected: Unprotected | None = None
+    # When a stop was last sent.
+    stop_sent_ns: int = 0
+    # A tick exit has taken the stops down and closes on a coming tick: until then none is
+    # placed again.
+    exit_expected_until_ns: int = 0
+    # What a lost stop of the position held now is placed again at (exchange mode).
+    last_stop: LastStop | None = None
+    # What is known about the take-profit of the position held now (exchange mode).
+    take_profit: TakeProfitState = field(default_factory=TakeProfitState)
+
     # native_trailing protection rebuild cooldown (ns).
     # Guards the per-bar self-heal against a reject->rebuild->reject flood when the
     # venue keeps rejecting the trailing stop. 0 = may rebuild now.
@@ -136,6 +187,11 @@ class PairContext:
         self.active_signal_id = None
         self.allocated_capital = Decimal("0")
         self.stale_cancel_attempts.clear()
+        self.unprotected = None
+        self.stop_sent_ns = 0
+        self.exit_expected_until_ns = 0
+        self.last_stop = None
+        self.take_profit = TakeProfitState()
         self.native_trailing_rebuild_deadline_ns = 0
         self.exchange_sl_rebuild_deadline_ns = 0
         if self.tick_monitor:
