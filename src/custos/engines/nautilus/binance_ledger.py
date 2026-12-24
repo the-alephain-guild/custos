@@ -23,10 +23,11 @@ from cryptography.hazmat.primitives.asymmetric import padding
 from custos.core.runner_fact import SUPPORTED_CURRENCIES
 from custos.core.runner_fact_producer import VenueLedgerEvidence, VenueWalletLedgerWindow
 from custos.core.venue_proxy import VenueProxy
+from custos.engines.nautilus.binance_income_window import read_income
 from custos.engines.nautilus.cash_inventory import book_mid, cash_inventory, scoped_balances
 from custos.engines.nautilus.cex_recovery import CexTerminalOrder, recovery_credential_digest
 from custos.engines.nautilus.external_target_flat_observation import VenueFlatObservation
-from custos.engines.nautilus.ledger_http import USER_AGENT, venue_opener
+from custos.engines.nautilus.ledger_http import USER_AGENT, VenueLedgerError, venue_opener
 from custos.engines.nautilus.order_watch import VenueOrderStanding
 
 _SPOT_LIVE = "https://api.binance.com"
@@ -342,13 +343,11 @@ class BinanceVenueLedgerSource:
         trades: list[dict[str, Any]] = []
         for symbol in self._symbols:
             trades.extend(self._trade_history(symbol, coverage_from, closed_at))
-        incomes = self._income_history(coverage_from, closed_at) if self._futures else []
         balances, positions = self._account_rows(
             account,
             futures_positions=futures_positions,
         )
         fills, fees = self._trade_rows(trades)
-        fees.extend(self._income_fee_rows(incomes))
         inventory = None
         if not self._futures:
             if len(self._settlement_currencies) != 1:
@@ -364,7 +363,14 @@ class BinanceVenueLedgerSource:
                 next(iter(self._settlement_currencies)),
                 prices,
             )
+        # What the snapshot says it observed through is fixed before the income is read,
+        # and the income is read up to it, past the close: a transfer in between belongs to
+        # this snapshot's span. The rows reported by period stop at the close.
         observed_ms = self._server_time_ms()
+        observed_income = self._income_history(coverage_from, observed_ms) if self._futures else []
+        last_ms = self._closed_interval_end_ms(closed_at)
+        incomes = [row for row in observed_income if int(row["time"]) <= last_ms]
+        fees.extend(self._income_fee_rows(incomes))
         observed_through = datetime.fromtimestamp(observed_ms / 1000, UTC)
         venue_wallet_balances = (
             self._wallet_balances(account)
@@ -381,7 +387,7 @@ class BinanceVenueLedgerSource:
             "observed_ms": observed_ms,
             "symbols": list(self._symbols),
             "trade_ids": sorted((str(row.get("symbol")), str(row.get("id"))) for row in trades),
-            "income_ids": sorted(str(row.get("tranId")) for row in incomes),
+            "income_ids": sorted(str(row.get("tranId")) for row in observed_income),
         }
         watermark = hashlib.sha256(self._canonical(source_state)).hexdigest()
         wallet = None
@@ -512,39 +518,19 @@ class BinanceVenueLedgerSource:
             raise BinanceVenueLedgerError(f"Binance history has an invalid {field}")
         return int(text)
 
-    def _income_history(self, coverage_from: datetime, closed_at: datetime) -> list[dict[str, Any]]:
-        start_ms = int(coverage_from.timestamp() * 1000)
-        end_ms = self._closed_interval_end_ms(closed_at)
-        unique: dict[tuple[str, int], dict[str, Any]] = {}
-        for page_number in range(1, 4097):
-            page = self._expect_list(
-                self._signed_get(
-                    "/fapi/v1/income",
-                    {
-                        "startTime": start_ms,
-                        "endTime": end_ms,
-                        "page": page_number,
-                        "limit": _PAGE_SIZE,
-                    },
-                )
+    def _income_history(self, coverage_from: datetime, through_ms: int) -> list[dict[str, Any]]:
+        def page(query: Mapping[str, int]) -> list[dict[str, Any]]:
+            return self._expect_list(self._signed_get("/fapi/v1/income", query))
+
+        try:
+            rows = read_income(
+                page,
+                int(coverage_from.timestamp() * 1000),
+                through_ms,
             )
-            if len(page) > _PAGE_SIZE:
-                raise BinanceVenueLedgerError("Binance income history exceeded its page size")
-            previous_count = len(unique)
-            for row in page:
-                timestamp = self._history_integer(row.get("time"), "income time")
-                if not start_ms <= timestamp <= end_ms:
-                    raise BinanceVenueLedgerError("Binance income escaped the time window")
-                kind = self._required(row.get("incomeType"), "income type")
-                key = (kind, self._history_integer(row.get("tranId"), "income id"))
-                if key in unique and unique[key] != row:
-                    raise BinanceVenueLedgerError("Binance income changed within one collection")
-                unique[key] = row
-            if len(page) < _PAGE_SIZE:
-                return list(unique.values())
-            if len(unique) == previous_count:
-                raise BinanceVenueLedgerError("Binance income pagination did not advance")
-        raise BinanceVenueLedgerError("Binance income pagination exceeded 4096 pages")
+        except VenueLedgerError as exc:
+            raise BinanceVenueLedgerError(str(exc)) from exc
+        return [dict(row) for row in rows]
 
     def _account_rows(
         self,
