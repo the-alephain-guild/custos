@@ -136,6 +136,18 @@ def read_sellable(
     )
 
 
+def holds_sellable_coins(
+    cache: Cache, instrument_id: InstrumentId, price: Decimal | None
+) -> bool:
+    """Whether a cash account holds enough of the base for the venue to take an order that
+    sells it, resting orders' share included. False anywhere but on a readable cash account."""
+    held = read_sellable(cache, instrument_id, None, total=True)
+    instrument = cache.instrument(instrument_id)
+    if held is None or instrument is None:
+        return False
+    return below_tradable_minimum(held, read_tradable_minimum(instrument), price) is None
+
+
 @dataclass(frozen=True, slots=True)
 class SpotExit:
     """How much an exit sells, and why it sells less than asked when it does."""

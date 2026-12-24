@@ -9,6 +9,7 @@ thin orchestrator and the individual slices are easy to locate.
 from custos_toolkit_nautilus.adapter.coordinators.checkpoint_keeper import CheckpointKeeper
 from custos_toolkit_nautilus.adapter.coordinators.config_summary_logger import ConfigSummaryLogger
 from custos_toolkit_nautilus.adapter.coordinators.equity_provider import EquityProvider
+from custos_toolkit_nautilus.adapter.coordinators.earlier_spot_stops import EarlierSpotStops
 from custos_toolkit_nautilus.adapter.coordinators.execution import ExecutionCoordinator
 from custos_toolkit_nautilus.adapter.coordinators.filter import FilterCoordinator
 from custos_toolkit_nautilus.adapter.coordinators.order_reconciler import OrderReconciler
@@ -27,6 +28,7 @@ from custos_toolkit_nautilus.adapter.coordinators.unprotected import Unprotected
 from custos_toolkit_nautilus.adapter.coordinators.warmup import WarmupCoordinator
 
 __all__ = [
+    "EarlierSpotStops",
     "CheckpointKeeper",
     "ConfigSummaryLogger",
     "EquityProvider",

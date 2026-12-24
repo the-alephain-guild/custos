@@ -78,6 +78,7 @@ from custos_toolkit_nautilus.adapter.config import TickMonitoringConfig
 from custos_toolkit_nautilus.adapter.coordinators import (
     CheckpointKeeper,
     ConfigSummaryLogger,
+    EarlierSpotStops,
     EquityProvider,
     ExecutionCoordinator,
     FilterCoordinator,
@@ -322,6 +323,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         #   TakeProfitCoordinator <- keeps the resting take-profit (exchange mode)
         #   UnprotectedCoordinator <- what no stop covers and the venue takes none for
         #   SpotShorts          <- a short the engine shows on a cash account
+        #   EarlierSpotStops    <- a stop an earlier run left on a cash account
         #   ExecutionCoordinator <- tick routing + partial/trailing/full exit execution
         #   SizingCoordinator   <- position sizing: default notional + fixed-risk path
         #   FilterCoordinator   <- FilterManager wiring: global/per-pair init + check + MTF
@@ -342,6 +344,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         self._take_profits = TakeProfitCoordinator(self)
         self._unprotected = UnprotectedCoordinator(self)
         self._spot_shorts = SpotShorts(self)
+        self._earlier_spot_stops = EarlierSpotStops(self)
         self._execution_coordinator = ExecutionCoordinator(self)
         self._sizing_coordinator = SizingCoordinator(self)
         self._filter_coordinator = FilterCoordinator(self)
@@ -695,6 +698,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         ):
             self._take_back(order)
             return False
+        self._earlier_spot_stops.sent(order)
         super().submit_order(order, position_id, client_id, params)
         return None
 
@@ -719,6 +723,8 @@ class NautilusTradingStrategy(NautilusStrategyCore):
             for order in orders:
                 self._take_back(order)
             return False
+        for order in orders:
+            self._earlier_spot_stops.sent(order)
         super().submit_order_list(order_list, position_id, client_id, params)
         return None
 

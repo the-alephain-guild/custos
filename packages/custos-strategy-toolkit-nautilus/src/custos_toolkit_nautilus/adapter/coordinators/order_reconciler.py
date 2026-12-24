@@ -743,6 +743,8 @@ class OrderReconciler:
                 and entry_origin(s.order_factory, order.client_order_id) is EntryOrigin.FOREIGN
             ):
                 continue  # a sale placed by hand, which only the engine books under this one
+            if s._earlier_spot_stops.stays(ctx, order):
+                continue
             # rate guard — per-order cooldown between cancel attempts
             last_attempt = ctx.stale_cancel_attempts.get(order.client_order_id, 0)
             if now_ns - last_attempt < STALE_SWEEP_RETRY_COOLDOWN_NS:

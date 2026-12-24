@@ -90,6 +90,7 @@ def _sweep(h: Harness) -> list[str]:
 def test_a_cash_orphan_plain_sell_is_swept(kind) -> None:
     h = _harness(AccountType.CASH)
     orphan = _working(h, kind, OrderSide.SELL)
+    h._earlier_spot_stops.sent(orphan)  # by this run; one an earlier run left may stay
 
     assert _sweep(h) == [orphan.client_order_id]
 
