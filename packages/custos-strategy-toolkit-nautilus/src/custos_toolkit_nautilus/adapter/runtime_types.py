@@ -19,6 +19,7 @@ from nautilus_trader.model import (
     PositionSide,
     Price,
     Quantity,
+    StrategyId,
     TimeInForce,
     TrailingOffsetType,
     TriggerType,
@@ -76,6 +77,8 @@ class Position(Protocol):
     def quantity(self) -> Quantity: ...
     @property
     def side(self) -> PositionSide: ...
+    @property
+    def strategy_id(self) -> StrategyId: ...
     @property
     def ts_opened(self) -> int: ...
     @property

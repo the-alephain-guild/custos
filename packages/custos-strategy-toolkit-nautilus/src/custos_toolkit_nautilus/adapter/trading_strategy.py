@@ -1366,6 +1366,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         with self._checkpoint.event():
             self._spot_release.advance(ctx)
             self._reconciler.sweep_stale_orders_for_pair(ctx)
+            self._signal_execution_coordinator.holds_several_positions(ctx)
             if self._spot_shorts.at(ctx.instrument_id) is not None:
                 self._unprotected.clear(ctx)
                 return

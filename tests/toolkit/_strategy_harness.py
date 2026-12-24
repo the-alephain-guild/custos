@@ -177,6 +177,7 @@ class Harness:
             break_even_applied=False,
             break_even_due=False,
             unfollowed_fills=[],
+            several_positions_said_ns=None,
             stale_cancel_attempts={},
             take_profit=TakeProfitState(),
             last_stop=None,
