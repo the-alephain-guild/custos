@@ -563,6 +563,15 @@ become stricter for every strategy. Read these before upgrading:
 
 ### Fixed
 
+- **A spot position can be closed while its stop rests.** A resting stop sets its coins aside at
+  a spot exchange, so a strategy's exit, a partial exit, the close before a reversal and the
+  runner's containment found nothing free and sold nothing. `emergency_close()` cancelled the
+  stop first and still sold nothing, which left the position without a stop until the next bar.
+  Now the stop comes down, the coins are sold once the exchange has confirmed the cancel and
+  the account shows them free, and what was not sold gets its stop back at the same price
+  without waiting for a bar. This includes 0.8.0. **The position is without a stop at the
+  exchange for as long as a cancel and a market order take.** A stop moved to break-even on a
+  spot account waits for the old one to be gone in the same way. Perpetuals are not affected.
 - **An entry is not sent a second time while the exchange has not answered the first.**
   A strategy built on the toolkit that entered while flat sent the same entry again on
   every signal until the exchange answered: two orders when the answer came after one

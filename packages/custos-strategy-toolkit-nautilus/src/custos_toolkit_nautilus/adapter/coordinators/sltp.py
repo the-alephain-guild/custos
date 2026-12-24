@@ -71,6 +71,10 @@ class SLTPCoordinator:
         if instrument is None:
             return
 
+        # A cash account has no coins for the new stop until the old one is gone.
+        if s._spot_release.move_stop(ctx, entry_price, Decimal(str(position.quantity))):
+            return
+
         # Cancel existing SL order(s) depending on mode
         if s._mode is SLTPMode.EXCHANGE:
             for sl_order_id in ctx.order_tracker.sl_order_ids:
@@ -119,6 +123,32 @@ class SLTPCoordinator:
             f"[{ctx.pair}] Break-even: SL moved to entry price {new_sl.trigger_price}",
             color=LogColor.GREEN,
         )
+
+    def put_back_stop(
+        self, ctx: PairContext, price: Decimal, quantity: Decimal, *, exchange_managed: bool
+    ) -> bool:
+        """Place a stop that was taken down to sell the coins it held, at the price it had."""
+        order = cast(StopLossSubmitter, ctx.sl_submitter).create_order_from_price(
+            instrument_id=ctx.instrument_id,
+            side=OrderSide.SELL,
+            quantity=quantity,
+            stop_price=price,
+            tags=self._signal_tags(ctx),
+        )
+        if order is None:
+            return False
+        track = ctx.order_tracker
+        (track.add_exchange_sl_order if exchange_managed else track.add_sl_order)(
+            order.client_order_id, quantity
+        )
+        if not self._dispatch_protection(ctx, order, "Stop put back"):
+            return False
+        self._link_order_to_signal(order, ctx)
+        self._strategy.log.info(
+            f"[{ctx.pair}] STOP_LOSS: put back at {order.trigger_price} for {quantity}",
+            color=LogColor.GREEN,
+        )
+        return True
 
     def _dispatch_protection(self, ctx: PairContext, order: Order, kind: str) -> bool:
         """Send a protective order, and un-register it if it never left.

@@ -96,6 +96,7 @@ from custos_toolkit_nautilus.adapter.coordinators import (
 from custos_toolkit_nautilus.adapter.coordinators.entry_reservation import unowned_entry_orders
 from custos_toolkit_nautilus.adapter.coordinators.risk_control import PeakResetPreview
 from custos_toolkit_nautilus.adapter.coordinators.shutdown_repair import ShutdownRepair, is_dust
+from custos_toolkit_nautilus.adapter.coordinators.spot_release import SpotReleaseCoordinator
 from custos_toolkit_nautilus.adapter.coordinators.trade_event_handler import observe_lifecycle
 from custos_toolkit_nautilus.adapter.filter_manager import FilterManager
 from custos_toolkit_nautilus.adapter.orders import (
@@ -160,6 +161,7 @@ def _after_fill(strategy: "NautilusTradingStrategy", instrument_id: InstrumentId
     if ctx is None:
         return
     observe_lifecycle(strategy, ctx)
+    strategy._spot_release.advance(ctx)
     strategy._shutdown_repair.wake(ctx)
 
 
@@ -167,6 +169,7 @@ def _enter_after_close(strategy: "NautilusTradingStrategy", instrument_id: Instr
     """An order has ended without filling: it may be the close an entry waited for."""
     ctx = strategy._get_context_from_instrument(instrument_id)
     if ctx is not None:
+        strategy._spot_release.advance(ctx)
         strategy._signal_execution_coordinator.enter_after_close(ctx)
 
 
@@ -338,6 +341,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         self._protective_stops = ProtectiveStopCoordinator(self)
         self._checkpoint = CheckpointKeeper(self)
         self._shutdown_repair = ShutdownRepair(self)
+        self._spot_release = SpotReleaseCoordinator(self)
         self._run_declaration: RunDeclaration | None = None
         self._checkpoint_directory: _Path | None = None
         self._earlier_run_declared = False
@@ -1180,6 +1184,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         if policy is None and self._judges_its_start():
             policy = "preserve"
         self._shutdown_repair.stop()
+        self._spot_release.clear()
         with self._checkpoint.event():
             # snapshot-on-stop has been removed -- state is persisted by the framework via
             # on_save at trader.save() (stop/dispose) time (when save_state is enabled).
@@ -1277,6 +1282,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         # in the decision does not undo what the hygiene settled, while a failure here
         # is judged against what this hygiene changed.
         with self._checkpoint.event():
+            self._spot_release.advance(ctx)
             self._reconciler.sweep_stale_orders_for_pair(ctx)
             self._reconciler.ensure_exchange_sl_protection(ctx)
             self._reconciler.ensure_native_trailing_protection(ctx)
@@ -1294,6 +1300,16 @@ class NautilusTradingStrategy(NautilusStrategyCore):
             return
         with self._checkpoint.event():
             self._shutdown_repair.repair(ctx, on_bar=True)
+
+    def prepare_shutdown(self, position_policy: str) -> None:
+        super().prepare_shutdown(position_policy)
+        self._spot_release.shutdown_declared(position_policy)
+
+    def _spot_exit_waits(self, position: Position, quantity: Decimal) -> bool:
+        ctx = self._get_context_from_instrument(position.instrument_id)
+        return ctx is not None and self._spot_release.begin(
+            ctx, quantity, lambda: self._close_position_with_fallback(position)
+        )
 
     def shutdown_incomplete(self) -> None:
         """The runner gave up on its flatten (see the base class). Every position still open
@@ -1690,6 +1706,9 @@ class NautilusTradingStrategy(NautilusStrategyCore):
                     reason=event.reason,
                 )
                 self._reconciler.handle_order_cancel_rejected(event)
+                ctx = self._get_context_from_instrument(event.instrument_id)
+                if ctx is not None:
+                    self._spot_release.cancel_refused(ctx, event.client_order_id)
         except Exception as exc:  # noqa: BLE001 — engine doesn't guard callbacks; log and continue
             self.log.error(
                 f"Exception in on_order_cancel_rejected: {type(exc).__name__}: {exc}",

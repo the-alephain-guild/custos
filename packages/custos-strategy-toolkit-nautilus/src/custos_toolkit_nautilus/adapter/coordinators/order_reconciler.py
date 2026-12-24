@@ -469,7 +469,7 @@ class OrderReconciler:
         shutdown preserves the position. The rebuild interval holds on a bar; a shutdown
         paces its own repairs (``ShutdownRepair``) and does not wait for it."""
         s = self._strategy
-        if not s._mode.uses_exchange_sl:
+        if not s._mode.uses_exchange_sl or ctx.spot_release is not None:
             return
         positions = s.cache.positions_open(instrument_id=ctx.instrument_id)
         if not positions:

@@ -108,6 +108,7 @@ def _strategy(
     strat._get_tick_monitoring_config = lambda: strat.config.risk.tick_monitoring
     strat._pair_context_coordinator = PairContextCoordinator(strat)
     strat._shutdown_repair = ShutdownRepair(strat)
+    strat._spot_release = MagicMock()
     return strat
 
 

@@ -156,6 +156,7 @@ class Harness:
             allocated_capital=Decimal("0"),
             active_signal_id=None,
             entry_after_close=None,
+            spot_release=None,
             break_even_applied=False,
             break_even_due=False,
             unfollowed_fills=[],
@@ -191,6 +192,9 @@ class Harness:
         self.lift_block = MagicMock()
         self.on_trade_closed = MagicMock()
         self._shutdown_repair = ShutdownRepair(self)
+        self._spot_release = MagicMock()
+        self._spot_release.begin.return_value = False
+        self._spot_release.move_stop.return_value = False
         # The position began before any order a test builds (their ts_init is 0), so a
         # refusal of one of its closes is evidence about it.
         self.ctx.order_tracker.observe_position(self.position.ts_opened, -1)

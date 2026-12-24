@@ -228,7 +228,7 @@ class SignalExecutionCoordinator:
         left or a close is unanswered."""
         s = self._strategy
         waiting = ctx.entry_after_close
-        if waiting is None:
+        if waiting is None or ctx.spot_release is not None:
             return
         closes = (s.cache.order(order_id) for order_id in waiting.close_order_ids)
         if any(order is not None and not order.is_closed for order in closes):
@@ -288,6 +288,13 @@ class SignalExecutionCoordinator:
                 f"({', '.join(str(order.client_order_id) for order in unowned)}); cancel them "
                 "at the venue",
                 color=LogColor.RED,
+            )
+            return True
+
+        if ctx.spot_release is not None:
+            s.log.warning(
+                f"[{ctx.pair}] Holding this entry: an exit is taking the stops down",
+                color=LogColor.YELLOW,
             )
             return True
 
@@ -541,6 +548,8 @@ class SignalExecutionCoordinator:
                     return False
                 size = asked
         if cash_account:
+            if s._spot_release.begin(ctx, size, lambda: self._close_position(ctx, signal, bar)):
+                return True
             # The venue sells from the free base balance, which a fee taken in base
             # leaves below the rounded position; the remainder held before the run is
             # not this exit's to sell.

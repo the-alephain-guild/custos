@@ -882,6 +882,8 @@ class NautilusStrategyCore(Strategy, ABC):
             return
         quantity = Decimal(str(position.quantity))
         if cash_account:
+            if self._spot_exit_waits(position, quantity):
+                return
             # spot_inventory reads the account through this module's read_cash_account.
             from custos_toolkit_nautilus.adapter.spot_inventory import size_spot_exit
 
@@ -911,6 +913,11 @@ class NautilusStrategyCore(Strategy, ABC):
             return
         if form.spends_hatch and tracker is not None:
             tracker.mark_plain_close_submitted()
+
+    def _spot_exit_waits(self, position: "Position", quantity: Decimal) -> bool:
+        """Whether this close of a cash account's position has to wait because own orders
+        hold the coins. A subclass that says so takes them down and closes again."""
+        return False
 
     def _close_order_built(self, order: "Order") -> None:
         """``order`` closes a position and is submitted next. A subclass that refuses

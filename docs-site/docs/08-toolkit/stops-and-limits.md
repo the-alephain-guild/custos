@@ -22,3 +22,15 @@ What a strategy built on the toolkit's `NautilusTradingStrategy` does by itself 
 **Ending a drawdown stop** is a person's decision. `reset_drawdown_peak(operator=..., reason=...)` takes the present equity for the new peak, which allows the whole `max_drawdown` once more. Nothing in the toolkit calls it.
 
 With `capital_mode: fixed_capital` the drawdown is measured from `initial_capital`, not from a peak. Such a stop cannot be reset: `reset_drawdown_peak` refuses with `fixed_capital_unsupported`.
+
+## Selling on a spot account
+
+A stop that rests on a spot exchange sets its coins aside, and nothing else can sell them. So an exit, a partial exit, a close before a reversal, the runner's containment and `emergency_close()` go in steps:
+
+1. The stops of the position are cancelled. Nothing is sold until the exchange has confirmed that.
+2. Once the account shows the coins as free, they are sold at the market.
+3. What was not sold gets its stop back at the price it had, without waiting for a bar. If the market has gone through that price meanwhile, it is sold instead.
+
+If a cancel is refused, nothing is sold and the other stops are put back.
+
+**The position is without a stop at the exchange for that time.** It is one order's way to the exchange when the sale fills or is refused at once, and five seconds more when nobody answers for the sale. Each of the waits for the balance and for an answer ends after five seconds. These figures come from the simulated exchange and from the code; we have not measured them on a real one.
