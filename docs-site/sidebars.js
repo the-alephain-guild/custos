@@ -79,6 +79,7 @@ const sidebars = {
       label: 'VII · Engines',
       items: [
         'engines/nautilus-trader',
+        'engines/binance',
         'engines/sodex',
         'engines/sandbox-simulation-host',
         'engines/engine-roadmap',

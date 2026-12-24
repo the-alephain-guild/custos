@@ -55,6 +55,20 @@ live 的 Binance USDT 永续引擎在三个时点之前，runner 会向 Binance 
 | `binance_key_field_missing`、`binance_key_field_invalid`、`binance_key_unknown_field` | 返回内容与 runner 的判定不符 | 不要用这把 key 跑 live，并上报运行日志 |
 | `binance_rate_limited`、`binance_ip_banned`、`binance_clock_skew`、`binance_unreachable`、`binance_http_error`、`binance_read_deadline_exceeded`、`binance_response_unreadable`、`binance_response_unrecognised` | 读数没能取得 | 会重试：共五次，间隔 10、30、60、120 秒。请检查网络路径、主机时钟与请求权重 |
 
+### Binance 账户核对 {#binance-account-check}
+
+在 testnet 和 live 上，现货和永续都一样，runner 还会核对这把 key 所属的账户与部署中的 `binance_uid` 是否一致（见 [Binance 连接器](/engines/binance#name-the-account)）。核对的时点与上面相同：启动前、替换前、崩溃后重启前。对应的运行日志事件是 `venue_account_identity_refused` 和 `venue_account_identity_unread`，本地拒绝原因码同样是 `venue_credential_rejected:<原因>`。
+
+| 原因 | 含义 | 处理 |
+|---|---|---|
+| `binance_account_uid_differs` | 这把 key 属于另一个账户 | 换成正确账户的 key 重新封装，或更正部署里的 UID |
+| `binance_account_uid_unspecified` | 部署没有写有效的 UID | 重新签发写明 UID 的部署 |
+| `binance_account_uid_unread` | Binance 的返回里没有 UID，或没有按时返回 | 会重试。一直如此时，请检查到 Binance 的网络路径，并上报运行日志 |
+
+上表中 key、签名和网络类的原因也可能在这里出现。
+
+### 被拒绝之后会怎样 {#what-a-refusal-does}
+
 确认拒绝是终局：这条指令被拒绝；崩溃的引擎被隔离而不再重启；替换无论用的是同一把 key 还是新 key，在签出拒绝之前都会先停掉它要替换的那一代。
 
 凡是报告实例「已停止」的拒绝，都要等引擎确认该实例没有节点在运行之后才签出，包括：被拒的替换；投递次数用尽的停止、暂停或归档指令；与同一代次已收到的指令内容不一致的指令；runner 重启时被拒的指令。如果签出之前的停机失败，就什么都不签：

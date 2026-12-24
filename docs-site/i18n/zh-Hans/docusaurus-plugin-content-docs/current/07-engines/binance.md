@@ -1,0 +1,40 @@
+---
+title: "Binance 连接器"
+sidebar_position: 6
+---
+
+`binance` 用于现货，`binance_perpetual` 用于 U 本位永续合约。sandbox 使用公开行情和本地撮合。testnet 在 [Binance 模拟交易](/operator-guide/offline-testnet#binance-demo-trading)上交易。live 须完成[生产准备](/operator-guide/production-preparation)中的签名批准。
+
+## 写明交易账户 {#name-the-account}
+
+签名的 testnet 或 live 部署要写明它用哪个账户交易：在 `nautilus_config.venue.binance_uid` 里填该账户的 UID，写成十进制字符串。用子账户时填子账户自己的 UID，不要填主账户的。
+
+```json
+{ "venue": { "binance_uid": "123456789" } }
+```
+
+只能是数字，不能以 0 开头，最大 `9007199254740991`。sandbox 不使用这个字段，离线运行方式不检查它。
+
+引擎启动前，runner 会向 Binance 查询这把 key 属于哪个账户，再和部署里写的比对。查询用的是同一把 key，testnet 和 live 都查。账户不一致时，这次启动被拒绝，不再重试。读不到账户时也不启动，但会重试。各种原因见[故障排查](/operator-guide/troubleshooting#binance-account-check)。
+
+同一个账户的现货和永续是同一个 UID，按一个账户算。不要让两个部署同时使用同一个 UID。
+
+## 永续首次启动对账户的要求
+
+新部署可以开仓之前，runner 会读取整个 U 本位合约账户，由控制平面根据这次读数决定是否放行。账户必须：
+
+- 使用单向持仓模式和单币种保证金模式
+- 只持有 USDT；有任何其他资产都会让部署一直等待，用来抵手续费的 BNB 也算
+- 没有持仓，也没有挂单，包括条件单
+
+runner 先读一次余额、持仓、模式和挂单，再读交易所时间，然后把前面这些再读一次。两次不一致，说明账户正在变化，这次读数不能证明什么，会重新读。主机时钟与交易所相差超过一秒时会停止读取，所以主机要保持时间同步。
+
+重启之后，runner 会再读一次，证明账户仍是已放行的那一个。这时允许有持仓。
+
+账户权益大约每 20 秒读一次。这些读取会占用主机地址在 Binance 的请求限额，不要在同一地址上再运行其他读取量大的程序。
+
+Binance 现货还没有这种读数，所以现货部署目前无法证明开账状态。
+
+## 尚未验证
+
+读取 UID 和账户的方式依据 Binance 的公开文档编写，只用模拟的返回内容测试过，还没有在真实的 Binance 账户上核对过，模拟交易和生产环境都没有。

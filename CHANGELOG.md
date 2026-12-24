@@ -41,6 +41,14 @@ become stricter for every strategy. Read these before upgrading:
 
 ### Added
 
+- **A new testnet or live deployment on `binance_perpetual` can prove its account before it
+  opens a position.** The runner reads the whole USDⓈ-M account twice around one exchange
+  clock reading and reports it in the opening inventory, for the control plane to decide on.
+  The account must be in one-way and single-asset mode, hold USDT only and have no position
+  and no order. After a restart the runner reads it again to show that it is still the same
+  account; a position is allowed then. The RunnerFact batch contract moves to revision 11
+  and the opening release command to revision 3 for it. This was tested against simulated
+  answers, not yet against a real account. Binance spot has no such reading.
 - **Contracts for admitting a runtime image to live, not used by the runner yet.**
   Five documents under `docs/gateway-contract/v1/`: the candidate declaration and
   the revocation list, both at version 1, and version 2 of the two runtime
@@ -196,6 +204,15 @@ become stricter for every strategy. Read these before upgrading:
   - Strategies that exit first and enter on a later signal are not affected, and
     `sl_tp_mode: strategy` refuses such an entry as before. See
     [the strategy toolkit](https://custos.alephain.com/toolkit/overview).
+- **Breaking: a signed testnet or live deployment on Binance names its account.** Set
+  `nautilus_config.venue.binance_uid` to the account's UID, as a decimal string; for a
+  sub-account, its own UID. Before the engine starts, the runner asks Binance which account
+  the key belongs to and refuses the deployment when it is another one. A deployment without
+  the UID, or one whose account cannot be read, does not start. Sandbox and the offline lane
+  are not affected. See
+  [the Binance connector](https://custos.alephain.com/engines/binance).
+- **A Binance deployment reports its first equity together with its start.** The two are
+  committed at once, so a deployment is never shown as started without an equity.
 - **Breaking: on Binance, `testnet` trades on Binance Demo Trading.** Orders, prices,
   account events and the runner's account reads all go to the Demo hosts, for spot
   and futures. Until now futures orders and prices went to the older futures testnet

@@ -37,7 +37,7 @@ Custos 通过可选的 `nautilus` extra 集成 NautilusTrader。在 Python 3.12 
 
 <!-- /generated:venues -->
 
-表中为宿主能力声明，不是生产验收结果。live 默认关闭。运行环境验证要求见[生产准备](/operator-guide/production-preparation)，账户配置见[SoDEX](/engines/sodex)。
+表中为宿主能力声明，不是生产验收结果。live 默认关闭。运行环境验证要求见[生产准备](/operator-guide/production-preparation)，账户配置见[Binance](/engines/binance)和[SoDEX](/engines/sodex)。
 
 ## 并发与就绪
 
