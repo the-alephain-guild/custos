@@ -41,6 +41,10 @@ become stricter for every strategy. Read these before upgrading:
 
 ### Added
 
+- **`risk.trade.unprotected_close_after`** closes a position that has been without its stop at
+  the exchange for that many seconds. It is 0, never, by default, and otherwise at least 60.
+- **`strategy.unprotected_positions()`** lists what no stop at the exchange covers, since when,
+  how often it was tried and why.
 - **Contracts for admitting a runtime image to live, not used by the runner yet.**
   Five documents under `docs/gateway-contract/v1/`: the candidate declaration and
   the revocation list, both at version 1, and version 2 of the two runtime
@@ -194,6 +198,25 @@ become stricter for every strategy. Read these before upgrading:
   - `reset_drawdown_peak(operator=..., reason=...)` ends the stop, for a command a person gives
     to the runner. With `capital_mode: fixed_capital` it is refused.
   See [stops, profits and risk limits](https://custos.alephain.com/toolkit/stops-and-limits).
+- **Breaking: a missing stop is placed again within seconds, and only entries wait for it.** A
+  stop that was refused, cancelled from outside or never answered was placed again on the next
+  bar, up to an hour later on hourly bars. A refusal also paused the strategy for the
+  instrument, its exits too, until somebody resumed it. Now it is placed again at once, after
+  2, 10 and 30 seconds and then every minute. Until it is there the strategy opens nothing new
+  on any instrument. Exits go on, and the hold ends by itself.
+- **Breaking: a stop is placed again where the position had it.** In `exchange` mode it was
+  computed anew with the ATR of the moment, which undid a move to break-even, and without an
+  ATR, as after a restart while indicators warm up, none was placed. Now it goes where the last
+  one was. An ATR stop without an ATR goes to the `max_loss_pct` bound.
+- **Breaking: a stop whose price the market has passed closes the position.** The exchange
+  refuses such a stop, and it was placed and refused again on every bar while the position ran
+  on. What no other stop covers is now closed at the market, reduce-only. Set
+  `risk.trade.stop_loss.close_if_passed: false` to turn this off. A stop at the default
+  `max_loss_pct`, written nowhere, closes nothing.
+- **Breaking: a lost take-profit is placed again in `exchange` mode.** One that the exchange
+  refused or that was cancelled never came back, and one that rested over a restart was not
+  followed. Now it is placed at the price it had, once a minute, until five refusals in a row. A
+  scaled take-profit, and one on a spot account, is not placed again.
 - **Breaking: a reversal is two orders.** When a toolkit strategy signals an entry against its
   open position, that position is closed first with a reduce-only market order, and the entry
   goes out as soon as the close has filled, not at the next bar. One order used to do both. When

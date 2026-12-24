@@ -34,3 +34,21 @@ A stop that rests on a spot exchange sets its coins aside, and nothing else can 
 If a cancel is refused, nothing is sold and the other stops are put back.
 
 **The position is without a stop at the exchange for that time.** It is one order's way to the exchange when the sale fills or is refused at once, and five seconds more when nobody answers for the sale. Each of the waits for the balance and for an answer ends after five seconds. These figures come from the simulated exchange and from the code; we have not measured them on a real one.
+
+## Stops at the exchange
+
+In `exchange`, `hybrid` and `native_trailing` the toolkit keeps a stop at the exchange for the whole position.
+
+**A stop that is missing** was refused, was cancelled from outside, or was never answered. It is placed again at once, then 2, 10 and 30 seconds after it went missing, and every minute from then on. Until it is there the strategy opens nothing new on any instrument. Exits go on, and a reversal may still close the position that lacks its stop. The hold ends by itself.
+
+**Its price.** In `exchange` mode it goes where another stop of the position still rests, or else where the last one was, so a stop moved to break-even stays there. A price is computed anew only where neither is known, and is held to `max_loss_pct`. An ATR stop without an ATR, as while indicators warm up, goes to the `max_loss_pct` bound.
+
+**A price the market has passed.** When the exchange refuses a stop because it would fire at once, what no other stop covers is closed at the market, reduce-only, as the stop would have done. `risk.trade.stop_loss.close_if_passed: false` turns that off; the strategy then only holds new entries and keeps trying. A stop at the `max_loss_pct` bound closes nothing where nobody wrote `max_loss_pct` into the configuration.
+
+**A stop that stays missing.** `risk.trade.unprotected_close_after` closes the position after that many seconds without its stop. It is 0, never, or at least 60. The default is 0. Time in which the runner let no stop through does not count.
+
+`strategy.unprotected_positions()` lists what no stop covers, since when, how often it was tried and why.
+
+## Take-profits at the exchange
+
+In `exchange` mode the take-profit is looked at on every bar and once at a start. One that was refused or cancelled is placed again at the price it had, once a minute, until it was refused five times in a row. One of this deployment that rested over a restart is taken up. A scaled take-profit is taken up and not placed again. On a spot account none is placed again, because the stop holds the coins.
