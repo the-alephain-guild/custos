@@ -88,6 +88,15 @@ class _Spot(_Scripted):
         )
         self.track.append((self.clock.timestamp_ns(), held, rests))
 
+    def on_stop(self) -> None:
+        # Before the end of the run cancels them.
+        self.rest = [
+            (o.trigger_price.as_decimal(), o.leaves_qty.as_decimal())
+            for o in self.cache.orders_open()
+            if o.order_type.name == "STOP_MARKET"
+        ]
+        super().on_stop()
+
     def on_order_canceled(self, event) -> None:
         super().on_order_canceled(event)
         self._look()
@@ -115,6 +124,7 @@ class _Result:
     def __init__(self, engine: BacktestEngine, strategy: _Spot) -> None:
         orders = sorted(engine.cache.orders(), key=lambda o: o.ts_init)
         self.strategy = strategy
+        self.rest = strategy.rest
         self.held = sum(
             (p.quantity.as_decimal() for p in engine.cache.positions_open()), Decimal(0)
         )
@@ -216,6 +226,13 @@ def _contain(s, ctx, _bar) -> None:
     s.close_all_positions_with_fallback(ctx.instrument_id)
 
 
+def _flatten(s, ctx, _bar) -> None:
+    """A runner that ends the run flat, leaves the stops to the strategy and asks again."""
+    s.prepare_shutdown("flatten")
+    for _ in range(3):
+        s.close_all_positions_with_fallback(ctx.instrument_id)
+
+
 def _emergency(s, _ctx, _bar) -> None:
     s.emergency_close()
 
@@ -231,6 +248,7 @@ _WAYS_OUT = {
     "exit": _exit(),
     "reversal": _enter_short,
     "contain": _contain,
+    "flatten": _flatten,
     "emergency": _emergency,
 }
 
@@ -243,7 +261,7 @@ def test_every_way_out_sells_all_the_coins_the_stop_held(tmp_path, mode, way, la
     ran = _run(tmp_path, mode, script, latency_ms=latency_ms)
     assert ran.rested[2] == [(_STOP_AT[mode], _TENTH)]
     assert (ran.sold, ran.held) == ([_TENTH], 0)
-    assert ran.rested[-1] == []
+    assert ran.rest == []
     assert ran.strategy._contexts[_SPOT.id].spot_release is None
 
 
@@ -274,6 +292,41 @@ _BREAK_EVEN = (
     "      break_even:\n        enabled:\n          value: true\n"
     "        activation_pct:\n          value: 0.0001\n"
 )
+
+
+class _SellsNothing(_Spot):
+    """Whose sales at market are refused, or are taken and never sent on."""
+
+    answer: bool | None = False
+
+    def submit_order(self, order, *args, **kwargs):
+        if order.order_type.name == "MARKET" and order.side.name == "SELL":
+            return self.answer
+        return super().submit_order(order, *args, **kwargs)
+
+
+class _SwallowsSales(_SellsNothing):
+    answer = None
+
+
+@pytest.mark.parametrize("latency_ms", [0, 100, 400])
+@pytest.mark.parametrize("way", ["exit", "contain", "flatten", "emergency"])
+@pytest.mark.parametrize("mode", _STOP_AT)
+@pytest.mark.parametrize(("kind", "waits_ms"), [(_SellsNothing, 0), (_SwallowsSales, 5_000)])
+def test_a_sale_that_does_not_go_out_puts_the_stop_back_at_its_price(
+    tmp_path, mode, way, latency_ms, kind, waits_ms
+) -> None:
+    """Without waiting for a bar: from the moment the cancel is known it takes the trip of the
+    new stop, and for a sale nobody answers for five seconds more."""
+    script = {0: _enter("8000"), 2: _WAYS_OUT[way]}
+    # The simulated venue takes an order when time goes on: ticks until all of it is over.
+    ticks = [(4, at, "80000") for at in range(2_500, 7_000, _TICK_MS)]
+    ran = _run(tmp_path, mode, script, latency_ms=latency_ms, kind=kind, ticks=ticks)
+    assert (ran.sold, ran.held) == ([], _TENTH)
+    assert ran.stops == [(_STOP_AT[mode], _TENTH)] * 2
+    assert ran.rest == [(_STOP_AT[mode], _TENTH)]
+    bare_ms = ran.strategy.bare_ns() / _MS
+    assert waits_ms <= bare_ms <= waits_ms + latency_ms + 2 * _TICK_MS
 
 
 @pytest.mark.parametrize("latency_ms", [0, 100, 400])
