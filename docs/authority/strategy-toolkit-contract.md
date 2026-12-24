@@ -141,8 +141,9 @@ trailing, no break-even and no exit on ticks.
 | `risk.trade.take_profit` | Not used |
 | the rest of `risk.trade.stop_loss` | Not used for a stop. `size_type: fixed_risk` still sizes an entry from it, and not from the price the strategy gives its stop |
 
-One order never reverses a position in this mode. An entry on the other side is refused
-while a position is open; the strategy exits first.
+An entry on the other side is refused in this mode while a position is open; the strategy
+exits first. In every other mode the toolkit closes the position with a reduce-only market
+order and sends the entry when that close has filled. One order never does both.
 
 ### Slots
 

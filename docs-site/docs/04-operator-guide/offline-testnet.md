@@ -64,6 +64,8 @@ Only SoDEX refusal texts are classified today; on other venues every refusal is 
 
 An order the runner gave up on is not cancelled: the stop or containment still reports it as unconfirmed. The stop's error log and `stop_summary.residual_orders` count what is left by reason, such as `in_flight`, `not_found`, `venue_state_contradicted`, `cancel_abandoned`, `paused` or `backing_off`. Check those orders at the venue before ending supervision.
 
+The runner applies the same table to a cancel the strategy sent itself, when the venue refuses it and the order can still add exposure. If it gives up, it also [holds new orders](/operator-guide/troubleshooting#when-the-runner-holds-new-orders).
+
 ## Dust in status and stop reports
 
 Dust is a holding below the smallest order the pair accepts: under its minimum order quantity, or, when a price is known, worth less than its minimum notional. No order can sell it or close it, so containment and a flatten stop treat it as flat, send no close for it and do not wait for it. A spot fee taken in the base currency commonly leaves such a remainder.

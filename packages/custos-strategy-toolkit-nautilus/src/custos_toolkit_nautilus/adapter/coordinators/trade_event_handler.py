@@ -24,8 +24,12 @@ from nautilus_trader.common import LogColor
 from nautilus_trader.model import (
     OrderCanceled,
     OrderFilled,
+    OrderSide,
     PositionClosed,
 )
+
+from custos_toolkit_nautilus.adapter.entry_order_ids import EntryOrigin, entry_origin
+from custos_toolkit_nautilus.adapter.runtime_types import Indicator
 
 if TYPE_CHECKING:
     from custos_toolkit_nautilus.adapter.pair_context import PairContext
@@ -48,6 +52,24 @@ def observe_lifecycle(strategy: NautilusTradingStrategy, ctx: PairContext) -> No
     ]
     ts_opened = int(positions[0].ts_opened) if len(positions) == 1 else None
     ctx.order_tracker.observe_position(ts_opened, strategy.clock.timestamp_ns())
+
+
+def protection_atr(ctx: PairContext) -> Decimal | None:
+    """The ATR protection may be sized with.
+
+    An entry still in flight already carries the ATR its protection was planned against;
+    prefer it. Otherwise the live reading is the best available input: a repair has no entry
+    of its own, and an entry adopted at a start may have been taken up before the indicator
+    was ready. None means the data genuinely is not there, which the caller reports rather
+    than passing off as a completed repair.
+    """
+    pending_atr = ctx.position_tracker.pending_entry_atr
+    if pending_atr is not None:
+        return pending_atr
+    indicator = cast(Indicator | None, ctx.indicators.get("atr"))
+    if indicator and indicator.initialized:
+        return Decimal(str(indicator.value))
+    return None
 
 
 class TradeEventHandler:
@@ -89,6 +111,16 @@ class TradeEventHandler:
         is_tracked_entry_fill = (
             tracked_entry_id is not None and tracked_entry_id == event.client_order_id
         )
+        if event.client_order_id in ctx.unowned_entry_order_ids or (
+            not is_tracked_entry_fill
+            and entry_origin(s.order_factory, event.client_order_id) is EntryOrigin.FOREIGN
+            and not getattr(s.cache.order(event.client_order_id), "is_reduce_only", False)
+        ):
+            # An entry from before the start that nothing here follows, or an order placed by
+            # somebody else: no signal of this run belongs to it, but the account has one
+            # position per instrument, so what it opens is this strategy's to protect.
+            s._reconciler.protect_unowned_fill(ctx, event)
+            return
         if pending_signal is not None and not is_tracked_entry_fill:
             return
 
@@ -120,7 +152,9 @@ class TradeEventHandler:
 
         if pending_signal is not None and protection_quantity > 0:
             signal = pending_signal
-            entry_atr = ctx.position_tracker.pending_entry_atr
+            entry_atr = protection_atr(ctx)
+            if entry_atr is not None and ctx.position_tracker.pending_entry_atr is None:
+                ctx.position_tracker.set_pending_signal(signal, entry_atr)
 
             positions = s.cache.positions_open(instrument_id=ctx.instrument_id)
             position = positions[0] if positions else None
@@ -147,13 +181,7 @@ class TradeEventHandler:
                 else:
                     ctx.position_tracker.correct_entry_price(corrected)
 
-            # Only tag reversal entries: SL/TP submitted here for a normal entry
-            # belong to the current position and must be cancelled on close by
-            # on_position_closed. Per-mode post-fill protection is dispatched by
-            # SLTPMode.on_entry_filled.
-            if initialize_position:
-                ctx.sl_tp_submitted_for_reversal = ctx.pending_entry_is_reversal
-                ctx.pending_entry_is_reversal = False
+            # Per-mode post-fill protection is dispatched by SLTPMode.on_entry_filled.
             s._mode.on_entry_filled(
                 s,
                 ctx,
@@ -172,7 +200,6 @@ class TradeEventHandler:
         if is_tracked_entry_fill and order_is_terminal:
             ctx.order_tracker.clear_entry_order()
             ctx.position_tracker.clear_pending_signal()
-            ctx.pending_entry_is_reversal = False
 
     def handle_position_closed(self, event: PositionClosed) -> None:
         """Track closed positions - route to correct pair context."""
@@ -199,61 +226,39 @@ class TradeEventHandler:
             ctx.allocated_capital = Decimal("0")
 
         # Cancel all SL/TP orders on position close to prevent orphaned orders.
-        # Skip cancellation if SL/TP were just submitted for an incoming reversal position.
         pending_entry_signal = ctx.position_tracker.pending_signal
         pending_entry_atr = ctx.position_tracker.pending_entry_atr
-        # Bind the signal itself rather than a bare flag: the invariant "a reversal
-        # entry continues only when a pending signal exists" is then stated once and
-        # carries through to the re-arm below.
         # What outlives this close? Two things can. The entry order may still be at
-        # the venue with more to fill -- reversal is only one way that happens, a
-        # half-filled entry whose half got stopped out is another, and both need the
-        # ownership kept or the later fill arrives unowned and unprotected. And on a
-        # netting reversal the replacement position is already in the cache, its
-        # protection seeded by the fill that opened it.
+        # the venue with more to fill, or on its way there with no answer yet -- a
+        # half-filled entry whose half got stopped out, an add sent just before the stop
+        # fired -- and it needs the ownership kept or the later fill arrives unowned and
+        # unprotected. And one fill can close the position and open the other side: an
+        # entry found at a start, or an order nobody here sent, may be larger than the
+        # position it is against. That position is already in the cache, its protection
+        # seeded by the fill that opened it.
         entry_order_id = ctx.order_tracker.entry_order_id
         entry_order = s.cache.order(entry_order_id) if entry_order_id is not None else None
-        entry_may_still_fill = entry_order is not None and entry_order.is_open
-        reversal_entry_signal = (
-            pending_entry_signal
-            if entry_order_id is not None
-            and (
-                ctx.sl_tp_submitted_for_reversal
-                or getattr(ctx, "pending_entry_is_reversal", False)
-                or entry_may_still_fill
-            )
-            else None
-        )
-        reversal_entry_continues = reversal_entry_signal is not None
+        entry_may_still_fill = entry_order is not None and not entry_order.is_closed
         surviving_positions = s.cache.positions_open(instrument_id=ctx.instrument_id)
+        crossed_over = not s._mode.uses_strategy_stops and any(
+            position.is_long != (event.entry == OrderSide.BUY)
+            for position in surviving_positions
+        )
 
-        if ctx.sl_tp_submitted_for_reversal:
+        if crossed_over:
             s.log.info(
-                f"[{ctx.pair}] Skipping SL/TP cancellation — reversal SL/TP already submitted",
+                f"[{ctx.pair}] The fill that closed the position opened the other side; its "
+                "protection stays",
                 color=LogColor.YELLOW,
             )
-            ctx.sl_tp_submitted_for_reversal = False
-            # This branch skips cancel_sl_tp_orders (which normally clears the tracker),
-            # so clear just the close gate here -- a stale in-flight deadline must not
-            # block the new reversed position from closing. The reversal SL/TP stay intact.
+            # What protected the old side is on the wrong side now, and the per-bar sweep
+            # withdraws it. Only the close gate is cleared here: a stale in-flight deadline
+            # must not block the new position from closing.
             ctx.order_tracker.clear_closing()
-        elif reversal_entry_continues:
-            # A partial fill can close the old side exactly before later lots open
-            # target-direction exposure. Cancel the old position's protection, but
-            # preserve the source entry correlation and pending signal for those lots.
-            cancelled = s._sltp_coordinator.cancel_sl_tp_orders(ctx, preserve_entry=True)
-            if s._mode.uses_strategy_stops:
-                cancelled += s._protective_stops.on_position_closed(ctx)
-            ctx.pending_entry_is_reversal = False
-            if cancelled > 0:
-                s.log.info(
-                    f"[{ctx.pair}] Cancelled {cancelled} old-position SL/TP orders "
-                    "while reversal entry remains in flight",
-                    color=LogColor.YELLOW,
-                )
         else:
-            ctx.pending_entry_is_reversal = False
-            cancelled = s._sltp_coordinator.cancel_sl_tp_orders(ctx)
+            cancelled = s._sltp_coordinator.cancel_sl_tp_orders(
+                ctx, preserve_entry=entry_may_still_fill
+            )
             if s._mode.uses_strategy_stops:
                 cancelled += s._protective_stops.on_position_closed(ctx)
             if cancelled > 0:
@@ -263,7 +268,7 @@ class TradeEventHandler:
                 )
 
         # Only reset the position view when nothing is left holding it, and nothing
-        # is about to. A netting reversal has already opened the replacement. An
+        # is about to. A fill that crossed over has already opened the replacement. An
         # entry still working at the venue has not opened its position yet, but the
         # entry price recorded here is what its protection will be sized against --
         # resetting it to zero makes the later fill unpriceable.
@@ -275,16 +280,17 @@ class TradeEventHandler:
             # next lot has to read as the first exposure of a new one rather than as
             # a continuation of a position that is no longer there.
             ctx.order_tracker.rebase_entry_protection()
-        if reversal_entry_signal is not None:
-            ctx.position_tracker.set_pending_signal(reversal_entry_signal, pending_entry_atr)
-        # Position confirmed flat -> reset the consecutive close-reject halt count. Both the
-        # normal and reversal close paths converge here, so this is the single point that
+        if pending_entry_signal is not None and entry_may_still_fill:
+            ctx.position_tracker.set_pending_signal(pending_entry_signal, pending_entry_atr)
+        # Position confirmed flat -> reset the consecutive close-reject halt count. Every
+        # close path converges here, so this is the single point that
         # owns the reset (clear()/clear_closing() must not, they also run on the reject path).
         ctx.order_tracker.reset_close_rejects()
         ctx.break_even_applied = False
+        ctx.break_even_due = False
         # Note: order_tracker.clear() is called inside cancel_sl_tp_orders
         # The monitor describes the position being held, not the one that just
-        # ended. On a reversal the fill that opened the replacement has already
+        # ended. A fill that crossed over has already
         # seeded it, and there is no generic PositionOpened callback that would
         # build it again if it were cleared here.
         if ctx.tick_monitor and not surviving_positions:
@@ -304,6 +310,7 @@ class TradeEventHandler:
                 f"[{ctx.pair}] on_trade_closed failed: {type(exc).__name__}: {exc}",
                 color=LogColor.RED,
             )
+        s._signal_execution_coordinator.enter_after_close(ctx)
 
     def handle_order_canceled(self, event: OrderCanceled) -> None:
         """Handle order canceled event - clean up entry order tracker."""
@@ -328,12 +335,11 @@ class TradeEventHandler:
         ):
             release_unfilled_entry(s, ctx)
             ctx.order_tracker.clear_entry_order()
-            # Entry cancel confirmation is terminal: a leftover pending_signal /
-            # pending_entry_is_reversal would be consumed by any later fill on the
+            # Entry cancel confirmation is terminal: a leftover pending_signal
+            # would be consumed by any later fill on the
             # same instrument and submit stale SL/TP. Note: the cancel_rejected path
             # does NOT clear (cancel failure means the order may still fill).
             ctx.position_tracker.clear_pending_signal()
-            ctx.pending_entry_is_reversal = False
             s.log.info(
                 f"[{ctx.pair}] Entry order canceled: {event.client_order_id}",
                 color=LogColor.YELLOW,

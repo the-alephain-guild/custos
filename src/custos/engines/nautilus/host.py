@@ -105,6 +105,7 @@ from custos.engines.nautilus.opening_inventory import (
     InventoryUnavailable,
     OpeningAccountInventory,
 )
+from custos.engines.nautilus.order_watch import OrderIssue, OrderWatch
 from custos.engines.nautilus.papertrade_platform_opening import (
     PapertradeClosedOpening,
     PapertradeTargetCredentialInvalid,
@@ -174,6 +175,8 @@ _PROTECTION_OUT_OF_REACH = frozenset({"opening_gate_superseded", "awaiting_openi
 # discipline never re-cancels a not-found order, so the check gets to decide.
 _OPEN_CHECK_INTERVAL_SECS = 10.0
 _OPEN_CHECK_MISSING_RETRIES = 3
+# How often a running deployment looks at the orders it cannot account for.
+_ORDER_WATCH_INTERVAL_SECS = 1.0
 
 # Venues this runner can execute, per trading mode. Kept NT-free so admission can
 # query capability on a base install, and kept in sync with the venue-config modules'
@@ -510,6 +513,13 @@ def _safe_okx_deployment_error(error: Exception, credential: dict) -> Exception:
     return RuntimeError(message)
 
 
+def _cached_order(cache, client_order_id: str):
+    """The cached order of this id, or None. ``ClientOrderId`` compares by its text."""
+    from nautilus_trader.model import ClientOrderId
+
+    return cache.order(ClientOrderId(client_order_id))
+
+
 def _base_fill_quantity(cache, instrument_id: str, quantity: str) -> str:
     from nautilus_trader.model import InstrumentId
 
@@ -811,6 +821,8 @@ class NtTradingNodeHost:
         # request allowance of each account partition. Held here rather than in the
         # stop or containment coroutine, which the guard cancels every tick.
         self._cancel_disciplines: dict[str, CancelDiscipline] = {}
+        # What each running node cannot account for among its orders, and the task asking.
+        self._order_watches: dict[str, OrderWatch] = {}
         self._partition_gates: dict[tuple[str, str], PartitionGate] = {}
         self._safety_clock: Callable[[], float] = time.monotonic
         # deployment_instance_id -> the unpriced dust last signed as a runtime log, so
@@ -977,6 +989,127 @@ class NtTradingNodeHost:
             partition=self._partition_gate(deployment_instance_id, venue.safety_request_budget()),
             clock=self._safety_clock,
         )
+
+    def _new_order_watch(
+        self,
+        deployment_instance_id: str,
+        *,
+        cache,
+        discipline: CancelDiscipline,
+        boundary: object | None,
+        ledger: object | None,
+        strategy: object,
+    ) -> OrderWatch:
+        lookup = getattr(ledger, "order_standing", None)
+
+        def adds_exposure(order: Any) -> bool:
+            runtime = self._active_nodes.get(deployment_instance_id)
+            return runtime is None or bool(
+                self._risk_increasing_orders(deployment_instance_id, runtime, [order])
+            )
+
+        def hold(held: bool) -> None:
+            # The gate is what refuses. The strategy is told as well, so that it takes no
+            # stop down for an order the gate would refuse; one built on an earlier toolkit
+            # has no ear for it.
+            for holder in (boundary, strategy):
+                tell = getattr(holder, "hold_new_exposure", None)
+                if callable(tell):
+                    tell(held)
+
+        return OrderWatch(
+            deployment_instance_id=deployment_instance_id,
+            discipline=discipline,
+            clock=self._safety_clock,
+            cached_order=functools.partial(_cached_order, cache),
+            adds_exposure=adds_exposure,
+            hold=hold,
+            report=functools.partial(self._sign_order_issue, deployment_instance_id),
+            lookup=lookup if callable(lookup) else None,
+        )
+
+    async def _watch_orders(self, deployment_instance_id: str, runtime: _NodeRuntime) -> None:
+        """Tend the node's open order questions until its run ends.
+
+        Nothing is asked while a stop is under way: it withdraws what may add exposure by
+        itself, and what it could not withdraw it reports by itself."""
+        watch = self._order_watches[deployment_instance_id]
+        strategy = runtime.strategies[0]
+        while self._active_nodes.get(deployment_instance_id) is runtime:
+            await asyncio.sleep(_ORDER_WATCH_INTERVAL_SECS)
+            if deployment_instance_id in self._stopping:
+                continue
+            try:
+                unowned = getattr(strategy, "unowned_entry_orders", None)
+                if callable(unowned):
+                    watch.unowned_at_start(unowned())
+                filled = getattr(strategy, "take_unfollowed_fills", None)
+                if callable(filled):
+                    for order_id, instrument_id in filled():
+                        watch.unfollowed_fill(str(order_id), str(instrument_id))
+                await watch.tick(
+                    self._canceler(runtime.strategies), list(runtime.cache.orders_inflight())
+                )
+            except Exception as exc:  # noqa: BLE001 - the next round asks again
+                _log.error(
+                    "nt_order_watch_failed",
+                    deployment_instance_id=deployment_instance_id,
+                    error_type=type(exc).__name__,
+                )
+
+    def _start_order_watch(self, deployment_instance_id: str, watch: OrderWatch) -> None:
+        runtime = self._active_nodes[deployment_instance_id]
+        self._order_watches[deployment_instance_id] = watch
+        tending = asyncio.create_task(self._watch_orders(deployment_instance_id, runtime))
+
+        def ended(_task: object) -> None:
+            tending.cancel()
+            if self._order_watches.get(deployment_instance_id) is watch:
+                del self._order_watches[deployment_instance_id]
+
+        runtime.task.add_done_callback(ended)
+
+    def orders_needing_attention(self, deployment_instance_id: str) -> tuple[OrderIssue, ...]:
+        """The orders this deployment cannot account for and holds new exposure back for.
+
+        The heartbeat reads it: a deployment that has any reports itself degraded, which is
+        what reaches the people who watch it."""
+        watch = self._order_watches.get(deployment_instance_id)
+        return () if watch is None else watch.issues
+
+    def _sign_order_issue(self, deployment_instance_id: str, issue: OrderIssue) -> None:
+        """Put the issue on the signed log. Its failure is said here and changes nothing."""
+        logs = self._runtime_log()
+        context = self._runner_fact_contexts.get(deployment_instance_id)
+        if logs is None or context is None:
+            return
+        authority = context[0].authority
+        try:
+            logs.emit_sync(
+                authority,
+                level="ERROR",
+                component="custos.orders",
+                message="order_needs_attention",
+                structured_fields={
+                    "client_order_id": issue.client_order_id,
+                    "instrument_id": issue.instrument_id,
+                    "reason": issue.reason,
+                    "new_exposure": issue.new_exposure,
+                    "action": issue.action,
+                },
+                correlation_id=runner_fact_event_id(
+                    authority.stream_key,
+                    "order_needs_attention",
+                    issue.client_order_id,
+                    issue.reason,
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 - the hold and the heartbeat stand without it
+            _log.error(
+                "nt_order_attention_fact_failed",
+                deployment_instance_id=deployment_instance_id,
+                error_type=type(exc).__name__,
+            )
 
     def _cancel_discipline(self, deployment_instance_id: str) -> CancelDiscipline:
         """The discipline deploy registered with this node.
@@ -1847,6 +1980,14 @@ class NtTradingNodeHost:
                 else None
             )
             discipline = self._new_cancel_discipline(deployment_instance_id, venue)
+            order_watch = self._new_order_watch(
+                deployment_instance_id,
+                cache=node.cache,
+                discipline=discipline,
+                boundary=runner_safety_boundary,
+                ledger=fact_context[1] if fact_context is not None else None,
+                strategy=strategy,
+            )
             self._attach_runtime_bridges(
                 deployment_instance_id,
                 strategy,
@@ -1856,6 +1997,7 @@ class NtTradingNodeHost:
                 client_order_id_len_limit=venue.client_order_id_len_limit(),
                 client_order_id_validator=venue.client_order_id_is_valid,
                 cancel_discipline=discipline,
+                order_watch=order_watch,
                 source_authority=lifecycle_authority,
                 okx_ledger_slot=ledger_slot,
                 connector=identity.connector,
@@ -1910,6 +2052,7 @@ class NtTradingNodeHost:
             strategies=(strategy,),
             reconciliation_enabled=reconciliation,
         )
+        self._start_order_watch(deployment_instance_id, order_watch)
         self._lifecycle_authorities[deployment_instance_id] = lifecycle_authority
         # Derived from the pairs rather than the open positions: at this moment there are
         # no positions, and the startup guards read equity immediately.
@@ -2013,6 +2156,7 @@ class NtTradingNodeHost:
         client_order_id_len_limit: int | None = None,
         client_order_id_validator=None,
         cancel_discipline: CancelDiscipline | None = None,
+        order_watch: OrderWatch | None = None,
         source_authority: EngineLifecycleAuthority | None = None,
         okx_ledger_slot: OkxLedgerOwnerSlot | None = None,
         connector: str | None = None,
@@ -2081,6 +2225,8 @@ class NtTradingNodeHost:
             # Never raises: the discipline reports its own failures, so a broken
             # classifier does not mark the deployment's observations unreliable.
             forwarder.add_order_sink("cancel_discipline", cancel_discipline.on_order_event)
+        if order_watch is not None:
+            forwarder.add_order_sink("order_watch", order_watch.on_order_event)
         if self._source_inbox_path is not None and source_authority is not None:
             forwarder.add_order_sink(
                 "external_source_lineage",

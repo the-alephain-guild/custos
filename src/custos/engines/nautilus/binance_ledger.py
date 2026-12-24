@@ -15,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.error import HTTPError, URLError
+from uuid import UUID
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
@@ -26,6 +27,7 @@ from custos.engines.nautilus.cash_inventory import book_mid, cash_inventory, sco
 from custos.engines.nautilus.cex_recovery import CexTerminalOrder, recovery_credential_digest
 from custos.engines.nautilus.external_target_flat_observation import VenueFlatObservation
 from custos.engines.nautilus.ledger_http import USER_AGENT, venue_opener
+from custos.engines.nautilus.order_watch import VenueOrderStanding
 
 _SPOT_LIVE = "https://api.binance.com"
 # What the testnet mode reads: Binance Demo Trading, the environment it trades in.
@@ -34,10 +36,46 @@ _FUTURES_LIVE = "https://fapi.binance.com"
 _FUTURES_DEMO = "https://demo-fapi.binance.com"
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _PAGE_SIZE = 1000
+_NO_SUCH_ORDER = -2013
+# The broker prefix the engine's Binance adapter puts before every client order id it sends.
+_BROKER_ID = {True: "aHRE4BCj", False: "TD67BGP9"}
+_BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
 
 class BinanceVenueLedgerError(RuntimeError):
-    pass
+    """``code`` is Binance's own error number, when the answer carried one."""
+
+    code: int | None = None
+
+
+def venue_client_order_id(client_order_id: str, *, futures: bool) -> str:
+    """The id Binance knows an order by: a UUID, packed behind the adapter's broker prefix.
+
+    Only the UUID form is written here, the one every strategy the runner deploys uses; any
+    other is refused rather than looked up under a name Binance never saw."""
+    try:
+        value = UUID(client_order_id)
+    except ValueError as exc:
+        raise BinanceVenueLedgerError("client order id is not a UUID") from exc
+    if client_order_id == str(value):
+        signal = "U"
+    elif client_order_id == value.hex:
+        signal = "u"
+    else:
+        raise BinanceVenueLedgerError("client order id is not a canonical UUID")
+    number, digits = value.int, ""
+    for _ in range(22):
+        number, digit = divmod(number, 62)
+        digits = _BASE62[digit] + digits
+    return f"x-{_BROKER_ID[futures]}-{signal}{digits}"
+
+
+def _error_code(body: str) -> int | None:
+    try:
+        code = json.loads(body).get("code")
+    except (ValueError, AttributeError):
+        return None
+    return code if isinstance(code, int) else None
 
 
 class BinanceVenueLedgerSource:
@@ -149,6 +187,34 @@ class BinanceVenueLedgerSource:
                 "Binance recovery order lookup differs from the bound pair"
             )
         return await asyncio.to_thread(self._recovery_order, symbol, client_order_id)
+
+    async def order_standing(self, instrument_id: str, client_order_id: str) -> VenueOrderStanding:
+        """What Binance says of one regular order of this deployment, by the engine's id."""
+        symbol = instrument_id.rpartition(".")[0].removesuffix("-PERP")
+        if symbol not in self._symbols:
+            raise BinanceVenueLedgerError("order lookup is outside the deployment's pairs")
+        venue_id = venue_client_order_id(client_order_id, futures=self._futures)
+        return await asyncio.to_thread(self._order_standing, symbol, venue_id)
+
+    def _order_standing(self, symbol: str, venue_id: str) -> VenueOrderStanding:
+        path = "/fapi/v1/order" if self._futures else "/api/v3/order"
+        try:
+            row = self._signed_get(path, {"symbol": symbol, "origClientOrderId": venue_id})
+        except BinanceVenueLedgerError as exc:
+            if exc.code == _NO_SUCH_ORDER:
+                return VenueOrderStanding("absent")
+            raise
+        if (
+            not isinstance(row, dict)
+            or row.get("symbol") != symbol
+            or row.get("clientOrderId") != venue_id
+        ):
+            raise BinanceVenueLedgerError("Binance order response lacks an exact identity")
+        filled = Decimal(self._decimal(row.get("executedQty"), "executedQty"))
+        status = row.get("status")
+        if status in {"FILLED", "CANCELED", "REJECTED", "EXPIRED", "EXPIRED_IN_MATCH"}:
+            return VenueOrderStanding("over", filled)
+        return VenueOrderStanding("resting", filled)
 
     def _recovery_order(self, symbol: str, client_order_id: str) -> CexTerminalOrder | None:
         row = self._signed_get(
@@ -702,7 +768,9 @@ class BinanceVenueLedgerSource:
                 payload = response.read(_MAX_RESPONSE_BYTES + 1)
         except HTTPError as exc:
             body = exc.read(512).decode("utf-8", errors="replace")
-            raise BinanceVenueLedgerError(f"Binance HTTP {exc.code}: {body}") from exc
+            error = BinanceVenueLedgerError(f"Binance HTTP {exc.code}: {body}")
+            error.code = _error_code(body)
+            raise error from exc
         except URLError as exc:
             raise BinanceVenueLedgerError(f"Binance venue API unavailable: {exc.reason}") from exc
         if len(payload) > _MAX_RESPONSE_BYTES:
