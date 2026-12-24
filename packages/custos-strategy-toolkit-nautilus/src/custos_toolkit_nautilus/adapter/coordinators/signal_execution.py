@@ -304,10 +304,11 @@ class SignalExecutionCoordinator:
             )
             return True
 
-        if s.new_exposure_held:
+        refusals = s.entry_refusals()
+        if refusals:
             s.log.warning(
                 f"[{ctx.pair}] Holding this entry: the runner lets nothing out that adds "
-                "exposure until it knows what became of an earlier order",
+                f"exposure ({', '.join(refusals)})",
                 color=LogColor.YELLOW,
             )
             return True
@@ -664,6 +665,6 @@ class SignalExecutionCoordinator:
         under way. On a cash account the new one is a plain sale, so for that moment it is
         one that adds exposure, and the runner refuses it while it holds those back."""
         s = self._strategy
-        if not s.new_exposure_held:
+        if not s.entry_refusals():
             return False
         return read_cash_account(s.cache, ctx.instrument_id, s.log.warning) is not False

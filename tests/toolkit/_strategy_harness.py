@@ -136,6 +136,8 @@ class Harness:
         # What the runner's prepare_shutdown declared, if anything.
         self._shutdown_position_policy: str | None = None
         self.new_exposure_held = False
+        self._ask_entry_admission = None
+        self.entry_refusals = lambda: NautilusStrategyCore.entry_refusals(self)
         self._order_signal_map: dict[str, str] = {}
         self._capital_allocator = None
         self._risk_controller = MagicMock()
