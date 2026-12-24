@@ -95,6 +95,10 @@ def _stop_stub(tmp_path, position_policy: str):
     strategy._shutdown_repair = ShutdownRepair(strategy)
     strategy._spot_release = MagicMock()
     strategy._unprotected = MagicMock()
+    strategy._kept_of = lambda _instrument_id: []
+    strategy._cancel_all_but_kept = lambda instrument_id: (
+        NautilusTradingStrategy._cancel_all_but_kept(strategy, instrument_id)
+    )
     return strategy, entry, protection
 
 

@@ -874,9 +874,63 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         """Close one position of ``emergency_close`` (see the base class). The cancels
         of its instrument's stops go out even while the checkpoint cannot be written:
         an operator is closing the position, and a resting stop would only get in the
-        close's way. Other instruments' stops wait for their own turn."""
+        close's way. Other instruments' stops wait for their own turn. A stop an earlier run
+        left on a cash account stays: it covers coins this close does not sell."""
         with self._checkpoint.cancels_exempt(position.instrument_id):
-            super()._emergency_close_position(position)
+            if not self._kept_of(position.instrument_id):
+                super()._emergency_close_position(position)
+                return
+            try:
+                self._cancel_all_but_kept(position.instrument_id)
+            except Exception as exc:  # noqa: BLE001 - the close is still tried
+                self.log.error(f"emergency_close cancel failed: error_type={type(exc).__name__}")
+            try:
+                self._close_position_with_fallback(position)
+            except Exception as exc:  # noqa: BLE001 - never propagates, as in the base class
+                self.log.error(f"emergency_close failed: error_type={type(exc).__name__}")
+
+    def emergency_close(self) -> None:
+        """Close all open positions, best effort (see the base class). On a cash account that is
+        what the engine has a position for. Coins it has none for, as after a start, are not
+        sold and keep their stops, and that is logged as an error."""
+        try:
+            unsold = self._earlier_spot_stops.unsold()  # before the closes change the account
+        except Exception as exc:  # noqa: BLE001 - nothing here may keep a close from going out
+            unsold = [f"emergency_close could not read the account: {type(exc).__name__}"]
+        super().emergency_close()
+        for line in unsold:
+            self.log.error(line, color=LogColor.RED)
+
+    def _kept_of(self, instrument_id: InstrumentId) -> list[Order]:
+        """The stops an earlier run left on this instrument that still cover coins."""
+        ctx = self._contexts.get(instrument_id)
+        try:
+            return [] if ctx is None else self._earlier_spot_stops.resting(ctx)
+        except Exception as exc:  # noqa: BLE001 - asked where a close must go out all the same
+            self.log.error(f"earlier_spot_stops failed: error_type={type(exc).__name__}")
+            return []
+
+    def _cancel_all_but_kept(self, instrument_id: InstrumentId) -> None:
+        """Cancel this strategy's orders on the instrument, but for ``_kept_of``."""
+        kept = {order.client_order_id for order in self._kept_of(instrument_id)}
+        if not kept:
+            self.cancel_all_orders(instrument_id)
+            return
+        reached = _reached_by_cancel_of_all(self.cache, instrument_id, None, self.strategy_id)
+        for order_id, order in reached.items():
+            if order_id not in kept:
+                self.cancel_order(order)
+
+    def earlier_spot_stops(self) -> tuple[ClientOrderId, ...]:
+        """The stops an earlier run of this strategy left on a cash account that still cover
+        coins, for which the engine has no position. A runner that cancels this strategy's
+        orders, to close it or to stop it, leaves these: what it sells is the position. Reads
+        only and never raises."""
+        return tuple(
+            order.client_order_id
+            for instrument_id in self._contexts
+            for order in self._kept_of(instrument_id)
+        )
 
     def _cancel_allowed(self, order_id: Any) -> bool:
         """Whether a cancel of ``order_id`` may go out: anything but an order that only
@@ -1239,7 +1293,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
                         ):
                             self.cancel_order(order)
                 else:
-                    self.cancel_all_orders(ctx.instrument_id)
+                    self._cancel_all_but_kept(ctx.instrument_id)
 
                 # Unsubscribe from bar data
                 self.unsubscribe_bars(ctx.bar_type)

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 from types import SimpleNamespace as NS
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -12,10 +13,12 @@ pytest.importorskip("nautilus_trader")
 
 from custos_toolkit_nautilus.adapter.coordinators import OrderReconciler
 from custos_toolkit_nautilus.adapter.sltp_mode import SLTPMode
+from custos_toolkit_nautilus.adapter.trading_strategy import NautilusTradingStrategy
 from nautilus_trader.model import OrderSide, OrderType
 
 from tests.toolkit._strategy_harness import Harness
-from tests.toolkit.test_spot_release_on_engine import _FLAT, _SPOT, _run, _Spot
+from tests.toolkit.test_protective_slots_on_engine import _enter, _exit
+from tests.toolkit.test_spot_release_on_engine import _FLAT, _SPOT, _enter_short, _run, _Spot
 
 D = Decimal
 _MODES = ["hybrid", "exchange", "tick"]
@@ -59,6 +62,69 @@ def test_one_this_run_sent_is_swept(tmp_path, mode, listed) -> None:
         coins="0.1",
     )
     assert ran.rested[-1] == []
+
+
+def _emergency(s, _ctx, _bar) -> None:
+    s.emergency_close()
+
+
+@pytest.mark.parametrize("mode", _MODES)
+@pytest.mark.parametrize(
+    "way", [_emergency, _exit(), _enter_short], ids=["emergency", "exit", "reversal"]
+)
+def test_no_way_out_of_a_new_position_takes_it_down(tmp_path, mode, way) -> None:
+    """The run bought 0.1 beside the coins it found. All of that is sold, and no more."""
+    ran = _run(
+        tmp_path,
+        mode,
+        {0: _leave(earlier=True), 1: _enter("8000"), 3: way},
+        kind=_Spot,
+        ohlc=[_FLAT] * 6,
+        coins="0.06",
+    )
+    assert (ran.sold, ran.held) == ([D("0.1")], 0)
+    assert ran.rested[-1] == [_STOP]
+    said = [line for line in ran.strategy.said if "emergency_close_leaves_coins" in line]
+    if way is _emergency:
+        (line,) = said
+        assert "quantity=0.060000:" in line and "1 stop(s)" in line
+    else:
+        assert said == []
+
+
+@pytest.mark.parametrize(("coins", "said"), [("0.06", True), ("0", False)])
+def test_an_emergency_close_with_no_position_says_what_it_leaves(tmp_path, coins, said) -> None:
+    script = {2: _emergency}
+    if said:
+        script[0] = _leave(earlier=True)
+    ran = _run(tmp_path, "hybrid", script, kind=_Spot, ohlc=[_FLAT] * 5, coins=coins)
+    assert ran.sold == []
+    assert ran.rested[-1] == ([_STOP] if said else [])
+    lines = [line for line in ran.strategy.said if "emergency_close_leaves_coins" in line]
+    assert len(lines) == said
+
+
+@pytest.mark.parametrize("policy", [None, "flatten", "preserve"])
+def test_the_end_of_a_run_leaves_it(tmp_path, policy) -> None:
+    """It cancels its own orders and not that one, which the runner is told of."""
+    told: list = []
+    last: dict = {}
+
+    def end(s, ctx, _bar) -> None:
+        told.extend(s.earlier_spot_stops())
+        s._shutdown_position_policy = policy
+        s.cancel_order = lambda order, *_args, **_kw: last.setdefault("one", []).append(order)
+        s.cancel_all_orders = lambda *_args, **_kw: last.setdefault("all", []).append(True)
+        s.on_stop()
+        last["resting"] = [o.client_order_id for o in s.cache.orders_open()]
+        del s.cancel_order, s.cancel_all_orders
+
+    script = {0: _leave(earlier=True), 1: _enter("8000"), 3: end}
+    _run(tmp_path, "exchange", script, kind=_Spot, ohlc=[_FLAT] * 5, coins="0.06")
+    (left,) = told
+    assert "all" not in last and left in last["resting"] and len(last["resting"]) == 2
+    cancelled = [order.client_order_id for order in last.get("one", [])]
+    assert left not in cancelled and len(cancelled) == (0 if policy == "preserve" else 1)
 
 
 # ---- on the harness --------------------------------------------------------------------
@@ -140,6 +206,45 @@ def test_a_take_profit_is_no_stop() -> None:
     assert _sweep(h)
 
 
+def test_one_this_run_follows_belongs_to_its_position() -> None:
+    """As after a start where the engine does know the position."""
+    h, stop, _ = _left("1")
+    kept = h._earlier_spot_stops
+    assert kept.resting(h.ctx) == [stop]
+    h.ctx.order_tracker.add_exchange_sl_order(stop.client_order_id, D("1"))
+    assert kept.resting(h.ctx) == []
+    h.ctx.order_tracker.clear()
+    h.ctx.order_tracker.add_sl_order(stop.client_order_id, D("1"))
+    assert kept.resting(h.ctx) == []
+    h.ctx.order_tracker.clear()
+    stop.strategy_id = "Another-000"
+    assert kept.resting(h.ctx) == []
+
+
+@pytest.mark.parametrize("held", [D("0.4"), D("1")])
+def test_what_is_left_is_beside_the_position(held) -> None:
+    h, _, _ = _left("1")
+    h._contexts = {h.instrument.id: h.ctx}
+    h.positions = [h.position]
+    h.position.quantity = held
+    said = h._earlier_spot_stops.unsold()
+    assert len(said) == (held < 1)
+
+
+def test_an_account_that_cannot_be_read_stops_no_close() -> None:
+    def fails(*_args):
+        raise RuntimeError("no")
+
+    s = MagicMock(spec=NautilusTradingStrategy)
+    s._contexts = {"X": object()}
+    s._earlier_spot_stops = NS(unsold=fails, resting=fails)
+    s.cache.positions_open.return_value = []
+    s._kept_of = lambda instrument_id: NautilusTradingStrategy._kept_of(s, instrument_id)
+    assert NautilusTradingStrategy.earlier_spot_stops(s) == ()
+    NautilusTradingStrategy._cancel_all_but_kept(s, "X")
+    s.cancel_all_orders.assert_called_once_with("X")
+
+
 def test_only_what_may_still_rest_is_remembered() -> None:
     h, stop, _ = _left("1")
     kept = h._earlier_spot_stops
@@ -155,3 +260,27 @@ def test_only_what_may_still_rest_is_remembered() -> None:
     assert kept._sent == {later.client_order_id}
     kept.sent(h.order(OrderType.STOP_MARKET, order_side=OrderSide.BUY, quantity=D("1")))
     assert kept._sent == {later.client_order_id}
+
+
+@pytest.mark.parametrize("fails", [None, "cancel", "close"])
+def test_an_emergency_close_beside_it_never_raises(fails) -> None:
+    """What else rests is cancelled first, and the close goes out whatever became of that."""
+    done: list[str] = []
+
+    def step(name: str):
+        def take(_what) -> None:
+            done.append(name)
+            if name == fails:
+                raise RuntimeError("no")
+
+        return take
+
+    s = MagicMock(spec=NautilusTradingStrategy)
+    s.log = MagicMock()
+    s._checkpoint = MagicMock()
+    s._kept_of = lambda _instrument_id: [object()]
+    s._cancel_all_but_kept = step("cancel")
+    s._close_position_with_fallback = step("close")
+    NautilusTradingStrategy._emergency_close_position(s, NS(instrument_id="X"))
+    assert done == ["cancel", "close"]
+    assert s.log.error.called is (fails is not None)
