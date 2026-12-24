@@ -29,12 +29,25 @@ Before a new deployment may open a position, the runner reads the whole USDⓈ-M
 
 The runner reads balances, positions, modes and orders twice, around one reading of the exchange clock. If the two readings differ, the account was changing and the reading proves nothing; it is taken again. A host clock more than one second away from the exchange clock stops the reading, so keep the host synchronized.
 
-After a restart the runner takes the same reading again to show that the account is still the released one. A position is allowed then.
+After a restart the runner reads the account again and goes on with the position it holds, as described [below](#after-a-restart).
 
 The account's equity is read about every 20 seconds. These readings count against Binance's request limit for the host's address, so do not run other heavy readers from the same address.
 
 Binance spot has no such reading yet: a spot deployment cannot prove an opening.
 
+## After a restart {#after-a-restart}
+
+This applies to a signed testnet or live deployment on perpetuals that was released once, after a restart of the runner and after a crash of its engine. Its position and its stops stay at the exchange meanwhile.
+
+1. **Before the engine starts**, the runner compares the account with its own books: position, open orders, position and margin mode, leverage. Fills of the deployment's own orders that happened meanwhile are booked and signed. Any other difference is a refusal for good.
+2. **Once the engine runs**, its position is compared with the account and the books, up to three times. Until that agrees nothing leaves the runner, cancels included.
+3. **Then the deployment trades again, but only to reduce.** Closing orders, stops and cancels go out; an order that would add to the position is refused. This stays so over further restarts.
+4. **A person ends it** with `control release-reduce-only`, after looking at the position and its stop at the exchange. See [the command](/reference/cli#controlling-a-running-deployment).
+
+The reasons for a refusal, and what to do about them, are in [troubleshooting](/operator-guide/troubleshooting#a-position-that-is-not-taken-over). After a refusal the position and its stops stay as they are, and nothing watches them.
+
+A new generation of a deployment that was released is refused as well. To change the strategy, its parameters or the toolkit, close the position and deploy a new instance.
+
 ## Not verified yet
 
-Reading the UID and the account follows Binance's public documentation and has been tested against simulated answers. It has not been checked against a real Binance account, on Demo Trading or in production.
+Reading the UID and the account follows Binance's public documentation and has been tested against simulated answers. It has not been checked against a real Binance account, on Demo Trading or in production. The same is true of going on with a position after a restart.

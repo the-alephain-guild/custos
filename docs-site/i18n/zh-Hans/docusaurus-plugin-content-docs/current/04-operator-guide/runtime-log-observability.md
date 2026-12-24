@@ -37,4 +37,17 @@ Message 限制为 4 KiB，structured fields 为 32 KiB，并限制嵌套、键�
 
 订单生命周期日志可包括初始化、提交、拒绝、撤单和过期。策略信号或提交不代表成交。按实例和 client order id 关联，并单独核对执行结果。
 
+### 值得设告警的事件 {#events-to-alert-on}
+
+runner 会为运行中的部署签名上报下列事件。成对的事件带同一个 `hold_id`。
+
+| Component | Message | 级别 | 含义 |
+|---|---|---|---|
+| `custos.new_exposure` | `new_exposure_held` / `new_exposure_resumed` | `WARN` / `INFO` | 订单闸门拒绝加仓的订单及其原因；之后恢复。账户连续五分钟读不到时，再以 `ERROR` 上报一次 |
+| `custos.position_protection` | `position_unprotected` / `position_protected` | `ERROR` / `INFO` | 某个持仓在交易所没有止损；之后有了。止损模式本来就不挂止损时，只以 `WARN` 报一次。需要策略自己能报告这一点 |
+| `custos.live_takeover` | `live_takeover_started`、`live_takeover_completed` | `INFO`、`WARN` | 重启后接着管理持仓；此后部署只能减仓 |
+| `custos.reduce_only` | `reduce_only_entered`、`reduce_only_released` | `WARN` | 有人停止了部署加仓，或重新允许加仓 |
+| `custos.drawdown_stop` | `drawdown_peak_reset` | `WARN` | 有人结束了回撤停手 |
+| `custos.planned_restart` | `planned_restart_registered`、`planned_restart_used`、`planned_restart_lapsed` | `WARN`、`INFO`、`WARN` | 预告了一次重启、已用掉，或没有按时重启 |
+
 runner 不提供日志查询 API 或可配置的历史日志服务。使用宿主工具收集 stdout，并按运维要求保存消费者证据。
