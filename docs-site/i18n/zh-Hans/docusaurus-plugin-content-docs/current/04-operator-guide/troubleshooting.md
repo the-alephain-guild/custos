@@ -69,6 +69,25 @@ live 的 Binance USDT 永续引擎在三个时点之前，runner 会向 Binance 
 
 runner 重启或引擎崩溃之后重新启动的部署，可能还有持仓。读不到它的账户时，约四分钟后就不再尝试。每条重试日志（`durable_command_recovery_retry_scheduled`，崩溃后是 `engine_restart_credential_reading_retry_scheduled`）都写明最后一次尝试在多久以后，以及在那之后没有程序看着持仓。runner 放弃时会写一条错误日志 `deployment_given_up_positions_unwatched`；不会重试的原因，第一次就写。看到它时，请到交易所处理持仓和挂单。没有写 UID 的部署，在升级后第一次启动时就会遇到，见[升级路径](/release-governance/upgrade-paths#binance-deployments-that-name-no-account)。
 
+## 持仓没有被接管 {#a-position-that-is-not-taken-over}
+
+曾经放行过的 Binance 永续签名部署，重启后只有在账户、runner 的账目和引擎三者一致时，才会接着管理持仓（见[重启之后](/engines/binance#after-a-restart)）。否则永久拒绝，原因是 `live_takeover_refused:<原因>`。持仓和止损还在交易所，没有程序看着，所以先到交易所查看。
+
+| 原因 | 含义 | 处理 |
+|---|---|---|
+| `position_mismatch` | 账户的持仓数量与账目不同，例如有人手工交易过 | 到交易所处理持仓 |
+| `foreign_open_order` | 有一张不是这个部署发出的挂单 | 不需要就撤掉，再处理持仓 |
+| `unauthorized_instrument_position` | 账户里有其他品种的持仓 | 一个账户只给一个部署使用 |
+| `account_configuration_mismatch` | 持仓模式、保证金模式、杠杆与放行时不同，或账户里有其他资产 | 重新部署前改回来 |
+| `backfill_incomplete` | 交易所返回的某张订单的成交不完整 | 手工与交易所逐单核对 |
+| `post_start_mismatch` | 运行中的引擎显示的持仓与账户不同 | 处理持仓，并上报运行日志 |
+| `venue_snapshot_unavailable` | 读不到账户 | 检查到 Binance 的网络路径和 key |
+| `continuity_unproven`、`continuity_timeout` | 开账放行没有接续上，或没有在 60 秒内接续上 | 上报运行日志 |
+| `new_generation_unsupported` | 已放行部署的更新代次 | 平仓后部署新的实例 |
+| `unsupported_takeover_scope` | 部署交易多个品种，或这个 runner 不能接管持仓 | 手工平仓 |
+
+出现以上任何一种，都要在交易所平掉持仓并撤掉挂单，再部署新的实例。
+
 ### 被拒绝之后会怎样 {#what-a-refusal-does}
 
 确认拒绝是终局：这条指令被拒绝；崩溃的引擎被隔离而不再重启；替换无论用的是同一把 key 还是新 key，在签出拒绝之前都会先停掉它要替换的那一代。

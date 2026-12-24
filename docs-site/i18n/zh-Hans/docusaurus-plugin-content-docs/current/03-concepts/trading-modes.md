@@ -9,7 +9,7 @@ Custos 接受三种交易模式。
 |---|---|---|---|
 | `sandbox` | Nautilus 读取实时行情；`sandbox-sim` 不连接行情 | 本地模拟 | 模拟资金 |
 | `testnet` | 交易所测试网 | 测试网订单 | 测试资金 |
-| `live` | 正式交易所 | 正式订单 | 真实资金；当前 daemon 准入仍阻止执行 |
+| `live` | 正式交易所 | 正式订单 | 真实资金；需要[签名批准](/operator-guide/production-preparation#runtime-approval)，目前只对 Binance U 本位永续开放 |
 
 在 Binance 上，`testnet` 连接的是 [Binance 模拟交易（Demo Trading）](/operator-guide/offline-testnet#binance-demo-trading)，现货与合约都是。
 

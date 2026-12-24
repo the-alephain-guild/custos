@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import stat
 from datetime import timedelta
@@ -12,6 +13,7 @@ import pytest
 
 from custos.core import runtime_admission as subject
 from custos.core import runtime_revocation
+from custos.core.live_admission import LiveAdmission
 from custos.core.runtime_admission import (
     LINE_PREFIX,
     PREFLIGHT_MARGIN,
@@ -513,6 +515,21 @@ def test_the_preflight_wants_time_to_spare(host: Host, capability: Path) -> None
     host.publish(11, issued=host.now + timedelta(days=27))
     short = ask(host, capability, now=host.now + timedelta(days=27))
     assert short.reason_code == "promotion_receipt_expiring"
+
+
+def test_a_running_runner_is_asked_about_what_is_mounted_now(host: Host, capability: Path) -> None:
+    now = [host.now]
+    options = {"state_root": host.state_root, "clock": lambda: now[0], "pause": lambda _s: None}
+    running = LiveAdmission(host.admit(), capability=capability, **options)
+    assert asyncio.run(running.restart_refusal()) is None
+    now[0] = host.now + timedelta(hours=48)
+    assert asyncio.run(running.restart_refusal()) == "revocation_list_expiring"
+    now[0] = host.now
+    host.publish(11, "candidate_digest")
+    assert asyncio.run(running.restart_refusal()) == "revoked_candidate_digest"
+    assert host.written() == 10
+    # Nothing to hold the mounted files against: not known is not admitted.
+    assert asyncio.run(LiveAdmission(host.admit(), **options).restart_refusal()) is not None
 
 
 def test_the_preflight_covers_the_declared_image(host: Host, capability: Path) -> None:

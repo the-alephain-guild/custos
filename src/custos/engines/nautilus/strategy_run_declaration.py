@@ -58,6 +58,8 @@ def declare_run(
     instance_id: str,
     trading_mode: str,
     state_root: Path | None,
+    signed: bool = False,
+    kept_risk_state_before: bool = False,
 ) -> None:
     """Declare the run environment and, on testnet and live with a state root, the
     instance's checkpoint directory. Raises ``EngineDeploymentRefused`` for a toolkit
@@ -79,6 +81,16 @@ def declare_run(
     _declared(declare_environment, trading_mode)
     if not kept:
         return
+    # A toolkit that keeps the strategy's risk state (the peak, the day's loss, a stop after
+    # the maximum drawdown). A signed deployment may not trade on without it, and one that
+    # kept it before has lost it if it finds none. An earlier toolkit has neither method.
+    for wanted, name in (
+        (signed, "require_kept_risk_state"),
+        (kept_risk_state_before, "declare_earlier_run"),
+    ):
+        tell = getattr(strategy, name, None)
+        if wanted and callable(tell):
+            tell()
     if state_root is None:
         # Said whatever the strategy's stop mode is: the host does not read it.
         _log.warning(

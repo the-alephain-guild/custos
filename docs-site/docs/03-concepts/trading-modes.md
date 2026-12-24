@@ -9,7 +9,7 @@ Custos accepts three trading modes.
 |---|---|---|---|
 | `sandbox` | Live feed with Nautilus, none with `sandbox-sim` | Local simulation | Simulated |
 | `testnet` | Venue testnet | Venue testnet orders | Test funds |
-| `live` | Production venue | Production orders | Real funds; currently blocked by daemon admission |
+| `live` | Production venue | Production orders | Real funds; needs the [signed approval](/operator-guide/production-preparation#runtime-approval) and opens for Binance USDⓈ-M perpetuals only |
 
 On Binance, `testnet` trades on [Binance Demo Trading](/operator-guide/offline-testnet#binance-demo-trading), spot and futures alike.
 

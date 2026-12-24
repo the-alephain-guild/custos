@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
+from custos.core.engine_lifecycle import takes_a_position_over
 from custos.core.engine_protocol import (
     ActivatedEngineArtifactV1,
     ConnectivityState,
@@ -47,7 +48,11 @@ from custos.core.engine_protocol import (
     PositionSnapshot,
     StopBoundaryValuation,
 )
-from custos.core.execution_reservation_store import PlatformOpeningGate, PlatformReservationStore
+from custos.core.execution_reservation_store import (
+    PlatformOpeningGate,
+    PlatformReservationStore,
+    RunnerOpeningGateClosed,
+)
 from custos.core.fallback_breaker import FallbackBreaker, FallbackBreakerConfig
 from custos.core.log import get_logger
 from custos.core.native_runtime_bundle import PAPERTRADE_HOLD_PROFILES
@@ -63,6 +68,7 @@ from custos.core.order_reservation_boundary import RunnerReservationBoundary
 from custos.core.platform_opening_observation import PapertradeOpeningRead
 from custos.core.platform_process_fence import PlatformProcessLease
 from custos.core.platform_process_identity import PlatformFenceError
+from custos.core.runner_control import ControlRefused
 from custos.core.runner_fact import (
     SUPPORTED_CURRENCIES,
     RunnerCapabilityReceipt,
@@ -89,6 +95,7 @@ from custos.core.runner_fact_producer import (
     strategy_signal_metadata,
 )
 from custos.core.runtime_log_fact import RunnerRuntimeLogEmitter, RuntimeLogRedactor
+from custos.core.standing_reports import StandingReports
 from custos.core.toolkit_identity import (
     RuntimeToolkitIdentity,
     ToolkitConsistency,
@@ -96,6 +103,7 @@ from custos.core.toolkit_identity import (
     judge,
     observe_runtime_toolkit_identity,
 )
+from custos.core.utc_time import render_utc_nanos
 from custos.core.venue_proxy import VenueProxy
 from custos.engines.nautilus.binance_account_uid import (
     BinanceAccountUidError,
@@ -124,6 +132,7 @@ from custos.engines.nautilus.order_watch import OrderIssue, OrderWatch
 from custos.engines.nautilus.papertrade_platform_opening import (
     PapertradeClosedOpening,
     PapertradeTargetCredentialInvalid,
+    registered_native_strategy_id,
 )
 from custos.engines.nautilus.platform_account_identity import PlatformExecutionProcessFence
 from custos.engines.nautilus.portfolio_snapshot import (
@@ -194,6 +203,7 @@ _OPEN_CHECK_INTERVAL_SECS = 10.0
 _OPEN_CHECK_MISSING_RETRIES = 3
 # How often a running deployment looks at the orders it cannot account for.
 _ORDER_WATCH_INTERVAL_SECS = 1.0
+_STANDING_REPORT_INTERVAL_SECS = 10.0
 
 # Venues this runner can execute, per trading mode. Kept NT-free so admission can
 # query capability on a base install, and kept in sync with the venue-config modules'
@@ -352,6 +362,8 @@ class _NodeRuntime:
     reconciliation_enabled: bool
     recovered_opening_fact_bridge: RunnerFactEventBridge | None = None
     seen: _SeenOfRun = field(default_factory=_SeenOfRun)
+    # Orders wait for a signed opening release, and a restart is settled with the account.
+    opens_under_release: bool = False
 
     @property
     def is_running(self) -> bool:
@@ -535,6 +547,11 @@ def _cached_order(cache, client_order_id: str):
     from nautilus_trader.model import ClientOrderId
 
     return cache.order(ClientOrderId(client_order_id))
+
+
+def _order_is_closed(cache, client_order_id: str) -> bool:
+    order = _cached_order(cache, client_order_id)
+    return order is not None and bool(order.is_closed)
 
 
 def _base_fill_quantity(cache, instrument_id: str, quantity: str) -> str:
@@ -806,6 +823,9 @@ class NtTradingNodeHost:
         # it that finds nothing held, or by a new run that is ready. While it is unsettled
         # and no run is on, the stop counts as unprotected.
         self._uncovered_preserves: set[str] = set()
+        # Released deployments whose new node may send nothing yet, a cancel included: the
+        # position it found has not been shown to be the one the runner recorded.
+        self._takeovers: set[str] = set()
         # The dust a preserving stop last said it does not wait for, and the holdings a
         # strategy called dust that the runner did not find too small, per instance, so a
         # poll says each once.
@@ -1032,13 +1052,10 @@ class NtTradingNodeHost:
             )
 
         def hold(held: bool) -> None:
-            # The gate is what refuses. The strategy is told as well, so that it takes no
-            # stop down for an order the gate would refuse; one built on an earlier toolkit
-            # has no ear for it.
-            for holder in (boundary, strategy):
-                tell = getattr(holder, "hold_new_exposure", None)
-                if callable(tell):
-                    tell(held)
+            tell = getattr(boundary, "hold_new_exposure", None)
+            if callable(tell):
+                tell(held)
+            self._tell_strategy_of_hold(boundary, strategy, held)
 
         return OrderWatch(
             deployment_instance_id=deployment_instance_id,
@@ -1091,6 +1108,63 @@ class NtTradingNodeHost:
                 del self._order_watches[deployment_instance_id]
 
         runtime.task.add_done_callback(ended)
+
+    async def _report_standing(self, deployment_instance_id: str, runtime: _NodeRuntime) -> None:
+        """Report what keeps the run from adding exposure, and its positions without a stop.
+
+        Only while the run trades: what a start or a stop does on its way is no finding.
+        """
+        reports = StandingReports(
+            functools.partial(self._sign_standing, deployment_instance_id),
+            clock=self._safety_clock,
+        )
+        asked = [getattr(row, "unprotected_positions", None) for row in runtime.strategies]
+        ask = [unprotected for unprotected in asked if callable(unprotected)]
+        if len(ask) != len(asked):
+            # Built on an earlier toolkit. Not known is not the same as protected.
+            _log.warning(
+                "nt_strategy_does_not_report_its_stops",
+                deployment_instance_id=deployment_instance_id,
+            )
+        while self._active_nodes.get(deployment_instance_id) is runtime:
+            await asyncio.sleep(_STANDING_REPORT_INTERVAL_SECS)
+            if (
+                deployment_instance_id in self._stopping
+                or self.takeover_in_progress(deployment_instance_id)
+                or not runtime.seen.ready
+            ):
+                continue
+            for observe in (
+                lambda: reports.observe_exposure(
+                    self.new_exposure_refusals(deployment_instance_id)
+                    if deployment_instance_id in self._runner_safety_boundaries
+                    else ()
+                ),
+                lambda: reports.observe_protection(
+                    [row for unprotected in ask for row in unprotected()]
+                ),
+            ):
+                try:
+                    observe()
+                except Exception as exc:  # noqa: BLE001 - the next round asks again
+                    _log.error(
+                        "nt_standing_report_failed",
+                        deployment_instance_id=deployment_instance_id,
+                        error_type=type(exc).__name__,
+                    )
+
+    def _start_standing_reports(self, deployment_instance_id: str) -> None:
+        runtime = self._active_nodes[deployment_instance_id]
+        reporting = asyncio.create_task(self._report_standing(deployment_instance_id, runtime))
+        runtime.task.add_done_callback(lambda _task: reporting.cancel())
+
+    def _sign_standing(self, deployment_instance_id: str, **report: Any) -> None:
+        """Put the report on the signed log; a deployment without one has the local log only."""
+        logs = self._runtime_log()
+        context = self._runner_fact_contexts.get(deployment_instance_id)
+        if logs is not None and context is not None:
+            authority = context[0].authority
+            logs.emit_sync(authority, correlation_id=authority.deployment_instance_id, **report)
 
     def orders_needing_attention(self, deployment_instance_id: str) -> tuple[OrderIssue, ...]:
         """The orders this deployment cannot account for and holds new exposure back for.
@@ -1893,7 +1967,15 @@ class NtTradingNodeHost:
             instance_id=deployment_instance_id,
             trading_mode=identity.trading_mode,
             state_root=self._state_root,
+            signed=self._runner_safety_boundary_factory is not None,
+            kept_risk_state_before=self._state_store is not None
+            and takes_a_position_over(spec, identity.trading_mode)
+            and self._state_store.risk_state_was_kept_sync(UUID(deployment_instance_id)),
         )
+        ask_admission = getattr(strategy, "declare_entry_admission", None)
+        if callable(ask_admission):
+            # So that it takes no stop down for an order the gate would refuse.
+            ask_admission(functools.partial(self._entry_refusals, deployment_instance_id))
         # Refuse before anything reaches the venue: an account check that went out
         # directly would already be the connection the proxy was named to prevent.
         data_config_for_mode = self._venue_function(venue, "build_data_client_config_for_mode")
@@ -2044,10 +2126,32 @@ class NtTradingNodeHost:
                 self._opening_inventory_providers[deployment_instance_id] = opening_provider
             if runner_safety_boundary is not None:
                 self._runner_safety_boundaries[deployment_instance_id] = runner_safety_boundary
+                if self._state_store is not None:
+                    reduce_only = await asyncio.to_thread(
+                        self._state_store.load_reduce_only_sync,
+                        lifecycle_authority.deployment_instance_id,
+                    )
+                    if reduce_only is not None:
+                        runner_safety_boundary.enter_reduce_only(reduce_only.takeover_id)
+                        self._tell_strategy_of_hold(runner_safety_boundary, strategy, False)
             self._cancel_disciplines[deployment_instance_id] = discipline
             self._dust_at_stop.pop(deployment_instance_id, None)
             self._stopped_unread.discard(deployment_instance_id)
             node.add_strategy(strategy)
+            if self._state_store is not None and takes_a_position_over(spec, trading_mode):
+                if await self._state_store.load_released_generation(
+                    lifecycle_authority.deployment_instance_id
+                ):
+                    # Held here and not where the takeover is run, so that no other way of
+                    # starting this deployment can skip it.
+                    self._takeovers.add(deployment_instance_id)
+                # The engine names a position after the strategy, and gives the strategy its
+                # full name only now. Kept before the run, so that a first fill missed while
+                # the runner was down can still be booked under the position it made.
+                self._state_store.remember_engine_strategy_sync(
+                    lifecycle_authority.deployment_instance_id,
+                    registered_native_strategy_id(strategy),
+                )
             # Captured before the run: run_async moves the node into the awaitable, and
             # reaching for these through the node afterwards raises.
             handle, cache, portfolio = node.handle(), node.cache, node.portfolio
@@ -2059,6 +2163,7 @@ class NtTradingNodeHost:
             self._runner_fact_contexts.pop(deployment_instance_id, None)
             self._opening_inventory_providers.pop(deployment_instance_id, None)
             self._runner_safety_boundaries.pop(deployment_instance_id, None)
+            self._takeovers.discard(deployment_instance_id)
             self._cancel_disciplines.pop(deployment_instance_id, None)
             self._event_forwarding_failures.pop(deployment_instance_id, None)
             self._dispose_and_release_node(deployment_instance_id, node)
@@ -2076,8 +2181,12 @@ class NtTradingNodeHost:
             portfolio=portfolio,
             strategies=(strategy,),
             reconciliation_enabled=reconciliation,
+            opens_under_release=self._opens_under_release(
+                spec, trading_mode, runner_safety_boundary
+            ),
         )
         self._start_order_watch(deployment_instance_id, order_watch)
+        self._start_standing_reports(deployment_instance_id)
         self._lifecycle_authorities[deployment_instance_id] = lifecycle_authority
         # Derived from the pairs rather than the open positions: at this moment there are
         # no positions, and the startup guards read equity immediately.
@@ -2239,6 +2348,7 @@ class NtTradingNodeHost:
                     if runner_safety_boundary is not None
                     else None
                 ),
+                order_is_closed=lambda order_id: _order_is_closed(cache, order_id),
                 runtime_log_emitter=RunnerRuntimeLogEmitter(
                     emitter=self._runner_fact_emitter,
                     capability=self._capability_receipt,
@@ -2355,6 +2465,7 @@ class NtTradingNodeHost:
             boundary=boundary,
             recorder=fact_bridge,
             on_recording_failure=functools.partial(forwarding_failure, "execution_records"),
+            startup_check=functools.partial(self._require_taken_over, deployment_instance_id),
             client_order_id_len_limit=client_order_id_len_limit,
             client_order_id_validator=client_order_id_validator,
             account_model=account_model,
@@ -3215,6 +3326,7 @@ class NtTradingNodeHost:
         if read_entry is not None and read_entry[1].done():
             self._opening_fact_reads.pop(deployment_instance_id, None)
         self._runner_safety_boundaries.pop(deployment_instance_id, None)
+        self._takeovers.discard(deployment_instance_id)
         self._cancel_disciplines.pop(deployment_instance_id, None)
         self._signed_unpriced_dust.pop(deployment_instance_id, None)
         self._drop_unsigned_toolkit_difference(deployment_instance_id)
@@ -3254,6 +3366,7 @@ class NtTradingNodeHost:
         if read_entry is not None and read_entry[1].done():
             self._opening_fact_reads.pop(deployment_instance_id, None)
         self._runner_safety_boundaries.pop(deployment_instance_id, None)
+        self._takeovers.discard(deployment_instance_id)
         self._event_forwarding_failures.pop(deployment_instance_id, None)
         self._release_execution_account_partition(deployment_instance_id)
         self._shutdown_policies.pop(deployment_instance_id, None)
@@ -3395,6 +3508,155 @@ class NtTradingNodeHost:
         # The stop was confirmed, flat or kept: what a preserve before it left is settled.
         self._uncovered_preserves.discard(deployment_instance_id)
 
+    def takeover_in_progress(self, deployment_instance_id: str) -> bool:
+        """Whether this node has yet to be shown to hold what the runner recorded."""
+        return deployment_instance_id in self._takeovers
+
+    def _require_taken_over(self, deployment_instance_id: str) -> None:
+        # A stop keeps the position and withdraws what could still add to it. It may do that
+        # before the takeover is over; what it may place is decided by the opening gate.
+        if (
+            deployment_instance_id in self._takeovers
+            and deployment_instance_id not in self._stopping
+        ):
+            raise RunnerOpeningGateClosed("custos_runner_takeover_in_progress")
+
+    def engine_positions(self, deployment_instance_id: str) -> tuple[tuple[str, str, Decimal], ...]:
+        """What the engine holds open: position id, instrument id, signed quantity."""
+        cache = self._active_nodes[deployment_instance_id].cache
+        rows = []
+        for position in cache.positions_open():
+            quantity = Decimal(str(position.quantity))
+            rows.append(
+                (
+                    str(position.id),
+                    str(position.instrument_id),
+                    quantity if bool(position.is_long) else quantity.copy_negate(),
+                )
+            )
+        return tuple(rows)
+
+    def enter_reduce_only(self, deployment_instance_id: str, identity: UUID) -> None:
+        """Let this deployment only reduce. A run that starts later reads it from the store."""
+        boundary = self._runner_safety_boundaries.get(deployment_instance_id)
+        if boundary is None or deployment_instance_id not in self._active_nodes:
+            return
+        boundary.enter_reduce_only(identity)
+        self._tell_strategies_of_hold(deployment_instance_id, boundary)
+
+    def leave_reduce_only(self, deployment_instance_id: str, identity: UUID) -> None:
+        """Let this deployment add exposure again, as its store already says."""
+        boundary = self._runner_safety_boundaries.get(deployment_instance_id)
+        if boundary is None or deployment_instance_id not in self._active_nodes:
+            return
+        boundary.leave_reduce_only(identity)
+        self._tell_strategies_of_hold(deployment_instance_id, boundary)
+
+    def _tell_strategies_of_hold(self, deployment_instance_id: str, boundary: Any) -> None:
+        for strategy in self._active_nodes[deployment_instance_id].strategies:
+            self._tell_strategy_of_hold(boundary, strategy, boundary.new_exposure_held)
+
+    @staticmethod
+    def _tell_strategy_of_hold(boundary: object | None, strategy: object, held: bool) -> None:
+        # The gate is what refuses. The strategy is told as well, so that it takes no stop
+        # down for an order the gate would refuse; one built on an earlier toolkit has no
+        # ear for it. It hears of one hold, whichever reason the gate has.
+        tell = getattr(strategy, "hold_new_exposure", None)
+        if callable(tell):
+            tell(held or getattr(boundary, "reduce_only", None) is not None)
+
+    def new_exposure_refusals(self, deployment_instance_id: str) -> tuple[str, ...]:
+        """Everything the runner knows of that keeps this run from adding exposure now."""
+        boundary = self._runner_safety_boundaries.get(deployment_instance_id)
+        if boundary is None:
+            return ("not_running",)
+        refusals = boundary.new_exposure_refusals()
+        if self.takeover_in_progress(deployment_instance_id):
+            refusals = ("takeover_in_progress", *refusals)
+        # The strategy's own, not the gate's: it asks for no entry while this stands.
+        if self.drawdown_stop(deployment_instance_id) is not None:
+            refusals = (*refusals, "drawdown_reached")
+        return refusals
+
+    def _entry_refusals(self, deployment_instance_id: str) -> tuple[str, ...]:
+        """What the strategy hears when it asks whether it may add exposure; empty: it may.
+
+        A run without an order gate has nothing here that would refuse it."""
+        if deployment_instance_id not in self._runner_safety_boundaries:
+            return ()
+        return self.new_exposure_refusals(deployment_instance_id)
+
+    def drawdown_stop(self, deployment_instance_id: str) -> dict[str, str] | None:
+        """Why the strategy opens nothing since when, if its maximum drawdown stopped it."""
+        runtime = self._active_nodes.get(deployment_instance_id)
+        for strategy in () if runtime is None else runtime.strategies:
+            stop = getattr(strategy, "drawdown_stop", None)
+            if stop is not None:
+                return {
+                    "stopped_at": render_utc_nanos(int(stop.at_ns)),
+                    # The other reasons are sentences about a file; its log has them.
+                    "reason": "max_drawdown"
+                    if stop.reason == "max_drawdown"
+                    else "risk_state_unusable",
+                    "peak_equity": str(Decimal(stop.peak_equity)),
+                    "equity": str(Decimal(stop.equity)),
+                }
+        return None
+
+    def reset_drawdown_peak(
+        self, deployment_instance_id: str, *, operator: str, reason: str
+    ) -> dict[str, Any]:
+        """Have the strategy take what the account is worth now for its peak.
+
+        On the event loop, where the strategy's own callbacks run. Raises ``ControlRefused``
+        with the strategy's reason, and nothing is changed then."""
+        for strategy in self._active_nodes[deployment_instance_id].strategies:
+            if getattr(strategy, "drawdown_stop", None) is None:
+                continue
+            try:
+                done = strategy.reset_drawdown_peak(operator=operator, reason=reason)
+            except Exception as exc:
+                code = getattr(exc, "code", None)
+                if type(code) is not str or not code.isidentifier():
+                    raise
+                raise ControlRefused(f"strategy_{code}", str(exc)) from exc
+            return {
+                "peak_before": str(Decimal(done.peak_before)),
+                "equity": str(Decimal(done.equity)),
+                "waits_for_next_day": done.waits_for_next_day is True,
+            }
+        raise ControlRefused("not_stopped", "no drawdown stop is in force")
+
+    def _remember_kept_risk_state(
+        self, authority: EngineLifecycleAuthority, runtime: _NodeRuntime
+    ) -> None:
+        """A started strategy has written its risk state, if it keeps one."""
+        kept = any(getattr(row, "risk_state_kept", False) is True for row in runtime.strategies)
+        if not kept or self._state_store is None:
+            return
+        try:
+            self._state_store.remember_kept_risk_state_sync(authority.deployment_instance_id)
+        except Exception as exc:  # noqa: BLE001 - the next start is only told less
+            _log.error(
+                "nt_kept_risk_state_not_recorded",
+                deployment_instance_id=str(authority.deployment_instance_id),
+                error_type=type(exc).__name__,
+            )
+
+    def withdraw_added_exposure(self, deployment_instance_id: str, reason: str) -> int | None:
+        """Ask for every working order that could add to the position to be cancelled.
+
+        Returns how many there were, or None where the orders could not be read.
+        """
+        runtime = self._active_nodes.get(deployment_instance_id)
+        if runtime is None:
+            return None
+        return self._cancel_risk_increasing_orders(deployment_instance_id, runtime, reason)
+
+    def finish_takeover(self, deployment_instance_id: str) -> None:
+        """Let the node's orders reach the order gate."""
+        self._takeovers.discard(deployment_instance_id)
+
     def _close_out_of_reach(self, deployment_instance_id: str, runtime: _NodeRuntime) -> str | None:
         """Why the gate will never let a close out for a position this run holds; None where
         there is no such reason.
@@ -3413,6 +3675,8 @@ class NtTradingNodeHost:
             return None
         if not self._without_dust(deployment_instance_id, runtime, positions):
             return None
+        if self.takeover_in_progress(deployment_instance_id):
+            return "takeover_in_progress"
         reason_code = boundary.close_refusal()
         if not runtime.seen.ready:
             return reason_code
@@ -4198,6 +4462,17 @@ class NtTradingNodeHost:
         runtime = self._active_nodes.get(deployment_instance_id)
         return runtime is not None and not runtime.task.done()
 
+    def _opens_under_release(
+        self, spec: Mapping[str, Any], trading_mode: str, boundary: object
+    ) -> bool:
+        """Whether this run sends no order before its signed release, and could be settled
+        with its account and taken over after a restart."""
+        return (
+            takes_a_position_over(spec, trading_mode)
+            and self._state_store is not None
+            and getattr(boundary, "platform_opening_gate", None) is not None
+        )
+
     async def wait_ready(
         self,
         authority: EngineLifecycleAuthority,
@@ -4205,10 +4480,6 @@ class NtTradingNodeHost:
         timeout_secs: float,
     ) -> EngineReadyReceipt:
         instance_id = str(authority.deployment_instance_id)
-        if authority.trading_mode == "live" and instance_id not in self._papertrade_runtimes:
-            raise RuntimeError(
-                "live readiness remains fail closed until engine supervision is complete"
-            )
         deadline = asyncio.get_running_loop().time() + timeout_secs
         while asyncio.get_running_loop().time() < deadline:
             if self._lifecycle_authorities.get(instance_id) != authority:
@@ -4216,9 +4487,19 @@ class NtTradingNodeHost:
             runtime = self._active_nodes.get(instance_id)
             if runtime is None:
                 raise RuntimeError("engine task exited before readiness")
+            if (
+                authority.trading_mode == "live"
+                and instance_id not in self._papertrade_runtimes
+                and not runtime.opens_under_release
+            ):
+                raise RuntimeError(
+                    "live is closed for a deployment that no opening release holds back "
+                    "or that could not take its position over after a restart"
+                )
             checks = await self._readiness_checks(authority, runtime)
             if checks.ready:
                 runtime.seen.ready = True
+                self._remember_kept_risk_state(authority, runtime)
                 # Its start took over what an earlier run's flatten may have left open.
                 self._unfinished_flattens.discard(instance_id)
                 self._unprotected_preserves.discard(instance_id)

@@ -49,6 +49,27 @@ become stricter for every strategy. Read these before upgrading:
   account; a position is allowed then. The RunnerFact batch contract moves to revision 11
   and the opening release command to revision 3 for it. This was tested against simulated
   answers, not yet against a real account. Binance spot has no such reading.
+- **A released Binance perpetual deployment goes on with its position after a restart.**
+  Before its engine starts again, on testnet and live, the runner compares the account with
+  its own books and books the fills it missed. Once the engine runs, the engine's position
+  is compared as well, and nothing leaves the runner until all three agree. The deployment
+  then only reduces its position until a person lets it add again. Any other difference
+  refuses the start for good and leaves the position and its stops at the exchange. This was
+  tested against simulated answers, not yet against a real account. See the
+  [Binance connector](https://custos.alephain.com/engines/binance#after-a-restart).
+- **`arx-runner control` speaks to the running daemon over a local socket.** `show` lists the
+  running deployments and what keeps each one from adding to its position.
+  `enter-reduce-only` and `release-reduce-only` start and end the reduce-only state.
+  `reset-drawdown-peak` ends a stop at the strategy's maximum drawdown. `plan-restart`
+  announces a restart for maintenance, so that it uses up none of a deployment's restarts.
+  Every change is signed with who asked for it and why. The name is attribution, not
+  authentication: whoever can run a command in the container can use it.
+- **`arx-runner restart check` says whether a restart would be admitted for live** before the
+  runner is restarted. It writes nothing and answers with one JSON line and an exit code.
+- **Signed reports of what a person has to look at.** The runner signs a log fact when the
+  order gate starts to refuse orders that add to a position and when it stops, and when a
+  position has no stop at the exchange and when it has one again. The second needs a
+  strategy that can say so.
 - **Contracts for admitting a runtime image to live.**
   Five documents under `docs/gateway-contract/v1/`: the candidate declaration and
   the revocation list, both at version 1, and version 2 of the two runtime
@@ -202,6 +223,14 @@ become stricter for every strategy. Read these before upgrading:
 
 ### Changed
 
+- **Live opens for Binance perpetual deployments.** Every live deployment was refused at
+  readiness before. One on `binance_perpetual` can now become ready, where the runtime is
+  approved for live, its orders wait for a signed opening release and the runner keeps its
+  state. Every other connector stays closed on live.
+- **A new generation of a released Binance perpetual deployment is refused**, on testnet and
+  live, with `live_takeover_refused:new_generation_unsupported`. As with every final refusal,
+  the generation that runs is stopped under its shutdown policy first. Close the position and
+  deploy a new instance to change the strategy, its parameters or the toolkit.
 - **Breaking: live needs seven signed inputs, checked again before every start.** The
   runner reads the promotion of version 2 with both acceptances, and the signed revocation
   list with its bundle, which come only from the environment. The other five inputs have
@@ -609,6 +638,9 @@ become stricter for every strategy. Read these before upgrading:
 
 ### Fixed
 
+- **A restart the runner did not live to finish is counted.** A deployment whose start ended
+  the runner's process each time never ran out of restarts. It is now counted once for each
+  process.
 - **An entry is not sent a second time while the exchange has not answered the first.**
   A strategy built on the toolkit that entered while flat sent the same entry again on
   every signal until the exchange answered: two orders when the answer came after one

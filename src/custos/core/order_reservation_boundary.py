@@ -21,6 +21,7 @@ from custos.core.execution_reservation_store import (
 from custos.core.fallback_breaker import FallbackBreaker
 from custos.core.local_runtime_state import RuntimeLease
 from custos.core.log import get_logger
+from custos.core.reduce_only import REDUCE_ONLY_REFUSAL
 from custos.core.reduction_claims import DurableReductionPort
 from custos.core.runtime_authority import RuntimeAuthorityError
 
@@ -109,6 +110,16 @@ class OrderSemantics(Protocol):
     def event_side(self, event: Any) -> str | None: ...
 
 
+def fill_source_id(source_kind: str, source_id: object) -> str:
+    """The identity a fill is booked under: the venue's trade, whatever event carried it."""
+    digest = hashlib.sha256(str(source_id).encode("utf-8")).hexdigest()
+    return f"fill-source-v1:{source_kind}:{digest}"
+
+
+def reservation_event_id(runtime_id: UUID, action: str, source_id: object, subject: str) -> str:
+    return f"runner-order-reservation:{runtime_id}:{action}:{source_id}:{subject}"
+
+
 class RunnerRiskIncreaseFrozenError(RuntimeError):
     """The local fallback breaker intentionally refused new exposure."""
 
@@ -134,6 +145,10 @@ class OpeningGateSuperseded(OrderGateRefusal):
 
 class NewExposureHeld(OrderGateRefusal):
     """What became of an earlier order is not known: nothing may add exposure until it is."""
+
+
+class ReduceOnlyUntilReleased(OrderGateRefusal):
+    """The deployment may close its position but not add to it until a person says so."""
 
 
 class OrderModificationPending(OrderGateRefusal):
@@ -314,6 +329,7 @@ class RunnerReservationBoundary:
         # sibling deployment are indistinguishable from this instance's protection.
         self._risk_reducing_order_ids: set[str] = set()
         self._new_exposure_held = False
+        self._reduce_only: UUID | None = None
         # client_order_id -> (instrument_id, quantity still unsettled). A plain
         # close is only "reducing" against the room left after the closes already
         # accepted, so that room has to be tracked until they settle.
@@ -947,11 +963,8 @@ class RunnerReservationBoundary:
             # Venue executions survive reconstruction of the engine event envelope.
             trade_id = data.get("trade_id") or getattr(event, "trade_id", None)
             if trade_id or stable_event_id is not None:
-                source_kind = "venue" if trade_id else "engine"
-                source_id = trade_id or stable_event_id
-                stable_event_id = (
-                    f"fill-source-v1:{source_kind}:"
-                    + hashlib.sha256(str(source_id).encode("utf-8")).hexdigest()
+                stable_event_id = fill_source_id(
+                    "venue" if trade_id else "engine", trade_id or stable_event_id
                 )
         if stable_event_id is None:
             raise RuntimeError(f"{event_name} has no stable event identity")
@@ -1237,6 +1250,50 @@ class RunnerReservationBoundary:
             raise RunnerRiskIncreaseFrozenError("runner fallback breaker is frozen")
         if self._new_exposure_held:
             raise NewExposureHeld("custos_runner_new_exposure_held")
+        if self._reduce_only is not None:
+            raise ReduceOnlyUntilReleased(REDUCE_ONLY_REFUSAL)
+
+    def new_exposure_refusals(self) -> tuple[str, ...]:
+        """Every reason this gate would refuse any order that adds exposure now, not the first.
+
+        About this moment only. What depends on the order, or on the policy, is judged when
+        there is one; nothing is reserved and nothing is changed by asking.
+        """
+        refusals = []
+        if self.platform_opening_gate is not None:
+            try:
+                with self.dispatch_control() as verdict:
+                    if verdict == "released":
+                        self.assert_opening_released()
+                    else:
+                        refusals.append("opening_not_released")
+            except Exception:  # noqa: BLE001 - what cannot be told is a reason too
+                refusals.append("opening_not_released")
+        if not self._fallback_breaker.allows_new_orders():
+            refusals.append("breaker_frozen")
+        if self._new_exposure_held:
+            refusals.append("new_exposure_held")
+        if self._reduce_only is not None:
+            refusals.append("reduce_only")
+        return tuple(refusals)
+
+    @property
+    def reduce_only(self) -> UUID | None:
+        """The takeover, or the request, this deployment may only reduce under; or None."""
+        return self._reduce_only
+
+    def enter_reduce_only(self, identity: UUID) -> None:
+        """Refuse every order that adds exposure. The store holds the same, and is written first."""
+        self._reduce_only = identity
+
+    def leave_reduce_only(self, identity: UUID) -> None:
+        """Let orders add exposure again, unless something else was entered since."""
+        if self._reduce_only == identity:
+            self._reduce_only = None
+
+    @property
+    def new_exposure_held(self) -> bool:
+        return self._new_exposure_held
 
     def hold_new_exposure(self, held: bool) -> None:
         """Refuse, or stop refusing, every order that adds exposure; reductions still pass.
@@ -1322,7 +1379,7 @@ class RunnerReservationBoundary:
         return self._semantics
 
     def _event_id(self, action: str, source_id: Any, client_order_id: str) -> str:
-        return f"runner-order-reservation:{self._runtime_id}:{action}:{source_id}:{client_order_id}"
+        return reservation_event_id(self._runtime_id, action, source_id, client_order_id)
 
     @staticmethod
     def _event_data(event: Any) -> dict[str, Any]:

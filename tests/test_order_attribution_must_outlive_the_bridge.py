@@ -169,3 +169,46 @@ async def test_a_resting_stop_still_belongs_to_the_instance_after_a_rebuild(
     replacement._on_order_event(_late_fill("supertrend-entry-1"))
 
     assert len(await restarted_emitter._outbox.pending(limit=100)) > before
+
+
+def _released(path: Path) -> list[str]:
+    with RunnerFactOutbox(path)._connect() as connection:
+        rows = connection.execute("SELECT client_order_id FROM runner_order_identity_release")
+        return [row[0] for row in rows]
+
+
+@pytest.mark.parametrize("closed", [True, False])
+def test_an_order_is_let_go_of_once_its_last_unit_traded(tmp_path: Path, closed: bool) -> None:
+    """A restart asks the venue about every order still held, and the venue forgets old ones."""
+    path = tmp_path / "filled.sqlite3"
+    asked: list[str] = []
+
+    def order_is_closed(client_order_id: str) -> bool:
+        asked.append(client_order_id)
+        return closed
+
+    bridge = RunnerFactEventBridge(
+        emitter=_emitter(path), deployment=_deployment(), order_is_closed=order_is_closed
+    )
+    bridge.bootstrap(_forwarder())
+    bridge._on_order_event(OrderInitialized())
+    bridge._on_order_event(OrderFilled("supertrend-entry-1"))
+    assert asked == ["supertrend-entry-1"]
+    assert _released(path) == (["supertrend-entry-1"] if closed else [])
+
+
+def test_an_order_that_cannot_be_looked_up_stays_held_and_its_fill_signed(tmp_path: Path) -> None:
+    path = tmp_path / "unknown.sqlite3"
+
+    def order_is_closed(_client_order_id: str) -> bool:
+        raise RuntimeError("the cache is gone")
+
+    bridge = RunnerFactEventBridge(
+        emitter=_emitter(path), deployment=_deployment(), order_is_closed=order_is_closed
+    )
+    bridge.bootstrap(_forwarder())
+    bridge._on_order_event(OrderInitialized())
+    bridge._on_order_event(OrderFilled("supertrend-entry-1"))
+    assert _released(path) == []
+    with RunnerFactOutbox(path)._connect() as connection:
+        assert connection.execute("SELECT count(*) FROM runner_fact_outbox").fetchone()[0] > 0

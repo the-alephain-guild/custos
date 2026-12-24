@@ -36,6 +36,8 @@ if TYPE_CHECKING:
     from custos.core.local_runtime_state import RuntimeStoreIdentity
     from custos.core.okx_ledger_binding import OkxLedgerAccountBinding, OkxLedgerObservationOwner
     from custos.core.platform_process_fence import PlatformProcessLease
+    from custos.core.reduce_only import ReduceOnly
+    from custos.core.takeover_state import TakeoverBooks
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -6234,6 +6236,43 @@ class RunnerStateStore:
             observation_owner,
         )
 
+    def load_reduce_only_sync(self, deployment_instance_id: UUID) -> ReduceOnly | None:
+        """Why this deployment may only reduce its position now, or None."""
+        from custos.core.reduce_only import current
+
+        with self._outbox.scoped_connection(instance=deployment_instance_id) as connection:
+            return current(connection, deployment_instance_id)
+
+    async def load_released_generation(self, deployment_instance_id: UUID) -> int | None:
+        """The generation this deployment's opening was last released under, or None."""
+        from custos.core.opening_release_state import released_generation
+
+        return await asyncio.to_thread(released_generation, self, deployment_instance_id)
+
+    async def load_takeover_books(self, deployment_instance_id: UUID) -> TakeoverBooks:
+        """What this deployment last recorded of its orders and its position."""
+        from custos.core.takeover_state import load_books
+
+        return await asyncio.to_thread(load_books, self._outbox, deployment_instance_id)
+
+    def remember_engine_strategy_sync(self, deployment_instance_id: UUID, strategy_id: str) -> None:
+        """Keep the name the engine gave this deployment's strategy."""
+        from custos.core.takeover_state import remember_engine_strategy
+
+        remember_engine_strategy(self._outbox, deployment_instance_id, strategy_id)
+
+    def remember_kept_risk_state_sync(self, deployment_instance_id: UUID) -> None:
+        """Keep that a run of this deployment has written its strategy's risk state."""
+        from custos.core.takeover_state import remember_kept_risk_state
+
+        remember_kept_risk_state(self._outbox, deployment_instance_id)
+
+    def risk_state_was_kept_sync(self, deployment_instance_id: UUID) -> bool:
+        """Whether an earlier run did, so that finding none now means that it is lost."""
+        from custos.core.takeover_state import risk_state_was_kept
+
+        return risk_state_was_kept(self._outbox, deployment_instance_id)
+
     async def has_opening_release_history(self, deployment_instance_id):
         from custos.core.opening_release_state import has_acknowledgement
 
@@ -7960,13 +7999,20 @@ class RunnerStateStore:
         verified: VerifiedRunnerCommand,
         reason_code: str,
         lease_until_ns: int,
+        runner_restarted: bool = False,
     ) -> int:
+        """Record that the engine is started again, and return how often it has been.
+
+        ``runner_restarted``: because the runner itself was. Such a restart is not counted
+        where a person had announced it.
+        """
         return await asyncio.to_thread(
             self._record_engine_restart,
             delivery_id,
             verified,
             reason_code,
             lease_until_ns,
+            runner_restarted,
         )
 
     def _record_engine_restart(
@@ -7975,7 +8021,10 @@ class RunnerStateStore:
         verified: VerifiedRunnerCommand,
         reason_code: str,
         lease_until_ns: int,
+        runner_restarted: bool,
     ) -> int:
+        from custos.core.planned_restart import take
+
         if type(lease_until_ns) is not int or lease_until_ns <= time.time_ns():
             raise RunnerStateDurabilityError("engine restart lease must expire in the future")
         delivery = _non_empty(delivery_id, "delivery_id")
@@ -8010,7 +8059,15 @@ class RunnerStateStore:
                     verified.command_fingerprint,
                 ),
             ).fetchone()
-            next_count = (int(applied["restart_count"]) if applied is not None else 0) + 1
+            spent = 1
+            if runner_restarted and take(
+                self,
+                connection,
+                self._authority_resolver(verified),
+                verified.command_fingerprint,
+            ):
+                spent, reason = 0, f"planned:{reason}"
+            next_count = (int(applied["restart_count"]) if applied is not None else 0) + spent
             connection.execute(
                 """
                 INSERT INTO command_in_progress_lease (
@@ -8027,7 +8084,9 @@ class RunnerStateStore:
                         WHEN command_in_progress_lease.generation = excluded.generation
                           AND command_in_progress_lease.command_fingerprint
                               = excluded.command_fingerprint
-                        THEN MAX(command_in_progress_lease.restart_count + 1, excluded.restart_count)
+                        THEN MAX(
+                          command_in_progress_lease.restart_count + ?, excluded.restart_count
+                        )
                         ELSE excluded.restart_count END,
                     last_reason_code = excluded.last_reason_code,
                     updated_at_ns = excluded.updated_at_ns
@@ -8041,6 +8100,7 @@ class RunnerStateStore:
                     next_count,
                     reason,
                     time.time_ns(),
+                    spent,
                 ),
             )
             connection.execute(

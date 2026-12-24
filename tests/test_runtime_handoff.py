@@ -2081,7 +2081,7 @@ async def test_held_papertrade_observation_drains_before_releasing_lock(
         monkeypatch.setattr(opening, "_new_native_risk_blocker", lambda: blocker)
         strategy = papertrade_platform_artifact.create_strategy()
         strategy.is_ready = lambda: True
-        monkeypatch.setattr(opening, "_registered_native_strategy_id", lambda _: "Fixture-000")
+        monkeypatch.setattr(opening, "registered_native_strategy_id", lambda _: "Fixture-000")
         papertrade_platform_artifact.create_strategy = lambda: strategy
         capability = _FactCapabilityReceipt()
         capability.runner_id = verified.command.runner_id

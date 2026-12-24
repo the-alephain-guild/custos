@@ -245,7 +245,7 @@ def runtime_log_fact(epoch_ns: int, message: str = "strategy started") -> dict[s
     emitter = object.__new__(RunnerRuntimeLogEmitter)
     emitter._redactor = RuntimeLogRedactor()
     with clock_ns(epoch_ns):
-        return emitter._fact(
+        return emitter.compose(
             authority(),
             level="INFO",
             component="engine",

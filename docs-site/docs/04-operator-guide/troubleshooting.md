@@ -69,6 +69,25 @@ The key, signature and transport reasons of the table above can also appear here
 
 A deployment that is started again, after a runner restart or a crash, may still have a position. When its account cannot be read, the attempts end after about four minutes. Each retry line (`durable_command_recovery_retry_scheduled`, or `engine_restart_credential_reading_retry_scheduled` after a crash) says when the last attempt is due and that nothing watches the positions after it. When the runner gives up, at once for the reasons that are not retried, it logs the error `deployment_given_up_positions_unwatched`. Go to the exchange then and handle open positions and orders there. A deployment without a UID meets this at the first start after an upgrade; see [upgrade paths](/release-governance/upgrade-paths#binance-deployments-that-name-no-account).
 
+## A position that is not taken over
+
+A signed Binance perpetual deployment that was released goes on with its position after a restart only when the account, the runner's books and the engine agree ([after a restart](/engines/binance#after-a-restart)). Otherwise it is refused for good, with the reason `live_takeover_refused:<reason>`. The position and its stops stay at the exchange and nothing watches them, so look there first.
+
+| Reason | Meaning | Action |
+|---|---|---|
+| `position_mismatch` | The account holds another quantity than the books, as after a trade by hand | Handle the position at the exchange |
+| `foreign_open_order` | An order rests that this deployment did not send | Cancel it if it is not wanted, then handle the position |
+| `unauthorized_instrument_position` | The account has a position in another instrument | Use one account per deployment |
+| `account_configuration_mismatch` | Position mode, margin mode, leverage or another asset in the account differs from what was released | Put it back before a new deployment |
+| `backfill_incomplete` | The exchange's list of fills for an order has a gap | Compare the orders with the exchange by hand |
+| `post_start_mismatch` | The running engine shows another position than the account | Handle the position, and report the runtime log |
+| `venue_snapshot_unavailable` | The account could not be read | Check the route to Binance and the key |
+| `continuity_unproven`, `continuity_timeout` | The opening release could not be continued, or not within 60 seconds | Report the runtime log |
+| `new_generation_unsupported` | A newer generation of a released deployment | Close the position and deploy a new instance |
+| `unsupported_takeover_scope` | The deployment trades more than one instrument, or this runner cannot take a position over | Close the position by hand |
+
+After any of them, close the position and its orders at the exchange, then deploy a new instance.
+
 ### What a refusal does
 
 A refusal for good is final: the command is refused, a crashed engine is quarantined instead of restarted, and a replacement stops the generation it was to replace before the refusal is signed, with the same key or a new one.

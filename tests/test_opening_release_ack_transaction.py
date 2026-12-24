@@ -1203,6 +1203,9 @@ async def test_pause_resume_requires_account_continuity_and_keeps_traded_positio
         )
         with gate.control_action():
             gate.assert_released()
+        # The third generation goes on under a permission of its own. What was released is
+        # still the first.
+        assert await store.load_released_generation(instance) == 1
         assert (
             await store.commit_acknowledged_opening_release(
                 auth,
