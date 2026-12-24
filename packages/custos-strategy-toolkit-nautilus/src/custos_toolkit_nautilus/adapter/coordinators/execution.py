@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, cast
 from nautilus_trader.common import LogColor
 from nautilus_trader.model import OrderSide, QuoteTick, TimeInForce, TradeTick
 
+from custos_toolkit_nautilus.adapter.coordinators.trade_event_handler import protection_atr
 from custos_toolkit_nautilus.adapter.orders import _CLOSE_INFLIGHT_TIMEOUT_NS
 from custos_toolkit_nautilus.adapter.strategy_core import build_close_order, read_order_form
 from custos_toolkit_nautilus.adapter.spot_inventory import size_spot_exit
@@ -113,6 +114,14 @@ class ExecutionCoordinator:
         monitor = ctx.tick_monitor
         if monitor is None:
             return
+        if monitor.lacks_atr:
+            atr = protection_atr(ctx)
+            if atr is not None:
+                monitor.give_atr(atr)
+                s.log.info(
+                    f"[{ctx.pair}] take_profit_atr={atr}: taken now, the position had none",
+                    color=LogColor.CYAN,
+                )
         offered: set[int] = set()
         while True:
             positions = s.cache.positions_open(instrument_id=ctx.instrument_id)

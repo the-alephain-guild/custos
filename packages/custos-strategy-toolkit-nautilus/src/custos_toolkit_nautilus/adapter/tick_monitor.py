@@ -22,6 +22,9 @@ if TYPE_CHECKING:
     from .config.risk import TradeRiskConfig
 
 
+# Where a take profit nobody configured is, on ticks.
+UNWRITTEN_TAKE_PROFIT_PCT = Decimal("0.04")
+
 # The level ledger lives in scaled_exit_ladder; these are re-exported because
 # callers and tests have always reached for them here.
 _TakeProfitLevel = TakeProfitLevelSpec
@@ -263,6 +266,7 @@ class TickMonitorManager:
     - "fixed": Exit 100% when pnl_pct >= tp_fixed_pct
     - "scaled": Partial exits at multiple target levels
     - "trailing": Use TrailingStopManager for dynamic trailing take profit
+    - "atr": Exit 100% when price has moved tp_atr_multiplier times the ATR of the entry
     - "none": No take profit
 
     Example:
@@ -288,19 +292,22 @@ class TickMonitorManager:
         tp_levels: list[_TakeProfitLevel] | None = None,
         trailing_activation_pct: Decimal | None = None,
         trailing_pct: Decimal | None = None,
+        tp_atr_multiplier: Decimal | None = None,
     ) -> None:
         """
         Initialize TickMonitorManager.
 
         Args:
             mode: Monitoring mode ("exchange", "tick", or "hybrid")
-            tp_method: Take profit method ("fixed", "scaled", "trailing" or "none")
+            tp_method: Take profit method ("fixed", "scaled", "trailing", "atr" or "none")
             tp_fixed_pct: Target profit percentage for fixed method
             tp_levels: List of scaled TP level dicts with target_pct and exit_pct
             trailing_activation_pct: Activation threshold for trailing method
             trailing_pct: Trailing stop percentage for trailing method
+            tp_atr_multiplier: Distance in ATRs for the atr method
         """
         self._mode = mode
+        self._tp_atr_multiplier = tp_atr_multiplier
         self._tp_method = tp_method
         self._tp_fixed_pct = tp_fixed_pct
         self._tp_levels = tp_levels or []
@@ -418,8 +425,22 @@ class TickMonitorManager:
             return self._check_scaled_tp(current, pnl_pct)
         elif self._tp_method == "trailing":
             return self._check_trailing_tp(current)
+        elif self._tp_method == "atr":
+            return self._check_atr_tp(current)
 
         return None
+
+    @property
+    def lacks_atr(self) -> bool:
+        """Whether the take profit of the position followed waits for an ATR: the indicator
+        had none when it was opened, or it was found at a start."""
+        return (
+            self._tp_method == "atr" and self._entry_price is not None and self._entry_atr is None
+        )
+
+    def give_atr(self, atr: Decimal) -> None:
+        """The ATR the take profit is measured with from here on."""
+        self._entry_atr = atr
 
     def observe(self, current_price: Decimal | float) -> None:
         """Take in the current price without producing or consuming an exit.
@@ -498,6 +519,20 @@ class TickMonitorManager:
                 reason=f"Fixed take profit reached: {pnl_pct:.2%} >= {self._tp_fixed_pct:.2%}",
             )
         return None
+
+    def _check_atr_tp(self, current_price: Decimal) -> ExitAction | None:
+        """Check the ATR take profit trigger, at the price exchange mode would rest it."""
+        if self._entry_price is None or not self._entry_atr or self._tp_atr_multiplier is None:
+            return None
+        distance = self._entry_atr * self._tp_atr_multiplier
+        gained = current_price - self._entry_price
+        if (gained if self._is_long else -gained) < distance:
+            return None
+        return ExitAction(
+            exit_type="take_profit",
+            price=current_price,
+            reason=f"ATR take profit reached: {self._tp_atr_multiplier} x {self._entry_atr}",
+        )
 
     def _check_scaled_tp(self, current_price: Decimal, pnl_pct: Decimal) -> ExitAction | None:
         """Check scaled take profit levels."""
@@ -606,9 +641,12 @@ class TickMonitorManager:
         if tp_method == "none":
             return cls(mode=mode, tp_method="none")
 
-        # Default to fixed with sensible default
-        return cls(
-            mode=mode,
-            tp_method="fixed",
-            tp_fixed_pct=Decimal("0.04"),
-        )
+        if tp_config.method_written:
+            return cls(
+                mode=mode,
+                tp_method="atr",
+                tp_atr_multiplier=Decimal(str(tp_config.atr.multiplier)),
+            )
+
+        # Nobody wrote a method down.
+        return cls(mode=mode, tp_method="fixed", tp_fixed_pct=UNWRITTEN_TAKE_PROFIT_PCT)
