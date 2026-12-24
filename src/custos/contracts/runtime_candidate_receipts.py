@@ -1,7 +1,9 @@
 """Wire contracts for the two runtime acceptances and the promotion that joins them.
 
-Parsing supplies no signature verdict. A caller first verifies the signature over
-the exact bytes, then passes what the signature proved to ``issuer_issue``. Clock
+Nothing here verifies a signature or reads a file. A caller first verifies the
+signature over the exact bytes, also for the two acceptances inside a promotion,
+then passes what each signature proved to ``issuer_issue``. A missing receipt,
+bundle or trusted root is the caller's to refuse, with its own reason code. Clock
 and pairing rules are separate functions, so that a document that is only old can
 be told apart from one that never held.
 """
@@ -43,7 +45,8 @@ MAIN = "refs/heads/main"
 GITHUB_ISSUER = "https://token.actions.githubusercontent.com"
 CUSTOS = "the-alephain-guild/custos"
 CRUCIBLE = "tesseract-trading-ltd/crucible-rust"
-# A signer profile outside this set can be written down, and is always refused.
+# Only receipt A can name a team key. A signer profile outside this set can be
+# written down, and is always refused.
 TRUSTED_ISSUER_PROFILES = frozenset({"github_oidc"})
 # The runner environment as a signing certificate spells it.
 CERTIFIED_RUNNERS = {"github_hosted": "github-hosted", "team_self_hosted": "self-hosted"}
@@ -56,15 +59,11 @@ class Role:
     workflow: str
     environment: str
     mechanism: str
-    runners: tuple[str, ...] = ("github_hosted", "team_self_hosted")
+    runners: tuple[str, ...]
 
     @property
     def workflow_identity(self) -> str:
         return f"https://github.com/{self.repository}/{self.workflow}@{MAIN}"
-
-    @property
-    def signing_identity(self) -> str:
-        return f"urn:alephain:receipt-issuer:{self.name.replace('_', '-')}-v1"
 
 
 DEPLOYED = Role(
@@ -73,6 +72,7 @@ DEPLOYED = Role(
     ".github/workflows/accept-custos-runtime-candidate.yml",
     "v1-team-runtime-candidate-acceptance",
     "pull_request_review",
+    ("github_hosted", "team_self_hosted"),
 )
 SELF = Role(
     "custos_acceptance",
@@ -88,6 +88,7 @@ PROMOTION = Role(
     ".github/workflows/promote-runtime-candidate.yml",
     "v1-team-runtime-promotion",
     "environment_review",
+    ("github_hosted",),
 )
 # Receipt A comes from the deployment, receipt B from the runtime's own test run.
 KINDS = {"receipt_a": DEPLOYED, "receipt_b": SELF}
@@ -106,6 +107,10 @@ BASE64 = {
 
 def issuer(role: Role) -> Schema:
     def shared(run_id: Schema, runners: tuple[str, ...]) -> dict[str, Schema]:
+        # The machine that derived the receipt. A team key can sign somewhere else.
+        machine = "The kind of machine that derived this receipt from its evidence."
+        if role is DEPLOYED:
+            machine += " With a team key, not the machine that holds the key."
         return {
             "role": {"const": role.name},
             "repository": {"const": role.repository},
@@ -113,7 +118,7 @@ def issuer(role: Role) -> Schema:
             "source_ref": {"const": MAIN},
             "run_id": run_id,
             "run_attempt": SIZE,
-            "runner_environment": {"enum": list(runners)},
+            "runner_environment": {"description": machine, "enum": list(runners)},
         }
 
     github = closed(
@@ -125,10 +130,12 @@ def issuer(role: Role) -> Schema:
         trigger={"const": "workflow_dispatch"},
         environment={"const": role.environment},
     )
+    if role is not DEPLOYED:
+        return github
     team = closed(
         profile={"const": "team_kms"},
-        **shared(RUN_ID, ("team_self_hosted", "team_ephemeral")),
-        signing_identity={"const": role.signing_identity},
+        **shared(RUN_ID, ("team_ephemeral",)),
+        signing_identity={"const": "urn:alephain:receipt-issuer:crucible-acceptance-v1"},
         signing_key_id=text("[a-z0-9][a-z0-9._-]{0,127}"),
         signing_public_key_sha256=SHA,
         signature_algorithm={"const": "ecdsa_p256_sha256"},
@@ -273,8 +280,8 @@ def _check_approval(value: dict[str, Any], *, needs_approver: bool) -> None:
     approvers = value["approvers"]
     own = not approvers or value["triggering_actor"] in approvers
     if (
-        (value["mode"] == "separate" and (value["same_person"] or own))
-        or (own and not value["same_person"])
+        value["same_person"] != own
+        or (value["mode"] == "separate" and own)
         or (needs_approver and not approvers)
     ):
         raise InputError("approval_invalid")
@@ -370,9 +377,6 @@ def issuer_issue(
 def pair_issue(deployed: Acceptance, tested: Acceptance) -> str | None:
     """Check that two acceptances describe one candidate, one run and one runtime."""
     a, b = deployed.value, tested.value
-    keys = ("signing_key_id", "signing_public_key_sha256")
-    if any(a["issuer"].get(key, 1) == b["issuer"].get(key, 2) for key in keys):
-        return "acceptance_identities_not_distinct"
     for name, code in (
         ("candidate", "candidate_binding_mismatch"),
         ("acceptance_run_id", "acceptance_run_mismatch"),

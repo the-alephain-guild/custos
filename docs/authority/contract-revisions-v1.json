@@ -378,17 +378,17 @@
       "revision_carrier": "index",
       "schema_path": null,
       "wire_sha256": null,
-      "vectors_sha256": "f4f8d2bb196be1fbfa023ba6d4cd617244bce824072419a7bbfd420657f50200",
+      "vectors_sha256": "297632d7be8919699ed21416b2a865c1b05e4fde34b4e864649c95fbe11a9fc7",
       "vectors_path": "docs/authority/runtime-admission-vectors-v1.json",
       "assets": [
         {
           "path": "docs/authority/runtime-admission-vectors-v1.json",
-          "sha256": "f4f8d2bb196be1fbfa023ba6d4cd617244bce824072419a7bbfd420657f50200",
-          "size_bytes": 707014
+          "sha256": "297632d7be8919699ed21416b2a865c1b05e4fde34b4e864649c95fbe11a9fc7",
+          "size_bytes": 1044218
         },
         {
           "path": "docs/authority/runtime-admission-vectors-v1.json.sha256",
-          "sha256": "da5a96666447bd1dc2f81e226535c02cbcf80d1544bb09e09e6a402cc3807edb",
+          "sha256": "78e5cdd4879e59eae78d06b85120167ad307dec85a66abb459fca244672aa938",
           "size_bytes": 100
         }
       ],
@@ -396,7 +396,7 @@
         {
           "revision": 1,
           "wire_sha256": null,
-          "vectors_sha256": "f4f8d2bb196be1fbfa023ba6d4cd617244bce824072419a7bbfd420657f50200",
+          "vectors_sha256": "297632d7be8919699ed21416b2a865c1b05e4fde34b4e864649c95fbe11a9fc7",
           "note": "first revision; earlier versions of the contract carried no revision"
         }
       ]
@@ -451,20 +451,20 @@
       "revision": 1,
       "revision_carrier": "schema",
       "schema_path": "docs/gateway-contract/v1/runtime_candidate_acceptance_v2.schema.json",
-      "wire_sha256": "a3c32cf29ccf5621719a3180cdd4d7aeccacd21717112ca879eb0366bb5a15c6",
+      "wire_sha256": "27789f2023db805043e2fe732fcc15b25a0246fa121cea90729af263b65fe144",
       "vectors_sha256": null,
       "vectors_path": null,
       "assets": [
         {
           "path": "docs/gateway-contract/v1/runtime_candidate_acceptance_v2.schema.json",
-          "sha256": "27c28fc42724b85af35ce9f88c1d060812febb1b902fd0c4b8dd57440158e687",
-          "size_bytes": 39888
+          "sha256": "233e7c154523150403354746318989c917b52fe7f5ded92b0c02dff10e40879d",
+          "size_bytes": 36894
         }
       ],
       "history": [
         {
           "revision": 1,
-          "wire_sha256": "a3c32cf29ccf5621719a3180cdd4d7aeccacd21717112ca879eb0366bb5a15c6",
+          "wire_sha256": "27789f2023db805043e2fe732fcc15b25a0246fa121cea90729af263b65fe144",
           "vectors_sha256": null,
           "note": "first revision; earlier versions of the contract carried no revision"
         }
@@ -474,20 +474,20 @@
       "revision": 1,
       "revision_carrier": "schema",
       "schema_path": "docs/gateway-contract/v1/runtime_candidate_promotion_receipt_v2.schema.json",
-      "wire_sha256": "1540d1f1e310a40a12e8400aaff2c696218868bdc548fc5007959eb2e5e7ffd8",
+      "wire_sha256": "da11c7f0cf6c46cfd2fff498e865e32d1b47f365f65eae0d780448f90932ad85",
       "vectors_sha256": null,
       "vectors_path": null,
       "assets": [
         {
           "path": "docs/gateway-contract/v1/runtime_candidate_promotion_receipt_v2.schema.json",
-          "sha256": "a1d4cceca15a0902b9093777845449444102a150d2bd63e376d72838c6e2a894",
-          "size_bytes": 12919
+          "sha256": "0eec42bc7bb97667082d2dcf1200f48f2a15d6a64c20d1e3dee7c871edb0304a",
+          "size_bytes": 10003
         }
       ],
       "history": [
         {
           "revision": 1,
-          "wire_sha256": "1540d1f1e310a40a12e8400aaff2c696218868bdc548fc5007959eb2e5e7ffd8",
+          "wire_sha256": "da11c7f0cf6c46cfd2fff498e865e32d1b47f365f65eae0d780448f90932ad85",
           "vectors_sha256": null,
           "note": "first revision; earlier versions of the contract carried no revision"
         }

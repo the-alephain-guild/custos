@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -27,6 +29,15 @@ from custos.contracts.runtime_candidate_receipts import (
 ROOT = Path(__file__).resolve().parents[1]
 PATH = ROOT / "docs/authority/runtime-admission-vectors-v1.json"
 SUITE = json.loads(PATH.read_bytes())
+
+
+@pytest.mark.parametrize("name", ["inputs", "vectors"])
+def test_published_files_are_what_the_code_generates(name):
+    script = ROOT / f"scripts/generate_runtime_admission_{name}.py"
+    done = subprocess.run(
+        [sys.executable, "-B", str(script), "--check"], capture_output=True, text=True, check=False
+    )
+    assert done.returncode == 0, done.stderr
 
 
 def test_registry_and_code_sets():
@@ -151,3 +162,35 @@ def test_shared_input(row):
     else:
         assert expected["outcome"] == "refused"
         assert code in SUITE["startup_reasons"][expected["reason_class"]]
+
+
+def alter(raw, change):
+    """Apply one published change to the text of a case."""
+    document = json.loads(raw)
+    *parents, last = change["member"].split("/")[1:]
+    target = document
+    for part in parents:
+        target = target[int(part) if isinstance(target, list) else part]
+    if isinstance(target, list):
+        last = int(last)
+    if change.get("remove"):
+        del target[last]
+    else:
+        target[last] = change["set"]
+    return json.dumps(document)
+
+
+CASES = {row["name"]: row for row in SUITE["vectors"]}
+
+
+@pytest.mark.parametrize("case", sorted({row["case"] for row in SUITE["altered"]["changes"]}))
+def test_every_altered_member_is_refused(case):
+    row = CASES[case]
+    changes = [change for change in SUITE["altered"]["changes"] if change["case"] == case]
+    accepted = [
+        change
+        for change in changes
+        if evaluate(dict(row, document_utf8=alter(row["document_utf8"], change)))
+        != "document_shape_differs"
+    ]
+    assert not accepted

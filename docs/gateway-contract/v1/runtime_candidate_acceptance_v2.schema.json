@@ -97,6 +97,7 @@
                   "maximum": 2147483647
                 },
                 "runner_environment": {
+                  "description": "The kind of machine that derived this receipt from its evidence. With a team key, not the machine that holds the key.",
                   "enum": [
                     "github_hosted",
                     "team_self_hosted"
@@ -177,8 +178,8 @@
                   "maximum": 2147483647
                 },
                 "runner_environment": {
+                  "description": "The kind of machine that derived this receipt from its evidence. With a team key, not the machine that holds the key.",
                   "enum": [
-                    "team_self_hosted",
                     "team_ephemeral"
                   ]
                 },
@@ -752,172 +753,77 @@
           "const": "ACCEPTED"
         },
         "issuer": {
-          "oneOf": [
-            {
-              "type": "object",
-              "additionalProperties": false,
-              "required": [
-                "profile",
-                "role",
-                "repository",
-                "revision",
-                "source_ref",
-                "run_id",
-                "run_attempt",
-                "runner_environment",
-                "oidc_issuer",
-                "workflow_file",
-                "workflow_identity",
-                "trigger",
-                "environment"
-              ],
-              "properties": {
-                "profile": {
-                  "const": "github_oidc"
-                },
-                "role": {
-                  "const": "custos_acceptance"
-                },
-                "repository": {
-                  "const": "the-alephain-guild/custos"
-                },
-                "revision": {
-                  "type": "string",
-                  "pattern": "^[0-9a-f]{40}$",
-                  "not": {
-                    "pattern": "[\\r\\n]"
-                  }
-                },
-                "source_ref": {
-                  "const": "refs/heads/main"
-                },
-                "run_id": {
-                  "type": "string",
-                  "pattern": "^[1-9][0-9]{0,19}$",
-                  "not": {
-                    "pattern": "[\\r\\n]"
-                  }
-                },
-                "run_attempt": {
-                  "type": "integer",
-                  "minimum": 1,
-                  "maximum": 2147483647
-                },
-                "runner_environment": {
-                  "enum": [
-                    "github_hosted"
-                  ]
-                },
-                "oidc_issuer": {
-                  "const": "https://token.actions.githubusercontent.com"
-                },
-                "workflow_file": {
-                  "const": ".github/workflows/accept-runtime-candidate.yml"
-                },
-                "workflow_identity": {
-                  "const": "https://github.com/the-alephain-guild/custos/.github/workflows/accept-runtime-candidate.yml@refs/heads/main"
-                },
-                "trigger": {
-                  "const": "workflow_dispatch"
-                },
-                "environment": {
-                  "const": "v1-team-runtime-self-acceptance"
-                }
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "profile",
+            "role",
+            "repository",
+            "revision",
+            "source_ref",
+            "run_id",
+            "run_attempt",
+            "runner_environment",
+            "oidc_issuer",
+            "workflow_file",
+            "workflow_identity",
+            "trigger",
+            "environment"
+          ],
+          "properties": {
+            "profile": {
+              "const": "github_oidc"
+            },
+            "role": {
+              "const": "custos_acceptance"
+            },
+            "repository": {
+              "const": "the-alephain-guild/custos"
+            },
+            "revision": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "not": {
+                "pattern": "[\\r\\n]"
               }
             },
-            {
-              "type": "object",
-              "additionalProperties": false,
-              "required": [
-                "profile",
-                "role",
-                "repository",
-                "revision",
-                "source_ref",
-                "run_id",
-                "run_attempt",
-                "runner_environment",
-                "signing_identity",
-                "signing_key_id",
-                "signing_public_key_sha256",
-                "signature_algorithm",
-                "builder_image_digest"
-              ],
-              "properties": {
-                "profile": {
-                  "const": "team_kms"
-                },
-                "role": {
-                  "const": "custos_acceptance"
-                },
-                "repository": {
-                  "const": "the-alephain-guild/custos"
-                },
-                "revision": {
-                  "type": "string",
-                  "pattern": "^[0-9a-f]{40}$",
-                  "not": {
-                    "pattern": "[\\r\\n]"
-                  }
-                },
-                "source_ref": {
-                  "const": "refs/heads/main"
-                },
-                "run_id": {
-                  "type": "string",
-                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
-                  "not": {
-                    "pattern": "[\\r\\n]"
-                  },
-                  "allOf": [
-                    {
-                      "not": {
-                        "const": "00000000-0000-0000-0000-000000000000"
-                      }
-                    }
-                  ]
-                },
-                "run_attempt": {
-                  "type": "integer",
-                  "minimum": 1,
-                  "maximum": 2147483647
-                },
-                "runner_environment": {
-                  "enum": [
-                    "team_self_hosted",
-                    "team_ephemeral"
-                  ]
-                },
-                "signing_identity": {
-                  "const": "urn:alephain:receipt-issuer:custos-acceptance-v1"
-                },
-                "signing_key_id": {
-                  "type": "string",
-                  "pattern": "^[a-z0-9][a-z0-9._-]{0,127}$",
-                  "not": {
-                    "pattern": "[\\r\\n]"
-                  }
-                },
-                "signing_public_key_sha256": {
-                  "type": "string",
-                  "pattern": "^[0-9a-f]{64}$",
-                  "not": {
-                    "pattern": "[\\r\\n]"
-                  }
-                },
-                "signature_algorithm": {
-                  "const": "ecdsa_p256_sha256"
-                },
-                "builder_image_digest": {
-                  "type": "string",
-                  "pattern": "^sha256:[0-9a-f]{64}$",
-                  "not": {
-                    "pattern": "[\\r\\n]"
-                  }
-                }
+            "source_ref": {
+              "const": "refs/heads/main"
+            },
+            "run_id": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]{0,19}$",
+              "not": {
+                "pattern": "[\\r\\n]"
               }
+            },
+            "run_attempt": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647
+            },
+            "runner_environment": {
+              "description": "The kind of machine that derived this receipt from its evidence.",
+              "enum": [
+                "github_hosted"
+              ]
+            },
+            "oidc_issuer": {
+              "const": "https://token.actions.githubusercontent.com"
+            },
+            "workflow_file": {
+              "const": ".github/workflows/accept-runtime-candidate.yml"
+            },
+            "workflow_identity": {
+              "const": "https://github.com/the-alephain-guild/custos/.github/workflows/accept-runtime-candidate.yml@refs/heads/main"
+            },
+            "trigger": {
+              "const": "workflow_dispatch"
+            },
+            "environment": {
+              "const": "v1-team-runtime-self-acceptance"
             }
-          ]
+          }
         },
         "approval": {
           "type": "object",

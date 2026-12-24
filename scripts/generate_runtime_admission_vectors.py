@@ -102,6 +102,7 @@ SUBJECT = {
 NOW = "2026-10-01T00:00:00Z"
 INVALID = "document_shape_differs"
 DUPLICATE = "document_duplicate_key"
+ZERO_ID = "00000000-0000-0000-0000-000000000000"
 
 
 def compact(doc: dict) -> str:
@@ -175,6 +176,8 @@ def declarations() -> list[dict]:
     add("publication_mismatch", good.replace(sha, "9" * 64, 1), "candidate_binding_mismatch")
     add("platform_duplicate", good.replace('["linux/amd64"]', '["linux/amd64","linux/amd64"]'))
     add("run_id_uppercase", good.replace("10000000-", "A0000000-"))
+    add("run_id_zero", good.replace(doc["acceptance_run_id"], ZERO_ID))
+    add("declaration_without_live", good.replace('["sandbox","testnet","live"]', '["sandbox"]'))
     return cases
 
 
@@ -215,6 +218,8 @@ def revocations() -> list[dict]:
     add("issued_301", "timestamp_in_future", now="2026-09-30T23:54:59Z")
     add("rollback", "revocation_sequence_rollback", high_water=18)
     add("equal_sequence", high_water=17)
+    add("high_water_negative", "revocation_state_unreadable", high_water=-1)
+    add("issued_no_such_day", INVALID, issued_at="2026-09-31T00:00:00Z")
     add("list_extra", INVALID, accepted=True)
     add(
         "list_missing",
@@ -305,7 +310,7 @@ def github_issuer(role: str) -> dict:
     }
 
 
-def team_issuer(role: str, key: str = "5") -> dict:
+def team_issuer(role: str) -> dict:
     return {
         "profile": "team_kms",
         "role": role,
@@ -315,9 +320,10 @@ def team_issuer(role: str, key: str = "5") -> dict:
         "run_id": "20000000-0000-4000-8000-000000000002",
         "run_attempt": 1,
         "runner_environment": "team_ephemeral",
-        "signing_identity": f"urn:alephain:receipt-issuer:{role.replace('_', '-')}-v1",
-        "signing_key_id": f"example-{key}",
-        "signing_public_key_sha256": key * 64,
+        # Only receipt A has a team signer, so the other roles borrow its identity.
+        "signing_identity": "urn:alephain:receipt-issuer:crucible-acceptance-v1",
+        "signing_key_id": "example-5",
+        "signing_public_key_sha256": "5" * 64,
         "signature_algorithm": "ecdsa_p256_sha256",
         "builder_image_digest": "sha256:" + "6" * 64,
     }
@@ -517,7 +523,20 @@ def acceptances() -> list[dict]:
     add(
         "issuer_team_b",
         dict(b, issuer=team_issuer("custos_acceptance")),
-        "issuer_profile_not_trusted",
+        INVALID,
+        slot="receipt_b",
+    )
+    add(
+        "issuer_team_self_hosted",
+        changed(team, "issuer.runner_environment", "team_self_hosted"),
+        INVALID,
+    )
+    add(
+        "issuer_team_self_hosted_b",
+        dict(
+            b, issuer=dict(team_issuer("custos_acceptance"), runner_environment="team_self_hosted")
+        ),
+        INVALID,
         slot="receipt_b",
     )
     add(
@@ -567,6 +586,11 @@ def acceptances() -> list[dict]:
     ):
         add("signer_" + field, a, mismatch, signer=certificate(a["issuer"], **{field: value}))
     add("signer_key", a, mismatch, signer=public_key(team["issuer"]))
+    for name, signer in (
+        ("identity", certificate(github_issuer("custos_promotion"))),
+        ("runner", certificate(b["issuer"], runner_environment="self-hosted")),
+    ):
+        add("signer_b_" + name, b, "receipt_b_identity_mismatch", slot="receipt_b", signer=signer)
 
     # Bindings inside one document.
     binding = "candidate_binding_mismatch"
@@ -583,6 +607,29 @@ def acceptances() -> list[dict]:
         "target_runtime_mismatch",
     )
     add("command_failed", changed(a, "evidence.commands.0.exit_code", 1), INVALID)
+    add(
+        "command_ends_before_start",
+        changed(a, "evidence.commands.0.finished_at", "2026-09-28T22:59:59Z"),
+        INVALID,
+    )
+    add("accepted_no_such_day", changed(a, "accepted_at", "2026-09-31T00:00:00Z"), INVALID)
+    add(
+        "approved_no_such_day",
+        changed(a, "approval.approved_at", "2026-09-31T00:00:00Z"),
+        INVALID,
+    )
+    twice = [
+        a["observed"]["platforms"][0],
+        dict(a["observed"]["platforms"][0], manifest_digest="sha256:" + "8" * 64),
+    ]
+    add("observed_platform_twice", changed(a, "observed.platforms", twice), binding)
+    add("receipt_without_live", changed(a, "target_runtime.trading_modes", ["sandbox"]), INVALID)
+    add(
+        "receipt_b_without_live",
+        changed(b, "target_runtime.trading_modes", ["sandbox"]),
+        INVALID,
+        slot="receipt_b",
+    )
     add("command_output_lost", changed(a, "evidence.commands.0.output_sha256", "a" * 64), INVALID)
 
     # Approvals.
@@ -599,8 +646,14 @@ def acceptances() -> list[dict]:
         changed(separate, "approval.approvers", ["reviewer", "operator"]),
         bad,
     )
+    add("approval_separate_alone", changed(a, "approval.mode", "separate"), bad)
     add("approval_separate_nobody", changed(separate, "approval.approvers", []), bad)
     add("approval_own_hidden", changed(a, "approval.same_person", False), bad)
+    add("approval_own_misstated", changed(a, "approval.approvers", ["reviewer"]), bad)
+    add(
+        "approval_by_another",
+        changed(changed(a, "approval.approvers", ["reviewer"]), "approval.same_person", False),
+    )
     add("approval_merged_alone", changed(a, "approval.approvers", []))
     add("approval_b_nobody", changed(b, "approval.approvers", []), bad, slot="receipt_b")
     add("approval_unread", changed(a, "approval.mechanism", "direct_push"), INVALID)
@@ -614,6 +667,9 @@ def acceptances() -> list[dict]:
     add("receipt_b_expiry", b, "receipt_b_expired", slot="receipt_b", now="2026-10-29T00:00:00Z")
     add("receipt_ahead_300", a, now="2026-09-29T23:55:00Z")
     add("receipt_ahead_301", a, "timestamp_in_future", now="2026-09-29T23:54:59Z")
+    for name, minute, code in (("300", "05:00", None), ("301", "05:01", "timestamp_in_future")):
+        later = changed(a, "approval.approved_at", f"2026-10-01T00:{minute}Z")
+        add("approval_ahead_" + name, later, code)
     return cases
 
 
@@ -663,6 +719,7 @@ def pairs() -> list[dict]:
         "acceptance_run_mismatch",
         b_changes=[("acceptance_run_id", "10000000-0000-4000-8000-000000000002")],
     )
+    add("pair_no_such_day", INVALID, b_changes=[("approval.approved_at", "2026-09-31T00:00:00Z")])
     add("pair_other_b", "acceptance_run_mismatch", refer=False)
     add("pair_fixtures", "fixture_set_mismatch", b_changes=[("fixture_set_digest", digest)])
     arm = dict(b["observed"]["platforms"][0], platform="linux/arm64")
@@ -692,21 +749,18 @@ def pairs() -> list[dict]:
                 ("expires_at", f"2026-11-05T{day}Z"),
             ],
         )
-    same = "acceptance_identities_not_distinct"
-    for name, key, code in (("one_key", "5", same), ("two_keys", "a", None)):
+    for name, second, code in (
+        ("pair_b_later", "00", None),
+        ("pair_b_later_over", "01", "pairing_window_exceeded"),
+    ):
         add(
-            "pair_" + name,
+            name,
             code,
-            a_changes=[("issuer", team_issuer("crucible_acceptance"))],
-            b_changes=[("issuer", team_issuer("custos_acceptance", key))],
+            b_changes=[
+                ("accepted_at", f"2026-10-07T00:00:{second}Z"),
+                ("expires_at", f"2026-11-06T00:00:{second}Z"),
+            ],
         )
-    renamed = dict(team_issuer("custos_acceptance"), signing_key_id="example-other")
-    add(
-        "pair_one_key_renamed",
-        same,
-        a_changes=[("issuer", team_issuer("crucible_acceptance"))],
-        b_changes=[("issuer", renamed)],
-    )
     return cases
 
 
@@ -778,17 +832,35 @@ def promotions() -> list[dict]:
     )
     add("promotion_extra", INVALID, value=dict(doc, workflow={}))
     add("promotion_missing", INVALID, value=changed(doc, "expires_at", None))
+    team = team_issuer("custos_promotion")
+    add("promotion_team_signed", INVALID, value=dict(doc, issuer=team))
     add(
-        "promotion_team_signed",
-        "issuer_profile_not_trusted",
-        value=dict(doc, issuer=team_issuer("custos_promotion")),
+        "promotion_team_self_hosted",
+        INVALID,
+        value=dict(doc, issuer=dict(team, runner_environment="team_self_hosted")),
     )
     add(
         "promotion_signer",
         "promotion_identity_mismatch",
         signer=certificate(github_issuer("custos_acceptance")),
     )
+    mismatch = "promotion_identity_mismatch"
+    self_hosted = certificate(doc["issuer"], runner_environment="self-hosted")
+    add("promotion_self_hosted_certificate", mismatch, signer=self_hosted)
+    add(
+        "promotion_self_hosted",
+        INVALID,
+        value=changed(doc, "issuer.runner_environment", "team_self_hosted"),
+        signer=self_hosted,
+    )
+    add("promotion_signer_key", mismatch, signer=public_key(team))
     for slot, key in (("a", "crucible_acceptance"), ("b", "custos_runtime_acceptance")):
+        size = doc["inputs"][key]["size_bytes"] + 1
+        add(
+            f"promotion_receipt_{slot}_size",
+            f"receipt_{slot}_signature_invalid",
+            value=changed(doc, f"inputs.{key}.size_bytes", size),
+        )
         raw = a if slot == "a" else b
         flipped = raw.replace('"exit_code":0', '"exit_code":1')
         row = dict(doc["inputs"][key], receipt_base64=base64.b64encode(flipped.encode()).decode())
@@ -817,11 +889,21 @@ def promotions() -> list[dict]:
         INVALID,
         value=changed(doc, "inputs.crucible_acceptance.receipt_base64", "abcde"),
     )
+    stranger = compact(changed(tested(), "deferred_to_gate", []))
+    add(
+        "promotion_other_b",
+        "acceptance_run_mismatch",
+        value=changed(doc, "inputs.custos_runtime_acceptance", embed(stranger)),
+    )
+    add("promotion_bad_a", INVALID, value=changed(doc, "inputs.crucible_acceptance", embed("{}")))
     binding = "candidate_binding_mismatch"
     other = "sha256:" + "b" * 64
-    add(
-        "promotion_manifest", binding, value=changed(doc, "invariants.manifest_digest_after", other)
-    )
+    for when in ("before", "after"):
+        add(
+            "promotion_manifest_" + when,
+            binding,
+            value=changed(doc, "invariants.manifest_digest_" + when, other),
+        )
     add(
         "promotion_publication",
         binding,
@@ -841,23 +923,155 @@ def promotions() -> list[dict]:
     add("promotion_expiry", "promotion_receipt_expired", now="2026-10-29T00:00:00Z")
     add("promotion_ahead_300", now="2026-09-30T11:55:00Z")
     add("promotion_ahead_301", "timestamp_in_future", now="2026-09-30T11:54:59Z")
+    add(
+        "promotion_approval_ahead",
+        "timestamp_in_future",
+        value=changed(doc, "approval.approved_at", "2026-10-01T00:05:01Z"),
+    )
     return cases
+
+
+# Members whose value may differ from the case it is taken from. The wrong value
+# given here is refused for its shape.
+FREE = {
+    "actor": "two words",
+    "line": "two\nlines",
+    "size": 0,
+    "sha": "A" * 64,
+    "digest": "a" * 64,
+    "revision": "b" * 41,
+    "time": "2026-10-01T00:00:00+00:00",
+    "uuid": ZERO_ID,
+    "base64": "not base64",
+}
+SHAPES = {
+    "sequence": "size",
+    "entries_commit": "revision",
+    "entries_author": "actor",
+    "reference": "digest",
+    "engine_version": "actor",
+    "environment_id": "actor",
+    "signing_key_id": "actor",
+    "run_attempt": "size",
+    "control": "size",
+    "live": "size",
+    "sim": "size",
+    "size_bytes": "size",
+    "triggering_actor": "actor",
+    "path": "actor",
+    "acceptance_run_id": "uuid",
+    "receipt_base64": "base64",
+    "sigstore_bundle_base64": "base64",
+    "source_revision": "revision",
+    "source_revision_file": "revision",
+    "revision_label": "revision",
+    "revision": "revision",
+    "manifest_digest": "digest",
+    "manifest_digest_before": "digest",
+    "manifest_digest_after": "digest",
+    "config_digest": "digest",
+    "index_digest": "digest",
+    "digest": "digest",
+    "fixture_set_digest": "digest",
+    "server_image_digest": "digest",
+    "builder_image_digest": "digest",
+}
+
+# Where to start in each case. A team-signed case adds only another issuer, and a list
+# with an entry only that entry.
+BASES = {
+    "declaration_valid": [],
+    "list_empty": [],
+    "match_candidate_digest": ["entries", 0],
+    "match_source_revision": ["entries", 0],
+    "match_receipt_a": ["entries", 0],
+    "receipt_a_valid": [],
+    "receipt_b_valid": [],
+    "promotion_valid": [],
+    "issuer_team_signed": ["issuer"],
+}
+
+
+def wrong(path: list, value) -> list:
+    """Values that the member at this path may not have, one for each rule about it."""
+    name = path[-1]
+    if name == "same_person":
+        return ["true"]
+    if isinstance(value, bool):
+        return [not value]
+    if isinstance(value, list):
+        # Commands and layers may repeat. Entries, approvers and deferred checks may be empty.
+        repeated = [] if name in ("commands", "layers") or not value else [value + value]
+        empty = [] if name in ("entries", "approvers", "deferred_to_gate") else [[]]
+        return ["none", *repeated, *empty]
+    if isinstance(value, int):
+        return [0, str(value), 2**64] if name in SHAPES else [value + 1]
+    if path[-2:] == ["publication", "receipt_id"] or name == "command":
+        return [FREE["line"], "", "x" * 501, 7]
+    if name in SHAPES:
+        return [FREE[SHAPES[name]], value + "\n", 7]
+    if name.endswith("sha256"):
+        return [FREE["sha"], value[:-1], value + "\n", 7]
+    if name.endswith("_at"):
+        return [FREE["time"], value + "\n", 7]
+    return [value + "-other", value + "\n", 7]
+
+
+def altered(vectors: list[dict]) -> list[dict]:
+    """Each rule about the shape of one member, as one change to a case above."""
+    documents = {row["name"]: row["document_utf8"] for row in vectors if "document_utf8" in row}
+    rows = []
+
+    def walk(case: str, path: list, node) -> None:
+        member = "".join(f"/{part}" for part in path)
+        if isinstance(node, dict):
+            if path:
+                rows.append({"case": case, "member": member, "set": []})
+            rows.append({"case": case, "member": member + "/unknown", "set": True})
+            for name, value in sorted(node.items()):
+                rows.append({"case": case, "member": f"{member}/{name}", "remove": True})
+                walk(case, [*path, name], value)
+            return
+        rows.extend({"case": case, "member": member, "set": value} for value in wrong(path, node))
+        if isinstance(node, list) and node:
+            # The first member stands for the others: every list here has one kind of member.
+            if isinstance(node[0], dict):
+                walk(case, [*path, 0], node[0])
+            else:
+                bad = {"layers": FREE["digest"], "approvers": FREE["actor"]}.get(
+                    path[-1], FREE["line"]
+                )
+                rows.append({"case": case, "member": member + "/0", "set": bad})
+
+    for case, start in BASES.items():
+        document = json.loads(documents[case])
+        for part in start:
+            document = document[part]
+        walk(case, start, document)
+    return rows
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
+    vectors = declarations() + revocations() + acceptances() + pairs() + promotions()
     suite = {
         "schema_version": 1,
         "contract_id": "alephain.custos.runtime_admission.v1",
         "contract_revision": 1,
         "scope": "Input parsing, binding, issuer, pairing, clock and revocation decisions only. "
-        "A signer is what an already verified signature proves. No signature or runtime verdict.",
+        "A signer is what an already verified signature proves. No signature is verified and no "
+        "missing file is decided here: both are for the code that loads the documents.",
         "startup_reasons": REASONS,
         "live_gate_codes": GATE_CODES,
         "revocation_order": list(SUBJECT),
-        "vectors": declarations() + revocations() + acceptances() + pairs() + promotions(),
+        "vectors": vectors,
+        "altered": {
+            "rule": "Take document_utf8 of the named case, set or remove the member that the JSON "
+            "Pointer names, and decode the result. Each is refused with document_shape_differs.",
+            "changes": altered(vectors),
+        },
     }
     payload = (json.dumps(suite, ensure_ascii=False, indent=2) + "\n").encode()
     sidecar = OUTPUT.with_suffix(".json.sha256")

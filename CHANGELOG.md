@@ -47,11 +47,15 @@ become stricter for every strategy. Read these before upgrading:
   acceptances and of the promotion that joins them. An acceptance now states when
   it expires, what was read from the registry, who approved it, and who signed it.
   The promotion carries both acceptances with their signature bundles, so that
-  each can be verified again when the runner starts. A signer is either a GitHub
-  workflow identity or a team key. Only the first is trusted: a document signed by
-  a team key is well formed and always refused, with `issuer_profile_not_trusted`.
-  `runtime-admission-vectors-v1.json` holds 139 shared cases and every reason code.
-  The runner still reads the version 1 promotion.
+  each can be verified again when the runner starts. A GitHub workflow identity signs
+  each document. The deployed acceptance can also name a team key as its signer. No
+  team key is trusted yet: such a document is well formed and always refused, with
+  `issuer_profile_not_trusted`. The runtime's own acceptance and the promotion can only
+  come from a machine hosted by GitHub. These contracts verify no signature and look for
+  no file; the code that loads the documents has to.
+  `runtime-admission-vectors-v1.json` holds 168 shared cases, 1011 single changes that
+  must each be refused, and every reason code. The runner still reads the version 1
+  promotion.
 - **Payout-account fact contract, `alephain.custos.payout_account_fact_batch.v1`,
   revision 1.** A separate signed contract for a payout observer that belongs to
   no deployment: one batch per payout account, one window fact per observation
