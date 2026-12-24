@@ -59,6 +59,7 @@ RUNTIME_CANDIDATE_PROMOTION_SCHEMA_PATH = (
 RUNTIME_CANDIDATE_PROMOTION_SOURCE = "scripts/runtime_candidate_promote.py"
 RUNTIME_CANDIDATE_PROMOTION_WORKFLOW = ".github/workflows/promote-runtime-candidate.yml"
 RUNTIME_APPROVAL_POLICY_PATH = "docs/authority/runtime-acceptance/approval-policy.json"
+RUNTIME_REVOCATION_ENTRIES_PATH = "docs/authority/runtime-admission/revocations.json"
 ENGINE_LIFECYCLE_RECEIPT_PATH = "docs/authority/receipts/custos-engine-lifecycle-v1-receipt.json"
 ENGINE_LIFECYCLE_SOURCE = "src/custos/core/engine_lifecycle.py"
 PORTFOLIO_SEMANTICS_RECEIPT_PATH = (
@@ -1063,6 +1064,7 @@ def verify_runtime_candidate_promotion(manifest: dict[str, Any], errors: list[st
         "promotion runner": RUNTIME_CANDIDATE_PROMOTION_SOURCE,
         "promotion workflow": RUNTIME_CANDIDATE_PROMOTION_WORKFLOW,
         "approval policy": RUNTIME_APPROVAL_POLICY_PATH,
+        "revocation entries": RUNTIME_REVOCATION_ENTRIES_PATH,
     }
     resolved = {name: resolve(path) for name, path in paths.items()}
     missing = [name for name, path in resolved.items() if not path.is_file()]
@@ -1171,6 +1173,14 @@ def verify_runtime_candidate_promotion(manifest: dict[str, Any], errors: list[st
         {
             "role": "runtime_acceptance_approval_policy_v1",
             "path": RUNTIME_APPROVAL_POLICY_PATH,
+        },
+        {
+            "role": "runtime_revocation_entries_v1",
+            "path": RUNTIME_REVOCATION_ENTRIES_PATH,
+        },
+        {
+            "role": "runtime_revocation_list",
+            "path": "docs/authority/runtime-revocation-list.md",
         },
         {
             "role": "runtime_candidate_publication_receipt_v1",

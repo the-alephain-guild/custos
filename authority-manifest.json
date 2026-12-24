@@ -185,6 +185,14 @@
       "path": "docs/authority/runtime-acceptance/approval-policy.json"
     },
     {
+      "role": "runtime_revocation_entries_v1",
+      "path": "docs/authority/runtime-admission/revocations.json"
+    },
+    {
+      "role": "runtime_revocation_list",
+      "path": "docs/authority/runtime-revocation-list.md"
+    },
+    {
       "role": "runtime_candidate_publication_receipt_v1",
       "path": "docs/authority/external/custos/runtime-image-publication-receipt-v1.json",
       "receipt_status": "IMAGE_PUBLISHED_ATTESTED",
