@@ -30,6 +30,7 @@ from custos_toolkit_nautilus.adapter.orders import (
 from custos_toolkit_nautilus.adapter.pair_context import TakeProfitState
 from custos_toolkit_nautilus.adapter.protective_slots import ProtectiveSlots
 from custos_toolkit_nautilus.adapter.sltp_mode import SLTPMode
+from custos_toolkit_nautilus.adapter.strategy_core import NautilusStrategyCore
 from custos_toolkit_nautilus.adapter.tick_monitor import TickMonitorManager
 from nautilus_trader.model import (
     Currency,
@@ -139,8 +140,9 @@ class Harness:
             risk=NS(
                 trade=NS(
                     take_profit=NS(method="none", scaled=None),
-                    stop_loss=NS(method="atr"),
+                    stop_loss=NS(method="atr", close_if_passed=True),
                     max_loss_pct=0.05,
+                    max_loss_pct_written=True,
                 ),
                 # tick() feeds trades, so the monitor is configured to read them.
                 tick_monitoring=TickMonitoringConfig(enabled=True, tick_type="trade"),
@@ -189,6 +191,7 @@ class Harness:
             SignalExecutionCoordinator,
             SLTPCoordinator,
             TakeProfitCoordinator,
+            UnprotectedCoordinator,
         )
 
         self._sltp_coordinator = SLTPCoordinator(self)
@@ -201,9 +204,14 @@ class Harness:
         self.on_trade_closed = MagicMock()
         self._shutdown_repair = ShutdownRepair(self)
         self._take_profits = TakeProfitCoordinator(self)
+        self._unprotected = UnprotectedCoordinator(self)
         self._spot_release = MagicMock()
         self._spot_release.begin.return_value = False
         self._spot_release.move_stop.return_value = False
+        self._log_warning = self.log.warning
+        self.order_tracker_for = lambda _: self.ctx.order_tracker
+        self._close_order_built = lambda _order: None
+        self._spot_exit_waits = lambda *_: False
         # The position began before any order a test builds (their ts_init is 0), so a
         # refusal of one of its closes is evidence about it.
         self.ctx.order_tracker.observe_position(self.position.ts_opened, -1)
@@ -265,6 +273,9 @@ class Harness:
 
     def cancel_all_orders(self, *args) -> None:
         self.cancelled.extend(self.orders)
+
+    def _close_position_with_fallback(self, position) -> None:
+        NautilusStrategyCore._close_position_with_fallback(self, position)
 
     def close_position(self, *args, **kw) -> None:
         self.closed.append((args, kw))

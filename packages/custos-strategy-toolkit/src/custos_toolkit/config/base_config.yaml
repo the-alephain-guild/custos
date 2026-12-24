@@ -670,6 +670,15 @@ risk:
           minimum: 0.005
           maximum: 0.05
           description: "Price pullback that triggers the stop"
+      close_if_passed:
+        value: true
+        type: boolean
+        title: "Close at the market if the stop price was passed"
+        description: |
+          exchange and hybrid modes. When the venue refuses a stop because the market is past
+          its price already, what it was for is closed at the market, reduce-only. If false,
+          and for a stop at a max_loss_pct nobody wrote down, nothing is closed: no new
+          position is opened and it is said.
       indicator:
         type:
           value: "supertrend"

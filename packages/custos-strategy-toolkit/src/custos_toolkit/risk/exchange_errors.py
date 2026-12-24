@@ -18,6 +18,8 @@ environment, per the platform-neutral module rules.
 
 from __future__ import annotations
 
+import re
+
 # Substrings (lower-cased) that mark a transient server-side / rate-limit error.
 # Binance numeric codes are matched as substrings of the reason payload string.
 _SERVER_ERROR_MARKERS: tuple[str, ...] = (
@@ -84,3 +86,17 @@ def is_reduce_only_refusal(reason: str | None) -> bool:
         return False
     lowered = reason.lower()
     return any(marker in lowered for marker in _REDUCE_ONLY_REFUSAL_MARKERS)
+
+
+# How a stop is refused because the market is past its price already. Only these: a stop
+# refused for any other reason may still be placed, and what is taken for this one is sold.
+_STOP_PASSED = re.compile(
+    r"-2021\b"  # Binance futures, ORDER_WOULD_IMMEDIATELY_TRIGGER
+    r"|immediately trigger"  # the text of the same refusal
+    r"|stop px of \S+ was in the market"  # NautilusTrader's own matching
+)
+
+
+def is_stop_passed(reason: str | None) -> bool:
+    """Whether a stop was refused because it would trigger at once."""
+    return reason is not None and _STOP_PASSED.search(reason.lower()) is not None

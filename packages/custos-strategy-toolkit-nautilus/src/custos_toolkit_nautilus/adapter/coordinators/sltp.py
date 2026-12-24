@@ -24,7 +24,11 @@ from custos_toolkit_nautilus.adapter.coordinators.entry_reservation import clear
 from custos_toolkit_nautilus.adapter.coordinators.trade_event_handler import protection_atr
 from custos_toolkit_nautilus.adapter.pair_context import LastStop
 from custos_toolkit_nautilus.adapter.signal_correlation import make_signal_tag
-from custos_toolkit_nautilus.adapter.orders import StopLossSubmitter, TakeProfitSubmitter
+from custos_toolkit_nautilus.adapter.orders import (
+    StopLossSubmitter,
+    TakeProfitSubmitter,
+    align_stop_price_to_tick,
+)
 from custos_toolkit_nautilus.adapter.runtime_types import Order, Position
 from custos_toolkit_nautilus.adapter.sltp_mode import SLTPMode
 
@@ -397,12 +401,32 @@ class SLTPCoordinator:
         return held
 
     def remember_stop(self, ctx: PairContext, order: Order) -> None:
-        """What was sent or taken up last is what a lost stop is placed again at."""
-        positions = self._strategy.cache.positions_open(instrument_id=ctx.instrument_id)
-        if positions and self._strategy._mode is SLTPMode.EXCHANGE:
-            ctx.last_stop = LastStop(
-                int(positions[0].ts_opened), Decimal(str(order.trigger_price))
-            )
+        """What was sent or taken up last is what a lost stop is placed again at. One at the
+        ``max_loss_pct`` bound is marked: what may be done for it depends on whether somebody
+        wrote that number down."""
+        s = self._strategy
+        positions = s.cache.positions_open(instrument_id=ctx.instrument_id)
+        if not positions or not s._mode.uses_exchange_sl:
+            return
+        position = positions[0]
+        opened_ns, price = int(position.ts_opened), Decimal(str(order.trigger_price))
+        last = ctx.last_stop
+        at_bound = price == self._bound_on_tick(ctx, position) or (
+            last is not None and last == LastStop(opened_ns, price, at_loss_bound=True)
+        )
+        ctx.last_stop = LastStop(opened_ns, price, at_loss_bound=at_bound)
+        if at_bound:
+            ctx.order_tracker.mark_at_loss_bound(order.client_order_id)
+
+    def _bound_on_tick(self, ctx: PairContext, position: Position) -> Decimal | None:
+        instrument = self._strategy.cache.instrument(ctx.instrument_id)
+        if instrument is None:
+            return None
+        return align_stop_price_to_tick(
+            self.loss_bound(position),
+            Decimal(str(instrument.price_increment)),
+            OrderSide.SELL if position.is_long else OrderSide.BUY,
+        )
 
     def submit_take_profit(
         self,
@@ -497,11 +521,7 @@ class SLTPCoordinator:
         entry_price = Decimal(str(entry_price_raw))
 
         max_loss_pct = Decimal(str(s.config.risk.trade.max_loss_pct))
-
-        if position.is_long:
-            sl_price = entry_price * (1 - max_loss_pct)
-        else:
-            sl_price = entry_price * (1 + max_loss_pct)
+        sl_price = self.loss_bound(position)
 
         # Build via the StopLossSubmitter shared primitive (side-aware tick alignment +
         # reduce-only), eliminating hand-rolled order_factory.stop_market inconsistency.

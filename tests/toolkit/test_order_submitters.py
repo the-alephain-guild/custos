@@ -392,13 +392,16 @@ class TestSafetySLEndToEndAlignment:
         position = MagicMock(is_long=is_long, avg_px_open=entry, quantity=Decimal("1"))
         stub_cache = MagicMock()
         stub_cache.positions_open.return_value = [position]
+        stub_cache.instrument.return_value = None
         ctx = SimpleNamespace(
             instrument_id=InstrumentId.from_str("BTCUSDT.BINANCE"),
             pair="BTC-USDT",
             order_tracker=MagicMock(),
             sl_submitter=submitter,
             active_signal_id="s",
+            last_stop=None,
         )
+        submitter._order_factory.stop_market.return_value.trigger_price = "95"
         config = SimpleNamespace(
             risk=SimpleNamespace(trade=SimpleNamespace(max_loss_pct=max_loss_pct))
         )

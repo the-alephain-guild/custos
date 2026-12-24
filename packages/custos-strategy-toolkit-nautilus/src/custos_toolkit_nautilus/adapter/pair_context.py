@@ -45,6 +45,7 @@ class LastStop:
 
     opened_ns: int
     price: Decimal
+    at_loss_bound: bool = False
 
 
 @dataclass

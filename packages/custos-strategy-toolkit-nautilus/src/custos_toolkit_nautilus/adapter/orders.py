@@ -56,6 +56,7 @@ class OrderTracker:
     # Protective orders whose submission raised while the cache could not be read: they
     # may have left, and are judged again once the cache can say whether it holds them.
     _submission_unknown: set[ClientOrderId] = field(default_factory=set, repr=False)
+    _at_loss_bound: set[ClientOrderId] = field(default_factory=set, repr=False)
     _entry_order_id: ClientOrderId | None = field(default=None, repr=False)
     # Direction of the pending entry order: 1 = long, -1 = short, 0 = none. Lets callers
     # tell a trend-aligned pending entry from a stale opposite one.
@@ -270,6 +271,7 @@ class OrderTracker:
         self._exchange_sl_order_ids = []
         self._protection_quantities = {}
         self._submission_unknown = set()
+        self._at_loss_bound = set()
         self._closing_deadline_ns = 0
 
     # Full-close in-flight / cooldown gate.
@@ -392,8 +394,16 @@ class OrderTracker:
             self._exchange_sl_order_ids.remove(order_id)
         self._protection_quantities.pop(order_id, None)
         self._submission_unknown.discard(order_id)
+        self._at_loss_bound.discard(order_id)
         if self._entry_order_id is not None and self._entry_order_id == order_id:
             self.clear_entry_order()
+
+    def mark_at_loss_bound(self, order_id: ClientOrderId) -> None:
+        """This stop was placed where the position has lost ``max_loss_pct``."""
+        self._at_loss_bound.add(order_id)
+
+    def at_loss_bound(self, order_id: ClientOrderId) -> bool:
+        return order_id in self._at_loss_bound
 
     def mark_submission_unknown(self, order_id: ClientOrderId) -> None:
         """The submission of a tracked protective order raised, and whether it left could

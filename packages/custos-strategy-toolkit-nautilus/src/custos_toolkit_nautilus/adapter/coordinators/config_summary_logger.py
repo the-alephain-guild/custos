@@ -185,7 +185,9 @@ class ConfigSummaryLogger:
         # max_loss_pct is a decimal (0.02 = 2%); render as a percent for the human log.
         s.log.info(
             f"[ACTIVE] Risk.Trade: sl_tp_mode={s._mode.value}, "
-            f"max_loss_pct={tr.max_loss_pct * 100:.2f}%",
+            f"max_loss_pct={tr.max_loss_pct * 100:.2f}%"
+            + ("" if tr.max_loss_pct_written else " (default)")
+            + f", close_if_passed={str(tr.stop_loss.close_if_passed).lower()}",
             color=LogColor.GREEN,
         )
 

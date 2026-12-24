@@ -65,6 +65,7 @@ from typing import TYPE_CHECKING, Concatenate, ParamSpec, TypeVar, cast
 from nautilus_trader.common import LogColor
 from nautilus_trader.model import ClientOrderId, OmsType, OrderSide, OrderType, Quantity
 
+from custos_toolkit.risk.exchange_errors import is_stop_passed
 from custos_toolkit_nautilus.adapter.coordinators.slot_quarantine import (
     GUARD,
     REPAIR_COOLDOWN_NS,
@@ -133,8 +134,6 @@ _CANCEL_RETRY_NS = 5_000_000_000
 _CANCEL_RETRY_MAX_NS = 300_000_000_000
 # Refusals of one slot's stops in a row before new risk is paused.
 _REFUSALS_BEFORE_PAUSE = 3
-# How venues word a refusal of a stop that would trigger at once.
-_IMMEDIATE_TRIGGER_MARKERS = ("-2021", "immediately trigger")
 
 
 _P = ParamSpec("_P")
@@ -172,11 +171,6 @@ def slot_name_of(signal: Signal) -> str:
 
 def _cancel_interval_ns(sends: int) -> int:
     return min(_CANCEL_RETRY_NS << max(sends - 1, 0), _CANCEL_RETRY_MAX_NS)
-
-
-def _would_trigger_at_once(reason: str) -> bool:
-    lowered = reason.lower()
-    return any(marker in lowered for marker in _IMMEDIATE_TRIGGER_MARKERS)
 
 
 class ProtectiveStopCoordinator:
@@ -464,7 +458,7 @@ class ProtectiveStopCoordinator:
         """
         if self._quarantined(ctx):
             return self.quarantine.on_refused(
-                ctx, client_order_id, reason=reason, at_once=_would_trigger_at_once(reason)
+                ctx, client_order_id, reason=reason, at_once=is_stop_passed(reason)
             )
         s = self._strategy
         slots = ctx.protective_slots
@@ -491,7 +485,7 @@ class ProtectiveStopCoordinator:
                 f"{replacement.price} was refused ({reason}); the resting stop stays",
                 color=LogColor.RED,
             )
-        if _would_trigger_at_once(reason):
+        if is_stop_passed(reason):
             self._exit_at_market(ctx, owner, reason)
             return True
         if replacing and replacement is not None:

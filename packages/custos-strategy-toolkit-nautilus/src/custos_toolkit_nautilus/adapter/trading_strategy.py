@@ -89,6 +89,7 @@ from custos_toolkit_nautilus.adapter.coordinators import (
     SizingCoordinator,
     SLTPCoordinator,
     TakeProfitCoordinator,
+    UnprotectedCoordinator,
     SnapshotCoordinator,
     StartupValidator,
     TradeEventHandler,
@@ -315,6 +316,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         #                          post-fill protection dispatch / close cleanup
         #   SLTPCoordinator     <- SL/TP submission / cancellation / break-even relocation
         #   TakeProfitCoordinator <- keeps the resting take-profit (exchange mode)
+        #   UnprotectedCoordinator <- what no stop covers and the venue takes none for
         #   ExecutionCoordinator <- tick routing + partial/trailing/full exit execution
         #   SizingCoordinator   <- position sizing: default notional + fixed-risk path
         #   FilterCoordinator   <- FilterManager wiring: global/per-pair init + check + MTF
@@ -333,6 +335,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         self._trade_event_handler = TradeEventHandler(self)
         self._sltp_coordinator = SLTPCoordinator(self)
         self._take_profits = TakeProfitCoordinator(self)
+        self._unprotected = UnprotectedCoordinator(self)
         self._execution_coordinator = ExecutionCoordinator(self)
         self._sizing_coordinator = SizingCoordinator(self)
         self._filter_coordinator = FilterCoordinator(self)

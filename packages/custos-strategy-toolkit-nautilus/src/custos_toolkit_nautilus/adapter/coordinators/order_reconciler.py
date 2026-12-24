@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, cast
 from custos_toolkit.risk.exchange_errors import (
     classify_rejection_reason,
     is_reduce_only_refusal,
+    is_stop_passed,
 )
 from custos_toolkit.signals.types import Signal, SignalDirection
 from nautilus_trader.common import LogColor
@@ -778,6 +779,7 @@ class OrderReconciler:
             # would erase other accepted lots and a still-partially-filling entry.
             # Remove only the rejected lot, pause new risk, and let the per-bar
             # quantity reconciler rebuild the exact missing delta under cooldown.
+            at_loss_bound = ctx.order_tracker.at_loss_bound(event.client_order_id)
             ctx.order_tracker.remove_order(event.client_order_id)
             ctx.native_trailing_rebuild_deadline_ns = 0
             ctx.exchange_sl_rebuild_deadline_ns = 0
@@ -787,6 +789,8 @@ class OrderReconciler:
                 "protection and pending entry, pausing new risk until coverage is repaired",
                 color=LogColor.RED,
             )
+            if is_stop_passed(reason):
+                s._unprotected.stop_was_passed(ctx, at_loss_bound=at_loss_bound, reason=reason)
             return
 
         if kind is RejectedOrderKind.TRACKED_TAKE_PROFIT:

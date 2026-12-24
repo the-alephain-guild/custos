@@ -145,6 +145,8 @@ class StopLossConfig(msgspec.Struct, frozen=True):
     trailing: StopLossTrailingConfig = StopLossTrailingConfig()
     indicator: StopLossIndicatorConfig = StopLossIndicatorConfig()
     break_even: BreakEvenConfig = BreakEvenConfig()
+    # Close at the market what a stop was for that the venue refused as passed already.
+    close_if_passed: bool = True
 
 
 # Valid SL/TP execution modes (single source of truth for __post_init__ validation
@@ -157,6 +159,8 @@ class TradeRiskConfig(msgspec.Struct, frozen=True):
 
     sl_tp_mode: str = "hybrid"  # valid values: see SL_TP_MODES
     max_loss_pct: float = 0.02
+    # Whether somebody wrote max_loss_pct down: nothing is closed for its default.
+    max_loss_pct_written: bool = False
     time_limit: int = 604800
     atr_period: int = 14  # Shared ATR period for SL/TP calculations
     take_profit: TakeProfitConfig = TakeProfitConfig()
@@ -207,6 +211,14 @@ class RiskConfig(msgspec.Struct, frozen=True):
     trade: TradeRiskConfig = TradeRiskConfig()
     tick_monitoring: TickMonitoringConfig = TickMonitoringConfig()
     raw: dict[str, object] | None = None
+
+
+def _written(trade: dict[str, object], raw: dict[str, object] | None, name: str) -> bool:
+    """Whether a per-trade item was given by somebody, not by the base config. Without the
+    item as it was read, one that is there was given."""
+    item = section(raw or {}, "trade").get(name)
+    from_base = isinstance(item, dict) and "type" in item and "_written" not in item
+    return name in trade and not from_base
 
 
 def build_risk_config(
@@ -309,6 +321,7 @@ def build_risk_config(
                     type=value(section(sl_data, "indicator"), "type", "supertrend")
                 ),
                 break_even=break_even,
+                close_if_passed=value(sl_data, "close_if_passed", True),
             )
         else:
             stop_loss = StopLossConfig()
@@ -316,6 +329,7 @@ def build_risk_config(
         trade = TradeRiskConfig(
             sl_tp_mode=value(trade_data, "sl_tp_mode", "hybrid"),
             max_loss_pct=value(trade_data, "max_loss_pct", 0.02),
+            max_loss_pct_written=_written(trade_data, raw_dict, "max_loss_pct"),
             time_limit=value(trade_data, "time_limit", 604800),
             atr_period=value(trade_data, "atr_period", 14),
             take_profit=take_profit,

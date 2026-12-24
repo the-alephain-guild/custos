@@ -22,6 +22,7 @@ from custos_toolkit_nautilus.adapter.coordinators.snapshot import SnapshotCoordi
 from custos_toolkit_nautilus.adapter.coordinators.startup_validator import StartupValidator
 from custos_toolkit_nautilus.adapter.coordinators.take_profits import TakeProfitCoordinator
 from custos_toolkit_nautilus.adapter.coordinators.trade_event_handler import TradeEventHandler
+from custos_toolkit_nautilus.adapter.coordinators.unprotected import UnprotectedCoordinator
 from custos_toolkit_nautilus.adapter.coordinators.warmup import WarmupCoordinator
 
 __all__ = [
@@ -41,5 +42,6 @@ __all__ = [
     "StartupValidator",
     "TakeProfitCoordinator",
     "TradeEventHandler",
+    "UnprotectedCoordinator",
     "WarmupCoordinator",
 ]
