@@ -5689,9 +5689,17 @@ class _StopTerminalRequest:
     causes: frozenset[str]
 
 
+_POLICY_CONFLICT_LATCH = "runner_policy_conflict"
+
+
 class RunnerPolicyIdentityDecision(StrEnum):
     NEWER = "newer"
     IDEMPOTENT = "idempotent"
+    # Older than the recorded one, so it changes nothing. A late or repeated delivery.
+    SUPERSEDED = "superseded"
+    # It cannot be reconciled with the recorded one. Orders that add risk stop until a
+    # later revision is recorded.
+    CONFLICT = "conflict"
 
 
 @dataclass(frozen=True, slots=True)
@@ -5700,6 +5708,10 @@ class RunnerPolicyCommitResult:
     committed: bool
     policy_id: UUID
     policy_digest: str
+    # The revision that was current before this one arrived, or None for the first.
+    recorded_revision: int | None = None
+    # Why a conflicting policy cannot follow the recorded one.
+    reason_code: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -7967,7 +7979,11 @@ class RunnerStateStore:
     async def record_verified_runner_safety_policy(
         self, verified: VerifiedRunnerSafetyPolicy
     ) -> RunnerPolicyCommitResult:
-        """Advance one verified runner-safety policy scope head or reject the policy fail closed."""
+        """Record one verified policy unless a later revision of it is already recorded.
+
+        A runner can miss revisions: it was off, or they arrived out of order. A later
+        revision states every limit in full, so it is recorded without the ones in between.
+        """
 
         return await asyncio.to_thread(self._record_verified_runner_safety_policy, verified)
 
@@ -7992,50 +8008,35 @@ class RunnerStateStore:
                 """,
                 (self._tenant_id, policy.trading_mode, str(self._runner_id)),
             ).fetchone()
-            if head is not None:
-                head_policy = connection.execute(
-                    "SELECT settlement_currency FROM runner_cap_policy WHERE policy_id = ?",
-                    (head["policy_id"],),
-                ).fetchone()
-                if (
-                    head_policy is None
-                    or head_policy["settlement_currency"] != policy.settlement_currency
-                ):
-                    raise RunnerStateAuthorityError(
-                        "runner policy settlement currency differs from its prior revision"
-                    )
-                head_revision = int(head["policy_revision"])
-                head_digest = str(head["policy_digest"])
-                if policy.revision < head_revision:
-                    raise RunnerStateAuthorityError("runner policy revision is stale")
-                if policy.revision == head_revision:
-                    if policy.policy_digest == head_digest:
-                        connection.rollback()
-                        return RunnerPolicyCommitResult(
-                            decision=RunnerPolicyIdentityDecision.IDEMPOTENT,
-                            committed=False,
-                            policy_id=policy.policy_id,
-                            policy_digest=policy.policy_digest,
-                        )
-                    raise RunnerStateAuthorityError("runner policy revision conflict")
-                previous = policy.previous
-                if (
-                    policy.revision != head_revision + 1
-                    or previous is None
-                    or str(previous.policy_id) != head["policy_id"]
-                    or previous.revision != head_revision
-                    or previous.policy_digest != head_digest
-                ):
-                    raise RunnerStateAuthorityError("runner policy prior fence differs")
-            elif policy.revision != 1 or policy.previous is not None:
-                raise RunnerStateAuthorityError("runner policy initial fence differs")
+            recorded_revision = int(head["policy_revision"]) if head is not None else None
 
-            existing_id = connection.execute(
-                "SELECT policy_digest FROM runner_cap_policy WHERE policy_id = ?",
-                (str(policy.policy_id),),
-            ).fetchone()
-            if existing_id is not None:
-                raise RunnerStateAuthorityError("runner policy id conflict")
+            def unchanged(
+                decision: RunnerPolicyIdentityDecision, reason_code: str | None = None
+            ) -> RunnerPolicyCommitResult:
+                return RunnerPolicyCommitResult(
+                    decision=decision,
+                    committed=False,
+                    policy_id=policy.policy_id,
+                    policy_digest=policy.policy_digest,
+                    recorded_revision=recorded_revision,
+                    reason_code=reason_code,
+                )
+
+            if head is not None:
+                if policy.revision < int(head["policy_revision"]):
+                    connection.rollback()
+                    return unchanged(RunnerPolicyIdentityDecision.SUPERSEDED)
+                if (
+                    policy.revision == int(head["policy_revision"])
+                    and policy.policy_digest == head["policy_digest"]
+                ):
+                    connection.rollback()
+                    return unchanged(RunnerPolicyIdentityDecision.IDEMPOTENT)
+                conflict = self._runner_policy_conflict(connection, head, policy)
+                if conflict is not None:
+                    self._latch_runner_policy_conflict(connection, head, policy)
+                    connection.commit()
+                    return unchanged(RunnerPolicyIdentityDecision.CONFLICT, conflict)
 
             previous = policy.previous
             effective_at_ns = int(policy.effective_at.timestamp() * 1_000_000_000)
@@ -8103,12 +8104,27 @@ class RunnerStateStore:
                     consumed_at_ns,
                 ),
             )
+            connection.execute(
+                """
+                UPDATE runner_risk_latch SET cleared_at_ns = ?
+                WHERE tenant_scope = ? AND trading_mode = ? AND runner_id = ?
+                  AND reason_code = ? AND cleared_at_ns IS NULL
+                """,
+                (
+                    consumed_at_ns,
+                    self._tenant_id,
+                    policy.trading_mode,
+                    str(self._runner_id),
+                    _POLICY_CONFLICT_LATCH,
+                ),
+            )
             connection.commit()
             return RunnerPolicyCommitResult(
                 decision=RunnerPolicyIdentityDecision.NEWER,
                 committed=True,
                 policy_id=policy.policy_id,
                 policy_digest=policy.policy_digest,
+                recorded_revision=recorded_revision,
             )
         except RunnerFactError:
             connection.rollback()
@@ -8120,6 +8136,67 @@ class RunnerStateStore:
             ) from exc
         finally:
             connection.close()
+
+    @staticmethod
+    def _runner_policy_conflict(
+        connection: sqlite3.Connection,
+        head: Mapping[str, Any],
+        policy: RunnerAggregateCapPolicyV1,
+    ) -> str | None:
+        """Why a policy that is not older than the recorded one cannot follow it."""
+
+        head_revision = int(head["policy_revision"])
+        if policy.revision == head_revision:
+            return "same_revision_differs"
+        if (
+            connection.execute(
+                "SELECT 1 FROM runner_cap_policy WHERE policy_id = ?", (str(policy.policy_id),)
+            ).fetchone()
+            is not None
+        ):
+            return "policy_id_reused"
+        currency = connection.execute(
+            "SELECT settlement_currency FROM runner_cap_policy WHERE policy_id = ?",
+            (head["policy_id"],),
+        ).fetchone()
+        if currency is None or currency["settlement_currency"] != policy.settlement_currency:
+            return "settlement_currency_differs"
+        previous = policy.previous
+        if policy.revision == head_revision + 1 and (
+            previous is None
+            or str(previous.policy_id) != head["policy_id"]
+            or previous.policy_digest != head["policy_digest"]
+        ):
+            return "predecessor_differs"
+        return None
+
+    def _latch_runner_policy_conflict(
+        self,
+        connection: sqlite3.Connection,
+        head: Mapping[str, Any],
+        policy: RunnerAggregateCapPolicyV1,
+    ) -> None:
+        """Stop orders that add risk. Reducing, cancelling and stopping do not read this.
+
+        A latch taken for another reason stays as it is: a later policy lifts this one, and
+        must not lift that one.
+        """
+        latched = connection.execute(
+            """
+            SELECT 1 FROM runner_risk_latch
+            WHERE tenant_scope = ? AND trading_mode = ? AND runner_id = ?
+              AND cleared_at_ns IS NULL
+            """,
+            (head["tenant_scope"], head["trading_mode"], head["runner_id"]),
+        ).fetchone()
+        if latched is None:
+            self._latch_runner_risk(
+                connection,
+                head,
+                reason_code=_POLICY_CONFLICT_LATCH,
+                source_event_id=policy.policy_digest,
+                recorded_at_ns=time.time_ns(),
+            )
 
     async def load_effective_runner_safety_policy(
         self, trading_mode: str, *, now: datetime | None = None

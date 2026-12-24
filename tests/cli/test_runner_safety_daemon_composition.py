@@ -49,7 +49,7 @@ class _Resolver:
 @pytest.mark.asyncio
 async def test_policy_bootstrap_records_each_mode_and_uses_commit_decision() -> None:
     verified = SimpleNamespace(
-        policy=SimpleNamespace(policy_id=POLICY_ID, revision=1),
+        policy=SimpleNamespace(policy_id=POLICY_ID, revision=1, trading_mode="sandbox"),
     )
 
     class Authority:

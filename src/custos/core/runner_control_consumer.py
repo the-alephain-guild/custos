@@ -25,7 +25,12 @@ from custos.core.runner_command_intake import (
     CrucibleRunnerCommandAuthenticator,
 )
 from custos.core.runner_command_runtime import RunnerCommandRuntimeCoordinator
-from custos.core.runner_fact import RunnerStateAuthorityError, RunnerStateStore
+from custos.core.runner_fact import (
+    RunnerPolicyIdentityDecision,
+    RunnerStateAuthorityError,
+    RunnerStateStore,
+)
+from custos.core.runner_safety_policy import log_runner_policy_decision
 
 log = get_logger("custos.runner-control")
 
@@ -151,13 +156,26 @@ class RunnerControlConsumerV1:
             await message.term()
             return
         try:
-            await self._state_store.record_verified_runner_safety_policy(verified)
+            result = await self._state_store.record_verified_runner_safety_policy(verified)
+        except RunnerStateAuthorityError as exc:
+            log.error("runner_safety_policy_refused", reason_code="store_refused", reason=str(exc))
+            await message.term()
+            return
         except Exception as exc:  # noqa: BLE001 - local durability failure is retryable
             log.warning(
                 "runner_safety_policy_commit_failed",
                 error_type=type(exc).__name__,
             )
             await message.nak(delay=10.0)
+            return
+        # The channel delivers nothing else until this message is settled, a stop
+        # included, so only a failure that another delivery can cure is put back.
+        log_runner_policy_decision(verified.policy, result)
+        if result.decision is RunnerPolicyIdentityDecision.SUPERSEDED:
+            await message.ack()
+            return
+        if result.decision is RunnerPolicyIdentityDecision.CONFLICT:
+            await message.term()
             return
         await self._notify_policy_committed(verified)
         await message.ack()

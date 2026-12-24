@@ -124,6 +124,7 @@ from custos.core.runner_safety_policy import (
     DurableRunnerSafetyPolicyResolver,
     RunnerSafetyPolicyResolver,
     RunnerSafetyPolicyUnavailableError,
+    log_runner_policy_decision,
 )
 from custos.core.runner_safety_policy_authority import RunnerSafetyPolicyAuthorityClient
 from custos.core.runner_toml import RunnerToml
@@ -1043,6 +1044,7 @@ async def _synchronize_runner_safety_policies(
     for trading_mode in trading_modes:
         verified = await authority.resolve_current(trading_mode)
         decision = await state_store.record_verified_runner_safety_policy(verified)
+        log_runner_policy_decision(verified.policy, decision)
         log.info(
             "runner_safety_policy_bootstrapped",
             extra={
