@@ -56,12 +56,14 @@ REFUSAL_PENDING_STOP_DDL = """
 """
 # The name the engine gave a deployment's strategy. It is part of the id of every position
 # of that strategy, so a fill learned before the engine runs can be booked under that id.
+# And whether a run of it has kept its risk state: one that then finds none has lost it.
 ENGINE_STRATEGY_TABLE = "runner_engine_strategy"
 ENGINE_STRATEGY_DDL = """
     CREATE TABLE IF NOT EXISTS runner_engine_strategy (
       deployment_instance_id TEXT PRIMARY KEY,
       strategy_id TEXT NOT NULL,
-      recorded_at_ns INTEGER NOT NULL
+      recorded_at_ns INTEGER NOT NULL,
+      keeps_risk_state INTEGER NOT NULL DEFAULT 0 CHECK (keeps_risk_state IN (0, 1))
     )
 """
 # When a deployment could only reduce its position, why, and who let it add again.

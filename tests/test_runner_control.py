@@ -348,14 +348,9 @@ def run(argv, tmp_path):
             {"takeover_id": "t-1"},
         ),
         (
-            ["clear-drawdown-hold", *TARGET, "--trigger-event-id", "e-1"],
-            "clear_drawdown_hold",
-            {"trigger_event_id": "e-1"},
-        ),
-        (
-            ["clear-entry-hold", *TARGET, "--hold-id", "h-1"],
-            "clear_entry_hold",
-            {"hold_id": "h-1"},
+            ["reset-drawdown-peak", *TARGET, "--stopped-at", "2026-12-24T03:00:00Z"],
+            "reset_drawdown_peak",
+            {"stopped_at": "2026-12-24T03:00:00Z"},
         ),
         (["plan-restart", "--cause", "host_maintenance"], "plan_restart", None),
     ],

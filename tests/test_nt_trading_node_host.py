@@ -1234,6 +1234,7 @@ async def test_the_strategys_engine_name_is_kept_before_it_can_trade(
     host = NtTradingNodeHost()
     host._state_store = SimpleNamespace(
         remember_engine_strategy_sync=remember,
+        risk_state_was_kept_sync=lambda _instance: False,
         load_released_generation=AsyncMock(return_value=None),
     )
     label = _deployment_instance_id("engine-name")

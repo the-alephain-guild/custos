@@ -43,6 +43,7 @@ from custos.engines.nautilus.papertrade_platform_opening import (  # noqa: E402
 )
 from custos.engines.nautilus.strategy_run_declaration import (  # noqa: E402
     confirm_reconciliation_at_start,
+    declare_run,
     prepare_checkpoint_directory,
 )
 from tests.cli.test_cli_engine_dispatch import _ns  # noqa: E402
@@ -161,6 +162,37 @@ async def test_a_run_that_keeps_positions_is_told_its_environment_and_its_direct
     made = [directory, directory.parent, directory.parent.parent]
     assert [_mode(path) for path in made] == [0o700] * 3
     await host.stop(spec["deployment_instance_id"])
+
+
+@pytest.mark.parametrize("mode", ["sandbox", "testnet", "live"])
+def test_only_a_signed_run_that_keeps_positions_must_keep_its_risk_state(root, mode) -> None:
+    class Keeps(_Toolkit):
+        def require_kept_risk_state(self) -> None:
+            self.told.append(("required",))
+
+        def declare_earlier_run(self) -> None:
+            self.told.append(("earlier",))
+
+    def told(**known: bool) -> list[str]:
+        strategy = Keeps(_of(mode))
+        declare_run(strategy, instance_id=_INSTANCE, trading_mode=mode, state_root=None, **known)
+        return [row[0] for row in strategy.told[1:]]
+
+    kept = mode != "sandbox"
+    assert told() == []
+    assert told(signed=True) == (["required"] if kept else [])
+    assert told(kept_risk_state_before=True) == (["earlier"] if kept else [])
+    # A toolkit from before this has neither, and starts as it did.
+    earlier = _Toolkit(_of(mode))
+    declare_run(
+        earlier,
+        instance_id=_INSTANCE,
+        trading_mode=mode,
+        state_root=None,
+        signed=True,
+        kept_risk_state_before=True,
+    )
+    assert earlier.told == [("environment", mode)]
 
 
 async def test_a_sandbox_is_told_its_environment_only(root) -> None:

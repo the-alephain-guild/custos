@@ -33,15 +33,11 @@ _EVENT_COMMANDS = {
         "takeover_id",
         "The takeover being confirmed, as `control show` names it.",
     ),
-    "clear-drawdown-hold": (
-        "Allow new entries again after the strategy's drawdown limit stopped them.",
-        "trigger_event_id",
-        "The event that recorded the stop.",
-    ),
-    "clear-entry-hold": (
-        "Allow new entries again after a protective stop could not be placed.",
-        "hold_id",
-        "The hold being cleared, as `control show` names it.",
+    "reset-drawdown-peak": (
+        "Allow new entries again after the strategy's maximum drawdown stopped them. What the "
+        "account is worth now becomes its peak, so the whole drawdown may be lost once more.",
+        "stopped_at",
+        "The stop being ended, by its time as `control show` gives it.",
     ),
 }
 _ENTER = "enter-reduce-only"

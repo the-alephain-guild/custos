@@ -35,7 +35,7 @@ if TYPE_CHECKING:
 _log = get_logger("custos.deployment-controls")
 
 COMPONENT = "custos.reduce_only"
-_LONGEST = {"operator": 128, "reason": 512}
+_LONGEST = {"operator": 128, "reason": 500}
 
 
 class ControlledRuntime(Protocol):
@@ -56,6 +56,12 @@ class ControlledHost(Protocol):
     def withdraw_added_exposure(self, instance: str, reason: str) -> int | None: ...
 
     def new_exposure_refusals(self, instance: str) -> tuple[str, ...]: ...
+
+    def drawdown_stop(self, instance: str) -> Mapping[str, str] | None: ...
+
+    def reset_drawdown_peak(
+        self, instance: str, *, operator: str, reason: str
+    ) -> Mapping[str, Any]: ...
 
 
 class DeploymentControls:
@@ -86,6 +92,7 @@ class DeploymentControls:
             "enter_reduce_only": self.enter_reduce_only,
             "release_reduce_only": self.release_reduce_only,
             "plan_restart": self.plan_restart,
+            "reset_drawdown_peak": self.reset_drawdown_peak,
         }
 
     async def show(self, arguments: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -106,6 +113,7 @@ class DeploymentControls:
                     "reduce_only": None
                     if entered is None
                     else {"takeover_id": str(entered.takeover_id), "cause": entered.cause},
+                    "drawdown_stop": self._host.drawdown_stop(str(instance)),
                 }
             )
         return {"deployments": rows}
@@ -200,6 +208,67 @@ class DeploymentControls:
             # Each has its own way of ending; this command ends none of them.
             "still_refused_by": list(self._host.new_exposure_refusals(str(instance))),
         }
+
+    async def reset_drawdown_peak(self, arguments: Mapping[str, Any]) -> Mapping[str, Any]:
+        """End the stop after the maximum drawdown, and allow that drawdown once more.
+
+        The strategy keeps the change itself, with who made it, before it goes by it.
+        """
+        wanted = _arguments(
+            arguments, "deployment_instance_id", "generation", "stopped_at", "operator", "reason"
+        )
+        instance = _identity(wanted, "deployment_instance_id")
+        operator, reason = wanted["operator"], wanted["reason"]
+        async with self._runtime.holding(instance) as held:
+            if not held or self._host.takeover_in_progress(str(instance)):
+                raise ControlRefused(
+                    "deployment_busy", "the deployment is being started, stopped or taken over"
+                )
+            running = self._running(instance)
+            if running.verified.command.generation != wanted["generation"]:
+                raise ControlRefused("generation_not_current", "another generation is running")
+            stop = self._host.drawdown_stop(str(instance))
+            if stop is None:
+                raise ControlRefused("not_stopped", "no drawdown stop is in force")
+            if stop["stopped_at"] != wanted["stopped_at"]:
+                raise ControlRefused(
+                    "stop_not_current", f"the stop in force is that of {stop['stopped_at']}"
+                )
+            authority = self._authority_for(running.verified)
+            done = self._host.reset_drawdown_peak(str(instance), operator=operator, reason=reason)
+            fields = {
+                "stopped_at": stop["stopped_at"],
+                "stopped_for": stop["reason"],
+                **done,
+                "operator": operator,
+                "reason": reason,
+            }
+            _log.warning(
+                "runner_drawdown_peak_reset", deployment_instance_id=str(instance), **fields
+            )
+            fact = self._compose(
+                authority,
+                level="WARN",
+                component="custos.drawdown_stop",
+                message="drawdown_peak_reset",
+                structured_fields=fields,
+                correlation_id=authority.deployment_instance_id,
+            )
+            # It is done and kept by now, so that failing to sign it cannot take it back.
+            signed = await asyncio.to_thread(self._keep_fact, authority, fact)
+        return {
+            **done,
+            "signed": signed,
+            "still_refused_by": list(self._host.new_exposure_refusals(str(instance))),
+        }
+
+    def _keep_fact(self, authority: RunnerFactAuthority, fact: Mapping[str, Any]) -> bool:
+        try:
+            self._store._outbox.enqueue_sync(authority, self._store._identity, (fact,))
+        except Exception as error:  # noqa: BLE001 - said in the answer and the local log
+            _log.error("runner_drawdown_reset_not_signed", error_type=type(error).__name__)
+            return False
+        return True
 
     async def plan_restart(self, arguments: Mapping[str, Any]) -> Mapping[str, Any]:
         """Announce the runner's next restart for every deployment it runs. It stops nothing.

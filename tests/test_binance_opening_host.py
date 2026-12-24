@@ -21,6 +21,7 @@ from nautilus_trader.model import ClientOrderId
 from custos.core import reduce_only
 from custos.core.engine_protocol import EngineLifecycleAuthority
 from custos.core.platform_process_fence import PlatformProcessRegistry
+from custos.core.runner_control import ControlRefused
 from custos.core.runner_fact import (
     RunnerFactContractError,
     RunnerFactEmitter,
@@ -618,6 +619,102 @@ async def test_a_node_follows_the_commands_and_a_later_one_starts_as_they_left_i
     later = await subject.host()
     assert "reduce_only" in later.new_exposure_refusals(instance)
     await later.stop(instance)
+
+
+class _Refused(Exception):
+    def __init__(self, code):
+        super().__init__(f"{code}: told")
+        self.code = code
+
+
+async def test_the_strategys_drawdown_stop_is_shown_and_ended_by_the_strategy(released_account):
+    subject = released_account
+    instance = subject.spec["deployment_instance_id"]
+    host = await subject.host()
+    (strategy,) = host._active_nodes[instance].strategies
+    assert host.drawdown_stop(instance) is None
+    who = {"operator": "ops", "reason": "looked"}
+    with pytest.raises(ControlRefused) as nothing:
+        host.reset_drawdown_peak(instance, **who)
+    assert nothing.value.code == "not_stopped"
+
+    stop = SimpleNamespace(
+        reason="max_drawdown", at_ns=1_766_550_400 * 10**9, peak_equity=Decimal(1000), equity=895
+    )
+    strategy.drawdown_stop = stop
+    assert host.drawdown_stop(instance) == {
+        "stopped_at": "2025-12-24T04:26:40Z",
+        "reason": "max_drawdown",
+        "peak_equity": "1000",
+        "equity": "895",
+    }
+    assert host.new_exposure_refusals(instance)[-1] == "drawdown_reached"
+    asked = []
+
+    def ended(**by):
+        asked.append(by)
+        strategy.drawdown_stop = None
+        return SimpleNamespace(
+            peak_before=Decimal(1000), equity=Decimal("890.5"), waits_for_next_day=True
+        )
+
+    for error, raised in ((_Refused("equity_unreliable"), ControlRefused), (OSError(), OSError)):
+        strategy.reset_drawdown_peak = Mock(side_effect=error)
+        with pytest.raises(raised) as refused:
+            host.reset_drawdown_peak(instance, **who)
+    strategy.reset_drawdown_peak = Mock(side_effect=_Refused("equity_unreliable"))
+    with pytest.raises(ControlRefused) as refused:
+        host.reset_drawdown_peak(instance, **who)
+    assert refused.value.code == "strategy_equity_unreliable"
+    strategy.reset_drawdown_peak = ended
+    assert host.reset_drawdown_peak(instance, **who) == {
+        "peak_before": "1000",
+        "equity": "890.5",
+        "waits_for_next_day": True,
+    }
+    assert asked == [who]
+    # A sentence about the file is for the log of the strategy, not for a signed field.
+    stop.reason = "risk state unreadable: /arx/state/x is gone"
+    strategy.drawdown_stop = stop
+    assert host.drawdown_stop(instance)["reason"] == "risk_state_unusable"
+    await host.stop(instance)
+    assert host.drawdown_stop(instance) is None
+
+
+async def test_a_start_after_one_that_kept_its_risk_state_is_told_so(released_account):
+    subject = released_account
+    instance = subject.spec["deployment_instance_id"]
+    told, asked = [], []
+    for name in ("declare_run_environment", "declare_checkpoint_directory"):
+        subject.monkeypatch.setattr(
+            _StrategyDouble, name, lambda _self, *_said: None, raising=False
+        )
+    for name in ("require_kept_risk_state", "declare_earlier_run"):
+        subject.monkeypatch.setattr(
+            _StrategyDouble, name, lambda _self, _name=name: told.append(_name), raising=False
+        )
+    subject.monkeypatch.setattr(
+        _StrategyDouble,
+        "declare_entry_admission",
+        lambda _self, ask: asked.append(ask),
+        raising=False,
+    )
+    store = subject.runtime.store
+    first = await subject.host()
+    required = "require_kept_risk_state"
+    assert (told, store.risk_state_was_kept_sync(UUID(instance))) == ([required], False)
+    assert asked[0]() == ("opening_not_released",)
+    runtime, authority = first._active_nodes[instance], first._lifecycle_authorities[instance]
+    first._remember_kept_risk_state(authority, runtime)
+    assert not store.risk_state_was_kept_sync(UUID(instance)), "this toolkit keeps none"
+    runtime.strategies[0].risk_state_kept = True
+    first._remember_kept_risk_state(authority, runtime)
+    await first.stop(instance)
+    assert asked[0]() == ()
+
+    second = await subject.host()
+    assert told == [required, required, "declare_earlier_run"]
+    await second.stop(instance)
 
 
 async def test_what_keeps_a_node_from_adding_is_on_the_signed_log(released_account):

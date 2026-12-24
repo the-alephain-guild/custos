@@ -143,9 +143,28 @@ def remember_engine_strategy(outbox: RunnerFactOutbox, instance: UUID, strategy_
         raise ValueError("the engine's strategy has no name")
     with outbox.scoped_connection(instance=instance, write=True) as connection:
         connection.execute(
-            "INSERT INTO runner_engine_strategy VALUES (?,?,?) "
+            "INSERT INTO runner_engine_strategy "
+            "(deployment_instance_id, strategy_id, recorded_at_ns) VALUES (?,?,?) "
             "ON CONFLICT(deployment_instance_id) DO UPDATE SET "
             "strategy_id=excluded.strategy_id, recorded_at_ns=excluded.recorded_at_ns "
             "WHERE strategy_id<>excluded.strategy_id",
             (str(instance), strategy_id, time.time_ns()),
         )
+
+
+def remember_kept_risk_state(outbox: RunnerFactOutbox, instance: UUID) -> None:
+    """Keep that a run of this deployment has written its strategy's risk state."""
+    with outbox.scoped_connection(instance=instance, write=True) as connection:
+        connection.execute(
+            "UPDATE runner_engine_strategy SET keeps_risk_state=1 WHERE deployment_instance_id=?",
+            (str(instance),),
+        )
+
+
+def risk_state_was_kept(outbox: RunnerFactOutbox, instance: UUID) -> bool:
+    with outbox.scoped_connection(instance=instance) as connection:
+        row = connection.execute(
+            "SELECT keeps_risk_state FROM runner_engine_strategy WHERE deployment_instance_id=?",
+            (str(instance),),
+        ).fetchone()
+    return row is not None and bool(row["keeps_risk_state"])

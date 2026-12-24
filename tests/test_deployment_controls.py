@@ -38,6 +38,15 @@ class Node:
         self.calls: list[tuple[str, Any]] = []
         self.taking_over = False
         self.identity: UUID | None = None
+        self.stop: dict[str, str] | None = None
+
+    def drawdown_stop(self, _instance: str) -> dict[str, str] | None:
+        return self.stop
+
+    def reset_drawdown_peak(self, _instance: str, *, operator: str, reason: str) -> dict[str, Any]:
+        self.calls.append(("reset", (operator, reason)))
+        self.stop = None
+        return {"peak_before": "1000", "equity": "890", "waits_for_next_day": False}
 
     def takeover_in_progress(self, _instance: str) -> bool:
         return self.taking_over
@@ -301,11 +310,80 @@ async def test_what_is_in_force_is_shown_with_the_names_the_commands_need(desk: 
         "generation": 1,
         "new_exposure_refused_by": ["breaker_frozen"],
         "reduce_only": None,
+        "drawdown_stop": None,
     }
     assert await desk.controls.show({}) == {"deployments": [row]}
     identity = desk.take_over()
     (shown,) = (await desk.controls.show({}))["deployments"]
     assert shown["reduce_only"] == {"takeover_id": str(identity), "cause": "takeover"}
+
+
+STOP = {
+    "stopped_at": "2026-12-24T03:00:00Z",
+    "reason": "max_drawdown",
+    "peak_equity": "1000",
+    "equity": "895",
+}
+
+
+async def reset(desk: Desk, **changed: Any) -> Any:
+    arguments = {
+        "deployment_instance_id": str(desk.instance),
+        "generation": 1,
+        "stopped_at": STOP["stopped_at"],
+        **WHO,
+        **changed,
+    }
+    return await desk.controls.reset_drawdown_peak(arguments)
+
+
+async def test_the_stop_that_is_shown_is_ended_and_that_is_on_the_record(desk: Desk) -> None:
+    desk.node.stop = dict(STOP)
+    ((shown),) = (await desk.controls.show({}))["deployments"]
+    assert shown["drawdown_stop"] == STOP
+    assert await reset(desk) == {
+        "peak_before": "1000",
+        "equity": "890",
+        "waits_for_next_day": False,
+        "signed": True,
+        "still_refused_by": ["breaker_frozen"],
+    }
+    assert desk.node.calls == [("reset", tuple(WHO.values()))]
+    (fact,) = desk.signed("drawdown_peak_reset")
+    assert (fact["level"], fact["component"]) == ("WARN", "custos.drawdown_stop")
+    assert fact["structured_fields"] == {
+        "stopped_at": STOP["stopped_at"],
+        "stopped_for": "max_drawdown",
+        "peak_before": "1000",
+        "equity": "890",
+        "waits_for_next_day": False,
+        **WHO,
+    }
+    assert await refused(reset(desk)) == "not_stopped"
+
+
+async def test_a_reset_that_does_not_fit_what_stands_changes_nothing(desk: Desk) -> None:
+    desk.node.stop = dict(STOP)
+    # The stop somebody looked at has been ended, and there is another one since.
+    assert await refused(reset(desk, stopped_at="2026-12-23T03:00:00Z")) == "stop_not_current"
+    assert await refused(reset(desk, generation=2)) == "generation_not_current"
+    desk.node.taking_over = True
+    assert await refused(reset(desk)) == "deployment_busy"
+    desk.node.taking_over = False
+    async with desk.live.coordinator.holding(desk.instance):
+        assert await refused(reset(desk)) == "deployment_busy"
+    assert (desk.node.calls, desk.signed("drawdown")) == ([], [])
+
+
+async def test_a_reset_that_could_not_be_signed_says_so(desk: Desk, monkeypatch) -> None:
+    desk.node.stop = dict(STOP)
+
+    def full(*_arguments: Any, **_fields: Any) -> None:
+        raise sqlite3.OperationalError("database or disk is full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(desk.live.store._outbox, "_enqueue_in_transaction", full)
+        assert (await reset(desk))["signed"] is False
 
 
 async def test_an_announced_restart_is_used_once_and_counts_nothing(desk: Desk) -> None:

@@ -6261,6 +6261,18 @@ class RunnerStateStore:
 
         remember_engine_strategy(self._outbox, deployment_instance_id, strategy_id)
 
+    def remember_kept_risk_state_sync(self, deployment_instance_id: UUID) -> None:
+        """Keep that a run of this deployment has written its strategy's risk state."""
+        from custos.core.takeover_state import remember_kept_risk_state
+
+        remember_kept_risk_state(self._outbox, deployment_instance_id)
+
+    def risk_state_was_kept_sync(self, deployment_instance_id: UUID) -> bool:
+        """Whether an earlier run did, so that finding none now means that it is lost."""
+        from custos.core.takeover_state import risk_state_was_kept
+
+        return risk_state_was_kept(self._outbox, deployment_instance_id)
+
     async def has_opening_release_history(self, deployment_instance_id):
         from custos.core.opening_release_state import has_acknowledgement
 

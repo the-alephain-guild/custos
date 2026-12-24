@@ -1254,9 +1254,10 @@ class RunnerReservationBoundary:
             raise ReduceOnlyUntilReleased(REDUCE_ONLY_REFUSAL)
 
     def new_exposure_refusals(self) -> tuple[str, ...]:
-        """Every reason an order that adds exposure would be refused now, not the first.
+        """Every reason this gate would refuse any order that adds exposure now, not the first.
 
-        About this moment only; nothing is reserved and nothing is changed by asking.
+        About this moment only. What depends on the order, or on the policy, is judged when
+        there is one; nothing is reserved and nothing is changed by asking.
         """
         refusals = []
         if self.platform_opening_gate is not None:

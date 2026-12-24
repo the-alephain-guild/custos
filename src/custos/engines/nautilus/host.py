@@ -68,6 +68,7 @@ from custos.core.order_reservation_boundary import RunnerReservationBoundary
 from custos.core.platform_opening_observation import PapertradeOpeningRead
 from custos.core.platform_process_fence import PlatformProcessLease
 from custos.core.platform_process_identity import PlatformFenceError
+from custos.core.runner_control import ControlRefused
 from custos.core.runner_fact import (
     SUPPORTED_CURRENCIES,
     RunnerCapabilityReceipt,
@@ -102,6 +103,7 @@ from custos.core.toolkit_identity import (
     judge,
     observe_runtime_toolkit_identity,
 )
+from custos.core.utc_time import render_utc_nanos
 from custos.core.venue_proxy import VenueProxy
 from custos.engines.nautilus.binance_account_uid import (
     BinanceAccountUidError,
@@ -1963,7 +1965,15 @@ class NtTradingNodeHost:
             instance_id=deployment_instance_id,
             trading_mode=identity.trading_mode,
             state_root=self._state_root,
+            signed=self._runner_safety_boundary_factory is not None,
+            kept_risk_state_before=self._state_store is not None
+            and takes_a_position_over(spec, identity.trading_mode)
+            and self._state_store.risk_state_was_kept_sync(UUID(deployment_instance_id)),
         )
+        ask_admission = getattr(strategy, "declare_entry_admission", None)
+        if callable(ask_admission):
+            # So that it takes no stop down for an order the gate would refuse.
+            ask_admission(functools.partial(self._entry_refusals, deployment_instance_id))
         # Refuse before anything reaches the venue: an account check that went out
         # directly would already be the connection the proxy was named to prevent.
         data_config_for_mode = self._venue_function(venue, "build_data_client_config_for_mode")
@@ -3551,14 +3561,82 @@ class NtTradingNodeHost:
             tell(held or getattr(boundary, "reduce_only", None) is not None)
 
     def new_exposure_refusals(self, deployment_instance_id: str) -> tuple[str, ...]:
-        """Every reason the order gate would now refuse an order that adds exposure."""
+        """Everything the runner knows of that keeps this run from adding exposure now."""
         boundary = self._runner_safety_boundaries.get(deployment_instance_id)
         if boundary is None:
             return ("not_running",)
         refusals = boundary.new_exposure_refusals()
         if self.takeover_in_progress(deployment_instance_id):
             refusals = ("takeover_in_progress", *refusals)
+        # The strategy's own, not the gate's: it asks for no entry while this stands.
+        if self.drawdown_stop(deployment_instance_id) is not None:
+            refusals = (*refusals, "drawdown_reached")
         return refusals
+
+    def _entry_refusals(self, deployment_instance_id: str) -> tuple[str, ...]:
+        """What the strategy hears when it asks whether it may add exposure; empty: it may.
+
+        A run without an order gate has nothing here that would refuse it."""
+        if deployment_instance_id not in self._runner_safety_boundaries:
+            return ()
+        return self.new_exposure_refusals(deployment_instance_id)
+
+    def drawdown_stop(self, deployment_instance_id: str) -> dict[str, str] | None:
+        """Why the strategy opens nothing since when, if its maximum drawdown stopped it."""
+        runtime = self._active_nodes.get(deployment_instance_id)
+        for strategy in () if runtime is None else runtime.strategies:
+            stop = getattr(strategy, "drawdown_stop", None)
+            if stop is not None:
+                return {
+                    "stopped_at": render_utc_nanos(int(stop.at_ns)),
+                    # The other reasons are sentences about a file; its log has them.
+                    "reason": "max_drawdown"
+                    if stop.reason == "max_drawdown"
+                    else "risk_state_unusable",
+                    "peak_equity": str(Decimal(stop.peak_equity)),
+                    "equity": str(Decimal(stop.equity)),
+                }
+        return None
+
+    def reset_drawdown_peak(
+        self, deployment_instance_id: str, *, operator: str, reason: str
+    ) -> dict[str, Any]:
+        """Have the strategy take what the account is worth now for its peak.
+
+        On the event loop, where the strategy's own callbacks run. Raises ``ControlRefused``
+        with the strategy's reason, and nothing is changed then."""
+        for strategy in self._active_nodes[deployment_instance_id].strategies:
+            if getattr(strategy, "drawdown_stop", None) is None:
+                continue
+            try:
+                done = strategy.reset_drawdown_peak(operator=operator, reason=reason)
+            except Exception as exc:
+                code = getattr(exc, "code", None)
+                if type(code) is not str or not code.isidentifier():
+                    raise
+                raise ControlRefused(f"strategy_{code}", str(exc)) from exc
+            return {
+                "peak_before": str(Decimal(done.peak_before)),
+                "equity": str(Decimal(done.equity)),
+                "waits_for_next_day": done.waits_for_next_day is True,
+            }
+        raise ControlRefused("not_stopped", "no drawdown stop is in force")
+
+    def _remember_kept_risk_state(
+        self, authority: EngineLifecycleAuthority, runtime: _NodeRuntime
+    ) -> None:
+        """A started strategy has written its risk state, if it keeps one."""
+        kept = any(getattr(row, "risk_state_kept", False) is True for row in runtime.strategies)
+        if not kept or self._state_store is None:
+            return
+        try:
+            self._state_store.remember_kept_risk_state_sync(authority.deployment_instance_id)
+        except Exception as exc:  # noqa: BLE001 - the next start is only told less
+            _log.error(
+                "nt_kept_risk_state_not_recorded",
+                deployment_instance_id=str(authority.deployment_instance_id),
+                error_type=type(exc).__name__,
+            )
 
     def withdraw_added_exposure(self, deployment_instance_id: str, reason: str) -> int | None:
         """Ask for every working order that could add to the position to be cancelled.
@@ -4400,6 +4478,7 @@ class NtTradingNodeHost:
             checks = await self._readiness_checks(authority, runtime)
             if checks.ready:
                 runtime.seen.ready = True
+                self._remember_kept_risk_state(authority, runtime)
                 # Its start took over what an earlier run's flatten may have left open.
                 self._unfinished_flattens.discard(instance_id)
                 self._unprotected_preserves.discard(instance_id)
