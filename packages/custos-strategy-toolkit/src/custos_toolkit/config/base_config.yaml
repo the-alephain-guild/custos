@@ -35,6 +35,11 @@ trading:
     title: "Trade direction"
     enum: ["long", "short", "both"]
     description: "Allowed trade directions"
+  allow_reversal:
+    value: true
+    type: boolean
+    title: "Allow reversal"
+    description: "Whether a signal for the other side closes the open position and enters there; false ignores it until the position is closed"
   order_type:
     value: "limit"
     type: string

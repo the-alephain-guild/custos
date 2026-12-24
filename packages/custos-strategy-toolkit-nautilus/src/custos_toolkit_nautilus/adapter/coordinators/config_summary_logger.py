@@ -46,6 +46,13 @@ class ConfigSummaryLogger:
             color=LogColor.CYAN,
         )
 
+        if not trading.allow_reversal:
+            s.log.info(
+                "[CONFIG] trading.allow_reversal=false: a signal for the other side is ignored "
+                "while a position is open",
+                color=LogColor.CYAN,
+            )
+
         # Position config
         pos = s.config.position
         s.log.info(

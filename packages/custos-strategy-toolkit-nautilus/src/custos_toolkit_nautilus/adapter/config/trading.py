@@ -57,12 +57,22 @@ class TradingConfig(msgspec.Struct, frozen=True):
     leverage: int = 1
     pairs: tuple[str, ...] = ("BTC-USDT",)
     direction: str = "both"
+    # Whether a signal for the other side closes the open position and enters there. False
+    # leaves the position as it is: only an exit, a stop or a take profit closes it.
+    allow_reversal: bool = True
     order_type: str = "limit"
     position_mode: str = "ONEWAY"
     fees: FeeConfig = FeeConfig()
     execution: ExecutionConfig = ExecutionConfig()
     allocation: AllocationConfig | None = None
     raw: dict[str, object] | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.allow_reversal, bool):
+            # Text such as "false" would count as true.
+            raise ValueError(
+                f"trading.allow_reversal must be true or false, got {self.allow_reversal!r}"
+            )
 
     @property
     def enable_long(self) -> bool:
@@ -144,6 +154,7 @@ def build_trading_config(
         leverage=value(trading_dict, "leverage", 1),
         pairs=pairs,
         direction=value(trading_dict, "direction", "both"),
+        allow_reversal=value(trading_dict, "allow_reversal", True),
         order_type=value(trading_dict, "order_type", "limit"),
         position_mode=value(trading_dict, "position_mode", "ONEWAY"),
         fees=fees,

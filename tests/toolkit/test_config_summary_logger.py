@@ -28,6 +28,7 @@ def _config(*, pairs=("BTC-USDT",), sl_tp_mode="exchange"):
             leverage=3,
             enable_long=True,
             enable_short=True,
+            allow_reversal=True,
             order_type="market",
         ),
         position=SimpleNamespace(
@@ -111,6 +112,14 @@ def test_log_config_summary_emits_expected_lines():
     assert "size_type=percentage" in msgs
     assert "enabled=['adx']" in msgs
     assert "mode=warmup" in msgs
+
+
+def test_log_config_summary_says_when_reversals_are_off():
+    s = _strategy()
+    s.config.trading.allow_reversal = False
+    ConfigSummaryLogger(s).log_config_summary()
+    assert s.log.info.call_count == 7
+    assert "trading.allow_reversal=false" in _messages(s.log)
 
 
 def test_log_active_config_emits_effective_capital_and_peak():

@@ -156,6 +156,13 @@ class SignalExecutionCoordinator:
             return
         positions = self._strategy.cache.positions_open(instrument_id=ctx.instrument_id)
         if positions and positions[0].is_long != (signal.direction == SignalDirection.ENTER_LONG):
+            if not self._strategy.config.trading.allow_reversal:
+                self._strategy.log.info(
+                    f"[{ctx.pair}] reversal_not_allowed: {signal.direction.name} is ignored, the "
+                    "open position stays (trading.allow_reversal is false)",
+                    color=LogColor.YELLOW,
+                )
+                return
             self._close_before_entering(ctx, signal, size, bar)
             return
         plan = self._plan_entry(ctx, signal, size, bar)
