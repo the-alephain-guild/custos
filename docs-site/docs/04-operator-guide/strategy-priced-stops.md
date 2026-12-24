@@ -18,7 +18,7 @@ On testnet and live the mode is deployed only on an exchange and account mode wh
 
 ## Where a stop can be moved
 
-On testnet a strategy can tighten a stop that already rests, on `binance_perpetual` in one-way mode, when the runner keeps the record of the stops described below. The new stop is placed first and the old one is cancelled once the exchange has accepted the new one, so for a moment both rest at the exchange. Both only reduce the position. This was measured on Binance's USD-M futures demo exchange, which takes the same API key as the testnet and shows the same account.
+On testnet a strategy can tighten a stop that already rests, on `binance_perpetual` in one-way mode, when the runner keeps the record of the stops described below. The new stop is placed first and the old one is cancelled once the exchange has accepted the new one, so for a moment both rest at the exchange. Both only reduce the position. This was measured on Binance's USD-M futures demo exchange, which is where a testnet deployment trades.
 
 Moving a stop is not measured on the production exchange yet either, and the mode cannot be deployed on live at all for now (see above). Where a strategy asks for a move that is not available, it logs `replacing a resting stop is not available on this venue` and the stop stays at the price it was first placed at. On the offline testnet lane, which keeps no record, a move is refused as well.
 

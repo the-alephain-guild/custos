@@ -11,6 +11,8 @@ Custos 接受三种交易模式。
 | `testnet` | 交易所测试网 | 测试网订单 | 测试资金 |
 | `live` | 正式交易所 | 正式订单 | 真实资金；当前 daemon 准入仍阻止执行 |
 
+在 Binance 上，`testnet` 连接的是 [Binance 模拟交易（Demo Trading）](/operator-guide/offline-testnet#binance-demo-trading)，现货与合约都是。
+
 ## 选择通道和进程模式
 
 签名通道要求至少一个 `--enabled-mode`。重复该参数可建立按模式隔离的传输会话；每条签名指令的模式必须属于已配置集合。

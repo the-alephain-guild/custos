@@ -100,4 +100,4 @@ After observing generation 2, stop the runner with Ctrl-C in its terminal, then 
 
 For Nautilus, install `make install-nt` and supply a compatible strategy directory whose `config.yaml` sets `trading.connector`, `trading.pairs` and `trading.leverage`, a registered strategy name, and suitable risk ceilings. The runner takes the venue, pairs and leverage from that file, not from the spec. The offline loader discovers that directory once per process. A second directory or node requires another process and isolated state.
 
-To use Binance testnet, supply testnet-only credentials, set the spec to `testnet`, remove its sandbox balances, and select `--engine nautilus`; see [offline testnet](/operator-guide/offline-testnet). SoDEX has additional input limitations documented in [SoDEX](/engines/sodex).
+To trade on Binance with virtual funds, supply a [Binance Demo Trading](/operator-guide/offline-testnet#binance-demo-trading) key, set the spec to `testnet`, remove its sandbox balances, and select `--engine nautilus`; see [offline testnet](/operator-guide/offline-testnet). SoDEX has additional input limitations documented in [SoDEX](/engines/sodex).
