@@ -35,6 +35,22 @@ The account's equity is read about every 20 seconds. These readings count agains
 
 Binance spot has no such reading yet: a spot deployment cannot prove an opening.
 
+## The leverage is read back before a perpetual starts
+
+The engine asks Binance to set the deployment's leverage while it connects. Binance can refuse, and the engine then goes on with the leverage the account had. So the runner reads the leverage of every pair back before the strategy starts, on testnet and live, in the signed lane and the offline lane. No order goes out before the read.
+
+| What Binance answers | What happens |
+|---|---|
+| The deployment's leverage | The strategy starts |
+| Another one, twice in a row | The start ends with `leverage_mismatch`, which names the pair, both figures and the time of the read. A signed deployment is quarantined and not tried again |
+| Nothing usable | The start ends with `leverage_unread`. A signed deployment is tried again within its restart limit |
+
+When a start ends this way, the strategy never ran: the runner sends no order, cancels none and closes nothing. A position from an earlier run stays open with the stops that rest at Binance, and nothing manages it until a start succeeds.
+
+After a `leverage_mismatch`, set the leverage of the pair at Binance, or correct it in the deployment, and deploy again. Binance refuses a leverage that is above the limit for the pair or for the account, among other reasons; the engine's own log has the error code.
+
+The leverage is read at each start, not while the deployment runs. Do not change it at Binance meanwhile.
+
 ## Not verified yet
 
-Reading the UID and the account follows Binance's public documentation and has been tested against simulated answers. It has not been checked against a real Binance account, on Demo Trading or in production.
+Reading the UID, the account and the leverage follows Binance's public documentation and has been tested against simulated answers. It has not been checked against a real Binance account, on Demo Trading or in production.
