@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import stat
 
 import pytest
 
@@ -278,3 +280,32 @@ def test_a_result_file_is_never_overwritten(capsys, tmp_path) -> None:
 
     assert code == 2
     assert result.read_text(encoding="utf-8") == "kept"
+
+
+def test_a_send_without_the_confirmation_is_refused_before_anything_is_made(
+    capsys, monkeypatch, tmp_path
+) -> None:
+    async def unexpected(*_args):
+        raise AssertionError("it traded without the confirmation")
+
+    monkeypatch.setattr("scripts.binance_demo_adapter_smoke._send", unexpected)
+    result = tmp_path / "result.jsonl"
+    named = ["--key-id", "k", "--tenant-id", "t", "--result-file", str(result)]
+    assert main(["--send", *named]) == 2
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["outcome"] == "refused"
+    assert "--i-understand-this-sends-orders" in printed["reason"]
+    assert not result.exists()
+
+
+@pytest.mark.parametrize("umask", [0o000, 0o022, 0o077])
+def test_a_result_file_is_its_owners_alone(tmp_path, umask: int) -> None:
+    path = tmp_path / "result.jsonl"
+    before = os.umask(umask)
+    try:
+        record = Record(path)
+        record.write("step", name="fixture")
+        record.close()
+    finally:
+        os.umask(before)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
