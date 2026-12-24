@@ -94,6 +94,7 @@ from custos.core.runner_fact_producer import (
     strategy_signal_metadata,
 )
 from custos.core.runtime_log_fact import RunnerRuntimeLogEmitter, RuntimeLogRedactor
+from custos.core.standing_reports import StandingReports
 from custos.core.toolkit_identity import (
     RuntimeToolkitIdentity,
     ToolkitConsistency,
@@ -200,6 +201,7 @@ _OPEN_CHECK_INTERVAL_SECS = 10.0
 _OPEN_CHECK_MISSING_RETRIES = 3
 # How often a running deployment looks at the orders it cannot account for.
 _ORDER_WATCH_INTERVAL_SECS = 1.0
+_STANDING_REPORT_INTERVAL_SECS = 10.0
 
 # Venues this runner can execute, per trading mode. Kept NT-free so admission can
 # query capability on a base install, and kept in sync with the venue-config modules'
@@ -1102,6 +1104,63 @@ class NtTradingNodeHost:
                 del self._order_watches[deployment_instance_id]
 
         runtime.task.add_done_callback(ended)
+
+    async def _report_standing(self, deployment_instance_id: str, runtime: _NodeRuntime) -> None:
+        """Report what keeps the run from adding exposure, and its positions without a stop.
+
+        Only while the run trades: what a start or a stop does on its way is no finding.
+        """
+        reports = StandingReports(
+            functools.partial(self._sign_standing, deployment_instance_id),
+            clock=self._safety_clock,
+        )
+        asked = [getattr(row, "unprotected_positions", None) for row in runtime.strategies]
+        ask = [unprotected for unprotected in asked if callable(unprotected)]
+        if len(ask) != len(asked):
+            # Built on an earlier toolkit. Not known is not the same as protected.
+            _log.warning(
+                "nt_strategy_does_not_report_its_stops",
+                deployment_instance_id=deployment_instance_id,
+            )
+        while self._active_nodes.get(deployment_instance_id) is runtime:
+            await asyncio.sleep(_STANDING_REPORT_INTERVAL_SECS)
+            if (
+                deployment_instance_id in self._stopping
+                or self.takeover_in_progress(deployment_instance_id)
+                or not runtime.seen.ready
+            ):
+                continue
+            for observe in (
+                lambda: reports.observe_exposure(
+                    self.new_exposure_refusals(deployment_instance_id)
+                    if deployment_instance_id in self._runner_safety_boundaries
+                    else ()
+                ),
+                lambda: reports.observe_protection(
+                    [row for unprotected in ask for row in unprotected()]
+                ),
+            ):
+                try:
+                    observe()
+                except Exception as exc:  # noqa: BLE001 - the next round asks again
+                    _log.error(
+                        "nt_standing_report_failed",
+                        deployment_instance_id=deployment_instance_id,
+                        error_type=type(exc).__name__,
+                    )
+
+    def _start_standing_reports(self, deployment_instance_id: str) -> None:
+        runtime = self._active_nodes[deployment_instance_id]
+        reporting = asyncio.create_task(self._report_standing(deployment_instance_id, runtime))
+        runtime.task.add_done_callback(lambda _task: reporting.cancel())
+
+    def _sign_standing(self, deployment_instance_id: str, **report: Any) -> None:
+        """Put the report on the signed log; a deployment without one has the local log only."""
+        logs = self._runtime_log()
+        context = self._runner_fact_contexts.get(deployment_instance_id)
+        if logs is not None and context is not None:
+            authority = context[0].authority
+            logs.emit_sync(authority, correlation_id=authority.deployment_instance_id, **report)
 
     def orders_needing_attention(self, deployment_instance_id: str) -> tuple[OrderIssue, ...]:
         """The orders this deployment cannot account for and holds new exposure back for.
@@ -2112,6 +2171,7 @@ class NtTradingNodeHost:
             reconciliation_enabled=reconciliation,
         )
         self._start_order_watch(deployment_instance_id, order_watch)
+        self._start_standing_reports(deployment_instance_id)
         self._lifecycle_authorities[deployment_instance_id] = lifecycle_authority
         # Derived from the pairs rather than the open positions: at this moment there are
         # no positions, and the startup guards read equity immediately.

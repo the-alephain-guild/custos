@@ -448,6 +448,53 @@ async def test_entries_the_strategy_found_and_cannot_follow_reach_the_alert(
 
 
 @pytest.mark.asyncio
+async def test_a_position_without_a_stop_is_said_while_the_run_trades(
+    host,  # noqa: F811
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(nautilus_host, "_STANDING_REPORT_INTERVAL_SECS", 0.001)
+    strategy, instance = await _deployed(host, "standing", lambda _id: CANCELED)
+    runtime = host._active_nodes[instance]  # noqa: SLF001 - the wiring under test
+    bare = [
+        NS(
+            instrument_id=PERP,
+            side="long",
+            quantity=Decimal("0.03"),
+            since_ns=0,
+            attempts=1,
+            reason="unanswered",
+            code=None,
+        )
+    ]
+    answers = [lambda: tuple(bare)]
+    strategy.unprotected_positions = lambda: answers[-1]()
+
+    async def said(name: str) -> int:
+        with capture_logs() as logs:
+            await asyncio.sleep(0.02)
+        return len(_events(logs, name))
+
+    try:
+        assert await said("runner_position_unprotected") == 0, "it has yet to start trading"
+        runtime.seen.ready = True
+        for held_back in (host._stopping, host._takeovers):  # noqa: SLF001
+            held_back.add(instance)
+            assert await said("runner_position_unprotected") == 0
+            held_back.discard(instance)
+        assert await said("runner_position_unprotected") == 1
+
+        answers.append(lambda: 1 / 0)
+        with capture_logs() as logs:
+            await asyncio.sleep(0.02)
+        assert len(_events(logs, "nt_standing_report_failed")) > 1
+        assert _events(logs, "runner_position_protected") == [], "no answer is not protection"
+        answers.append(tuple)
+        assert await said("runner_position_protected") == 1
+    finally:
+        await host.stop(instance)
+
+
+@pytest.mark.asyncio
 async def test_a_fill_the_strategy_reports_reaches_the_alert(
     host,  # noqa: F811
     clock,  # noqa: F811

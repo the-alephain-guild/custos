@@ -620,6 +620,34 @@ async def test_a_node_follows_the_commands_and_a_later_one_starts_as_they_left_i
     await later.stop(instance)
 
 
+async def test_what_keeps_a_node_from_adding_is_on_the_signed_log(released_account):
+    subject = released_account
+    instance = subject.spec["deployment_instance_id"]
+    signed = []
+    log = SimpleNamespace(emit_sync=lambda authority, **report: signed.append((authority, report)))
+    subject.monkeypatch.setattr(host_module, "_STANDING_REPORT_INTERVAL_SECS", 0.001)
+    subject.monkeypatch.setattr(host_module.NtTradingNodeHost, "_runtime_log", lambda _self: log)
+    host = await subject.host()
+    host._active_nodes[instance].seen.ready = True
+    await asyncio.sleep(0.02)
+    assert signed == [], "a deployment that waits for its release is held by nothing"
+    boundary = host._runner_safety_boundaries[instance]
+    boundary.hold_new_exposure(True)
+    await asyncio.sleep(0.02)
+    boundary.hold_new_exposure(False)
+    await asyncio.sleep(0.02)
+    held, resumed = signed
+    authority = host._runner_fact_contexts[instance][0].authority
+    assert held[0] == resumed[0] == authority
+    assert (held[1]["component"], held[1]["message"]) == (
+        "custos.new_exposure",
+        "new_exposure_held",
+    )
+    assert resumed[1]["message"] == "new_exposure_resumed"
+    assert held[1]["correlation_id"] == authority.deployment_instance_id
+    await host.stop(instance)
+
+
 async def test_the_engines_positions_are_read_with_their_sign_and_name(released_account):
     host = await released_account.host()
     instance = released_account.spec["deployment_instance_id"]
