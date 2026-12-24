@@ -1153,6 +1153,11 @@ class RunnerFactProductionLoop:
                     await self._opening_release_observer(deployment, observation)
             await self._wait(stop, self._snapshot_interval_secs)
 
+    def _orders_need_attention(self, deployment_instance_id: str) -> bool:
+        """Whether the host holds new exposure back for an order it cannot account for."""
+        asked = getattr(self._host, "orders_needing_attention", None)
+        return callable(asked) and bool(asked(deployment_instance_id))
+
     async def _emit_observability(
         self, deployment: RunnerFactDeployment
     ) -> OpeningObservationBundle | None:
@@ -1211,7 +1216,10 @@ class RunnerFactProductionLoop:
                     event_id=_scoped_event_id(authority, "heartbeat", observed_at.isoformat()),
                     status=(
                         "online"
-                        if health_available and ready and (status is None or status.reliable)
+                        if health_available
+                        and ready
+                        and (status is None or status.reliable)
+                        and not self._orders_need_attention(deployment.deployment_instance_id)
                         else "degraded"
                     ),
                     observed_at=observed_at,

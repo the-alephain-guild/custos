@@ -583,10 +583,15 @@ async def test_observability_reports_degraded_until_the_engine_is_ready() -> Non
 
     class StartingHost(_CapitalBasisHost):
         ready = False
+        unaccounted: tuple = ()
 
         async def deployment_ready(self, deployment_instance_id):
             assert deployment_instance_id == deployment.deployment_instance_id
             return self.ready
+
+        def orders_needing_attention(self, deployment_instance_id):
+            assert deployment_instance_id == deployment.deployment_instance_id
+            return self.unaccounted
 
     host = StartingHost(deployment)
     emitter = _CapturingEmitter()
@@ -601,12 +606,17 @@ async def test_observability_reports_degraded_until_the_engine_is_ready() -> Non
     await loop._emit_observability(deployment)
     host.ready = True
     await loop._emit_observability(deployment)
+    # An order the host cannot account for shows here for as long as it is open.
+    host.unaccounted = ("entry-1",)
+    await loop._emit_observability(deployment)
+    host.unaccounted = ()
+    await loop._emit_observability(deployment)
 
     statuses = [
         next(fact for fact in facts if fact["kind"] == "heartbeat")["status"]
         for _, facts in emitter.emissions
     ]
-    assert statuses == ["degraded", "online"]
+    assert statuses == ["degraded", "online", "degraded", "online"]
 
 
 async def test_valuation_failure_publishes_no_partial_period() -> None:

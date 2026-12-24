@@ -842,6 +842,27 @@ def test_a_frozen_breaker_preserves_cancellation_for_the_current_controller() ->
     assert len(calls) == 3
 
 
+def test_held_new_exposure_refuses_entries_only_and_ends_without_an_operator() -> None:
+    log: list[tuple] = []
+    refusals: list[OrderRefusal] = []
+    downstream = _Downstream(log)
+    boundary = _boundary(_Store(log))
+    gate = _gate(boundary, refusals)
+
+    boundary.hold_new_exposure(True)
+    gate.submit_order(downstream.submit_order, _order("entry-while-held"))
+    gate.submit_order(downstream.submit_order, _order("exit-while-held", reduce_only=True))
+    assert [entry[0] for entry in log] == ["submit"], "an entry reserved or left while held"
+    assert [(r.client_order_id, r.reason_code) for r in refusals] == [
+        ("entry-while-held", "custos_runner_new_exposure_held")
+    ]
+    assert boundary.fallback_breaker.allows_new_orders(), "a hold is not a freeze"
+
+    boundary.hold_new_exposure(False)
+    gate.submit_order(downstream.submit_order, _order("entry-after"))
+    assert [entry[0] for entry in log] == ["submit", "reserve", "submit"]
+
+
 def test_frozen_breaker_refuses_risk_increasing_but_not_reduce_only() -> None:
     log: list[tuple] = []
     breaker = _breaker()

@@ -132,6 +132,10 @@ class OpeningGateSuperseded(OrderGateRefusal):
     """A later signed command replaced this node: only cancels and reductions may leave."""
 
 
+class NewExposureHeld(OrderGateRefusal):
+    """What became of an earlier order is not known: nothing may add exposure until it is."""
+
+
 class OrderModificationPending(OrderGateRefusal):
     """The order already has an amendment the venue has not answered."""
 
@@ -309,6 +313,7 @@ class RunnerReservationBoundary:
         # their local ownership separately, otherwise account-wide venue events from a
         # sibling deployment are indistinguishable from this instance's protection.
         self._risk_reducing_order_ids: set[str] = set()
+        self._new_exposure_held = False
         # client_order_id -> (instrument_id, quantity still unsettled). A plain
         # close is only "reducing" against the room left after the closes already
         # accepted, so that room has to be tracked until they settle.
@@ -1230,6 +1235,15 @@ class RunnerReservationBoundary:
             raise RunnerOpeningGateClosed(_closed_reason(verdict))
         if not self._fallback_breaker.allows_new_orders():
             raise RunnerRiskIncreaseFrozenError("runner fallback breaker is frozen")
+        if self._new_exposure_held:
+            raise NewExposureHeld("custos_runner_new_exposure_held")
+
+    def hold_new_exposure(self, held: bool) -> None:
+        """Refuse, or stop refusing, every order that adds exposure; reductions still pass.
+
+        Not the breaker: that one is durable and only an operator clears it. This is a
+        question about one order that is still open, and it ends with the answer."""
+        self._new_exposure_held = held
 
     def _has_reservation(self, client_order_id: str) -> bool:
         return self._store.has_order_reservation_sync(
