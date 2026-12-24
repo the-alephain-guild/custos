@@ -749,13 +749,22 @@ def rebind(store, lease, manifest, observation, owner=None):
         return prior["release_id"]
 
 
-def has_acknowledgement(store, instance):
+def released_generation(store, instance):
+    """The generation whose opening release this runner acknowledged last, or None.
+
+    Taken from the acknowledgement: a permission also carries a later generation that only
+    continued the release.
+    """
     with store._outbox._connect() as connection:
         row = connection.execute(
             "SELECT * FROM runner_opening_acknowledgements WHERE instance_id=? ORDER BY generation DESC LIMIT 1",
             (str(instance),),
         ).fetchone()
         if row is None:
-            return False
+            return None
         _verified_ack(store._identity, row)
-        return True
+        return int(row["generation"])
+
+
+def has_acknowledgement(store, instance):
+    return released_generation(store, instance) is not None

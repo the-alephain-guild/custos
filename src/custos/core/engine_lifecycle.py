@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
+from uuid import UUID
 
 from custos.artifacts.runtime import ArtifactRuntimeCapabilityV1
 from custos.core.engine_protocol import (
@@ -112,6 +113,22 @@ class EngineLifecycleRefused(EngineLifecycleError):
     @property
     def reason_code(self) -> str:
         return f"{self.refusal_kind}:{self.code.value}"
+
+
+def _takes_a_position_over(runtime_spec: Mapping[str, Any], trading_mode: str) -> bool:
+    """Whether a restart of this deployment has to prove the account it goes on with."""
+
+    return runtime_spec.get("connector") == "binance_perpetual" and trading_mode in {
+        "testnet",
+        "live",
+    }
+
+
+class LiveTakeoverRefused(EngineLifecycleRefused):
+    """A deployment that was already trading may not go on. Its position is left as it is."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__("live_takeover_refused", code)
 
 
 class LiveAdmissionRefused(EngineLifecycleRefused):
@@ -255,6 +272,8 @@ class EngineLifecycleStateStore(Protocol):
     async def load_engine_lifecycle_state(
         self, verified: VerifiedRunnerCommand
     ) -> EngineLifecycleDurableState: ...
+
+    async def load_released_generation(self, deployment_instance_id: UUID) -> int | None: ...
 
     async def record_in_progress_lease(
         self,
@@ -425,6 +444,7 @@ class EngineLifecycleSupervisor:
                 return receipt
         # From here on something is stopped, counted, read with the key or started.
         await self._require_live_admission(verified, entry)
+        await self._refuse_replacing_a_released_generation(verified, runtime_spec)
         if was_ready:
             await self._engine.stop(str(authority.deployment_instance_id))
             restart_count = await self._record_restart(
@@ -1158,6 +1178,24 @@ class EngineLifecycleSupervisor:
                     "live execution lacks signed control-plane promotion evidence"
                 )
         return authority
+
+    async def _refuse_replacing_a_released_generation(
+        self, verified: Any, runtime_spec: Mapping[str, Any]
+    ) -> None:
+        """Refuse for good a newer generation of a deployment whose opening was released.
+
+        Nothing here can show that a new generation goes on with the orders and the position
+        of the released one, so it would trade beside them. A new deployment instance opens
+        its account anew; the same generation may still be started again.
+        """
+
+        if not _takes_a_position_over(runtime_spec, str(verified.command.trading_mode)):
+            return
+        released = await self._store.load_released_generation(
+            verified.command.deployment_instance_id
+        )
+        if released is not None and verified.command.generation > released:
+            raise LiveTakeoverRefused("new_generation_unsupported")
 
     async def _require_live_admission(self, verified: Any, entry: Entry) -> None:
         """Refuse a live start for good unless the runtime is admitted at this moment."""

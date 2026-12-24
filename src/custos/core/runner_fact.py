@@ -6234,6 +6234,12 @@ class RunnerStateStore:
             observation_owner,
         )
 
+    async def load_released_generation(self, deployment_instance_id: UUID) -> int | None:
+        """The generation this deployment's opening was last released under, or None."""
+        from custos.core.opening_release_state import released_generation
+
+        return await asyncio.to_thread(released_generation, self, deployment_instance_id)
+
     async def has_opening_release_history(self, deployment_instance_id):
         from custos.core.opening_release_state import has_acknowledgement
 

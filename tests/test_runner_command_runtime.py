@@ -599,6 +599,9 @@ class _LifecycleStore:
         self.events: list[str] = []
         self.terminal: list[str] = []
 
+    async def load_released_generation(self, _instance):
+        return None
+
     async def load_engine_lifecycle_state(self, verified):
         self.events.append("load_state")
         return self.state
