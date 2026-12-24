@@ -2,29 +2,38 @@
 
 from __future__ import annotations
 
+import hashlib
+from dataclasses import replace
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 
 pytest.importorskip("nautilus_trader")
 
 from custos.core.engine_protocol import EngineLifecycleAuthority
+from custos.core.platform_process_fence import PlatformProcessRegistry
 from custos.core.runner_fact import (
+    _canonical_json_bytes,
     binance_opening_inventory_contract,
     runner_fact_capability_shape,
 )
-from custos.core.runner_fact_producer import RunnerFactProductionLoop
+from custos.core.runner_fact_producer import (
+    RunnerFactProductionLoop,
+    observe_pending_opening_release,
+)
 from custos.engines.nautilus import host as host_module
 from custos.engines.nautilus.binance_account_uid import BinanceAccountUids
 from custos.engines.nautilus.binance_ledger import BinanceVenueLedgerSource
 from custos.engines.nautilus.opening_inventory import InventoryUnavailable
+from custos.engines.nautilus.platform_account_identity import PlatformExecutionProcessFence
 from tests.engines.nautilus.test_runner_safety_execution_boundary import _GatedStrategy
 from tests.fixtures.fake_live_node import FakeLiveNodeType
 from tests.fixtures.platform_opening import closed_platform_runtime
 from tests.test_binance_account_uid import Opener
-from tests.test_binance_opening_inventory import ORDER, Venue
+from tests.test_binance_opening_inventory import ORDER, Venue, account
 from tests.test_nt_trading_node_host import (
     _Artifact,
     _credential,
@@ -34,6 +43,8 @@ from tests.test_nt_trading_node_host import (
     _StrategyDouble,
 )
 from tests.test_runner_fact_production_loop import _CapturingEmitter
+from tests.test_runner_fact_store import _runner_authority
+from tests.test_runner_opening_release_command import local_release, signed
 
 UID = 34567890
 
@@ -55,30 +66,16 @@ def manifest():
     return value
 
 
-@pytest.fixture
-async def binance_host(tmp_path, monkeypatch, request):
-    options = getattr(request, "param", {})
-    monkeypatch.setattr(host_module, "LiveNode", FakeLiveNodeType)
-    venue = Venue()
-    for name in (
-        "opening_account",
-        "opening_account_config",
-        "opening_orders",
-        "opening_algo_orders",
-        "server_time_ms",
-    ):
-        monkeypatch.setattr(
-            BinanceVenueLedgerSource, name, lambda _self, _name=name: getattr(venue, _name)()
-        )
-    spec = _fact_spec("binance-opening", "binance_perpetual", trading_mode="testnet")
-    spec["nautilus_config"] = {"venue": {"binance_uid": str(UID)}}
-    runtime = await closed_platform_runtime(tmp_path / "runner.sqlite3", spec)
+MANIFEST_DIGEST = hashlib.sha256(_canonical_json_bytes(manifest())).hexdigest()
+
+
+async def deployed(monkeypatch, runtime, spec, uids, venue, fence=None):
+    """A host of its own process: nothing but the stored state outlives another one."""
+
     capability = _FactCapabilityReceipt()
     capability.runner_id = runtime.verified.command.runner_id
     capability.capability_manifest = manifest()
-    uids = BinanceAccountUids(opener=Opener({"uid": UID}))
-    if options.get("read", True):
-        await uids.require(spec, _credential())
+    capability.manifest_digest = MANIFEST_DIGEST
     host = host_module.NtTradingNodeHost(
         tenant_id="tenant-a",
         runner_id=str(runtime.verified.command.runner_id),
@@ -86,6 +83,8 @@ async def binance_host(tmp_path, monkeypatch, request):
         capability_receipt=capability,
         runner_safety_boundary_factory=runtime.factory,
         venue_account_uids=uids,
+        platform_process_fence=fence,
+        state_store=runtime.store if fence is not None else None,
     )
 
     class Strategy(_StrategyDouble, _GatedStrategy):
@@ -103,6 +102,41 @@ async def binance_host(tmp_path, monkeypatch, request):
     )
     monkeypatch.setattr(host, "get_engine_status", AsyncMock(return_value=None))
     monkeypatch.setattr(host, "deployment_ready", AsyncMock(return_value=True))
+    return host
+
+
+@pytest.fixture
+def venue(monkeypatch):
+    monkeypatch.setattr(host_module, "LiveNode", FakeLiveNodeType)
+    value = Venue()
+    for name in (
+        "opening_account",
+        "opening_account_config",
+        "opening_orders",
+        "opening_algo_orders",
+        "server_time_ms",
+    ):
+        monkeypatch.setattr(
+            BinanceVenueLedgerSource, name, lambda _self, _name=name: getattr(value, _name)()
+        )
+    return value
+
+
+def binance_spec():
+    spec = _fact_spec("binance-opening", "binance_perpetual", trading_mode="testnet")
+    spec["nautilus_config"] = {"venue": {"binance_uid": str(UID)}}
+    return spec
+
+
+@pytest.fixture
+async def binance_host(tmp_path, monkeypatch, request, venue):
+    options = getattr(request, "param", {})
+    spec = binance_spec()
+    runtime = await closed_platform_runtime(tmp_path / "runner.sqlite3", spec)
+    uids = BinanceAccountUids(opener=Opener({"uid": UID}))
+    if options.get("read", True):
+        await uids.require(spec, _credential())
+    host = await deployed(monkeypatch, runtime, spec, uids, venue)
     try:
         yield SimpleNamespace(
             host=host,
@@ -231,7 +265,6 @@ async def test_a_moving_account_is_read_once_more_after_five_seconds(binance_hos
     import asyncio
 
     from custos.core import runner_fact_producer
-    from tests.test_binance_opening_inventory import account
 
     binance_host.venue.states = [{"account": account(usdt=str(n))} for n in range(1, 40)]
     now = [1000.0]
@@ -273,3 +306,142 @@ def test_only_the_running_image_may_be_declared_for_binance_openings():
         changed = copy.deepcopy(value)
         change(changed)
         assert _known_qualified_opening_contract(changed) is False
+
+
+class ReleasedAccount:
+    """One signed Binance deployment with its own registry, across host processes."""
+
+    def __init__(self, tmp_path, monkeypatch, venue):
+        self.monkeypatch, self.venue = monkeypatch, venue
+        self.path = tmp_path
+
+    async def start(self):
+        self.spec = binance_spec()
+        self.runtime = await closed_platform_runtime(self.path / "runner.sqlite3", self.spec)
+        receipt = _FactCapabilityReceipt()
+        store = self.runtime.store
+        store._authority_resolver = lambda command: replace(
+            _runner_authority(command),
+            capability_version_id=receipt.capability_version_id,
+            capability_version=receipt.capability_version,
+            capability_manifest_digest=MANIFEST_DIGEST,
+            strategy_id=command.command.strategy_id,
+        )
+        self.registry = PlatformProcessRegistry.initialize(
+            self.path / "authority", host_scope_id=uuid4()
+        )
+        self.registry.register_store(store)
+        self.fence = PlatformExecutionProcessFence(self.registry, store)
+        desired = await store.load_durable_desired_command(
+            self.runtime.verified.command.deployment_instance_id
+        )
+        self.authenticator, self.subject, self.event = local_release(desired)
+        self.event["occurred_at"] = self.event["payload"]["issued_at"] = "2026-11-04T00:00:00Z"
+        self.event["payload"].update(
+            basis_amount="1000.5",
+            currency="USDT",
+            account_identity={
+                "kind": "binance_account",
+                "network": "testnet",
+                "account_uid": UID,
+            },
+        )
+        return self
+
+    async def command_release(self):
+        await self.runtime.store.record_opening_release(
+            self.authenticator,
+            subject=self.subject,
+            signed_envelope=signed(self.subject, self.event),
+        )
+
+    async def host(self):
+        uids = BinanceAccountUids(opener=Opener({"uid": UID}))
+        await uids.require(self.spec, _credential())
+        host = await deployed(
+            self.monkeypatch, self.runtime, self.spec, uids, self.venue, self.fence
+        )
+        return host
+
+    async def cycle(self, host):
+        """One observation of the account, seven seconds after the last."""
+
+        self.venue.now_ns += 7 * 10**9
+        deployment = host.runner_fact_deployments()[0]
+        bundle = await host.runner_fact_opening_bundle(
+            deployment.deployment_instance_id, deployment.currency
+        )
+        await observe_pending_opening_release(
+            deployment,
+            bundle,
+            host=host,
+            state_store=self.runtime.store,
+            authenticator=self.authenticator,
+            manifest=manifest(),
+        )
+        lease = host._platform_process_leases[deployment.deployment_instance_id]
+        return self.runtime.store.load_opening_gate_state_sync(lease.authority, lease)
+
+
+@pytest.fixture
+async def released_account(tmp_path, monkeypatch, venue):
+    subject = await ReleasedAccount(tmp_path, monkeypatch, venue).start()
+    try:
+        yield subject
+    finally:
+        subject.registry.close()
+
+
+async def test_a_release_waits_for_two_captures_and_survives_a_restart_with_a_position(
+    released_account,
+):
+    subject = released_account
+    instance = subject.spec["deployment_instance_id"]
+    await subject.command_release()
+    first = await subject.host()
+    assert await subject.cycle(first) == "awaiting_release"
+    assert await subject.cycle(first) == "released"
+    await first.stop(instance)
+
+    # The position belongs to the account, not to the process that opened it.
+    subject.venue.states = [{"account": account(positions=[("BTCUSDT", "BOTH", "0.01")])}]
+    second = await subject.host()
+    lease = second._platform_process_leases[instance]
+    assert (
+        subject.runtime.store.load_opening_gate_state_sync(lease.authority, lease)
+        == "awaiting_release"
+    )
+    assert await subject.cycle(second) == "released"
+    await second.stop(instance)
+
+
+async def test_a_moving_account_neither_answers_nor_refuses_its_release(released_account):
+    subject = released_account
+    await subject.command_release()
+    host = await subject.host()
+    subject.venue.states = [{"account": account(usdt=str(n))} for n in range(1, 40)]
+    assert await subject.cycle(host) == "awaiting_release"
+    subject.venue.states = [{}]
+    assert await subject.cycle(host) == "awaiting_release"
+    assert await subject.cycle(host) == "released"
+    await host.stop(subject.spec["deployment_instance_id"])
+
+
+async def test_a_replacement_process_must_prove_every_dimension(released_account):
+    subject = released_account
+    instance = subject.spec["deployment_instance_id"]
+    await subject.command_release()
+    first = await subject.host()
+    await subject.cycle(first)
+    assert await subject.cycle(first) == "released"
+    await first.stop(instance)
+    second = await subject.host()
+    # A reading no later than the released one says nothing about the account since.
+    subject.venue.now_ns -= 60 * 10**9
+    assert await subject.cycle(second) == "awaiting_release"
+    subject.venue.now_ns += 60 * 10**9
+    subject.venue.states = [{"account": account(usdt="-1")}]
+    assert await subject.cycle(second) == "awaiting_release"
+    subject.venue.states = [{}]
+    assert await subject.cycle(second) == "released"
+    await second.stop(instance)
