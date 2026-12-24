@@ -22,6 +22,7 @@ from custos_toolkit.signals.types import SignalDirection
 from nautilus_trader.common import LogColor
 from nautilus_trader.model import Bar
 
+from custos_toolkit_nautilus.adapter.coordinators.entry_reservation import unowned_entry_orders
 from custos_toolkit_nautilus.adapter.execution import ExecutionManager
 from custos_toolkit_nautilus.adapter.orders import _CLOSE_INFLIGHT_TIMEOUT_NS
 from custos_toolkit_nautilus.adapter.runtime_types import Indicator, Order
@@ -179,6 +180,17 @@ class SignalExecutionCoordinator:
                 f"[{ctx.pair}] Holding this entry until the previous order's "
                 "answer or cancellation arrives",
                 color=LogColor.YELLOW,
+            )
+            return None
+
+        unowned = unowned_entry_orders(s, ctx)
+        if unowned:
+            s.log.error(
+                f"[{ctx.pair}] Holding this entry: {len(unowned)} entry order(s) from before "
+                "the start can still fill and are not followed "
+                f"({', '.join(str(order.client_order_id) for order in unowned)}); cancel them "
+                "at the venue",
+                color=LogColor.RED,
             )
             return None
 

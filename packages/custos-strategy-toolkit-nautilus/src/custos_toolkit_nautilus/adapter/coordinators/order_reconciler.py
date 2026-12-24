@@ -33,15 +33,20 @@ from nautilus_trader.model import (
 )
 
 from custos_toolkit_nautilus.adapter.coordinators.entry_reservation import (
+    clear_settled_orders,
     release_unfilled_entry,
+    unowned_entry_orders,
 )
 from custos_toolkit_nautilus.adapter.coordinators.rejection_triage import (
     RejectedOrderKind,
     classify_rejected_order,
 )
-from custos_toolkit_nautilus.adapter.coordinators.trade_event_handler import observe_lifecycle
+from custos_toolkit_nautilus.adapter.coordinators.trade_event_handler import (
+    observe_lifecycle,
+    protection_atr,
+)
 from custos_toolkit_nautilus.adapter.orders import STALE_SWEEP_RETRY_COOLDOWN_NS, is_stale_order
-from custos_toolkit_nautilus.adapter.runtime_types import Indicator, Order, Position
+from custos_toolkit_nautilus.adapter.runtime_types import Order, Position
 from custos_toolkit_nautilus.adapter.sltp_mode import SLTPMode
 from custos_toolkit_nautilus.adapter.spot_inventory import read_dust
 from custos_toolkit_nautilus.adapter.strategy_core import (
@@ -143,10 +148,148 @@ class OrderReconciler:
             if s._mode.uses_native_trailing:
                 self.ensure_native_trailing_exists(ctx, position)
 
-        # 5. Strategy-priced stops: every instrument is judged, one with no position too,
+        # 5. Entry orders that still rest. They may fill at any moment from here on.
+        for ctx in s._contexts.values():
+            self._recover_resting_entries(ctx)
+
+        # 6. Strategy-priced stops: every instrument is judged, one with no position too,
         # for what still rests of it
         if s._mode.uses_strategy_stops:
             s._protective_stops.recovery.recover()
+
+    def _recover_resting_entries(self, ctx: PairContext) -> None:
+        """Take up an entry order an earlier run left resting, or say that it cannot be.
+
+        A restart begins with an empty tracker. An entry nobody follows would fill without
+        protection at the fill, and the next signal would send a second one beside it. The
+        newest is followed as if this run had sent it: its fill is protected, and the next
+        entry withdraws it first. The tracker holds one, so with any further one no entry
+        goes out until it is gone (``unowned_entry_orders``); it is not withdrawn here,
+        because the venue's streams are account-wide and it may be another deployment's.
+        """
+        s = self._strategy
+        entries = self._find_resting_entries(ctx)
+        if not entries:
+            return
+        cash_account = read_cash_account(s.cache, ctx.instrument_id, s.log.warning)
+        # Without a readable account a sale of what is held looks like an entry too.
+        adopted = None if cash_account is None else max(entries, key=lambda order: order.ts_init)
+        if adopted is not None:
+            self._adopt_entry(ctx, adopted)
+        unowned = [order for order in entries if order is not adopted]
+        ctx.unowned_entry_order_ids.update(order.client_order_id for order in unowned)
+        for order in unowned:
+            s.log.error(
+                f"[{ctx.pair}] Found an entry order from before the start that cannot be "
+                f"followed: {order.side} {order.leaves_qty} {order.client_order_id}. No new "
+                "entry goes out while it can still fill; cancel it at the venue",
+                color=LogColor.RED,
+            )
+
+    def _find_resting_entries(self, ctx: PairContext) -> list[Order]:
+        """This strategy's live orders that could add exposure: neither what can only reduce,
+        nor a plain order that closes no more than the position held."""
+        s = self._strategy
+        cash_account = read_cash_account(s.cache, ctx.instrument_id, s.log.warning)
+        positions = s.cache.positions_open(instrument_id=ctx.instrument_id)
+        held = Decimal(str(positions[0].quantity)) if positions else Decimal("0")
+        closing_side = (
+            None if not positions else OrderSide.SELL if positions[0].is_long else OrderSide.BUY
+        )
+        slot_stops = set(ctx.protective_slots.tracked_order_ids())
+        return [
+            order
+            for order in (
+                *s.cache.orders_open(instrument_id=ctx.instrument_id),
+                *s.cache.orders_inflight(instrument_id=ctx.instrument_id),
+            )
+            if order.strategy_id == s.strategy_id
+            and order.client_order_id not in slot_stops
+            and not order_only_reduces(
+                order, cash_account=cash_account, strategy_id=s.strategy_id
+            )
+            and not (order.side == closing_side and Decimal(str(order.leaves_qty)) <= held)
+        ]
+
+    def _adopt_entry(self, ctx: PairContext, order: Order) -> None:
+        s = self._strategy
+        positions = s.cache.positions_open(instrument_id=ctx.instrument_id)
+        position = positions[0] if positions else None
+        is_long = order.side == OrderSide.BUY
+        filled = Decimal(str(order.filled_qty))
+        # On the other side of the position the order closes it first: what it filled so far
+        # and what is still held open no exposure of its own.
+        offset = (
+            filled + Decimal(str(position.quantity))
+            if position is not None and position.is_long != is_long
+            else Decimal("0")
+        )
+        ctx.order_tracker.set_entry_order(
+            order.client_order_id,
+            1 if is_long else -1,
+            exposure_offset_quantity=offset,
+            order_quantity=order.quantity,
+        )
+        if filled > 0:
+            # The lots it already opened are the position protected above.
+            ctx.order_tracker.record_entry_fill(filled)
+            if position is None:
+                ctx.order_tracker.rebase_entry_protection()
+        price = getattr(order, "price", None) or getattr(order, "trigger_price", None)
+        if price is None:
+            latest = s.cache.bar(ctx.bar_type)
+            price = None if latest is None else latest.close
+        reference = Decimal("0") if price is None else Decimal(str(price))
+        ctx.position_tracker.set_pending_signal(
+            Signal(
+                direction=(
+                    SignalDirection.ENTER_LONG if is_long else SignalDirection.ENTER_SHORT
+                ),
+                price=reference,
+            ),
+            protection_atr(ctx),
+        )
+        if position is None and reference > 0:
+            ctx.position_tracker.record_entry(reference, Decimal(str(order.leaves_qty)))
+        s.log.warning(
+            f"[{ctx.pair}] Following an entry order from before the start: {order.side} "
+            f"{order.leaves_qty} of {order.quantity} {order.client_order_id}",
+            color=LogColor.YELLOW,
+        )
+
+    def protect_unowned_fill(self, ctx: PairContext, quantity: Decimal) -> None:
+        """An unowned entry filled: cover what it opened now, not at the next bar.
+
+        Strategy-priced slots have accounted the fill already, by what it did to the
+        position."""
+        s = self._strategy
+        unowned_entry_orders(s, ctx)  # lets go of the one that is done
+        positions = s.cache.positions_open(instrument_id=ctx.instrument_id)
+        if not positions or s._mode.uses_strategy_stops or self._holds_dust(ctx, positions[0]):
+            return
+        position = positions[0]
+        s.log.warning(
+            f"[{ctx.pair}] An entry order from before the start filled {quantity}; "
+            f"protecting the position of {position.quantity}",
+            color=LogColor.YELLOW,
+        )
+        if ctx.position_tracker.entry_count == 0:
+            ctx.position_tracker.record_entry(
+                Decimal(str(position.avg_px_open)), Decimal(str(position.quantity))
+            )
+        if s._mode.uses_tick_monitor and ctx.tick_monitor:
+            if ctx.tick_monitor.is_active:
+                ctx.tick_monitor.extend_base(quantity)
+            else:
+                ctx.tick_monitor.init_position(
+                    entry_price=Decimal(str(position.avg_px_open)),
+                    is_long=position.is_long,
+                    quantity=Decimal(str(position.quantity)),
+                )
+        if s._mode.uses_exchange_sl:
+            self.ensure_exchange_sl_exists(ctx, position)
+        if s._mode.uses_native_trailing:
+            self.ensure_native_trailing_exists(ctx, position)
 
     def _holds_dust(self, ctx: PairContext, position: Position) -> bool:
         """Whether the position is dust, said when it is.
@@ -243,7 +386,7 @@ class OrderReconciler:
         # entry state instead would overwrite the context of an entry that is still
         # filling -- and, with a blank ATR, leave an ATR-based stop unpriceable.
         placed = s._sltp_coordinator.submit_stop_loss(
-            ctx, signal, quantity=missing_quantity, atr=self._repair_atr(ctx)
+            ctx, signal, quantity=missing_quantity, atr=protection_atr(ctx)
         )
         if placed is None:
             s.log.error(
@@ -251,23 +394,6 @@ class OrderReconciler:
                 "the position remains unprotected",
                 color=LogColor.RED,
             )
-
-    @staticmethod
-    def _repair_atr(ctx: PairContext) -> Decimal | None:
-        """The ATR a repair may size a stop with.
-
-        An entry still in flight already carries the ATR its protection was planned
-        against; prefer it. Otherwise the live reading is the best available input.
-        None means the data genuinely is not there, which the caller reports rather
-        than passing off as a completed repair.
-        """
-        pending_atr = ctx.position_tracker.pending_entry_atr
-        if pending_atr is not None:
-            return pending_atr
-        indicator = cast(Indicator | None, ctx.indicators.get("atr"))
-        if indicator and indicator.initialized:
-            return Decimal(str(indicator.value))
-        return None
 
     def covered_quantity(self, ctx: PairContext, *, exchange_managed: bool) -> Decimal:
         """What the stops the tracker holds as protection still cover, as the cache has
@@ -650,7 +776,7 @@ class OrderReconciler:
                     self._cancel_all_but_slot_stops(ctx)
                 else:
                     s.cancel_all_orders(ctx.instrument_id)
-                ctx.order_tracker.clear()
+                clear_settled_orders(s, ctx)
                 ctx.order_tracker.set_close_cooldown(now_ns, _CLOSE_REJECT_COOLDOWN_NS)
                 s.log.warning(
                     f"[{ctx.pair}] Close order rejected (logic: {reason}); "

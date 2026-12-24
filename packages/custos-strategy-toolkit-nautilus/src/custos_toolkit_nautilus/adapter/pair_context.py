@@ -9,7 +9,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING
 
 from custos_toolkit.position import PositionTracker
-from nautilus_trader.model import BarType, InstrumentId
+from nautilus_trader.model import BarType, ClientOrderId, InstrumentId
 
 from custos_toolkit_nautilus.adapter.orders import OrderTracker
 from custos_toolkit_nautilus.adapter.protective_slots import ProtectiveSlots
@@ -100,6 +100,10 @@ class PairContext:
     # SL/TP orders back to that signal -- both as an order tag and in
     # strategy._order_signal_map. See adapter/signal_correlation.py.
     active_signal_id: str | None = None
+
+    # Entry orders found resting at the start that this strategy cannot follow: the tracker
+    # holds one. No entry goes out while one of them can still fill.
+    unowned_entry_order_ids: set[ClientOrderId] = field(default_factory=set)
 
     # Stale-order sweep rate guard: client_order_id -> last cancel attempt (ns)
     stale_cancel_attempts: dict[object, int] = field(default_factory=dict)

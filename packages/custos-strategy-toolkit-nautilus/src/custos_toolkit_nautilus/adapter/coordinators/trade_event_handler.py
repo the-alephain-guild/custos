@@ -27,6 +27,8 @@ from nautilus_trader.model import (
     PositionClosed,
 )
 
+from custos_toolkit_nautilus.adapter.runtime_types import Indicator
+
 if TYPE_CHECKING:
     from custos_toolkit_nautilus.adapter.pair_context import PairContext
     from custos_toolkit_nautilus.adapter.trading_strategy import NautilusTradingStrategy
@@ -48,6 +50,24 @@ def observe_lifecycle(strategy: NautilusTradingStrategy, ctx: PairContext) -> No
     ]
     ts_opened = int(positions[0].ts_opened) if len(positions) == 1 else None
     ctx.order_tracker.observe_position(ts_opened, strategy.clock.timestamp_ns())
+
+
+def protection_atr(ctx: PairContext) -> Decimal | None:
+    """The ATR protection may be sized with.
+
+    An entry still in flight already carries the ATR its protection was planned against;
+    prefer it. Otherwise the live reading is the best available input: a repair has no entry
+    of its own, and an entry adopted at a start may have been taken up before the indicator
+    was ready. None means the data genuinely is not there, which the caller reports rather
+    than passing off as a completed repair.
+    """
+    pending_atr = ctx.position_tracker.pending_entry_atr
+    if pending_atr is not None:
+        return pending_atr
+    indicator = cast(Indicator | None, ctx.indicators.get("atr"))
+    if indicator and indicator.initialized:
+        return Decimal(str(indicator.value))
+    return None
 
 
 class TradeEventHandler:
@@ -89,6 +109,11 @@ class TradeEventHandler:
         is_tracked_entry_fill = (
             tracked_entry_id is not None and tracked_entry_id == event.client_order_id
         )
+        if event.client_order_id in ctx.unowned_entry_order_ids:
+            # An entry from before the start that nothing here follows: no signal of this
+            # run belongs to it, but the position it opens is this strategy's to protect.
+            s._reconciler.protect_unowned_fill(ctx, Decimal(str(event.last_qty)))
+            return
         if pending_signal is not None and not is_tracked_entry_fill:
             return
 
@@ -120,7 +145,9 @@ class TradeEventHandler:
 
         if pending_signal is not None and protection_quantity > 0:
             signal = pending_signal
-            entry_atr = ctx.position_tracker.pending_entry_atr
+            entry_atr = protection_atr(ctx)
+            if entry_atr is not None and ctx.position_tracker.pending_entry_atr is None:
+                ctx.position_tracker.set_pending_signal(signal, entry_atr)
 
             positions = s.cache.positions_open(instrument_id=ctx.instrument_id)
             position = positions[0] if positions else None
@@ -206,14 +233,15 @@ class TradeEventHandler:
         # entry continues only when a pending signal exists" is then stated once and
         # carries through to the re-arm below.
         # What outlives this close? Two things can. The entry order may still be at
-        # the venue with more to fill -- reversal is only one way that happens, a
-        # half-filled entry whose half got stopped out is another, and both need the
+        # the venue with more to fill, or on its way there with no answer yet -- reversal
+        # is only one way that happens, a half-filled entry whose half got stopped out is
+        # another, an add sent just before the stop fired a third, and all need the
         # ownership kept or the later fill arrives unowned and unprotected. And on a
         # netting reversal the replacement position is already in the cache, its
         # protection seeded by the fill that opened it.
         entry_order_id = ctx.order_tracker.entry_order_id
         entry_order = s.cache.order(entry_order_id) if entry_order_id is not None else None
-        entry_may_still_fill = entry_order is not None and entry_order.is_open
+        entry_may_still_fill = entry_order is not None and not entry_order.is_closed
         reversal_entry_signal = (
             pending_entry_signal
             if entry_order_id is not None

@@ -88,6 +88,7 @@ from custos_toolkit_nautilus.adapter.coordinators import (
     TradeEventHandler,
     WarmupCoordinator,
 )
+from custos_toolkit_nautilus.adapter.coordinators.entry_reservation import unowned_entry_orders
 from custos_toolkit_nautilus.adapter.coordinators.shutdown_repair import ShutdownRepair, is_dust
 from custos_toolkit_nautilus.adapter.coordinators.trade_event_handler import observe_lifecycle
 from custos_toolkit_nautilus.adapter.filter_manager import FilterManager
@@ -109,7 +110,7 @@ from custos_toolkit_nautilus.adapter.protective_replacement import (
     reduce_only_close_measured,
 )
 from custos_toolkit_nautilus.adapter.protective_slots import POSITION_SLOT, StopDecision
-from custos_toolkit_nautilus.adapter.runtime_types import Position
+from custos_toolkit_nautilus.adapter.runtime_types import Order, Position
 from custos_toolkit_nautilus.adapter.signal_correlation import (
     generate_signal_id,
 )
@@ -1200,6 +1201,13 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         nowhere else once the run is over, so without it no later run in the same process can
         take the directory, and each fails at its start until the process ends."""
         self._checkpoint.close()
+
+    def unowned_entry_orders(self) -> list[Order]:
+        """Entry orders found at the start that this strategy does not follow and that can
+        still fill. The runner holds new exposure and raises an alert while there are any."""
+        return [
+            order for ctx in self._contexts.values() for order in unowned_entry_orders(self, ctx)
+        ]
 
     def _on_bar_risk_hygiene(self, bar: Bar) -> None:
         """Risk hygiene that runs even during soft pause and before warmup.
