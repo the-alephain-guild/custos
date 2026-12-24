@@ -319,6 +319,12 @@ async def _cex_preflight(args: argparse.Namespace) -> int:
                 wallet_movement_count=status.wallet_movement_count,
                 venue_reported_cash_flows_complete=status.venue_reported_cash_flows_complete,
             )
+            if args.connector == "okx_perpetual":
+                covered = status.funding_covered_through
+                record.update(
+                    funding_wallet_covered_through=None if covered is None else covered.isoformat(),
+                    funding_wallet_movement_count=status.funding_movement_count,
+                )
         print(json.dumps(record), flush=True)
 
     try:

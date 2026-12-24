@@ -22,7 +22,11 @@ from custos.core.runner_fact_producer import (
     VenueWalletLedgerWindow,
 )
 from custos.engines.nautilus.cash_inventory import book_mid, cash_inventory, scoped_balances
-from custos.engines.nautilus.cex_recovery import CexTerminalOrder, recovery_credential_digest
+from custos.engines.nautilus.cex_recovery import (
+    CexFundingWindow,
+    CexTerminalOrder,
+    recovery_credential_digest,
+)
 from custos.engines.nautilus.external_target_flat_observation import VenueFlatObservation
 from custos.engines.nautilus.ledger_http import (
     ReadOnlyVenueHttp,
@@ -478,6 +482,35 @@ class OkxVenueLedgerSource:
 
     async def collect_recovery(self, start: datetime, cutoff: datetime) -> VenueLedgerEvidence:
         return await asyncio.to_thread(self._collect, start, cutoff, include_wallet=True)
+
+    async def collect_recovery_funding(self, start: datetime, end: datetime) -> CexFundingWindow:
+        config = rows(
+            (await asyncio.to_thread(self._get_funding_exact, "/api/v5/account/config", {})).data
+        )
+        if len(config) != 1:
+            raise VenueLedgerError("OKX funding account is ambiguous")
+        window = await self.collect_funding_bills(
+            start,
+            end,
+            expected_uid=config[0].get("uid"),
+            expected_main_uid=config[0].get("mainUid"),
+        )
+        movements = []
+        for document in window.raw_bills:
+            row = json.loads(document)
+            if decimal(row["balChg"], "funding bill balance change"):
+                movements.append(
+                    {
+                        "venue_id": row["billId"],
+                        "venue_kind": row["type"],
+                        "currency": row["ccy"],
+                        "amount_delta": row["balChg"],
+                        "occurred_at": timestamp_ms(row["ts"]).isoformat(),
+                    }
+                )
+        return CexFundingWindow(
+            window.source_profile, window.custody_scope, window.content_digest, tuple(movements)
+        )
 
     def _wallet_bill_window(self, start: datetime, end: datetime) -> VenueWalletLedgerWindow:
         config = rows(self._get("/api/v5/account/config", {}))
