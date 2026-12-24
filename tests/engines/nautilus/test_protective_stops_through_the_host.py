@@ -45,6 +45,7 @@ from tests.engines.nautilus.test_runner_safety_execution_boundary import (  # no
     _gate,
     _Store,
 )
+from tests.fixtures.leverage import account_at_the_signed_leverage  # noqa: E402, F401
 from tests.fixtures.simulated_venue_node import SimulatedVenue  # noqa: E402
 from tests.test_nt_trading_node_host import _credential, _spec  # noqa: E402
 from tests.toolkit.test_protective_slots_on_engine import (  # noqa: E402

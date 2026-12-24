@@ -584,6 +584,15 @@ become stricter for every strategy. Read these before upgrading:
   holds new orders back when the engine assumes one (see below). Every release from 0.3.0
   to 0.8.0 is affected. Until the upgrade, watch for an entry the exchange has not
   answered, and stop the strategy and check its orders at the exchange when there is one.
+- **A Binance perpetual starts only at the leverage it was deployed with.** When Binance
+  refuses the leverage the engine sets, the engine logs a warning and goes on, and the
+  account keeps the leverage it had. The runner now reads the leverage of every pair back
+  after the engine has connected and before the strategy starts, on testnet and live, in
+  both lanes. Another leverage ends the start with `leverage_mismatch` before any order,
+  and a signed deployment is quarantined. A leverage that cannot be read ends it with
+  `leverage_unread`, and the start is tried again within the restart limit. Both are
+  reported as a signed runtime log of the component `custos.leverage`. This was tested
+  against a simulated exchange, not yet against Binance.
 - **An entry keeps its protection when the stop fires before the exchange answers it.**
   An add that was unanswered while the stop closed the position used to fill without a
   stop. The same held for an entry still resting when a tick exit or a refused close

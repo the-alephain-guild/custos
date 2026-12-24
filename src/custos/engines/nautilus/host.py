@@ -103,6 +103,13 @@ from custos.engines.nautilus.binance_account_uid import (
     specified_account_uid,
 )
 from custos.engines.nautilus.binance_ledger import BinanceVenueLedgerSource
+from custos.engines.nautilus.binance_leverage_check import (
+    LEVERAGE_MISMATCH,
+    LeverageCheck,
+    LeverageFinding,
+    leverage_reader,
+    needs_leverage_check,
+)
 from custos.engines.nautilus.binance_opening_inventory import (
     BinanceInventoryScope,
     BinanceOpeningAccountInventory,
@@ -844,6 +851,9 @@ class NtTradingNodeHost:
         self._cancel_disciplines: dict[str, CancelDiscipline] = {}
         # What each running node cannot account for among its orders, and the task asking.
         self._order_watches: dict[str, OrderWatch] = {}
+        # What compares the account's leverage with the signed one as the last run started.
+        # It outlives a run that it ended, to say why.
+        self._leverage_checks: dict[str, LeverageCheck] = {}
         self._partition_gates: dict[tuple[str, str], PartitionGate] = {}
         self._safety_clock: Callable[[], float] = time.monotonic
         # deployment_instance_id -> the unpriced dust last signed as a runtime log, so
@@ -1130,6 +1140,51 @@ class NtTradingNodeHost:
         except Exception as exc:  # noqa: BLE001 - the hold and the heartbeat stand without it
             _log.error(
                 "nt_order_attention_fact_failed",
+                deployment_instance_id=deployment_instance_id,
+                error_type=type(exc).__name__,
+            )
+
+    def _report_leverage(self, deployment_instance_id: str, finding: LeverageFinding) -> None:
+        """Say on both logs why the start ended. A fact that fails is said here only."""
+        mismatch = finding.reason_code == LEVERAGE_MISMATCH
+        level = "ERROR" if mismatch else "WARN"
+        read_at = datetime.fromtimestamp(finding.read_at_ms / 1000, UTC)
+        fields = {
+            "instrument": finding.symbol,
+            "signed_leverage": str(finding.signed_leverage),
+            "account_leverage": (
+                None if finding.account_leverage is None else str(finding.account_leverage)
+            ),
+            "read_at": read_at.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+        }
+        (_log.error if mismatch else _log.warning)(
+            f"nt_{finding.reason_code}",
+            deployment_instance_id=deployment_instance_id,
+            detail=finding.detail,
+            **fields,
+        )
+        logs = self._runtime_log()
+        context = self._runner_fact_contexts.get(deployment_instance_id)
+        if logs is None or context is None:
+            return
+        authority = context[0].authority
+        try:
+            logs.emit_sync(
+                authority,
+                level=level,
+                component="custos.leverage",
+                message=finding.reason_code,
+                structured_fields=fields,
+                correlation_id=runner_fact_event_id(
+                    authority.stream_key,
+                    finding.reason_code,
+                    finding.symbol,
+                    str(finding.read_at_ms),
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 - the start ends the same way without it
+            _log.error(
+                "nt_leverage_fact_failed",
                 deployment_instance_id=deployment_instance_id,
                 error_type=type(exc).__name__,
             )
@@ -2033,6 +2088,16 @@ class NtTradingNodeHost:
                 connector=identity.connector,
                 reconciliation=reconciliation,
             )
+            # The last hook on ``on_start``, so that nothing of the strategy runs before it.
+            self._leverage_checks.pop(deployment_instance_id, None)
+            if needs_leverage_check(identity.connector, trading_mode):
+                check = LeverageCheck(
+                    venue.build_binance_futures_leverages(spec),
+                    leverage_reader(spec, credential, self._venue_proxy),
+                    functools.partial(self._report_leverage, deployment_instance_id),
+                )
+                check.install(strategy)
+                self._leverage_checks[deployment_instance_id] = check
         except Exception:
             self._dispose_and_release_node(deployment_instance_id, node)
             raise
@@ -4215,6 +4280,9 @@ class NtTradingNodeHost:
                 raise RuntimeError("engine readiness authority differs from deployed instance")
             runtime = self._active_nodes.get(instance_id)
             if runtime is None:
+                leverage = self._leverage_checks.get(instance_id)
+                if leverage is not None and leverage.failure is not None:
+                    raise leverage.failure
                 raise RuntimeError("engine task exited before readiness")
             checks = await self._readiness_checks(authority, runtime)
             if checks.ready:

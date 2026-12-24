@@ -51,6 +51,7 @@ from tests.fixtures.fake_live_node import (  # noqa: E402
     FakeLiveNode,
     FakeLiveNodeType,
 )
+from tests.fixtures.leverage import account_at_the_signed_leverage  # noqa: E402, F401
 from tests.fixtures.toolkit_identity import release_artifact, running  # noqa: E402
 from tests.test_nt_trading_node_host import (  # noqa: E402
     _Artifact,

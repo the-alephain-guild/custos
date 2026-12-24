@@ -20,6 +20,7 @@ sidebar_position: 6
 | `strategy config ... does not set trading.<key>` | spec 中 `strategy_path` 下的 `config.yaml` | 在该文件中设置 `trading.connector`、`trading.pairs` 和 `trading.leverage`；不会使用内置默认值 |
 | 签名部署以 `strategy_trading_scope_mismatch` 被隔离 | 拒绝信息中策略一侧与部署一侧的 connector、品种和杠杆 | 按策略 release 声明的交易范围创建部署；runner 不会在部署未授权的品种或杠杆上运行策略 |
 | 以 `strategy_trading_scope_undeclared` 或 `signed_strategy_config_overrides_trading` 被隔离 | 策略配置，以及签名的 strategy config | 策略须在配置中声明 `trading`；签名的 strategy config 不得包含 `trading` 段 |
+| 以 `leverage_mismatch` 被隔离，或离线部署显示健康、但出现 `nt_leverage_mismatch` 后没有任何东西在运行 | 该行日志里的交易对和两个倍数，以及它前面引擎日志中的拒绝 | 在 Binance 或部署里改正杠杆，再重新部署；见 [Binance 连接器](/engines/binance#the-leverage-is-read-back-before-a-perpetual-starts) |
 | live 部署以 `runtime_toolkit_differs_from_build`、`runtime_engine_differs_from_build`、`runtime_toolkit_source_build` 或 `build_toolkit_unreadable` 被隔离 | runner 的本地告警 `runtime_toolkit_refused_before_activation`：其中 `build_*` 与 `runtime_*` 字段给出发布物一侧与 runner 镜像一侧的工具包和引擎（签名的隔离记录只带原因）；runner 运行的是否为官方发布镜像 | 用 runner 镜像的工具包与引擎重新发布策略并晋升；这类拒绝不会重试。详见[升级路径](/release-governance/upgrade-paths#live-runner-upgrades) |
 | testnet 或 sandbox 上出现本地告警 `runtime_toolkit_differs` | 告警中的 `mismatches` 与两侧版本；对应的签名[运行日志](/operator-guide/runtime-log-observability)，每次部署一条，runner 重启后的恢复部署会再签一条 | 部署照常运行；上 live 之前，用这个镜像重新发布策略 |
 | 出现本地错误 `runtime_toolkit_differs_fact_failed` | 签该部署的 `runtime_toolkit_differs` 日志时有一次失败；`error_type` 只给出失败的错误类型 | 不必马上处理：runner 会在下一次估值或停止时再签。部署停止时若仍未签上，随后会出现 `runtime_toolkit_differs_unsigned_at_stop` |

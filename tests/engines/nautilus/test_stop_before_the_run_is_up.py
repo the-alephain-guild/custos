@@ -40,6 +40,7 @@ from tests.engines.nautilus.test_stop_when_the_run_ends import (  # noqa: E402
     _Watched,
     _while_closing,
 )
+from tests.fixtures.leverage import account_at_the_signed_leverage  # noqa: E402, F401
 from tests.test_engine_lifecycle import (  # noqa: E402
     _StopBoundaryStore,
     _supervisor,
