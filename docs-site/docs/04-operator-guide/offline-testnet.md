@@ -13,6 +13,12 @@ Use this path to run compatible strategy code against a venue's testnet without 
 4. Provision testnet-only exchange credentials in the local vault. Match tenant and `provenance_ref.credential_id`.
 5. Use a Binance connector supported by your testnet account. For SoDEX, first read its [input limitation](/engines/sodex).
 
+### Binance Demo Trading
+
+On `binance` and `binance_perpetual`, `testnet` means Binance Demo Trading: orders, prices, account events and the runner's own account reads all go to its `demo-` hosts. Create the API key on the Demo Trading site, with trading enabled and withdrawal disabled. A key made on Binance's older spot testnet does not work there, and neither does a production key.
+
+Orders go out over REST. The WebSocket order channel is off, on testnet and live alike.
+
 ## Configure and validate
 
 Start from your strategy's offline spec, which must declare `"spec_version": 2`; `arx-runner deployment schema` prints the version your runner accepts. Set `trading_mode` to `testnet`, remove the `sandbox` object and choose explicit risk limits. The spec does not carry the connector, pairs or leverage: the runner reads them from the `trading` section of `config.yaml` under `strategy_path`, the same values the strategy reads, and refuses a spec that still sets them. Confirm those three suit your testnet account before publishing. `risk_config` accepts only `max_total_notional` and `max_drawdown_pct`; values must be positive decimal strings or integers. Limits apply per deployment.

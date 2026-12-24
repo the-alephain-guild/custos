@@ -18,7 +18,7 @@ sidebar_position: 8
 
 ## 哪里可以移动止损 {#where-a-stop-can-be-moved}
 
-在 testnet 上，单向持仓的 `binance_perpetual` 策略可以收紧已经挂出的止损，前提是 runner 保存了下文所说的止损记录。新止损先挂出，交易所受理后再撤掉旧的，所以有一小段时间两张止损同时挂在交易所。两张都只减仓。这一点是在 Binance U 本位合约的 demo 交易所上实测得出的，它与 testnet 接受同一把 API key，看到的账户也相同。
+在 testnet 上，单向持仓的 `binance_perpetual` 策略可以收紧已经挂出的止损，前提是 runner 保存了下文所说的止损记录。新止损先挂出，交易所受理后再撤掉旧的，所以有一小段时间两张止损同时挂在交易所。两张都只减仓。这一点是在 Binance U 本位合约的 demo 交易所上实测得出的，testnet 部署就在那里交易。
 
 移动止损同样还没有在正式交易所上实测过，而且这个模式目前在 live 上根本不能部署（见上一节）。策略在不支持移动的地方请求移动时，会写一条 `replacing a resting stop is not available on this venue`，止损停在最初挂出的价位。离线 testnet 通道不保存记录，移动请求同样会被拒绝。
 

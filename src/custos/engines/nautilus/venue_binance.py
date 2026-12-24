@@ -6,9 +6,16 @@ NautilusTrader client-config objects. Three execution modes:
   (``SandboxExecutionClientConfig`` + ``SandboxLiveExecClientFactory``), so no
   real orders reach the exchange.
 - testnet: real Binance exec (``BinanceExecutionClientConfig`` with environment
-  TESTNET) against the Binance testnet endpoint, with a testnet data feed.
+  DEMO) against Binance Demo Trading, with a Demo data feed. The mode keeps its
+  name; the older testnet hosts are not used.
 - live: same but environment LIVE against the real exchange; a live exec config
   cannot be built without separation-of-duties approval (>= 2 approvers).
+
+Orders go out over REST in both authenticated modes. The adapter's futures
+WebSocket order channel has no Demo host of its own and falls back to the old
+testnet, so with it on, Demo orders would leave for another exchange than the one
+prices, account events and the ledger come from; live keeps the same path so that
+what is qualified on Demo is what trades.
 
 non-custodial red line 0.1: sandbox does not place credential fields in NT
 config objects; authenticated modes only forward them into local NT configs.
@@ -17,7 +24,7 @@ that way.
 
 Only Binance (spot + USDT-perpetual) is wired here; other venues are rejected
 explicitly. Sandbox data uses the LIVE Binance feed because simulated execution
-needs real prices; testnet uses the testnet feed so instruments match the venue.
+needs real prices; testnet uses the Demo feed so instruments match the venue.
 """
 
 from __future__ import annotations
@@ -84,11 +91,11 @@ CONNECTORS_BY_MODE: dict[str, frozenset[str]] = {
 }
 
 # trading_mode -> the Binance data-feed environment. Sandbox simulates fills
-# locally against real-time LIVE prices; testnet must feed testnet market data
-# so instruments match its exec venue; live feeds live.
+# locally against real-time LIVE prices; testnet must feed Demo market data so
+# instruments match its exec venue; live feeds live.
 _DATA_ENVIRONMENT_BY_MODE: dict[str, BinanceEnvironment] = {
     "sandbox": BinanceEnvironment.LIVE,
-    "testnet": BinanceEnvironment.TESTNET,
+    "testnet": BinanceEnvironment.DEMO,
     "live": BinanceEnvironment.LIVE,
 }
 
@@ -250,9 +257,11 @@ def build_data_client_config(
     deliberately non-functional. Testnet and live retain authenticated data
     clients so their credential failures remain fail-fast.
 
-    Nautilus defaults spot market data to SBE, which requires Ed25519 credentials
-    even for public streams, so an anonymous sandbox client asks for JSON instead.
-    Authenticated modes keep the default.
+    Nautilus defaults spot market data to SBE. That stream requires Ed25519
+    credentials even for public data, so an anonymous sandbox client asks for JSON
+    instead; and it has one host, the production one, whatever the environment, so a
+    testnet client asks for JSON too, which does have a Demo host. Live keeps the
+    default.
     """
     connector = spec["connector"]
     trading_mode = str(spec.get("trading_mode") or "sandbox").lower()
@@ -265,7 +274,9 @@ def build_data_client_config(
         require_supported_key_type(credential)
         api_key = credential["api_key"]
         api_secret = credential["api_secret"]
-        spot_market_data_mode = None
+        spot_market_data_mode = (
+            BinanceSpotMarketDataMode.Json if trading_mode == "testnet" else None
+        )
     return BinanceDataClientConfig(
         api_key=api_key,
         api_secret=api_secret,
@@ -320,6 +331,8 @@ def _build_binance_exec_config(
     Fills are placed on the exchange, so the live credential is forwarded into
     the NT config here (never logged / published). starting_balances is not set:
     real account balances come from the exchange, not a seeded sim wallet.
+
+    ``use_ws_trading`` is off for every environment; see the module docstring.
     """
     connector = spec["connector"]
     exchange_type = _binance_exchange_type(connector)
@@ -340,6 +353,7 @@ def _build_binance_exec_config(
         environment=environment,
         oms_type=_OMS_TYPE_NETTING,
         futures_leverages=futures_leverages,
+        use_ws_trading=False,
         proxy_url=proxy.url if proxy is not None else None,
         instrument_provider=BinanceInstrumentProviderConfig(
             load_all=False,
@@ -351,8 +365,8 @@ def _build_binance_exec_config(
 def build_exec_client_config_testnet(
     spec: dict, credential: dict, *, proxy: VenueProxy | None = None
 ) -> BinanceExecutionClientConfig:
-    """Real Binance exec against the testnet endpoint (test funds)."""
-    return _build_binance_exec_config(spec, credential, BinanceEnvironment.TESTNET, proxy)
+    """Real Binance exec against Binance Demo Trading (virtual funds)."""
+    return _build_binance_exec_config(spec, credential, BinanceEnvironment.DEMO, proxy)
 
 
 def build_exec_client_config_live(

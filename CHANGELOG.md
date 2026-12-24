@@ -151,8 +151,8 @@ become stricter for every strategy. Read these before upgrading:
     with a margin account in one-way mode, in a backtest and on testnet. On live a
     request to move a resting stop is refused, and the stop stays where it was
     first placed.** The testnet entry was measured on 2026-12-22 on Binance's USD-M
-    futures demo exchange, which takes the same API key as the testnet and shows
-    the same account; nothing has been measured on the production exchange yet. On
+    futures demo exchange, where testnet deployments trade; nothing has been
+    measured on the production exchange yet. On
     testnet a move also needs the runner's state root, so the offline lane refuses
     it too.
   - A backtest has to declare itself with `declare_run_environment` before it
@@ -180,6 +180,19 @@ become stricter for every strategy. Read these before upgrading:
 
 ### Changed
 
+- **Breaking: on Binance, `testnet` trades on Binance Demo Trading.** Orders, prices,
+  account events and the runner's account reads all go to the Demo hosts, for spot
+  and futures. Until now futures orders and prices went to the older futures testnet
+  while the runner checked them against the Demo account, and spot used the spot
+  testnet. A spot deployment needs a new API key, made on the Demo Trading site: a
+  spot testnet key is not valid there.
+- **Binance orders go out over REST on testnet and live.** The adapter's WebSocket
+  order channel is off. On futures it has no Demo host and would send Demo orders to
+  the older testnet; live uses the same path, so that a testnet run exercises the
+  path live orders take.
+- **Spot prices on testnet come from the JSON stream.** The adapter's default spot
+  stream has a single host, the production one, and needs an Ed25519 key. Live keeps
+  that default.
 - **Breaking: the state root is checked before a strategy starts on testnet or
   live.** This holds for every strategy built on the new toolkit, whatever its stop
   mode. Each level of

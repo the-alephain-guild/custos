@@ -13,6 +13,12 @@ sidebar_position: 7
 4. 将测试网专用交易凭据写入本地金库，匹配租户和 `provenance_ref.credential_id`。
 5. 选择测试网账户支持的 Binance connector。SoDEX 用户先阅读[输入限制](/engines/sodex)。
 
+### Binance 模拟交易 {#binance-demo-trading}
+
+在 `binance` 与 `binance_perpetual` 上，`testnet` 指 Binance 模拟交易（Demo Trading）：下单、行情、账户事件和 runner 自己的账户读取都走它的 `demo-` 域名。API key 要在模拟交易站点创建，开启交易权限，关闭提现权限。在 Binance 旧现货测试网创建的 key 在这里不能用，正式账户的 key 也不能用。
+
+订单通过 REST 发出。testnet 与 live 都关闭了 WebSocket 下单通道。
+
 ## 配置与校验
 
 从策略的离线 spec 开始，它必须声明 `"spec_version": 2`（`arx-runner deployment schema` 会输出 runner 接受的版本）；将 `trading_mode` 设为 `testnet`，移除 `sandbox` 对象，并设置明确限额。spec 不携带 connector、pairs 和 leverage：runner 从 `strategy_path` 下 `config.yaml` 的 `trading` 段读取这三项，与策略读取的是同一份值；spec 中仍写有这三项时会被拒绝。发布前请确认它们适用于你的测试网账户。`risk_config` 仅接受 `max_total_notional` 和 `max_drawdown_pct`，值为正的十进制字符串或整数，按部署生效。
