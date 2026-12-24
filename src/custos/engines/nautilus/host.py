@@ -71,6 +71,7 @@ from custos.core.runner_fact import (
     RunnerFactEmitter,
     RunnerStateAuthorityError,
     RunnerStateStore,
+    StartEquity,
     _canonical_json_bytes,
     runner_fact_event_id,
     runtime_image_artifact_digest,
@@ -84,6 +85,7 @@ from custos.core.runner_fact_producer import (
     RunnerFactObservationToken,
     RunnerRuntimeLogPort,
     VenueLedgerEvidence,
+    opening_fact_plan,
     strategy_signal_metadata,
 )
 from custos.core.runtime_log_fact import RunnerRuntimeLogEmitter, RuntimeLogRedactor
@@ -2584,6 +2586,27 @@ class NtTradingNodeHost:
             reason_code=reason,
         )
         return InventoryUnavailable(authority, connector, reason)
+
+    def requires_start_equity(self, runtime_spec: Mapping[str, Any]) -> bool:
+        return (
+            self._runner_fact_emitter is not None
+            and runtime_spec.get("connector") == "binance_perpetual"
+            and runtime_spec.get("trading_mode") in {"testnet", "live"}
+        )
+
+    async def observe_start_equity(self, authority: EngineLifecycleAuthority) -> StartEquity:
+        """The ready engine's first equity, for the transaction that records its start."""
+
+        instance = str(authority.deployment_instance_id)
+        context = self._runner_fact_contexts.get(instance)
+        if context is None or self._lifecycle_authorities.get(instance) != authority:
+            raise RuntimeError("the started instance has no signed fact scope")
+        deployment = context[0]
+        bundle = await self.runner_fact_opening_bundle(instance, deployment.currency)
+        plan = opening_fact_plan(deployment.authority, deployment.connector, bundle)
+        if not plan.primary:
+            raise RuntimeError("the started instance has no observable equity")
+        return StartEquity(deployment.authority, plan)
 
     def runner_fact_opening_repeat_wanted(self, deployment_instance_id: str) -> bool:
         """The last opening capture found the account changing and may be taken again soon."""

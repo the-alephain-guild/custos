@@ -1984,3 +1984,89 @@ async def test_a_crash_restart_whose_cleanup_cannot_stop_the_node_ends_supervisi
     assert ended["log_level"] == "error"
     assert ended["reason_code"] == reason
     assert "host cleanup detail" not in str(logs)
+
+
+class _FirstEquityEngine(_RealVenueEngine):
+    """A venue whose start is recorded together with its first equity."""
+
+    def __init__(self, receipts, equities) -> None:
+        super().__init__(receipts)
+        self.equities = list(equities)
+
+    def requires_start_equity(self, runtime_spec) -> bool:
+        return runtime_spec["connector"] == "binance_perpetual"
+
+    async def observe_start_equity(self, authority):
+        self.events.append("observe_equity")
+        equity = self.equities.pop(0)
+        if isinstance(equity, Exception):
+            raise equity
+        return equity
+
+
+@dataclass
+class _HoldingStore(_Store):
+    committed: list[object] = field(default_factory=list)
+
+    def hold_start_facts(self, verified) -> None:
+        self.events.append("hold")
+
+    async def commit_applied_and_enqueue_lifecycle(self, **kwargs):
+        self.committed.append(kwargs.get("start_equity"))
+        await super().commit_applied_and_enqueue_lifecycle(**kwargs)
+
+
+async def _start_live(store, engine, verified):
+    return await _restriction_supervisor(
+        store, engine, _RestrictionCheck(_restrictions("verified"))
+    ).apply(
+        delivery_id="live",
+        verified=verified,
+        runtime_spec=_LIVE_PERPETUAL_SPEC,
+        credential=_SCOPED_CREDENTIAL,
+        artifact=_Artifact(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_first_start_holds_its_facts_and_is_recorded_with_its_equity() -> None:
+    verified = _verified(mode="live")
+    store = _HoldingStore()
+    engine = _FirstEquityEngine(
+        [_ready(verified), _ready(verified)], [RuntimeError("no equity yet"), "equity"]
+    )
+    await _start_live(store, engine, verified)
+    # An engine that is ready but has no equity is a failed attempt like any other.
+    assert engine.events == [
+        "deploy",
+        "wait_ready",
+        "observe_equity",
+        "stop",
+        "deploy",
+        "wait_ready",
+        "observe_equity",
+    ]
+    assert store.events == ["load_state", "hold", "lease", "restart", "lease", "commit_ready"]
+    assert store.committed == ["equity"]
+
+
+@pytest.mark.asyncio
+async def test_a_start_that_never_observes_an_equity_is_refused() -> None:
+    verified = _verified(mode="live")
+    store = _HoldingStore()
+    engine = _FirstEquityEngine([_ready(verified)] * 3, [RuntimeError("no equity")] * 3)
+    with pytest.raises(EngineLifecycleQuarantined):
+        await _start_live(store, engine, verified)
+    assert store.terminal == [("retry_exhausted", "engine_start_failed")]
+    assert engine.events[-1] == "stop"
+
+
+@pytest.mark.asyncio
+async def test_a_recorded_start_recovers_without_holding_its_facts() -> None:
+    verified = _verified(mode="live")
+    store = _HoldingStore(state=_ready_state(verified))
+    engine = _FirstEquityEngine([TimeoutError(), _ready(verified)], [])
+    await _start_live(store, engine, verified)
+    assert "hold" not in store.events
+    assert "observe_equity" not in engine.events
+    assert store.events[-1] == "commit_recovered_ready"

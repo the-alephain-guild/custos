@@ -1131,6 +1131,64 @@ VENUE_EQUITY_INTERVAL_SECS: Final[Mapping[str, float]] = {"binance_perpetual": 2
 VENUE_EQUITY_REPEAT_SECS: Final = 5.0
 
 
+def equity_and_position_facts(
+    authority: RunnerFactAuthority,
+    bundle: OpeningObservationBundle,
+    sample: Any,
+    inventory: Mapping[str, Any],
+) -> tuple[dict[str, Any], ...]:
+    """One observation's equity and positions, at the time and amount of its own sample."""
+
+    if isinstance(sample, RiskSampleUnavailable):
+        return ()
+    if sample.currency != bundle.currency:
+        raise RunnerFactContractError("risk sample currency differs from deployment")
+    return (
+        equity_snapshot(
+            event_id=_scoped_event_id(authority, "equity", sample.source, sample.sample_id),
+            amount=sample.equity,
+            currency=sample.currency,
+            observed_at=sample.observed_at,
+            trading_gate=bundle.trading_gate,
+            account_inventory=inventory,
+        ),
+        position_snapshot(
+            event_id=_scoped_event_id(authority, "positions", sample.source, sample.sample_id),
+            positions=sample.positions,
+            observed_at=sample.observed_at,
+        ),
+    )
+
+
+def opening_fact_plan(
+    authority: RunnerFactAuthority,
+    connector: str,
+    bundle: OpeningObservationBundle,
+    auxiliary: tuple[dict[str, Any], ...] = (),
+) -> ObservabilityFactPlan:
+    """The observation's facts, and the same without an inventory that does not fit."""
+
+    from custos.core.opening_inventory_contract import unavailable_opening_inventory
+
+    return ObservabilityFactPlan.from_facts(
+        equity_and_position_facts(
+            authority, bundle, bundle.native or bundle.independent, bundle.inventory
+        )
+        + auxiliary,
+        (
+            equity_and_position_facts(
+                authority,
+                bundle,
+                bundle.independent,
+                unavailable_opening_inventory(authority, connector, "wire_budget_exceeded"),
+            )
+            + auxiliary
+            if isinstance(bundle.independent, IndependentRiskSample)
+            else None
+        ),
+    )
+
+
 class RunnerFactProductionLoop:
     def __init__(
         self,
@@ -1173,8 +1231,16 @@ class RunnerFactProductionLoop:
                 for instance in set(pending) - active:
                     del pending[instance]
             for deployment in deployments:
+                if self._awaits_start(deployment):
+                    continue
                 await self._observe(deployment, stop, equity=self._equity_is_due(deployment))
             await self._wait_with_repeats(stop)
+
+    def _awaits_start(self, deployment: RunnerFactDeployment) -> bool:
+        """The start itself observes this deployment; until it is recorded nothing else does."""
+
+        awaits = getattr(self._emitter, "awaits_start", None)
+        return callable(awaits) and awaits(deployment.authority)
 
     def _equity_is_due(self, deployment: RunnerFactDeployment) -> bool:
         interval = self._equity_interval(deployment)
@@ -1310,8 +1376,6 @@ class RunnerFactProductionLoop:
                 or bundle.inventory["scope"]["connector"] != deployment.connector
             ):
                 raise RunnerFactObservationRetired("opening bundle differs from its source")
-            from custos.core.opening_inventory_contract import unavailable_opening_inventory
-
             if isinstance(bundle.independent, IndependentRiskSample):
                 try:
                     capital = await self._host.runner_fact_capital_snapshot(
@@ -1333,45 +1397,7 @@ class RunnerFactProductionLoop:
                         error_type=type(exc).__name__,
                     )
 
-            def risk_facts(sample, inventory):
-                if isinstance(sample, RiskSampleUnavailable):
-                    return ()
-                if sample.currency != deployment.currency:
-                    raise RunnerFactContractError("risk sample currency differs from deployment")
-                return (
-                    equity_snapshot(
-                        event_id=_scoped_event_id(
-                            authority, "equity", sample.source, sample.sample_id
-                        ),
-                        amount=sample.equity,
-                        currency=sample.currency,
-                        observed_at=sample.observed_at,
-                        trading_gate=bundle.trading_gate,
-                        account_inventory=inventory,
-                    ),
-                    position_snapshot(
-                        event_id=_scoped_event_id(
-                            authority, "positions", sample.source, sample.sample_id
-                        ),
-                        positions=sample.positions,
-                        observed_at=sample.observed_at,
-                    ),
-                )
-
-            plan = ObservabilityFactPlan.from_facts(
-                risk_facts(bundle.native or bundle.independent, bundle.inventory) + auxiliary,
-                (
-                    risk_facts(
-                        bundle.independent,
-                        unavailable_opening_inventory(
-                            authority, deployment.connector, "wire_budget_exceeded"
-                        ),
-                    )
-                    + auxiliary
-                    if isinstance(bundle.independent, IndependentRiskSample)
-                    else None
-                ),
-            )
+            plan = opening_fact_plan(authority, deployment.connector, bundle, auxiliary)
         except RunnerFactObservationRetired:
             return None
         except Exception as exc:
@@ -1460,6 +1486,8 @@ class RunnerFactProductionLoop:
                 if key in active_keys
             }
             for deployment in active:
+                if self._awaits_start(deployment):
+                    continue
                 key = deployment.authority.stream_key
                 start = self._period_starts.setdefault(key, self._floor_period(now))
                 coverage_from = self._period_coverage_starts.setdefault(

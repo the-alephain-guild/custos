@@ -20,6 +20,7 @@ from custos.core.engine_protocol import (
     EngineLifecycleAuthority,
     EngineNodeCapacity,
     EngineReadyReceipt,
+    EngineStartEquity,
     EngineStopBoundary,
     EngineStopUnprotected,
     EngineTerminalEvent,
@@ -776,6 +777,15 @@ class EngineLifecycleSupervisor:
         restart_count: int,
         recovered_applied: bool = False,
     ) -> EngineReadyReceipt:
+        # Once a start is recorded its instance has reported an equity, and a recovery may
+        # find a position whose fills cannot wait for another one.
+        first_equity = (
+            not recovered_applied
+            and isinstance(self._engine, EngineStartEquity)
+            and self._engine.requires_start_equity(runtime_spec)
+        )
+        if first_equity:
+            self._store.hold_start_facts(verified)
         while True:
             await self._store.record_in_progress_lease(
                 delivery_id=delivery_id,
@@ -788,6 +798,11 @@ class EngineLifecycleSupervisor:
                 handle = await self._engine.deploy(runtime_spec, credential, artifact)
                 receipt = await self._await_ready(authority)
                 self._require_ready_identity(receipt, authority)
+                start_equity = (
+                    {"start_equity": await self._engine.observe_start_equity(authority)}
+                    if first_equity
+                    else {}
+                )
                 # Recording the engine is the last thing that can fail while it is
                 # already running, so it belongs in the same cleanup scope. Outside it,
                 # a failed commit left an engine nobody had a handle for: the retry's
@@ -801,6 +816,7 @@ class EngineLifecycleSupervisor:
                     recovered_applied=recovered_applied,
                     artifact_activation_id=artifact_activation_id,
                     artifact_policy_id=artifact_policy_id,
+                    **start_equity,
                 )
             except EngineDependencyUnavailable as exc:
                 raise EngineLifecycleBlocked(str(exc)) from exc
@@ -898,6 +914,7 @@ class EngineLifecycleSupervisor:
         recovered_applied: bool,
         artifact_activation_id: str,
         artifact_policy_id: str | None,
+        **start_equity: Any,
     ) -> None:
         """Record a started engine. Both exits are the same step, so both are guarded."""
         if recovered_applied:
@@ -916,6 +933,7 @@ class EngineLifecycleSupervisor:
             observed_status="ready",
             artifact_activation_id=artifact_activation_id,
             artifact_policy_id=artifact_policy_id,
+            **start_equity,
         )
 
     async def _quarantine(

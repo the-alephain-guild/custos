@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import json
 from dataclasses import replace
 from decimal import Decimal
 from types import SimpleNamespace
@@ -16,8 +18,10 @@ pytest.importorskip("nautilus_trader")
 from custos.core.engine_protocol import EngineLifecycleAuthority
 from custos.core.platform_process_fence import PlatformProcessRegistry
 from custos.core.runner_fact import (
+    RunnerFactEmitter,
     _canonical_json_bytes,
     binance_opening_inventory_contract,
+    heartbeat,
     runner_fact_capability_shape,
 )
 from custos.core.runner_fact_producer import (
@@ -233,8 +237,6 @@ async def test_a_venue_that_does_not_answer_in_time_keeps_the_risk_facts(binance
 async def test_equity_is_read_every_twenty_seconds_and_the_heartbeat_every_ten(
     binance_host, monkeypatch
 ):
-    import asyncio
-
     from custos.core import runner_fact_producer
 
     now = [1000.0]
@@ -262,8 +264,6 @@ async def test_equity_is_read_every_twenty_seconds_and_the_heartbeat_every_ten(
 
 
 async def test_a_moving_account_is_read_once_more_after_five_seconds(binance_host, monkeypatch):
-    import asyncio
-
     from custos.core import runner_fact_producer
 
     binance_host.venue.states = [{"account": account(usdt=str(n))} for n in range(1, 40)]
@@ -445,3 +445,108 @@ async def test_a_replacement_process_must_prove_every_dimension(released_account
     subject.venue.states = [{}]
     assert await subject.cycle(second) == "released"
     await second.stop(instance)
+
+
+async def test_the_first_equity_precedes_the_start_and_everything_held_behind_it(
+    released_account,
+):
+    subject = released_account
+    outbox, store, verified = (
+        subject.runtime.outbox,
+        subject.runtime.store,
+        subject.runtime.verified,
+    )
+    host = await subject.host()
+    instance = subject.spec["deployment_instance_id"]
+    authority = host.runner_fact_deployments()[0].authority
+    store.hold_start_facts(verified)
+    emitter = RunnerFactEmitter(outbox, store._identity, lambda: None)
+    assert emitter.awaits_start(authority)
+    early = heartbeat(event_id=uuid4(), status="online", observed_at="2026-12-24T01:00:00Z")
+    assert await emitter.emit(authority, [early]) is None
+    assert await outbox.pending() == []
+
+    # The loop leaves an instance alone until its start is recorded.
+    loop, captured = production_loop(host)
+    captured.awaits_start = emitter.awaits_start
+    stop = asyncio.Event()
+
+    async def end(_stop, _seconds):
+        stop.set()
+
+    loop._wait = end
+    await loop.run_observability(stop)
+    assert captured.emissions == []
+
+    lifecycle = host._lifecycle_authorities[instance]
+    assert host.requires_start_equity(subject.spec)
+    with pytest.raises(Exception, match="requires its own first equity"):
+        await commit_start(store, verified, None)
+    assert await outbox.pending() == [] and emitter.awaits_start(authority)
+
+    await commit_start(store, verified, await host.observe_start_equity(lifecycle))
+    batches = [json.loads(row.payload) for row in await outbox.pending()]
+    assert [[fact["kind"] for fact in batch["facts"]] for batch in batches] == [
+        ["equity_snapshot", "position_snapshot"],
+        ["RunnerDeploymentLifecycleFact.v1"],
+        ["heartbeat"],
+    ]
+    assert [batch["source_seq_start"] for batch in batches] == [1, 3, 4]
+    assert batches[2]["facts"][0]["event_id"] == str(early["event_id"])
+    assert not emitter.awaits_start(authority)
+    await host.stop(instance)
+
+
+async def commit_start(store, verified, start_equity):
+    return await store.commit_applied_and_enqueue_lifecycle(
+        delivery_id="start",
+        verified=verified,
+        engine_handle="engine",
+        observed_status="ready",
+        start_equity=start_equity,
+    )
+
+
+async def test_a_refused_start_is_said_before_what_was_held_and_carries_no_equity(
+    released_account,
+):
+    subject = released_account
+    outbox, store, verified = (
+        subject.runtime.outbox,
+        subject.runtime.store,
+        subject.runtime.verified,
+    )
+    store.hold_start_facts(verified)
+    emitter = RunnerFactEmitter(outbox, store._identity, lambda: None)
+    authority = store._authority_resolver(verified)
+    held = heartbeat(event_id=uuid4(), status="degraded", observed_at="2026-12-24T01:00:00Z")
+    await emitter.emit(authority, [held])
+    await store.commit_verified_command_outcome_and_enqueue_fact(
+        delivery_id="start",
+        verified=verified,
+        outcome="retry_exhausted",
+        reason_code="engine_start_failed",
+        engine_handle=None,
+        observed_status="quarantined",
+        lifecycle_state="stopped",
+    )
+    kinds = [
+        fact["kind"] for row in await outbox.pending() for fact in json.loads(row.payload)["facts"]
+    ]
+    assert kinds == ["RunnerDeploymentLifecycleFact.v1", "heartbeat"]
+
+
+async def test_a_capture_after_the_emission_time_is_never_signed(released_account, monkeypatch):
+    from custos.core import runner_fact
+
+    subject = released_account
+    store, verified = subject.runtime.store, subject.runtime.verified
+    host = await subject.host()
+    instance = subject.spec["deployment_instance_id"]
+    store.hold_start_facts(verified)
+    equity_now = await host.observe_start_equity(host._lifecycle_authorities[instance])
+    monkeypatch.setattr(runner_fact, "_utc_now", lambda: "2026-12-24T01:00:00Z")
+    with pytest.raises(Exception, match="follows the batch emission"):
+        await commit_start(store, verified, equity_now)
+    assert await subject.runtime.outbox.pending() == []
+    await host.stop(instance)
