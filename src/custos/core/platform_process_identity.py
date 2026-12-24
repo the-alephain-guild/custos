@@ -101,6 +101,32 @@ PLANNED_RESTART_DDL = """
       CHECK ((outcome IS NULL) = (ended_at_ns IS NULL))
     )
 """
+# The end of the last ledger period a deployment reported.
+LEDGER_PERIOD_TABLE = "runner_ledger_period"
+LEDGER_PERIOD_DDL = """
+    CREATE TABLE IF NOT EXISTS runner_ledger_period (
+      deployment_instance_id TEXT PRIMARY KEY,
+      generation INTEGER NOT NULL CHECK (generation > 0),
+      reported_through TEXT NOT NULL,
+      recorded_at_ns INTEGER NOT NULL
+    )
+"""
+# The wallet balance a deployment was last matched at, one row for each settled currency.
+WALLET_BALANCE_TABLE = "runner_wallet_balance"
+WALLET_BALANCE_DDL = """
+    CREATE TABLE IF NOT EXISTS runner_wallet_balance (
+      deployment_instance_id TEXT NOT NULL,
+      currency TEXT NOT NULL,
+      account TEXT NOT NULL,
+      since_ms INTEGER NOT NULL CHECK (since_ms >= 0),
+      balance TEXT NOT NULL,
+      asked_ms INTEGER NOT NULL CHECK (asked_ms >= 0),
+      answered_ms INTEGER NOT NULL CHECK (answered_ms >= asked_ms),
+      counted TEXT NOT NULL,
+      recorded_at_ns INTEGER NOT NULL,
+      PRIMARY KEY (deployment_instance_id, currency)
+    )
+"""
 # Tables added to the runner state after the opening extensions, by DDL, oldest release
 # first. A store written before one of them existed is upgraded in place by creating it.
 RUNNER_STATE_EXTENSION_STEPS = (
@@ -109,6 +135,8 @@ RUNNER_STATE_EXTENSION_STEPS = (
         ENGINE_STRATEGY_TABLE: ENGINE_STRATEGY_DDL,
         REDUCE_ONLY_TABLE: REDUCE_ONLY_DDL,
         PLANNED_RESTART_TABLE: PLANNED_RESTART_DDL,
+        LEDGER_PERIOD_TABLE: LEDGER_PERIOD_DDL,
+        WALLET_BALANCE_TABLE: WALLET_BALANCE_DDL,
     },
 )
 RUNNER_STATE_EXTENSION_DDL = {

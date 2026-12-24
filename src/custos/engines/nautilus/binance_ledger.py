@@ -10,7 +10,7 @@ import json
 import time
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -20,13 +20,18 @@ from uuid import UUID
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 
+from custos.core.ledger_progress import WalletTrail
+from custos.core.platform_process_identity import specified_binance_uid
 from custos.core.runner_fact import SUPPORTED_CURRENCIES
 from custos.core.runner_fact_producer import VenueLedgerEvidence, VenueWalletLedgerWindow
 from custos.core.venue_proxy import VenueProxy
+from custos.core.wallet_watch import WalletObservation
+from custos.engines.nautilus.binance_cash_ledger import collect_cash_movements, observe_wallet
+from custos.engines.nautilus.binance_income_window import read_income
 from custos.engines.nautilus.cash_inventory import book_mid, cash_inventory, scoped_balances
 from custos.engines.nautilus.cex_recovery import CexTerminalOrder, recovery_credential_digest
 from custos.engines.nautilus.external_target_flat_observation import VenueFlatObservation
-from custos.engines.nautilus.ledger_http import USER_AGENT, venue_opener
+from custos.engines.nautilus.ledger_http import USER_AGENT, VenueLedgerError, venue_opener
 from custos.engines.nautilus.order_watch import VenueOrderStanding
 
 _SPOT_LIVE = "https://api.binance.com"
@@ -110,6 +115,8 @@ class BinanceVenueLedgerSource:
         "_currencies",
         "_settlement_currencies",
         "_used_weight",
+        "_account",
+        "_load_wallet_trail",
     )
 
     def __init__(
@@ -151,6 +158,15 @@ class BinanceVenueLedgerSource:
         self._symbols = tuple(base + quote for base, quote in self._pairs)
         self._currencies = frozenset(currency for pair in self._pairs for currency in pair)
         self._settlement_currencies = frozenset(quote for _base, quote in self._pairs)
+        # The account's own UID names it in everything reported of it. A specification from
+        # before it carried one is reported without a name and without cash flows.
+        self._account: str | None = None
+        if self._futures:
+            try:
+                self._account = str(specified_binance_uid(spec))
+            except ValueError:
+                pass
+        self._load_wallet_trail: Callable[[str], WalletTrail | None] | None = None
         unsupported = self._currencies - SUPPORTED_CURRENCIES
         if unsupported:
             raise BinanceVenueLedgerError(
@@ -162,6 +178,68 @@ class BinanceVenueLedgerSource:
 
     async def collect_recovery(self, start: datetime, cutoff: datetime) -> VenueLedgerEvidence:
         return await asyncio.to_thread(self._collect, start, cutoff, include_wallet=True)
+
+    def follow_wallet(self, load: Callable[[str], WalletTrail | None]) -> bool:
+        """Account for cash flows from where ``load`` says the balance was last matched.
+
+        Says whether this source can. Until it is called no cash flow is reported."""
+        self._load_wallet_trail = load if self._account is not None else None
+        return self._load_wallet_trail is not None
+
+    async def observe_wallet(self) -> WalletObservation | None:
+        """The balance now against the income since it was last matched; None if not followed."""
+        load, account = self._load_wallet_trail, self._account
+        if load is None or account is None:
+            return None
+
+        def observe() -> WalletObservation:
+            kept = load(account)
+            return observe_wallet(self, None if kept is None else kept.trail)
+
+        return await asyncio.to_thread(observe)
+
+    @property
+    def wallet_account(self) -> str | None:
+        return self._account
+
+    @property
+    def wallet_symbols(self) -> frozenset[str]:
+        return frozenset(self._symbols)
+
+    @property
+    def wallet_currencies(self) -> frozenset[str]:
+        return self._settlement_currencies
+
+    @property
+    def wallet_mode(self) -> str:
+        return self.recovery_mode
+
+    def read_wallet_balances(self) -> dict[str, str]:
+        return self._wallet_balances(self._signed_get("/fapi/v3/account", {}))
+
+    def read_income(self, from_ms: int, to_ms: int) -> list[dict[str, Any]]:
+        return self._income_history(from_ms, to_ms)
+
+    # Both histories are on the spot host, and Demo has neither.
+    def read_own_transfers(self, query: Mapping[str, Any]) -> dict[str, Any]:
+        answer = self._transfer_history("/sapi/v1/asset/transfer", query)
+        if not isinstance(answer, dict):
+            raise VenueLedgerError("Binance wallet transfers are malformed")
+        return answer
+
+    def read_sub_account_transfers(self, query: Mapping[str, Any]) -> list[dict[str, Any]]:
+        answer = self._transfer_history("/sapi/v1/sub-account/transfer/subUserHistory", query)
+        if not isinstance(answer, list) or not all(isinstance(row, dict) for row in answer):
+            raise VenueLedgerError("Binance sub-account transfers are malformed")
+        return answer
+
+    def _transfer_history(self, path: str, query: Mapping[str, Any]) -> Any:
+        if self.recovery_mode != "live":
+            raise VenueLedgerError("Binance Demo offers no transfer history")
+        try:
+            return self._signed_request(_SPOT_LIVE, path, query)
+        except BinanceVenueLedgerError as exc:
+            raise VenueLedgerError(str(exc)) from exc
 
     async def observe_flat(self, *, connector: str, pair: str) -> VenueFlatObservation:
         if (
@@ -327,6 +405,12 @@ class BinanceVenueLedgerSource:
     ) -> VenueLedgerEvidence:
         coverage_from = coverage_from.astimezone(UTC)
         closed_at = closed_at.astimezone(UTC)
+        # Loaded first: the balance read below has to be the later one.
+        kept = (
+            self._load_wallet_trail(self._account)
+            if self._load_wallet_trail is not None and self._account is not None
+            else None
+        )
         collection_started_ms = self._server_time_ms()
         observed_through = datetime.fromtimestamp(collection_started_ms / 1000, UTC)
         if observed_through < closed_at:
@@ -342,13 +426,11 @@ class BinanceVenueLedgerSource:
         trades: list[dict[str, Any]] = []
         for symbol in self._symbols:
             trades.extend(self._trade_history(symbol, coverage_from, closed_at))
-        incomes = self._income_history(coverage_from, closed_at) if self._futures else []
         balances, positions = self._account_rows(
             account,
             futures_positions=futures_positions,
         )
         fills, fees = self._trade_rows(trades)
-        fees.extend(self._income_fee_rows(incomes))
         inventory = None
         if not self._futures:
             if len(self._settlement_currencies) != 1:
@@ -364,7 +446,29 @@ class BinanceVenueLedgerSource:
                 next(iter(self._settlement_currencies)),
                 prices,
             )
+        # What the snapshot says it observed through is fixed before the income is read,
+        # and the income is read up to it, past the close: a transfer in between belongs to
+        # this snapshot's span. The rows reported by period stop at the close.
         observed_ms = self._server_time_ms()
+        first_ms = int(coverage_from.timestamp() * 1000)
+        last_ms = self._closed_interval_end_ms(closed_at)
+        cash = None
+        observed_income: Sequence[Mapping[str, Any]] = ()
+        if self._load_wallet_trail is not None and not include_wallet:
+            try:
+                cash = collect_cash_movements(
+                    self,
+                    None if kept is None else kept.trail,
+                    from_ms=first_ms,
+                    observed_ms=observed_ms,
+                )
+            except VenueLedgerError as exc:
+                raise BinanceVenueLedgerError(str(exc)) from exc
+            observed_income = cash.income
+        elif self._futures:
+            observed_income = self._income_history(first_ms, observed_ms)
+        incomes = [row for row in observed_income if first_ms <= int(row["time"]) <= last_ms]
+        fees.extend(self._income_fee_rows(incomes))
         observed_through = datetime.fromtimestamp(observed_ms / 1000, UTC)
         venue_wallet_balances = (
             self._wallet_balances(account)
@@ -381,7 +485,7 @@ class BinanceVenueLedgerSource:
             "observed_ms": observed_ms,
             "symbols": list(self._symbols),
             "trade_ids": sorted((str(row.get("symbol")), str(row.get("id"))) for row in trades),
-            "income_ids": sorted(str(row.get("tranId")) for row in incomes),
+            "income_ids": sorted(str(row.get("tranId")) for row in observed_income),
         }
         watermark = hashlib.sha256(self._canonical(source_state)).hexdigest()
         wallet = None
@@ -405,9 +509,9 @@ class BinanceVenueLedgerSource:
                 "positions_complete": True,
                 "fills_complete": True,
                 "fees_complete": True,
-                # Transfer and deposit history is not collected yet, so the
-                # snapshot must not claim its cash flows are complete.
-                "cash_flows_complete": False,
+                # Only a wallet that is followed can claim it: without the balance to
+                # compare with, nothing shows that a movement is missing.
+                "cash_flows_complete": cash is not None and cash.complete,
             },
             balances=balances,
             positions=positions,
@@ -421,6 +525,12 @@ class BinanceVenueLedgerSource:
             valuation_positions=valuation_positions,
             cash_inventory=inventory,
             wallet_ledger=wallet,
+            sub_account=self._account,
+            valuation_sub_account=self._account,
+            cash_flows=() if cash is None else cash.cash_flows,
+            wallet_trail=None if cash is None else cash.wallet,
+            cash_flows_may_settle=cash is not None and cash.may_settle,
+            unexplained_rows=() if cash is None else cash.unexplained,
         )
 
     def _wallet_income_rows(self, incomes: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
@@ -512,39 +622,14 @@ class BinanceVenueLedgerSource:
             raise BinanceVenueLedgerError(f"Binance history has an invalid {field}")
         return int(text)
 
-    def _income_history(self, coverage_from: datetime, closed_at: datetime) -> list[dict[str, Any]]:
-        start_ms = int(coverage_from.timestamp() * 1000)
-        end_ms = self._closed_interval_end_ms(closed_at)
-        unique: dict[tuple[str, int], dict[str, Any]] = {}
-        for page_number in range(1, 4097):
-            page = self._expect_list(
-                self._signed_get(
-                    "/fapi/v1/income",
-                    {
-                        "startTime": start_ms,
-                        "endTime": end_ms,
-                        "page": page_number,
-                        "limit": _PAGE_SIZE,
-                    },
-                )
-            )
-            if len(page) > _PAGE_SIZE:
-                raise BinanceVenueLedgerError("Binance income history exceeded its page size")
-            previous_count = len(unique)
-            for row in page:
-                timestamp = self._history_integer(row.get("time"), "income time")
-                if not start_ms <= timestamp <= end_ms:
-                    raise BinanceVenueLedgerError("Binance income escaped the time window")
-                kind = self._required(row.get("incomeType"), "income type")
-                key = (kind, self._history_integer(row.get("tranId"), "income id"))
-                if key in unique and unique[key] != row:
-                    raise BinanceVenueLedgerError("Binance income changed within one collection")
-                unique[key] = row
-            if len(page) < _PAGE_SIZE:
-                return list(unique.values())
-            if len(unique) == previous_count:
-                raise BinanceVenueLedgerError("Binance income pagination did not advance")
-        raise BinanceVenueLedgerError("Binance income pagination exceeded 4096 pages")
+    def _income_history(self, from_ms: int, to_ms: int) -> list[dict[str, Any]]:
+        def page(query: Mapping[str, int]) -> list[dict[str, Any]]:
+            return self._expect_list(self._signed_get("/fapi/v1/income", query))
+
+        try:
+            return [dict(row) for row in read_income(page, from_ms, to_ms)]
+        except VenueLedgerError as exc:
+            raise BinanceVenueLedgerError(str(exc)) from exc
 
     def _account_rows(
         self,
@@ -568,7 +653,7 @@ class BinanceVenueLedgerSource:
                 balances.append(
                     {
                         "wallet_type": self._wallet_type,
-                        "sub_account": None,
+                        "sub_account": self._account,
                         "asset": asset,
                         "currency": asset,
                         "total": self._decimal(row.get("marginBalance"), "marginBalance"),
@@ -772,12 +857,15 @@ class BinanceVenueLedgerSource:
         return self._request_json(f"{self._base_url}{path}", headers={})
 
     def _signed_get(self, path: str, parameters: Mapping[str, Any]) -> Any:
+        return self._signed_request(self._base_url, path, parameters)
+
+    def _signed_request(self, base_url: str, path: str, parameters: Mapping[str, Any]) -> Any:
         params = dict(parameters)
         params["recvWindow"] = 5000
         params["timestamp"] = int(time.time() * 1000)
         encoded = urllib.parse.urlencode(params)
         signature = self._sign(encoded.encode("ascii"))
-        url = f"{self._base_url}{path}?{encoded}&signature={urllib.parse.quote(signature, safe='')}"
+        url = f"{base_url}{path}?{encoded}&signature={urllib.parse.quote(signature, safe='')}"
         return self._request_json(url, headers={"X-MBX-APIKEY": self._api_key})
 
     def _sign(self, payload: bytes) -> str:

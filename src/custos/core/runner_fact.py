@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 from uuid import UUID, uuid4, uuid5
 
 if TYPE_CHECKING:
+    from custos.core.ledger_progress import WalletTrail
     from custos.core.local_runtime_state import RuntimeStoreIdentity
     from custos.core.okx_ledger_binding import OkxLedgerAccountBinding, OkxLedgerObservationOwner
     from custos.core.platform_process_fence import PlatformProcessLease
@@ -3293,6 +3294,10 @@ class _HeldStartFacts:
     facts: tuple[Mapping[str, Any], ...]
 
 
+# Writes the runner's own state next to a group of facts, inside the group's transaction.
+GroupRecord = Callable[[sqlite3.Connection], None]
+
+
 class RunnerFactOutbox:
     """SQLite-backed sequence allocator, event deduper, and durable outbox."""
 
@@ -4188,15 +4193,20 @@ class RunnerFactOutbox:
         authority: RunnerFactAuthority,
         identity: RunnerFactIdentity,
         batches: Sequence[Sequence[Mapping[str, Any]]],
+        record: GroupRecord | None = None,
     ) -> tuple[UUID, ...]:
-        """Persist a complete observation atomically, including its retry identity."""
-        return await asyncio.to_thread(self._enqueue_group, authority, identity, batches)
+        """Persist a complete observation atomically, including its retry identity.
+
+        ``record`` writes what the runner keeps of the observation, in the same transaction.
+        """
+        return await asyncio.to_thread(self._enqueue_group, authority, identity, batches, record)
 
     def _enqueue_group(
         self,
         authority: RunnerFactAuthority,
         identity: RunnerFactIdentity,
         batches: Sequence[Sequence[Mapping[str, Any]]],
+        record: GroupRecord | None = None,
     ) -> tuple[UUID, ...]:
         if not batches or any(not batch for batch in batches):
             raise RunnerFactContractError("atomic group requires nonempty batches")
@@ -4211,6 +4221,8 @@ class RunnerFactOutbox:
                 connection, authority, identity, batches, group_id, digest
             )
             if ids:
+                if record is not None:
+                    record(connection)
                 connection.commit()
             else:
                 connection.rollback()
@@ -4263,14 +4275,18 @@ class RunnerFactOutbox:
         authority: RunnerFactAuthority,
         identity: RunnerFactIdentity,
         capture: FrozenLedgerCapture,
+        record: GroupRecord | None = None,
     ) -> tuple[UUID, ...]:
-        return await asyncio.to_thread(self._enqueue_ledger_group, authority, identity, capture)
+        return await asyncio.to_thread(
+            self._enqueue_ledger_group, authority, identity, capture, record
+        )
 
     def _enqueue_ledger_group(
         self,
         authority: RunnerFactAuthority,
         identity: RunnerFactIdentity,
         capture: FrozenLedgerCapture,
+        record: GroupRecord | None = None,
     ) -> tuple[UUID, ...]:
         if not isinstance(capture, FrozenLedgerCapture):
             raise RunnerFactContractError("ledger group requires a frozen owner capture")
@@ -4287,6 +4303,8 @@ class RunnerFactOutbox:
                 ids = self._enqueue_group_rows(
                     connection, capture.authority, identity, batches, group_id, capture.facts_digest
                 )
+                if ids and record is not None:
+                    record(connection)
                 final = owner._store.require_ledger_context_on(
                     connection, outbox=self, opened_storage=opened, authority=owner._authority
                 )
@@ -6235,6 +6253,36 @@ class RunnerStateStore:
             observation,
             observation_owner,
         )
+
+    async def load_reported_through(
+        self, deployment_instance_id: UUID, generation: int
+    ) -> datetime | None:
+        """The end of the last ledger period this generation reported, or None."""
+        from custos.core.ledger_progress import load_reported_through
+
+        def load() -> datetime | None:
+            with self._outbox.scoped_connection(instance=deployment_instance_id) as connection:
+                return load_reported_through(connection, deployment_instance_id, generation)
+
+        return await asyncio.to_thread(load)
+
+    def load_wallet_trail_sync(
+        self, deployment_instance_id: UUID, account: str
+    ) -> WalletTrail | None:
+        """Where this deployment's wallet balance was last matched, for the same account."""
+        from custos.core.ledger_progress import load_wallet_trail
+
+        with self._outbox.scoped_connection(instance=deployment_instance_id) as connection:
+            return load_wallet_trail(connection, deployment_instance_id, account)
+
+    def advance_wallet_trail_sync(self, deployment_instance_id: UUID, wallet: WalletTrail) -> bool:
+        """Keep a newly matched balance. A reading older than the kept one changes nothing."""
+        from custos.core.ledger_progress import advance_wallet_trail
+
+        with self._outbox.scoped_connection(
+            instance=deployment_instance_id, write=True
+        ) as connection:
+            return advance_wallet_trail(connection, deployment_instance_id, wallet)
 
     def load_reduce_only_sync(self, deployment_instance_id: UUID) -> ReduceOnly | None:
         """Why this deployment may only reduce its position now, or None."""
@@ -12072,18 +12120,22 @@ class RunnerFactEmitter:
         )
 
     async def emit_ledger_group(
-        self, authority: RunnerFactAuthority, capture: FrozenLedgerCapture
+        self,
+        authority: RunnerFactAuthority,
+        capture: FrozenLedgerCapture,
+        record: GroupRecord | None = None,
     ) -> tuple[UUID, ...]:
         self._authority_guard()
-        return await self._outbox.enqueue_ledger_group(authority, self._identity, capture)
+        return await self._outbox.enqueue_ledger_group(authority, self._identity, capture, record)
 
     async def emit_group(
         self,
         authority: RunnerFactAuthority,
         batches: Sequence[Sequence[Mapping[str, Any]]],
+        record: GroupRecord | None = None,
     ) -> tuple[UUID, ...]:
         self._authority_guard()
-        return await self._outbox.enqueue_group(authority, self._identity, batches)
+        return await self._outbox.enqueue_group(authority, self._identity, batches, record)
 
     def emit_sync(
         self,
