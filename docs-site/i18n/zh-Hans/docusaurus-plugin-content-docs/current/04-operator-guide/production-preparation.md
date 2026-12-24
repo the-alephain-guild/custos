@@ -21,7 +21,7 @@ runner 发布的每个能力版本都声明它实际运行的环境：镜像摘�
 
 不设置该变量时，runner 声明的是开发运行时，没有镜像摘要，也没有源码版本。开发运行时可以跑 sandbox，但 ARX 永远不会把它上面的测试网运行算作实盘晋升的依据。测试网验收请在准备上线的发布镜像上进行。
 
-签名通道只在能力回执声明的运行时与当前运行的一致时才会启动。更换镜像或引擎之后，要在新的运行环境里重新发布能力，再重启 runner；在此之前它会拒绝启动。配置了实盘批准时，能力还必须声明被批准的镜像与源码版本。
+签名通道只在能力回执声明的运行时与当前运行的一致时才会启动。更换镜像或引擎之后，要在新的运行环境里重新发布能力，再重启 runner；在此之前它会拒绝启动。实盘还要求能力声明被批准的镜像与源码版本，否则实盘保持关闭。
 
 ## 运行环境批准 {#runtime-approval}
 
@@ -33,17 +33,67 @@ runner 发布的每个能力版本都声明它实际运行的环境：镜像摘�
 
 撤单仍要求当前部署控制权有效。新的停止或暂停指令会使旧运行代次不能继续发送操作。准备阶段关闭时，不要依赖自动减仓保护去平掉遗留持仓。测试网和生产升级仍须等待放行协议、账户证据以及重启验收完成。
 
-签名 daemon 要求同时提供以下输入：
+实盘要求七项输入齐全。每一项都由环境变量给出；前五项在 `start` 上也有参数，参数优先于变量。
 
-| 输入 | 用途 |
+| 环境变量 | 参数 | 用途 |
+|---|---|---|
+| `CUSTOS_RUNTIME_PROMOTION_RECEIPT` | `--runtime-promotion-receipt` | 选定运行版本的签名批准文件，内含两份验收 |
+| `CUSTOS_RUNTIME_PROMOTION_BUNDLE` | `--runtime-promotion-bundle` | 该文件的签名及验证材料 |
+| `CUSTOS_RUNTIME_SIGSTORE_TRUSTED_ROOT` | `--runtime-sigstore-trusted-root` | 运维方配置的可信验证根 |
+| `CUSTOS_RUNTIME_ADMISSION_IMAGE_DIGEST` | `--runtime-image-digest` | 部署配置选定的精确镜像摘要 |
+| `CUSTOS_RUNTIME_ADMISSION_SOURCE_REVISION` | `--runtime-source-revision` | 镜像记录的源码版本 |
+| `CUSTOS_RUNTIME_REVOCATION_LIST` | 无 | 最新的签名撤销清单 |
+| `CUSTOS_RUNTIME_REVOCATION_BUNDLE` | 无 | 该清单的签名及验证材料 |
+
+`CUSTOS_RUNTIME_IMAGE_DIGEST` 说明 runner 自己是哪个镜像，不会代替被批准的摘要。
+
+runner 还需要 `--production-state-root`：它把接受过的撤销清单的最大序号记在其中的 `runtime-admission/revocation-sequence.json`，并拒绝更旧的清单。
+
+使用发布方提供的验证根，不能让待验证文件自行指定信任来源。文件以只读方式挂载，并让容器用户可读。读取方式决定了两条要求：
+
+- 每一项都是普通文件，符号链接会被拒绝。
+- runner 运行期间会重新读取撤销清单。要挂载清单所在的**目录**，不要只挂载单个文件；替换时把新文件改名放进目录，先放验证材料，再放清单。单独挂载的文件会一直显示旧内容。
+
+#### 启动时的结论
+
+`start` 在读取任何密钥之前，向标准错误写一行：`custos-runtime-admission-v1` 加一个 JSON 对象，含 `outcome`（`accepted`、`refused` 或 `absent`）、`reason_code` 和到期时间。已发布的能力声明了另一个镜像，或承诺的内容与批准的不同时，会再写一行，其中 `"stage":"binding"`。
+
+只要结论不是 `accepted`，就只关闭实盘：runner 照常启动，sandbox 与测试网照常运行，实盘命令被拒绝。没有给出输入、缺少文件、文件被修改、签名方不符或镜像不同，都是如此。只服务实盘的 runner 此时会报告未就绪。
+
+启动时没有通过的批准，要重启 runner 才会重新判定。
+
+#### 运行期间
+
+| 情形 | 批准或清单已过期，或清单读不到 | 清单点名了这个运行版本 |
+|---|---|---|
+| 正在运行的实盘部署 | 继续运行 | 继续运行，并报告 `runtime_admission_revoked`：请自行停止它 |
+| 部署崩溃，runner 重启它 | 照常重启 | 不再启动，进入隔离 |
+| runner 自身重启之后 | 拒绝 | 拒绝 |
+| 新部署或新一代部署 | 拒绝 | 拒绝 |
+
+第一行有一个例外：正在运行的部署收到新一代命令而被拒绝时，会先按它的停机策略停止正在运行的一代，之后不再启动。停机策略为 `preserve` 时，持仓留在交易所，没有人看管。所以批准或清单无效时，不要下发新一代。
+
+这样被拒绝的部署会进入隔离，原因是 `live_admission_refused:<code>`。它不会再被重试，文件补好之后也不会：需要重新部署。只要有清单点名了这个运行版本，撤销就一直有效，清单过期之后也一样。
+
+所以，没有有效文件就重启 runner，会让实盘部署停在原地，持仓也没有人看管。请保持文件有效，每次计划内重启之前都先检查。
+
+- **每天：** 替换撤销清单，它的有效期是 72 小时。
+- **批准到期之前：** 在挂载目录里替换批准文件和它的验证材料。不需要重启，下一次启动就会用到。
+- **查看现状：** `arx-runner health --json` 会显示批准何时到期，以及现在重启是否会被拒绝，见[就绪与健康](/operator-guide/readiness-health#runtime-approval)。
+
+runner 每五分钟按启动时的标准判定一次挂载的文件，并把下列事件写进日志，同时为正在运行的实盘部署签名上报：
+
+| 事件 | 处理 |
 |---|---|
-| `--runtime-promotion-receipt` | 选定运行版本的签名批准文件 |
-| `--runtime-promotion-bundle` | 该文件的签名及验证材料 |
-| `--runtime-sigstore-trusted-root` | 运维方配置的可信验证根 |
-| `--runtime-image-digest` | 部署配置选定的精确镜像摘要 |
-| `--runtime-source-revision` | 镜像记录的源码版本 |
+| `runtime_promotion_receipt_expiring` | 剩余不足 72 小时：替换批准文件 |
+| `runtime_revocation_list_expiring` | 剩余不足 24 小时：替换清单 |
+| `runtime_admission_mounted_refused` | 现在重启会关闭实盘，原因见 `reason_code` |
+| `runtime_admission_revoked` | 这个运行版本已被撤销：停止它的实盘部署 |
+| `runtime_revocation_stale_hit` | 挂载的清单比 runner 已知的旧，并且点名了这个运行版本：挂载最新的清单 |
+| `runtime_revocation_check_unavailable` | 清单读不到，崩溃的部署仍被重启了 |
+| `revocation_state_write_failed` | 清单序号没能保存：重启之前检查状态根目录 |
 
-不提供批准材料时，live 保持关闭。输入不全、文件被修改、签名方不符合要求或镜像与源码版本不匹配，都会导致启动失败。使用发布方提供的验证根，不能让待验证文件自行指定信任来源。
+启动时出现 `revocation_state_unreadable`，说明序号文件已损坏。不要删除它：没有这个文件，旧清单就会被接受。把内容写成 `{"schema_version":1,"sequence":N}`，`N` 取最新发布的清单序号，再重启。runner 运行期间会自己修复这个文件。
 
 仅在准备好的签名配置中选择 `--enabled-mode live`。该参数用于选择传输会话，不会跳过批准验证。每次部署仍须通过签名晋升证据、策略产物和有效风险策略检查。运行环境批准也不代表整个生产系统已经通过验收。
 

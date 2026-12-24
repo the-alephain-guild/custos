@@ -55,9 +55,9 @@ Custos 目前还不能自行导出这份材料。请向部署管理员索取每�
 
 读取 BOM 之前先核对摘要；摘要不符，或缺少工具包与引擎记录的 BOM，都报告为不可读。`testnet_qualification` 只作提示：检查会说明它是否就是目标镜像与引擎。已经在运行的实例在 runner 重启时不会重新晋升，但为新镜像重新发布的策略会，那时它的 testnet 资格必须在目标镜像上取得。
 
-其余五个参数是目标镜像的运行环境批准材料，与 `start` 开启 live 时要求的输入相同（见[生产准备](/operator-guide/production-preparation#runtime-approval)）。只有它们通过验证、并且批准的正是 `--runtime-image-digest` 指定的镜像，检查才可能通过。
+其余参数是目标镜像的运行环境批准材料，即 `start` 开启 live 所需的七项输入，加上同一个 `--production-state-root`（见[生产准备](/operator-guide/production-preparation#runtime-approval)）。只有用这些输入启动 `--runtime-image-digest` 指定的镜像会开启 live，检查才可能通过。状态根目录只读取，不写入。
 
-输出为每个实例一行 JSON，最后一行是总体结果。实例行包括 `deployment_instance_id`、`state`（`consistent`、`differs`、`runtime_source_build` 或 `build_unreadable`）、`mismatches`、`refusal_reason`（live 会给出的拒绝原因，或 `null`）、构建侧工具包摘要前缀（`build_toolkit_manifest`）与引擎版本（`build_engine_version`）、镜像的工具包版本与引擎版本（`runtime_engine_version`），以及 `qualification_image_is_target` 与 `qualification_engine_is_target`（材料没有资格信息时为 `null`）。总体行包括 `overall`（`pass` 或 `fail`）、`instances`、`not_consistent`、`image_admitted`、`admission_error`、`target_image_digest`，以及镜像的工具包与引擎版本。诊断信息（例如镜像的工具包身份为何不可信）写到标准错误。
+输出为每个实例一行 JSON，最后一行是总体结果。实例行包括 `deployment_instance_id`、`state`（`consistent`、`differs`、`runtime_source_build` 或 `build_unreadable`）、`mismatches`、`refusal_reason`（live 会给出的拒绝原因，或 `null`）、构建侧工具包摘要前缀（`build_toolkit_manifest`）与引擎版本（`build_engine_version`）、镜像的工具包版本与引擎版本（`runtime_engine_version`），以及 `qualification_image_is_target` 与 `qualification_engine_is_target`（材料没有资格信息时为 `null`）。总体行包括 `overall`（`pass` 或 `fail`）、`instances`、`not_consistent`、`image_admitted`、`admission_error`（拒绝的原因码，或 `null`）、`target_image_digest`，以及镜像的工具包与引擎版本。诊断信息（例如镜像的工具包身份为何不可信）写到标准错误。
 
 | 退出码 | 含义 |
 |---|---|
@@ -564,6 +564,9 @@ Custos 目前还不能自行导出这份材料。请向部署管理员索取每�
 | `--runtime-promotion-receipt` | 必填 | — | — |
 | `--runtime-promotion-bundle` | 必填 | — | — |
 | `--runtime-sigstore-trusted-root` | 必填 | — | — |
+| `--runtime-revocation-list` | 必填 | — | — |
+| `--runtime-revocation-bundle` | 必填 | — | — |
+| `--production-state-root` | 必填 | — | — |
 
 ### vault
 
