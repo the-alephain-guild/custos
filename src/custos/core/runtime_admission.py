@@ -19,7 +19,7 @@ import re
 import sys
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -29,7 +29,7 @@ from custos.artifacts.sigstore_verifier import (
     _read_stable_regular_file,
     _trusted_root_from_bytes,
 )
-from custos.contracts.runtime_admission_inputs import InputError, RevocationList
+from custos.contracts.runtime_admission_inputs import RECEIPT_KINDS, InputError, RevocationList
 from custos.core.log import get_logger
 from custos.core.runtime_identity import (
     NOT_ADMITTED,
@@ -352,18 +352,11 @@ def _trusted_root(path: Path) -> bytes:
 
 def _promotion(inputs: AdmissionInputs, root: bytes, known: dict[str, Any]) -> Any:
     """The promotion of exactly this image, running on what it was accepted for."""
-    digest, revision = str(inputs.image_digest), str(inputs.source_revision)
-    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
-        raise InputError("image_digest_malformed")
+    digest, revision = _image_digest(inputs), str(inputs.source_revision)
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise InputError("source_revision_malformed")
     known["candidate_digest"], known["source_revision"] = digest, revision
-    try:
-        file = _read_stable_regular_file(RUNTIME_SOURCE_REVISION_FILE, "image source revision")
-        running = file.decode("ascii").strip()
-    except Exception as error:
-        raise InputError("running_revision_unavailable") from error
-    if running != revision:
+    if _running_revision() != revision:
         raise InputError("running_revision_mismatch")
 
     raw = read_input(Path(inputs.promotion_receipt), "input_missing_promotion_receipt")  # type: ignore[arg-type]
@@ -387,6 +380,21 @@ def _promotion(inputs: AdmissionInputs, root: bytes, known: dict[str, Any]) -> A
     if _platform() not in accepted_for["platforms"]:
         raise InputError("platform_not_admitted")
     return promotion
+
+
+def _image_digest(inputs: AdmissionInputs) -> str:
+    digest = str(inputs.image_digest)
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        raise InputError("image_digest_malformed")
+    return digest
+
+
+def _running_revision() -> str:
+    try:
+        file = _read_stable_regular_file(RUNTIME_SOURCE_REVISION_FILE, "image source revision")
+        return file.decode("ascii").strip()
+    except Exception as error:
+        raise InputError("running_revision_unavailable") from error
 
 
 def _platform() -> str | None:
@@ -455,3 +463,124 @@ def preflight(
         if expires_at is None or expires_at - now <= margin:
             return decision.refuse(code)
     return decision
+
+
+@dataclass(frozen=True, slots=True)
+class ListCheck:
+    """What a host has to know about a revocation list before it replaces the mounted one."""
+
+    outcome: Literal["usable", "revoked", "unusable"]
+    reason_code: str | None
+    checked_at: datetime
+    listing: RevocationList | None = None
+    high_water: int | None = None
+    # What the entries were compared with: up to five identifiers, in the order of the reasons.
+    subject: Mapping[str, str] = field(default_factory=dict)
+    # Why the receipts could not be compared. The list itself is judged all the same.
+    promotion_issue: str | None = None
+
+    def report(self) -> dict[str, Any]:
+        """The members of the start's own line, where both have one. No path, no document."""
+        listing = self.listing
+        return {
+            "schema_version": 1,
+            "check": "revocation_list",
+            "outcome": self.outcome,
+            "reason_code": self.reason_code,
+            "reason_class": reason_class(self.reason_code),
+            "revocation_sequence": listing.sequence if listing else None,
+            "revocation_issued_at": utc_text(listing.issued_at if listing else None),
+            "revocation_expires_at": utc_text(listing.expires_at if listing else None),
+            "highest_seen_sequence": self.high_water,
+            "candidate_digest": self.subject.get("candidate_digest"),
+            "source_revision": self.subject.get("source_revision"),
+            "checked_against": list(self.subject),
+            "promotion_issue": self.promotion_issue,
+            "checked_at": utc_text(self.checked_at),
+        }
+
+
+def check_revocation_list(
+    inputs: AdmissionInputs,
+    state_root: Path,
+    *,
+    now: datetime | None = None,
+    pause: Callable[[float], None] = time.sleep,
+) -> ListCheck:
+    """Judge a list as the runner of this image would, before it is put in place.
+
+    Nothing is written, so the number of the list counts only once a runner has read it. The
+    two promotion files are optional: without them the receipts cannot be compared.
+    """
+    now = now or datetime.now(UTC)
+    found: dict[str, Any] = {}
+    try:
+        outcome, code = _judge_list(inputs, Path(state_root), now, pause, found)
+    except InputError as error:
+        outcome, code = "unusable", error.code
+    except Exception as error:  # noqa: BLE001 - the host has to get an answer, and keep its list
+        _log.error("revocation_list_check_failed", error_type=type(error).__name__)
+        outcome, code = "unusable", "admission_internal_error"
+    return ListCheck(outcome, code, now, **found)
+
+
+def _judge_list(
+    inputs: AdmissionInputs,
+    state_root: Path,
+    now: datetime,
+    pause: Callable[[float], None],
+    found: dict[str, Any],
+) -> tuple[Any, str | None]:
+    needed = ("sigstore_trusted_root", "image_digest", "revocation_list", "revocation_bundle")
+    for name in needed:
+        if name in inputs.missing:
+            raise InputError(f"input_missing_{name}")
+    subject = {
+        "candidate_digest": _image_digest(inputs),
+        "source_revision": _running_revision(),
+    }
+    found["subject"] = subject
+    root = _trusted_root(Path(inputs.sigstore_trusted_root))  # type: ignore[arg-type]
+    reading = look_at_list(
+        Path(inputs.revocation_list),  # type: ignore[arg-type]
+        Path(inputs.revocation_bundle),  # type: ignore[arg-type]
+        root,
+        pause,
+    )
+    if reading.listing is None:
+        issue = reading.issue
+        raise InputError("admission_internal_error" if issue == VERIFIER_ERROR else str(issue))
+    listing = found["listing"] = reading.listing
+    # A runner makes its state root at the first start. Here a missing one is a wrong mount.
+    if not state_root.is_dir():
+        raise InputError(UNREADABLE)
+    high_water = found["high_water"] = read_high_water(state_root / STATE_FILE)
+    if listing.sequence < high_water:
+        raise InputError(ROLLBACK)
+    try:
+        found["subject"] = subject | _receipts(inputs, root, subject["source_revision"])
+    except InputError as error:
+        found["promotion_issue"] = error.code
+    except Exception as error:  # noqa: BLE001 - a fault of the receipts is none of the list
+        _log.error("revocation_list_receipts_unreadable", error_type=type(error).__name__)
+        found["promotion_issue"] = "admission_internal_error"
+    # As at a start: a revocation comes first, also when the list has expired.
+    for kind, value in found["subject"].items():
+        if (kind, value) in listing.entries:
+            return "revoked", f"revoked_{kind}"
+    issue = listing.current_issue(now=now, high_water=high_water)
+    return ("unusable", issue) if issue else ("usable", None)
+
+
+def _receipts(inputs: AdmissionInputs, root: bytes, revision: str) -> dict[str, str]:
+    """The three receipts of this image's promotion, or none when no promotion was given."""
+    given = [name for name in ("promotion_receipt", "promotion_bundle") if getattr(inputs, name)]
+    if not given:
+        return {}
+    if len(given) == 1:
+        (missing,) = {"promotion_receipt", "promotion_bundle"} - set(given)
+        raise InputError(f"input_missing_{missing}")
+    known: dict[str, Any] = {}
+    _promotion(replace(inputs, source_revision=revision), root, known)
+    subject = _subject(known)
+    return {kind: subject[kind] for kind in RECEIPT_KINDS}
