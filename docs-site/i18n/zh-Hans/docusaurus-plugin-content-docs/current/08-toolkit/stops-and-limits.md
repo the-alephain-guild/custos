@@ -66,3 +66,19 @@ sidebar_position: 3
 | 没有写，也没有写 `atr.multiplier` | 涨 4%。启动日志写 `fixed(4.0%, risk.trade.take_profit.method is not set)` |
 
 写了不存在的方式，策略不会启动。没有 ATR 时（例如启动时接手的持仓，指标还在预热），ATR 止盈等有了 ATR 再算。做空时，价格在入场价下方。
+
+## 重启之后的现货账户
+
+现货交易所只报余额，不报持仓。重启之后，账户里原有的币在引擎里没有对应的持仓，会带来两件事。
+
+**上一次运行留下的止损不撤，** 只要账户里的币还够下一张卖单。日志里提示一次 `earlier_spot_stop_kept`。出场、`emergency_close()` 和运行结束时也不撤它；出场和 `emergency_close()` 只卖引擎显示的那笔持仓。停机设成平仓时，账户里有引擎不认识的币该怎么办，由 runner 决定：它可以什么都不卖、止损全留，叫人处理。`emergency_close()` 会用 `emergency_close_leaves_coins` 写明还剩多少；属于这个策略的，请手工卖出。`strategy.earlier_spot_stops()` 列出这些止损。
+
+**引擎可能显示一笔并不存在的空仓。** 卖出引擎不认识的币时，它会记成开了空仓。现货账户没有空仓，也不欠任何东西。这时策略会：
+
+- 不买入这个交易对，也不为这笔空仓挂止损和止盈；
+- 留着已挂的卖出止损，撤掉自己挂着的买单；
+- 在这个交易对上不开新仓，并记录 `false_spot_short`，发现时一次，之后每小时一次。
+
+`strategy.false_spot_shorts()` 列出它们。解除的办法：停掉策略，到交易所核对账户，剩下的币手工卖掉或留着，再启动策略。
+
+直接基于 `NautilusStrategyCore` 的策略可能按账户余额计算，卖出之后再买入是正常操作。对它只拦平仓：`close_position`、`close_all_positions`、`close_all_positions_with_fallback` 和 `emergency_close` 不会买入。

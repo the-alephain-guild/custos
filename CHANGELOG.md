@@ -605,6 +605,23 @@ become stricter for every strategy. Read these before upgrading:
   without waiting for a bar. This includes 0.8.0. **The position is without a stop at the
   exchange for as long as a cancel and a market order take.** A stop moved to break-even on a
   spot account waits for the old one to be gone in the same way. Perpetuals are not affected.
+- **On a spot account, a stop from before a restart stays.** After a restart the engine has no
+  position for the coins a spot account holds. The toolkit took the stop an earlier run had left
+  for one that covers nothing and cancelled it after about half a minute, and the coins had no
+  stop. It now stays as long as the account holds enough of the coin to sell. Exits,
+  `emergency_close()` and the end of a run leave it too. `emergency_close()` sells the position
+  the engine shows and logs what else the account holds.
+- **On a spot account, nothing is bought to close a short that is not there.** When such a stop
+  filled, or the coins were sold by hand, the engine showed a short, and the toolkit treated it
+  as real. It could rest a buy stop above the price, buy in `emergency_close()` and in the
+  runner's containment, and add the size of the short to the next entry. Now it buys nothing
+  for it, opens nothing on that instrument and logs `false_spot_short` until somebody has
+  looked at the account and started the strategy again. A strategy built on
+  `NautilusStrategyCore` alone keeps its own buys; only its closes no longer buy.
+  Both include 0.8.0, and perpetuals are not affected. **Until you upgrade,** do not restart a
+  spot strategy while it holds coins: close the position first. If you did, stop the strategy
+  as soon as such a stop fills, cancel its open buy orders, and close by hand at the exchange,
+  not with an emergency close.
 - **An entry is not sent a second time while the exchange has not answered the first.**
   A strategy built on the toolkit that entered while flat sent the same entry again on
   every signal until the exchange answered: two orders when the answer came after one

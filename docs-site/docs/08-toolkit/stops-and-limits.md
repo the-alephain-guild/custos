@@ -66,3 +66,19 @@ In `tick` and `hybrid` mode the strategy watches the price itself and closes at 
 | Not set, and no `atr.multiplier` either | At 4%. The start logs `fixed(4.0%, risk.trade.take_profit.method is not set)` |
 
 A method that does not exist refuses the start. Without an ATR, as for a position found at a start while the indicator warms up, an ATR take-profit waits until there is one. For a short the prices are below the entry.
+
+## A spot account after a restart
+
+A spot exchange reports balances, not positions. After a restart the engine has no position for coins the account already holds, and two things follow.
+
+**A stop an earlier run left stays** as long as the account holds enough of the coin for an order to sell. The log names it once, `earlier_spot_stop_kept`. Exits, `emergency_close()` and the end of a run leave it as well. Exits and `emergency_close()` sell the position the engine shows, and no more. When the runner is set to close positions as it stops a strategy, it decides about such an account itself: it may sell nothing, leave every stop and ask for a person. `emergency_close()` logs `emergency_close_leaves_coins` with what is left; sell by hand what belongs to the strategy. `strategy.earlier_spot_stops()` lists those stops.
+
+**The engine may show a short that is not there.** It books the sale of coins it had no position for as one that opens a short. A spot account has none, and nothing is owed. The strategy then:
+
+- buys nothing on that instrument, and places no stop and no take-profit for that short,
+- keeps the sell stops that rest, and cancels its own resting buys,
+- opens nothing on that instrument and logs `false_spot_short`, at once and every hour.
+
+`strategy.false_spot_shorts()` lists them. To end it: stop the strategy, look at the account, sell or keep by hand what is left, and start the strategy again.
+
+A strategy built on `NautilusStrategyCore` alone may count by the account's balance, where buying after a sale is ordinary work. For it only the closes are held: `close_position`, `close_all_positions`, `close_all_positions_with_fallback` and `emergency_close` do not buy.
