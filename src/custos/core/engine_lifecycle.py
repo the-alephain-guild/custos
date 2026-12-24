@@ -431,6 +431,9 @@ class EngineLifecycleSupervisor:
         # its process, so one that is absent at a stop and was never started here
         # ended when an earlier process did.
         self._started_here: set[str] = set()
+        # Instances this process has counted a restart of. What it counts afterwards are
+        # the ends it sees itself; a command delivered again is not one of them.
+        self._counted_here: set[str] = set()
         # instance -> (generation, fingerprint) of the replacement whose apply last
         # stopped the instance's earlier generation in this process.
         self._replaced_earlier: dict[str, tuple[int, str]] = {}
@@ -478,11 +481,20 @@ class EngineLifecycleSupervisor:
                 # has meanwhile expired: nothing here stops a deployment that runs.
                 self._require_ready_identity(receipt, authority)
                 return receipt
+        # A record left at degraded says that the runner ended before the engine it was
+        # starting again was up. Uncounted, a start that ends the process each time, and a
+        # container that starts the process each time, would go on without an end.
+        instance = str(authority.deployment_instance_id)
+        ended_while_restarting = (
+            recovered_applied
+            and state.observed_status == "degraded"
+            and instance not in self._counted_here
+        )
         # From here on something is stopped, counted, read with the key or started.
         await self._require_live_admission(verified, entry)
         await self._refuse_replacing_a_released_generation(verified, runtime_spec)
-        if was_ready:
-            await self._engine.stop(str(authority.deployment_instance_id))
+        if was_ready or ended_while_restarting:
+            await self._engine.stop(instance)
             restart_count = await self._record_restart(
                 delivery_id=delivery_id,
                 verified=verified,
@@ -1204,12 +1216,14 @@ class EngineLifecycleSupervisor:
         verified: Any,
         reason_code: str,
     ) -> int:
-        return await self._store.record_engine_restart(
+        count = await self._store.record_engine_restart(
             delivery_id=delivery_id,
             verified=verified,
             reason_code=reason_code,
             lease_until_ns=self._lease_deadline_ns(),
         )
+        self._counted_here.add(str(verified.command.deployment_instance_id))
+        return count
 
     async def _await_ready(self, authority: EngineLifecycleAuthority) -> EngineReadyReceipt:
         return await asyncio.wait_for(

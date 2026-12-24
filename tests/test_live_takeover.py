@@ -19,6 +19,7 @@ from custos.core.engine_lifecycle import (
     LiveTakeoverRefused,
     LiveTakeoverUnavailable,
 )
+from custos.core.engine_protocol import EngineDependencyUnavailable
 from custos.core.runner_command_intake import CommandDeliveryPolicy
 from custos.core.runner_command_runtime import RunnerCommandRuntimeStatus
 from tests import test_runner_replacement_failure_modes as replacement
@@ -181,6 +182,51 @@ async def test_the_released_generation_comes_back_after_a_crash_and_a_restart(li
     await live.finish()
 
 
+@pytest.mark.asyncio
+async def test_a_runner_that_ends_during_every_takeover_runs_out_of_restarts(live: Live) -> None:
+    await live.run_first()
+    released(live, 1)
+    for _ in range(2):
+        await runner_ends_while_taking_over(live)
+        assert "deploy" in live.engine.events
+        assert live.row()["quarantine_reason"] is None
+    assert live.restarts == ["engine_missing_after_restart"]
+    await live.restart_runner()
+    settles(live)
+    await live.recover()
+    assert "deploy" not in live.engine.events
+    assert live.row()["quarantine_reason"] == "restart_budget_exhausted:process_recovery"
+    await live.finish()
+
+
+@pytest.mark.asyncio
+async def test_a_restart_is_counted_once_however_often_it_is_tried(live: Live) -> None:
+    await live.run_first()
+    released(live, 1)
+    await runner_ends_while_taking_over(live)
+    await live.restart_runner()
+    settles(live)
+    asked: list[object] = []
+
+    async def key_reading(*_asked: Any) -> None:
+        # After the restart is counted, and before anything is started.
+        asked.append(None)
+        if len(asked) < 4:
+            raise EngineDependencyUnavailable("venue_unavailable")
+
+    live.supervisor._require_venue_credential_restrictions = key_reading
+    # The command is tried again by the recovery itself.
+    live.coordinator._recovery_retry_delay = lambda _command, _error, tries: (
+        0.0 if tries < 5 else None
+    )
+    await live.recover()
+    assert len(asked) == 4
+    assert live.engine.events[-1] == "deploy"
+    assert live.restarts == ["engine_missing_after_restart"]
+    assert live.row()["quarantine_reason"] is None
+    await live.finish()
+
+
 async def start_again(live: Live, path: str, takeover: Takeover | None) -> None:
     """The released generation comes back: after its engine crashed, or with a new runner."""
     if path == "runner":
@@ -188,6 +234,30 @@ async def start_again(live: Live, path: str, takeover: Takeover | None) -> None:
     live.keys_read = 0
     live.supervisor._position_takeover = takeover
     await (live.recover() if path == "runner" else live.crash())
+
+
+async def runner_ends_while_taking_over(live: Live) -> None:
+    """A new runner comes as far as comparing the running engine, and is killed there."""
+    await live.restart_runner()
+    takeover = settles(live)
+    reached = asyncio.Event()
+
+    async def confirm(**_running: Any) -> None:
+        reached.set()
+        await asyncio.Event().wait()
+
+    takeover.confirm = confirm  # type: ignore[method-assign]
+    live.coordinator.schedule_recovery(live.first)
+    done = asyncio.create_task(live.coordinator.recoveries_settled())
+    waits = asyncio.create_task(reached.wait())
+    await asyncio.wait({done, waits}, return_when=asyncio.FIRST_COMPLETED, timeout=5)
+    waits.cancel()
+    # Killed: whatever the ending process would still write is not written.
+    write = live.store._outbox._connect
+    live.store._outbox._connect = lambda: (_ for _ in ()).throw(OSError("killed"))
+    await live.coordinator.close_recoveries()
+    live.store._outbox._connect = write
+    await asyncio.gather(done, return_exceptions=True)
 
 
 async def reaches(done: Any) -> None:
