@@ -297,8 +297,9 @@ class RunnerRuntimeLogEmitter:
         correlation_id: UUID | str,
         causation_id: UUID | str | None = None,
     ) -> UUID | None:
-        fact = self._fact(
+        fact = runtime_log_fact(
             authority,
+            redactor=self._redactor,
             level=level,
             component=component,
             message=message,
@@ -321,8 +322,9 @@ class RunnerRuntimeLogEmitter:
     ) -> UUID | None:
         """Commit a structured log from a synchronous engine event callback."""
 
-        fact = self._fact(
+        fact = runtime_log_fact(
             authority,
+            redactor=self._redactor,
             level=level,
             component=component,
             message=message,
@@ -334,65 +336,65 @@ class RunnerRuntimeLogEmitter:
 
     def compose(self, authority: RunnerFactAuthority, **event: Any) -> dict[str, Any]:
         """The fact :meth:`emit_sync` would commit, for a caller with its own transaction."""
-        return self._fact(authority, causation_id=None, **event)
+        return runtime_log_fact(authority, redactor=self._redactor, **event)
 
-    def _fact(
-        self,
-        authority: RunnerFactAuthority,
-        *,
-        level: str,
-        component: str,
-        message: str,
-        structured_fields: Mapping[str, Any],
-        correlation_id: UUID | str,
-        causation_id: UUID | str | None,
-    ) -> dict[str, Any]:
-        normalized_level = level.upper()
-        if normalized_level not in _LEVELS:
-            raise RuntimeLogFactError("runtime log level must be DEBUG, INFO, WARN, or ERROR")
-        if not _COMPONENT.fullmatch(component):
-            raise RuntimeLogFactError("runtime log component is invalid")
-        correlation = _required_uuid(correlation_id, "correlation_id")
-        causation = (
-            _required_uuid(causation_id, "causation_id") if causation_id is not None else None
-        )
-        safe_message = self._redactor.message(message)
-        safe_fields = self._redactor.fields(structured_fields)
-        identity_material = json.dumps(
-            {
-                "level": normalized_level,
-                "component": component,
-                "message": safe_message,
-                "structured_fields": safe_fields,
-                "correlation_id": str(correlation),
-                "causation_id": str(causation) if causation is not None else None,
-            },
-            ensure_ascii=False,
-            allow_nan=False,
-            separators=(",", ":"),
-            sort_keys=True,
-        ).encode("utf-8")
-        return {
-            "kind": RUNTIME_LOG_KIND,
-            "event_id": str(
-                runner_fact_event_id(
-                    "runtime_log",
-                    authority.tenant_id,
-                    authority.trading_mode,
-                    authority.runner_id,
-                    authority.deployment_instance_id,
-                    correlation,
-                    hashlib.sha256(identity_material).hexdigest(),
-                )
-            ),
-            "occurred_at": _now_rfc3339_nanos(),
+
+def runtime_log_fact(
+    authority: RunnerFactAuthority,
+    *,
+    redactor: RuntimeLogRedactor,
+    level: str,
+    component: str,
+    message: str,
+    structured_fields: Mapping[str, Any],
+    correlation_id: UUID | str,
+    causation_id: UUID | str | None = None,
+) -> dict[str, Any]:
+    """One runtime log event as the fact the runner signs."""
+    normalized_level = level.upper()
+    if normalized_level not in _LEVELS:
+        raise RuntimeLogFactError("runtime log level must be DEBUG, INFO, WARN, or ERROR")
+    if not _COMPONENT.fullmatch(component):
+        raise RuntimeLogFactError("runtime log component is invalid")
+    correlation = _required_uuid(correlation_id, "correlation_id")
+    causation = _required_uuid(causation_id, "causation_id") if causation_id is not None else None
+    safe_message = redactor.message(message)
+    safe_fields = redactor.fields(structured_fields)
+    identity_material = json.dumps(
+        {
             "level": normalized_level,
             "component": component,
             "message": safe_message,
             "structured_fields": safe_fields,
             "correlation_id": str(correlation),
             "causation_id": str(causation) if causation is not None else None,
-        }
+        },
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    return {
+        "kind": RUNTIME_LOG_KIND,
+        "event_id": str(
+            runner_fact_event_id(
+                "runtime_log",
+                authority.tenant_id,
+                authority.trading_mode,
+                authority.runner_id,
+                authority.deployment_instance_id,
+                correlation,
+                hashlib.sha256(identity_material).hexdigest(),
+            )
+        ),
+        "occurred_at": _now_rfc3339_nanos(),
+        "level": normalized_level,
+        "component": component,
+        "message": safe_message,
+        "structured_fields": safe_fields,
+        "correlation_id": str(correlation),
+        "causation_id": str(causation) if causation is not None else None,
+    }
 
 
 def _required_uuid(value: object, field: str) -> UUID:

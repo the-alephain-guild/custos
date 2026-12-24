@@ -7987,13 +7987,20 @@ class RunnerStateStore:
         verified: VerifiedRunnerCommand,
         reason_code: str,
         lease_until_ns: int,
+        runner_restarted: bool = False,
     ) -> int:
+        """Record that the engine is started again, and return how often it has been.
+
+        ``runner_restarted``: because the runner itself was. Such a restart is not counted
+        where a person had announced it.
+        """
         return await asyncio.to_thread(
             self._record_engine_restart,
             delivery_id,
             verified,
             reason_code,
             lease_until_ns,
+            runner_restarted,
         )
 
     def _record_engine_restart(
@@ -8002,7 +8009,10 @@ class RunnerStateStore:
         verified: VerifiedRunnerCommand,
         reason_code: str,
         lease_until_ns: int,
+        runner_restarted: bool,
     ) -> int:
+        from custos.core.planned_restart import take
+
         if type(lease_until_ns) is not int or lease_until_ns <= time.time_ns():
             raise RunnerStateDurabilityError("engine restart lease must expire in the future")
         delivery = _non_empty(delivery_id, "delivery_id")
@@ -8037,7 +8047,15 @@ class RunnerStateStore:
                     verified.command_fingerprint,
                 ),
             ).fetchone()
-            next_count = (int(applied["restart_count"]) if applied is not None else 0) + 1
+            spent = 1
+            if runner_restarted and take(
+                self,
+                connection,
+                self._authority_resolver(verified),
+                verified.command_fingerprint,
+            ):
+                spent, reason = 0, f"planned:{reason}"
+            next_count = (int(applied["restart_count"]) if applied is not None else 0) + spent
             connection.execute(
                 """
                 INSERT INTO command_in_progress_lease (
@@ -8054,7 +8072,9 @@ class RunnerStateStore:
                         WHEN command_in_progress_lease.generation = excluded.generation
                           AND command_in_progress_lease.command_fingerprint
                               = excluded.command_fingerprint
-                        THEN MAX(command_in_progress_lease.restart_count + 1, excluded.restart_count)
+                        THEN MAX(
+                          command_in_progress_lease.restart_count + ?, excluded.restart_count
+                        )
                         ELSE excluded.restart_count END,
                     last_reason_code = excluded.last_reason_code,
                     updated_at_ns = excluded.updated_at_ns
@@ -8068,6 +8088,7 @@ class RunnerStateStore:
                     next_count,
                     reason,
                     time.time_ns(),
+                    spent,
                 ),
             )
             connection.execute(

@@ -45,7 +45,7 @@ _EVENT_COMMANDS = {
     ),
 }
 _ENTER = "enter-reduce-only"
-RESTART_REASONS = ("host_maintenance", "promotion_receipt_renewed")
+RESTART_REASONS = ("host_maintenance",)
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:
@@ -72,7 +72,10 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         action.add_argument(f"--{event.replace('_', '-')}", required=True, help=event_help)
         _add_common(action, name, ("deployment_instance_id", "generation", event))
 
-    summary = "Record a restart about to be made, so that it does not use up the restart budget."
+    summary = (
+        "Announce a restart of this runner for maintenance, so that it uses up no restart of "
+        "a deployment. It stops nothing; the next start within 12 hours uses it up."
+    )
     restart = actions.add_parser("plan-restart", help=summary, description=summary)
     restart.add_argument("--cause", required=True, choices=RESTART_REASONS)
     _add_common(restart, "plan-restart", ("cause",))

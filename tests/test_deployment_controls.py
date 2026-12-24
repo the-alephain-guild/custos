@@ -10,6 +10,7 @@ import asyncio
 import json
 import sqlite3
 import sys
+import time
 from types import SimpleNamespace
 from typing import Any
 from uuid import UUID, uuid4
@@ -17,7 +18,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from custos.cli import _daemon
-from custos.core import reduce_only
+from custos.core import planned_restart, reduce_only
 from custos.core.deployment_controls import DeploymentControls
 from custos.core.runner_control import (
     ControlRefused,
@@ -27,7 +28,7 @@ from custos.core.runner_control import (
 )
 from custos.core.runtime_log_fact import RunnerRuntimeLogEmitter, RuntimeLogRedactor
 from tests.test_live_admission_runtime import Live
-from tests.test_live_takeover import authority, live  # noqa: F401 - fixtures
+from tests.test_live_takeover import Takeover, authority, live, reaches  # noqa: F401 - fixtures
 
 WHO = {"operator": "night-shift", "reason": "looked at the venue"}
 
@@ -66,6 +67,7 @@ class Desk:
         self.instance = live.first.command.deployment_instance_id
         self.differ: tuple[str, ...] = ()
         self.compared = 0
+        self.not_admitted: str | None = None
         self.controls = DeploymentControls(
             runtime=live.coordinator,
             host=self.node,
@@ -77,7 +79,31 @@ class Desk:
                 redactor=RuntimeLogRedactor(),
             ).compose,
             differences=self.differences,
+            restart_refusal=self.restart_refusal,
         )
+
+    async def restart_refusal(self) -> str | None:
+        return self.not_admitted
+
+    async def plan(self, **changed: Any) -> Any:
+        return await self.controls.plan_restart({"cause": "host_maintenance", **WHO, **changed})
+
+    def restarts(self) -> int:
+        with sqlite3.connect(self.live.database) as connection:
+            (count,) = connection.execute(
+                "SELECT restart_count FROM applied_deployments"
+            ).fetchone()
+        return count
+
+    async def new_runner(self) -> None:
+        """The runner ends, and another process brings the deployment back."""
+        self.live.coordinator._engine_supervisions.clear()
+        await self.live.restart_runner()
+        self.controls._runtime = self.live.coordinator
+        self.live.supervisor._position_takeover = Takeover()
+        await self.live.recover()
+        given_up = self.live.row()["quarantine_reason"] is not None
+        assert given_up is not ("deploy" in self.live.engine.events)
 
     async def differences(self, running: Any) -> tuple[str, ...]:
         assert running.credential["api_key"]
@@ -122,13 +148,13 @@ class Desk:
         entered = self.live.store.load_reduce_only_sync(self.instance)
         return None if entered is None else entered.takeover_id
 
-    def signed(self) -> list[dict[str, Any]]:
+    def signed(self, about: str = "reduce_only") -> list[dict[str, Any]]:
         with sqlite3.connect(self.live.database) as connection:
             rows = connection.execute(
                 "SELECT payload FROM runner_fact_outbox ORDER BY source_seq_start"
             ).fetchall()
         facts = [fact for row in rows for fact in json.loads(bytes(row[0]))["facts"]]
-        return [fact for fact in facts if str(fact.get("message", "")).startswith("reduce_only")]
+        return [fact for fact in facts if str(fact.get("message", "")).startswith(about)]
 
 
 @pytest.fixture
@@ -223,11 +249,11 @@ async def test_a_change_that_cannot_be_signed_is_not_made(desk: Desk, monkeypatc
     def full(*_arguments: Any, **_fields: Any) -> None:
         raise sqlite3.OperationalError("database or disk is full")
 
-    monkeypatch.setattr(desk.live.store._outbox, "_enqueue_in_transaction", full)
-    with pytest.raises(sqlite3.OperationalError):
-        await desk.release(identity)
+    with monkeypatch.context() as patch:
+        patch.setattr(desk.live.store._outbox, "_enqueue_in_transaction", full)
+        with pytest.raises(sqlite3.OperationalError):
+            await desk.release(identity)
     assert (desk.in_force(), desk.node.identity) == (identity, identity)
-    monkeypatch.undo()
     await desk.release(identity)
 
     monkeypatch.setattr(desk.live.store._outbox, "_enqueue_in_transaction", full)
@@ -282,6 +308,147 @@ async def test_what_is_in_force_is_shown_with_the_names_the_commands_need(desk: 
     assert shown["reduce_only"] == {"takeover_id": str(identity), "cause": "takeover"}
 
 
+async def test_an_announced_restart_is_used_once_and_counts_nothing(desk: Desk) -> None:
+    ((row),) = (await desk.plan())["deployments"]
+    assert (row["deployment_instance_id"], row["left"]) == (str(desk.instance), 2)
+    # Announced again before it was used, it only gets more time.
+    ((again),) = (await desk.plan())["deployments"]
+    assert again["left"] == 2 and again["valid_until"] >= row["valid_until"]
+
+    await desk.new_runner()
+    assert desk.restarts() == 0
+    assert desk.live.row() == {"desired_status": "applied", "quarantine_reason": None}
+    await desk.new_runner()
+    assert desk.restarts() == 1
+    assert [fact["message"] for fact in desk.signed("planned_restart")] == [
+        "planned_restart_registered",
+        "planned_restart_registered",
+        "planned_restart_used",
+    ]
+
+
+async def test_an_announcement_saves_the_restart_that_would_be_one_too_many(desk: Desk) -> None:
+    for _ in range(2):
+        await desk.new_runner()
+    await desk.plan()
+    await desk.new_runner()
+    assert (desk.restarts(), desk.live.row()["quarantine_reason"]) == (2, None)
+    await desk.new_runner()
+    assert desk.live.row()["quarantine_reason"] == "restart_budget_exhausted:process_recovery"
+
+
+async def test_an_announcement_ends_with_its_time_and_with_its_command(
+    desk: Desk, monkeypatch
+) -> None:
+    with monkeypatch.context() as patch:
+        patch.setattr(planned_restart, "VALID_FOR_NS", -1)
+        await desk.plan()
+    await desk.new_runner()
+    assert desk.restarts() == 1
+    await desk.plan()
+    with sqlite3.connect(desk.live.database) as connection:
+        connection.execute(
+            "UPDATE runner_planned_restart SET command_fingerprint='other' WHERE outcome IS NULL"
+        )
+    await desk.new_runner()
+    assert desk.restarts() == 2
+    assert [fact["message"] for fact in desk.signed("planned_restart")] == [
+        "planned_restart_registered",
+        "planned_restart_lapsed",
+    ] * 2
+
+
+async def test_a_new_announcement_does_not_extend_one_that_ended(desk: Desk, monkeypatch) -> None:
+    with monkeypatch.context() as patch:
+        patch.setattr(planned_restart, "VALID_FOR_NS", -1)
+        await desk.plan()
+    ((row),) = (await desk.plan())["deployments"]
+    assert row["left"] == 1
+    with sqlite3.connect(desk.live.database) as connection:
+        connection.execute(
+            "UPDATE runner_planned_restart SET command_fingerprint='other' WHERE outcome IS NULL"
+        )
+    ((row),) = (await desk.plan())["deployments"]
+    assert row["left"] == 0
+    await desk.new_runner()
+    assert desk.restarts() == 0
+
+
+async def test_an_announcement_does_not_count_on_top_of_a_crash_before_it(desk: Desk) -> None:
+    await desk.plan()
+
+    async def again(**fields: Any) -> int:
+        return await desk.live.store.record_engine_restart(
+            delivery_id="d",
+            verified=desk.live.first,
+            reason_code="crashed",
+            lease_until_ns=time.time_ns() + 10**9,
+            **fields,
+        )
+
+    # The engine crashed, and the runner ended before it was up again.
+    assert await again() == 1
+    assert await again(runner_restarted=True) == 1
+    assert await again(runner_restarted=True) == 2
+
+
+async def test_a_crash_of_the_engine_alone_does_not_use_the_announcement(desk: Desk) -> None:
+    await desk.plan()
+    desk.live.supervisor._position_takeover = Takeover()
+    await desk.live.crash()
+    await reaches(lambda: desk.restarts() == 1)
+    await desk.new_runner()
+    assert desk.restarts() == 1
+
+
+async def test_a_generation_has_three_announcements(desk: Desk) -> None:
+    for _ in range(3):
+        await desk.plan()
+        await desk.new_runner()
+    assert desk.restarts() == 0
+    assert await refused(desk.plan()) == "planned_restarts_used_up"
+
+
+async def test_a_restart_that_would_not_come_back_is_not_announced(desk: Desk) -> None:
+    desk.not_admitted = "promotion_receipt_expiring"
+    assert await refused(desk.plan()) == "restart_not_admitted"
+    desk.not_admitted = None
+    desk.differ = ("venue_unavailable",)
+    assert await refused(desk.plan()) == "positions_differ"
+    desk.differ = ()
+    desk.node.taking_over = True
+    assert await refused(desk.plan()) == "deployment_busy"
+    desk.node.taking_over = False
+    assert await refused(desk.plan(cause="promotion_receipt_renewed")) == "arguments_invalid"
+    async with desk.live.coordinator.holding(desk.instance):
+        assert await refused(desk.plan()) == "deployment_busy"
+    assert desk.signed("planned_restart") == []
+    desk.live.coordinator._engine_supervision_contexts.clear()
+    assert await refused(desk.plan()) == "deployment_not_running"
+
+
+async def test_the_restart_and_the_use_of_its_announcement_are_one_commit(
+    desk: Desk, monkeypatch
+) -> None:
+    await desk.plan()
+
+    def full(*_arguments: Any, **_fields: Any) -> None:
+        raise sqlite3.OperationalError("database or disk is full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(desk.live.store._outbox, "_enqueue_in_transaction", full)
+        with pytest.raises(sqlite3.OperationalError):
+            await desk.live.store.record_engine_restart(
+                delivery_id="d",
+                verified=desk.live.first,
+                reason_code="engine_missing_after_restart",
+                lease_until_ns=time.time_ns() + 10**9,
+                runner_restarted=True,
+            )
+    await desk.new_runner()
+    assert desk.restarts() == 0
+
+
 @pytest.mark.parametrize(
     "changed",
     [
@@ -312,6 +479,7 @@ async def test_the_daemon_serves_the_commands(desk: Desk, monkeypatch) -> None:
             capability=SimpleNamespace(binding_status="validated"),
             fact_emitter=None,
             position_takeover=takeover,
+            live_admission=SimpleNamespace(restart_refusal=desk.restart_refusal),
         )
 
     async def ask(command: str, **arguments: Any) -> Any:

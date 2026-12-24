@@ -14,6 +14,11 @@ from typing import TYPE_CHECKING, Any, Protocol
 from uuid import UUID, uuid4
 
 from custos.core.log import get_logger
+from custos.core.planned_restart import (
+    HOST_MAINTENANCE,
+    PlannedRestartsUsedUp,
+    register,
+)
 from custos.core.reduce_only import (
     ReduceOnlyRefused,
     enter_on_request,
@@ -21,6 +26,7 @@ from custos.core.reduce_only import (
 )
 from custos.core.runner_control import ControlHandler, ControlRefused
 from custos.core.runner_fact import RunnerFactAuthority
+from custos.core.utc_time import render_utc_nanos
 
 if TYPE_CHECKING:
     from custos.core.runner_command_runtime import RunningDeployment
@@ -62,6 +68,7 @@ class DeploymentControls:
         authority_for: Callable[[Any], RunnerFactAuthority],
         compose: Callable[..., Mapping[str, Any]],
         differences: Callable[[RunningDeployment], Awaitable[tuple[str, ...]]],
+        restart_refusal: Callable[[], Awaitable[str | None]],
     ) -> None:
         self._runtime = runtime
         self._host = host
@@ -70,12 +77,15 @@ class DeploymentControls:
         self._compose = compose
         # What the account, the books and the engine do not agree on now.
         self._differences = differences
+        # Why a restart of this runner would not be admitted for live, or None.
+        self._restart_refusal = restart_refusal
 
     def handlers(self) -> dict[str, ControlHandler]:
         return {
             "show": self.show,
             "enter_reduce_only": self.enter_reduce_only,
             "release_reduce_only": self.release_reduce_only,
+            "plan_restart": self.plan_restart,
         }
 
     async def show(self, arguments: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -190,6 +200,65 @@ class DeploymentControls:
             # Each has its own way of ending; this command ends none of them.
             "still_refused_by": list(self._host.new_exposure_refusals(str(instance))),
         }
+
+    async def plan_restart(self, arguments: Mapping[str, Any]) -> Mapping[str, Any]:
+        """Announce the runner's next restart for every deployment it runs. It stops nothing.
+
+        A restart that would not bring a deployment back is said here, while it still runs.
+        """
+        wanted = _arguments(arguments, "cause", "operator", "reason")
+        if wanted["cause"] != HOST_MAINTENANCE:
+            raise ControlRefused("arguments_invalid", "cause is not usable")
+        operator, reason = wanted["operator"], wanted["reason"]
+        deployments = self._runtime.running_deployments()
+        if not deployments:
+            raise ControlRefused("deployment_not_running", "this runner runs no deployment")
+        if any(str(row.verified.command.trading_mode) == "live" for row in deployments):
+            code = await self._restart_refusal()
+            if code is not None:
+                raise ControlRefused("restart_not_admitted", f"a restart would be refused: {code}")
+        for running in deployments:
+            instance = running.verified.command.deployment_instance_id
+            async with self._runtime.holding(instance) as held:
+                if not held or self._host.takeover_in_progress(str(instance)):
+                    raise ControlRefused(
+                        "deployment_busy", "a deployment is being started, stopped or taken over"
+                    )
+                differences = await self._differences(running)
+            if differences:
+                raise ControlRefused(
+                    "positions_differ",
+                    f"{instance} would not be taken over again: " + ", ".join(differences),
+                )
+        rows = []
+        for running in deployments:
+            try:
+                planned = await asyncio.to_thread(
+                    register,
+                    self._store,
+                    self._authority_for(running.verified),
+                    running.verified.command_fingerprint,
+                    operator=operator,
+                    reason=reason,
+                )
+            except PlannedRestartsUsedUp as error:
+                raise ControlRefused("planned_restarts_used_up", str(error)) from error
+            instance = str(running.verified.command.deployment_instance_id)
+            _log.warning(
+                "runner_planned_restart_registered",
+                deployment_instance_id=instance,
+                operator=operator,
+                reason=reason,
+                left=planned.left,
+            )
+            rows.append(
+                {
+                    "deployment_instance_id": instance,
+                    "valid_until": render_utc_nanos(planned.valid_until_ns),
+                    "left": planned.left,
+                }
+            )
+        return {"deployments": rows}
 
     def _running(self, instance: UUID) -> RunningDeployment:
         running = self._runtime.running_deployment(instance)

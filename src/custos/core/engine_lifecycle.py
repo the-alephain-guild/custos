@@ -324,6 +324,7 @@ class EngineLifecycleStateStore(Protocol):
         verified: VerifiedRunnerCommand,
         reason_code: str,
         lease_until_ns: int,
+        runner_restarted: bool = False,
     ) -> int: ...
 
     async def commit_applied_and_enqueue_lifecycle(
@@ -499,6 +500,7 @@ class EngineLifecycleSupervisor:
                 delivery_id=delivery_id,
                 verified=verified,
                 reason_code="engine_missing_after_restart",
+                runner_restarted=instance not in self._started_here,
             )
             recovered_applied = True
             # The prior engine is already gone; the reading follows the budget check
@@ -1215,12 +1217,14 @@ class EngineLifecycleSupervisor:
         delivery_id: str,
         verified: Any,
         reason_code: str,
+        runner_restarted: bool = False,
     ) -> int:
         count = await self._store.record_engine_restart(
             delivery_id=delivery_id,
             verified=verified,
             reason_code=reason_code,
             lease_until_ns=self._lease_deadline_ns(),
+            runner_restarted=runner_restarted,
         )
         self._counted_here.add(str(verified.command.deployment_instance_id))
         return count

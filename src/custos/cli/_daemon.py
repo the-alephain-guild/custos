@@ -757,6 +757,7 @@ async def _start_local_control(
     capability: RunnerCapabilityReceipt,
     fact_emitter: RunnerFactEmitter,
     position_takeover: PositionTakeover | None,
+    live_admission: LiveAdmission,
 ) -> RunnerControlServer | None:
     """Answer ``arx-runner control``. Without it the runner trades on and says so.
 
@@ -784,6 +785,7 @@ async def _start_local_control(
             emitter=fact_emitter, capability=capability, redactor=RuntimeLogRedactor()
         ).compose,
         differences=differences,
+        restart_refusal=live_admission.restart_refusal,
     )
     try:
         server = RunnerControlServer(control_address(state_path), controls.handlers())
@@ -1932,6 +1934,7 @@ async def run_daemon(args: argparse.Namespace) -> int:
                 capability=capability,
                 fact_emitter=fact_emitter,
                 position_takeover=lifecycle.position_takeover,
+                live_admission=live_admission,
             )
             control_consumer = RunnerControlConsumerV1(
                 command_runtime=command_runtime,

@@ -81,11 +81,33 @@ REDUCE_ONLY_DDL = """
       CHECK ((released_at_ns IS NULL) = (released_by IS NULL))
     )
 """
+# Restarts of the runner a person announced, so that they use up no restart of a deployment.
+PLANNED_RESTART_TABLE = "runner_planned_restart"
+PLANNED_RESTART_DDL = """
+    CREATE TABLE IF NOT EXISTS runner_planned_restart (
+      registration_id TEXT PRIMARY KEY,
+      deployment_instance_id TEXT NOT NULL,
+      generation INTEGER NOT NULL CHECK (generation > 0),
+      command_fingerprint TEXT NOT NULL,
+      cause TEXT NOT NULL CHECK (cause IN ('host_maintenance')),
+      operator TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      registered_at_ns INTEGER NOT NULL,
+      valid_until_ns INTEGER NOT NULL,
+      outcome TEXT CHECK (outcome IN ('used', 'lapsed')),
+      ended_at_ns INTEGER,
+      CHECK ((outcome IS NULL) = (ended_at_ns IS NULL))
+    )
+"""
 # Tables added to the runner state after the opening extensions, by DDL, oldest release
 # first. A store written before one of them existed is upgraded in place by creating it.
 RUNNER_STATE_EXTENSION_STEPS = (
     {REFUSAL_PENDING_STOP_TABLE: REFUSAL_PENDING_STOP_DDL},
-    {ENGINE_STRATEGY_TABLE: ENGINE_STRATEGY_DDL, REDUCE_ONLY_TABLE: REDUCE_ONLY_DDL},
+    {
+        ENGINE_STRATEGY_TABLE: ENGINE_STRATEGY_DDL,
+        REDUCE_ONLY_TABLE: REDUCE_ONLY_DDL,
+        PLANNED_RESTART_TABLE: PLANNED_RESTART_DDL,
+    },
 )
 RUNNER_STATE_EXTENSION_DDL = {
     table: ddl for step in RUNNER_STATE_EXTENSION_STEPS for table, ddl in step.items()
