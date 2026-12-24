@@ -24,6 +24,7 @@ from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Final, Literal
+from uuid import UUID
 
 from custos.core.log import get_logger
 from custos.engines.nautilus.cancel_discipline import CancelDiscipline
@@ -52,6 +53,27 @@ UNCONFIRMED: Final = "unconfirmed"
 STILL_AT_VENUE: Final = "still_at_venue"
 FILL_NOT_BOOKED: Final = "fill_not_booked"
 UNOWNED_AT_START: Final = "unowned_at_start"
+UNFOLLOWED_FILL: Final = "unfollowed_fill"
+
+# What the alert tells whoever reads it to do.
+ACTIONS: Final = {
+    CANCEL_REFUSED: "cancel the order at the venue; the hold ends by itself",
+    UNANSWERED: "check the connection and look for the order at the venue",
+    UNCONFIRMED: "look for the order at the venue, then restart the runner",
+    STILL_AT_VENUE: "cancel the order at the venue; the hold ends by itself",
+    FILL_NOT_BOOKED: "check the position and its stop at the venue, then restart the runner",
+    UNOWNED_AT_START: "cancel the order at the venue or let it fill; the hold ends by itself",
+    UNFOLLOWED_FILL: "check the size of the position at the venue; the strategy protects all of it",
+}
+
+
+def _is_uuid(order_id: str) -> bool:
+    """The only form of id a venue can be asked about; an older configuration used another."""
+    try:
+        UUID(order_id)
+    except ValueError:
+        return False
+    return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +89,17 @@ class OrderIssue:
     client_order_id: str
     instrument_id: str
     reason: str
+    # What waits for its answer: all of the deployment's new exposure, that on its own
+    # instrument (the strategy sees to it), or none.
+    holds: Literal["all", "instrument", "none"] = "all"
+
+    @property
+    def new_exposure(self) -> str:
+        return {"all": "held", "instrument": "held_on_instrument", "none": "open"}[self.holds]
+
+    @property
+    def action(self) -> str:
+        return ACTIONS[self.reason]
 
 
 @dataclass(slots=True)
@@ -132,6 +165,8 @@ class OrderWatch:
 
     def _observe(self, event: Any) -> None:
         name = type(event).__name__
+        # The strategy may enter on its next bar, before the next tick here.
+        self._settle_if_unowned_and_over(str(getattr(event, "client_order_id", "")))
         if name not in {
             "OrderCanceled",
             "OrderCancelRejected",
@@ -179,10 +214,20 @@ class OrderWatch:
         self._apply_hold()
 
     def unowned_at_start(self, orders: Iterable[Any]) -> None:
-        """Entry orders the strategy found resting and cannot own: it follows one at most."""
+        """Entry orders the strategy found resting and does not follow. The strategy keeps
+        its entries on that instrument back itself; other instruments go on."""
         for order in orders:
-            self._raise(str(order.client_order_id), str(order.instrument_id), UNOWNED_AT_START)
-        self._apply_hold()
+            self._raise(
+                str(order.client_order_id),
+                str(order.instrument_id),
+                UNOWNED_AT_START,
+                holds="instrument",
+            )
+
+    def unfollowed_fill(self, order_id: str, instrument_id: str) -> None:
+        """An order the strategy does not follow added to its position. Said once, and
+        nothing waits for it: the strategy protects the position already."""
+        self._announce(OrderIssue(order_id, instrument_id, UNFOLLOWED_FILL, holds="none"))
 
     async def tick(self, canceler: Any, inflight: Iterable[Any]) -> None:
         """Ask again for what was refused, and settle what has been answered since."""
@@ -217,12 +262,24 @@ class OrderWatch:
                 self._raise(order_id, str(order.instrument_id), UNANSWERED)
 
     def _settle_unowned(self) -> None:
-        for order_id, issue in tuple(self._issues.items()):
-            if issue.reason != UNOWNED_AT_START:
-                continue
-            order = self._cached_order(order_id)
-            if order is None or bool(order.is_closed):
-                self._settle(order_id, UNOWNED_AT_START)
+        for order_id in tuple(self._issues):
+            self._settle_if_unowned_and_over(order_id)
+
+    def _settle_if_unowned_and_over(self, order_id: str) -> None:
+        """The strategy enters again once the engine has the order closed. It may have filled
+        without the engine knowing, so where the venue can be asked, all new exposure waits
+        until it has said how much of the order filled."""
+        issue = self._issues.get(order_id)
+        if issue is None or issue.reason != UNOWNED_AT_START:
+            return
+        order = self._cached_order(order_id)
+        if order is not None and not bool(order.is_closed):
+            return
+        self._settle(order_id, UNOWNED_AT_START)
+        if self._lookup is not None and _is_uuid(order_id):
+            now = self._clock()
+            self._guesses[order_id] = _Guess(issue.instrument_id, since=now, next_lookup_at=now)
+            self._apply_hold()
 
     async def _look_up_guesses(self) -> None:
         if self._lookup is None:
@@ -276,19 +333,29 @@ class OrderWatch:
             client_order_id=order_id,
         )
 
-    def _raise(self, order_id: str, instrument_id: str, reason: str) -> None:
+    def _raise(
+        self,
+        order_id: str,
+        instrument_id: str,
+        reason: str,
+        holds: Literal["all", "instrument"] = "all",
+    ) -> None:
         known = self._issues.get(order_id)
         if known is not None and known.reason == reason:
             return
-        issue = OrderIssue(order_id, instrument_id, reason)
+        issue = OrderIssue(order_id, instrument_id, reason, holds)
         self._issues[order_id] = issue
+        self._announce(issue)
+
+    def _announce(self, issue: OrderIssue) -> None:
         _log.error(
             "nt_order_needs_attention",
             deployment_instance_id=self._deployment_instance_id,
-            client_order_id=order_id,
-            instrument_id=instrument_id,
-            reason=reason,
-            new_exposure="held",
+            client_order_id=issue.client_order_id,
+            instrument_id=issue.instrument_id,
+            reason=issue.reason,
+            new_exposure=issue.new_exposure,
+            action=issue.action,
         )
         self._report(issue)
 
@@ -305,7 +372,7 @@ class OrderWatch:
         )
 
     def _apply_hold(self) -> None:
-        held = bool(self._issues or self._guesses)
+        held = bool(self._guesses) or any(i.holds == "all" for i in self._issues.values())
         if held == self._holding:
             return
         self._holding = held

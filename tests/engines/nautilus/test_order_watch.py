@@ -10,12 +10,14 @@ from __future__ import annotations
 import asyncio
 from decimal import Decimal
 from types import SimpleNamespace as NS
+from uuid import uuid4
 
 import pytest
 from structlog.testing import capture_logs
 
 pytest.importorskip("nautilus_trader")
 
+from custos_toolkit_nautilus.adapter.entry_order_ids import new_entry_order_id  # noqa: E402
 from nautilus_trader.adapters.binance import (  # noqa: E402
     decode_binance_futures_client_order_id,
     decode_binance_spot_client_order_id,
@@ -29,7 +31,11 @@ from custos.engines.nautilus.binance_ledger import (  # noqa: E402
     venue_client_order_id,
 )
 from custos.engines.nautilus.cancel_discipline import CancelDiscipline, PartitionGate  # noqa: E402
-from custos.engines.nautilus.order_watch import OrderWatch, VenueOrderStanding  # noqa: E402
+from custos.engines.nautilus.order_watch import (  # noqa: E402
+    OrderIssue,
+    OrderWatch,
+    VenueOrderStanding,
+)
 from tests.engines.nautilus.test_cancel_discipline import (  # noqa: E402,F401
     CANCELED,
     UNCLASSIFIED,
@@ -306,6 +312,65 @@ def test_an_order_reconciliation_found_cancelled_raises_no_question() -> None:
     assert (rig.holds, rig.lookups) == ([], [])
 
 
+def _unowned(rig: _Rig, order_id: str = UUID_HEX) -> NS:
+    order = rig.order(order_id)
+    rig.watch.unowned_at_start([order])
+    return order
+
+
+def test_an_order_not_followed_at_the_start_holds_its_own_instrument_only() -> None:
+    """The strategy keeps its entries on that instrument back. Its other ones go on."""
+    rig = _Rig(standing=VenueOrderStanding("resting"))
+    with capture_logs() as logs:
+        _unowned(rig)
+        rig.run(3)
+    assert (rig.holds, rig.lookups) == ([], [])
+    assert rig.reported == [(UUID_HEX, "unowned_at_start")]
+    (alert,) = _events(logs, "nt_order_needs_attention")
+    assert (alert["client_order_id"], alert["new_exposure"]) == (UUID_HEX, "held_on_instrument")
+    assert alert["action"].startswith("cancel the order at the venue")
+
+
+@pytest.mark.parametrize(
+    ("booked", "standing", "left"),
+    [
+        ("0", VenueOrderStanding("over"), []),
+        ("2", VenueOrderStanding("over", Decimal("2")), []),
+        ("0", VenueOrderStanding("over", Decimal("2")), ["fill_not_booked"]),
+        ("0", VenueOrderStanding("resting"), ["still_at_venue"]),
+    ],
+)
+def test_the_end_of_an_order_not_followed_is_checked_with_the_venue_first(
+    booked, standing, left
+) -> None:
+    rig = _Rig(standing=standing)
+    order = _unowned(rig)
+    order.is_closed, order.filled_qty = True, Decimal(booked)
+    rig.event(OrderCanceled(UUID_HEX, reconciliation=False))
+    assert rig.holds == [True], "before the strategy's next bar, not at the next round"
+    rig.run(3)
+    assert [issue.reason for issue in rig.watch.issues] == left
+    assert rig.holds == ([True] if left else [True, False])
+
+
+def test_the_end_of_an_order_the_venue_cannot_be_asked_about_is_taken_as_it_is() -> None:
+    old_form = "O-20261224-060000-abc-000-1"
+    for rig, order_id in ((_Rig(), UUID_HEX), (_Rig(standing=RuntimeError()), old_form)):
+        _unowned(rig, order_id).is_closed = True
+        rig.run(2)
+        assert (rig.watch.issues, rig.holds, rig.lookups) == ((), [], [])
+
+
+def test_a_fill_the_strategy_did_not_send_is_said_and_holds_nothing() -> None:
+    rig = _Rig()
+    with capture_logs() as logs:
+        rig.watch.unfollowed_fill("web-1", PERP)
+        rig.run(2)
+    assert rig.reported == [("web-1", "unfollowed_fill")]
+    assert (rig.watch.issues, rig.holds) == ((), [])
+    assert _events(logs, "nt_order_needs_attention")[0]["new_exposure"] == "open"
+
+
 # Through the host
 
 
@@ -341,17 +406,21 @@ async def test_the_host_takes_over_a_refused_cancel_and_says_when_it_cannot(
 
 
 @pytest.mark.asyncio
-async def test_the_hosts_hold_reaches_the_order_gate(host) -> None:  # noqa: F811
+async def test_the_hosts_hold_reaches_the_order_gate_and_the_strategy(host) -> None:  # noqa: F811
     held: list[bool] = []
-    watch = host._new_order_watch(  # noqa: SLF001 - the wiring under test
-        "instance",
-        cache=NS(order=lambda _id: None),
-        discipline=NS(),
-        boundary=NS(hold_new_exposure=held.append),
-        ledger=None,
-    )
-    watch.on_order_event(OrderRejected("entry-1", "INFLIGHT_TIMEOUT"))
-    assert held == [True]
+    told: list[bool] = []
+    # A strategy on a toolkit from before this cannot be told; the gate refuses all the same.
+    for strategy in (NS(hold_new_exposure=told.append), NS()):
+        watch = host._new_order_watch(  # noqa: SLF001 - the wiring under test
+            "instance",
+            cache=NS(order=lambda _id: None),
+            discipline=NS(),
+            boundary=NS(hold_new_exposure=held.append),
+            ledger=None,
+            strategy=strategy,
+        )
+        watch.on_order_event(OrderRejected("entry-1", "INFLIGHT_TIMEOUT"))
+    assert (held, told) == ([True, True], [True])
 
 
 @pytest.mark.asyncio
@@ -378,10 +447,104 @@ async def test_entries_the_strategy_found_and_cannot_follow_reach_the_alert(
         await host.stop(instance)
 
 
+@pytest.mark.asyncio
+async def test_a_fill_the_strategy_reports_reaches_the_alert(
+    host,  # noqa: F811
+    clock,  # noqa: F811
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(nautilus_host, "_ORDER_WATCH_INTERVAL_SECS", 0.001)
+    strategy, instance = await _deployed(host, "watch-fill", lambda _id: CANCELED)
+    fills = [("web-1", PERP)]
+    strategy.take_unfollowed_fills = lambda: [fills.pop()] if fills else []
+    try:
+        with capture_logs() as logs:
+            await asyncio.sleep(0.02)
+        (alert,) = _events(logs, "nt_order_needs_attention")
+        assert (alert["client_order_id"], alert["reason"]) == ("web-1", "unfollowed_fill")
+        assert host.orders_needing_attention(instance) == ()
+    finally:
+        await host.stop(instance)
+
+
+@pytest.mark.asyncio
+async def test_nothing_is_asked_while_the_deployment_is_being_stopped(
+    host,  # noqa: F811
+    clock,  # noqa: F811
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(nautilus_host, "_ORDER_WATCH_INTERVAL_SECS", 0.001)
+    strategy, instance = await _deployed(
+        host, "watch-stopping", lambda _id: UNCLASSIFIED, orders=[_Order("entry-1")]
+    )
+    try:
+        strategy.cancel_order("entry-1")
+        host._stopping.add(instance)  # noqa: SLF001 - as the stop itself does
+        for _ in range(3):
+            clock.advance(60)
+            await asyncio.sleep(0.01)
+        assert strategy.cancels == ["entry-1"], "the stop sends its own"
+        host._stopping.discard(instance)  # noqa: SLF001
+        await asyncio.sleep(0.01)
+        assert strategy.cancels == ["entry-1"] * 2
+    finally:
+        host._stopping.discard(instance)  # noqa: SLF001
+        strategy.node.cache.orders.clear()  # or the stop waits for it
+        await host.stop(instance)
+
+
+@pytest.mark.parametrize(
+    ("holds", "exposure"), [("all", "held"), ("instrument", "held_on_instrument"), ("none", "open")]
+)
+def test_the_signed_log_names_the_order_the_reason_and_what_to_do(
+    host,  # noqa: F811
+    monkeypatch,
+    holds,
+    exposure,
+) -> None:
+    signed: list[tuple] = []
+    authority = NS(stream_key="stream")
+    log = NS(emit_sync=lambda who, **fact: signed.append((who, fact)))
+    monkeypatch.setattr(host, "_runtime_log", lambda: log)
+    monkeypatch.setitem(host._runner_fact_contexts, "instance", (NS(authority=authority),))  # noqa: SLF001
+    monkeypatch.setattr(
+        nautilus_host, "runner_fact_event_id", lambda *parts: "|".join(map(str, parts))
+    )
+    issue = OrderIssue("entry-1", PERP, "cancel_refused", holds)
+    host._sign_order_issue("instance", issue)  # noqa: SLF001
+    assert signed == [
+        (
+            authority,
+            {
+                "level": "ERROR",
+                "component": "custos.orders",
+                "message": "order_needs_attention",
+                "structured_fields": {
+                    "client_order_id": "entry-1",
+                    "instrument_id": PERP,
+                    "reason": "cancel_refused",
+                    "new_exposure": exposure,
+                    "action": "cancel the order at the venue; the hold ends by itself",
+                },
+                "correlation_id": "stream|order_needs_attention|entry-1|cancel_refused",
+            },
+        )
+    ]
+
+
 # What Binance says of one order
 
 
-@pytest.mark.parametrize("client_order_id", [UUID_HEX, "550e8400-e29b-41d4-a716-446655440000"])
+MARKED = str(
+    new_entry_order_id(
+        NS(trader_id="CUSTOS-0123456789abcdef0123", generate_client_order_id=lambda: uuid4().hex)
+    )
+)
+
+
+@pytest.mark.parametrize(
+    "client_order_id", [UUID_HEX, "550e8400-e29b-41d4-a716-446655440000", MARKED]
+)
 def test_the_id_looked_up_is_the_one_the_engines_adapter_sent(client_order_id) -> None:
     futures = venue_client_order_id(client_order_id, futures=True)
     spot = venue_client_order_id(client_order_id, futures=False)

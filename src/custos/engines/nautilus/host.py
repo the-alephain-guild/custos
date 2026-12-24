@@ -998,8 +998,8 @@ class NtTradingNodeHost:
         discipline: CancelDiscipline,
         boundary: object | None,
         ledger: object | None,
+        strategy: object,
     ) -> OrderWatch:
-        hold = getattr(boundary, "hold_new_exposure", None)
         lookup = getattr(ledger, "order_standing", None)
 
         def adds_exposure(order: Any) -> bool:
@@ -1008,13 +1008,22 @@ class NtTradingNodeHost:
                 self._risk_increasing_orders(deployment_instance_id, runtime, [order])
             )
 
+        def hold(held: bool) -> None:
+            # The gate is what refuses. The strategy is told as well, so that it takes no
+            # stop down for an order the gate would refuse; one built on an earlier toolkit
+            # has no ear for it.
+            for holder in (boundary, strategy):
+                tell = getattr(holder, "hold_new_exposure", None)
+                if callable(tell):
+                    tell(held)
+
         return OrderWatch(
             deployment_instance_id=deployment_instance_id,
             discipline=discipline,
             clock=self._safety_clock,
             cached_order=functools.partial(_cached_order, cache),
             adds_exposure=adds_exposure,
-            hold=hold if callable(hold) else lambda _held: None,
+            hold=hold,
             report=functools.partial(self._sign_order_issue, deployment_instance_id),
             lookup=lookup if callable(lookup) else None,
         )
@@ -1034,6 +1043,10 @@ class NtTradingNodeHost:
                 unowned = getattr(strategy, "unowned_entry_orders", None)
                 if callable(unowned):
                     watch.unowned_at_start(unowned())
+                filled = getattr(strategy, "take_unfollowed_fills", None)
+                if callable(filled):
+                    for order_id, instrument_id in filled():
+                        watch.unfollowed_fill(str(order_id), str(instrument_id))
                 await watch.tick(
                     self._canceler(runtime.strategies), list(runtime.cache.orders_inflight())
                 )
@@ -1081,7 +1094,8 @@ class NtTradingNodeHost:
                     "client_order_id": issue.client_order_id,
                     "instrument_id": issue.instrument_id,
                     "reason": issue.reason,
-                    "new_exposure": "held",
+                    "new_exposure": issue.new_exposure,
+                    "action": issue.action,
                 },
                 correlation_id=runner_fact_event_id(
                     authority.stream_key,
@@ -1972,6 +1986,7 @@ class NtTradingNodeHost:
                 discipline=discipline,
                 boundary=runner_safety_boundary,
                 ledger=fact_context[1] if fact_context is not None else None,
+                strategy=strategy,
             )
             self._attach_runtime_bridges(
                 deployment_instance_id,
