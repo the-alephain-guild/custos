@@ -36,7 +36,12 @@ from typing import Any
 
 import msgspec
 from custos_toolkit.position import PositionSizer
-from custos_toolkit.risk import OrderPriceCalculator, RiskController, RiskManager
+from custos_toolkit.risk import (
+    DrawdownStop,
+    OrderPriceCalculator,
+    RiskController,
+    RiskManager,
+)
 from custos_toolkit.signals.types import Signal, SignalDirection
 from custos_toolkit.warmup import WarmupConfig
 from custos_toolkit.warmup.exceptions import CheckpointValidationError
@@ -89,6 +94,7 @@ from custos_toolkit_nautilus.adapter.coordinators import (
     WarmupCoordinator,
 )
 from custos_toolkit_nautilus.adapter.coordinators.entry_reservation import unowned_entry_orders
+from custos_toolkit_nautilus.adapter.coordinators.risk_control import PeakResetPreview
 from custos_toolkit_nautilus.adapter.coordinators.shutdown_repair import ShutdownRepair, is_dust
 from custos_toolkit_nautilus.adapter.coordinators.trade_event_handler import observe_lifecycle
 from custos_toolkit_nautilus.adapter.filter_manager import FilterManager
@@ -334,6 +340,8 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         self._shutdown_repair = ShutdownRepair(self)
         self._run_declaration: RunDeclaration | None = None
         self._checkpoint_directory: _Path | None = None
+        self._earlier_run_declared = False
+        self._kept_risk_state_required = False
         self._reconciliation_confirmed: str | None = None
         # Set when on_start begins: what the runner declares must be known before.
         self._started = False
@@ -404,6 +412,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         ``prepare_shutdown`` ends here too, the pause it set stays.
         """
         self._checkpoint.reset()
+        self._risk_control_coordinator.keeper.close()
         self._shutdown_position_policy = None
         self._shutdown_repair.clear()
 
@@ -486,7 +495,9 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         return self._run_declaration
 
     def declare_checkpoint_directory(self, path: str | os.PathLike[str]) -> None:
-        """Say where this strategy keeps the durable checkpoint of its slot stops.
+        """Say where this strategy keeps what has to outlive it: its risk state (the peak,
+        the day's loss, a drawdown stop) and, with ``sl_tp_mode: strategy``, the durable
+        checkpoint of its slot stops. A run without one forgets all of it at a restart.
 
         Whoever runs the strategy calls this, once, before it starts, and only for a
         run declared ``testnet`` or ``live``: a backtest or sandbox keeps no position
@@ -512,6 +523,26 @@ class NautilusTradingStrategy(NautilusStrategyCore):
                 f"refusing {directory}"
             )
         self._checkpoint_directory = directory
+
+    def declare_earlier_run(self) -> None:
+        """Say that this deployment ran before with a toolkit that keeps its risk state.
+
+        Whoever runs the strategy calls this before it starts, if its own records say so.
+        A start that then finds no risk state knows that it was lost, also when the whole
+        directory is gone, and takes no new risk until the peak is reset. Without this a
+        start that finds nothing kept and nothing open is taken for the first one."""
+        self._refuse_after_start("declare_earlier_run")
+        self._earlier_run_declared = True
+
+    def require_kept_risk_state(self) -> None:
+        """Say that this run may take risk only while its risk state is kept.
+
+        Whoever runs a deployment whose state has to outlive a restart calls this before it
+        starts. If no directory was declared then, the declaring went wrong: the start takes
+        no new risk, and a reset of the peak is refused until there is one. Without this a
+        run that has no directory only says that a restart forgets its state."""
+        self._refuse_after_start("require_kept_risk_state")
+        self._kept_risk_state_required = True
 
     @property
     def checkpoint_directory(self) -> _Path | None:
@@ -1108,6 +1139,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
                 self._checkpoint.hold_until_judged()
             self._checkpoint.start_failed()
             self._checkpoint.close()
+            self._risk_control_coordinator.keeper.close()
             if self._mode.uses_strategy_stops and self._shutdown_position_policy is None:
                 # The engine stops a strategy whose start failed. Nobody has said what
                 # becomes of its position, and its stops are what protects it.
@@ -1127,11 +1159,6 @@ class NautilusTradingStrategy(NautilusStrategyCore):
             self._checkpoint.reset()
         elif self._mode.uses_strategy_stops:
             self._checkpoint.open(self._checkpoint_directory)
-        else:
-            self.log.info(
-                f"Checkpoint directory {self._checkpoint_directory} is not used: "
-                f"sl_tp_mode is {self._mode.value}, not strategy"
-            )
 
     def on_stop(self) -> None:
         """Clean up all pair contexts.
@@ -1208,6 +1235,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         nowhere else once the run is over, so without it no later run in the same process can
         take the directory, and each fails at its start until the process ends."""
         self._checkpoint.close()
+        self._risk_control_coordinator.keeper.close()
 
     def unowned_entry_orders(self) -> list[Order]:
         """Entry orders found at the start that this strategy does not follow and that can
@@ -1239,7 +1267,8 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         during a hold never entered the mark and the give-back that followed was
         measured from wherever equity happened to be at the next entry.
         """
-        self._sample_drawdown_baseline()
+        # It is the account's, so it is read whatever instrument the bar is of.
+        self._risk_control_coordinator.observe_equity()
         ctx = self._get_context_from_instrument(bar.bar_type.instrument_id)
         if ctx is None:
             return
@@ -1302,22 +1331,6 @@ class NautilusTradingStrategy(NautilusStrategyCore):
                     )
                 else:
                     self._shutdown_repair.repair(ctx)
-
-    def _sample_drawdown_baseline(self) -> None:
-        """Raise the high-water mark to what the account is worth on this bar.
-
-        Deliberately not gated on the pair context: equity is the account's, and
-        tying an account-level measurement to which instrument happened to tick
-        would make the mark depend on subscription order.
-
-        Only a reliable reading is sampled. ``update_peak_equity`` only ever raises
-        the mark, so an unpriced position reading high sets a number the account
-        never had, and every check afterwards measures a fall that did not happen.
-        """
-        controller = self._risk_controller
-        if controller is None or not self._equity_provider.is_risk_equity_reliable():
-            return
-        controller.update_peak_equity(self._get_risk_equity())
 
     def on_core_bar(self, bar: Bar) -> None:
         """Route bar to corresponding pair context, as one checkpoint event: the bar's
@@ -1483,6 +1496,45 @@ class NautilusTradingStrategy(NautilusStrategyCore):
     def risk_controller(self) -> RiskController | None:
         """Risk controller, available for subclasses to check risk status."""
         return self._risk_controller
+
+    # ---- The stop after the maximum drawdown ----
+
+    @property
+    def drawdown_stop(self) -> DrawdownStop | None:
+        """Why, since when and at what equity no new position is opened, or None.
+
+        At ``max_drawdown`` below the peak the strategy opens nothing any more; what is open
+        is managed as before. That holds over a recovery, a new day and a restart, in a
+        backtest too: there this says after the run whether and when it happened."""
+        controller = self._risk_controller
+        return None if controller is None else controller.drawdown_stop
+
+    @property
+    def risk_state_kept(self) -> bool:
+        """Whether the peak, the day's loss and a drawdown stop outlive this run."""
+        return self._risk_control_coordinator.keeper.keeps
+
+    def preview_drawdown_reset(self) -> PeakResetPreview:
+        """What ``reset_drawdown_peak`` would do now: the peak it replaces, what the account
+        is worth, how far that is below the peak, and whether new positions wait for the
+        next day. To be shown to whoever confirms it. Raises ``PeakResetRefused`` where the
+        reset would be refused."""
+        return self._risk_control_coordinator.preview_reset()
+
+    def reset_drawdown_peak(self, *, operator: str, reason: str) -> PeakResetPreview:
+        """End the drawdown stop: take what the account is worth now for its peak.
+
+        This grants the whole ``max_drawdown`` once more, counted from here. It is a
+        person's decision and is only for a command that person gives to the runner; nothing
+        in the toolkit calls it. The day's loss, the losing streak and a pause are left as
+        they are. Where the stop came from a risk state that could not be read, today's loss
+        went with it, and new positions wait for the next day.
+
+        Who did it and why is kept with the state. Raises ``PeakResetRefused``, and changes
+        nothing, if no stop is in force, capital is fixed, the account's worth is not
+        reliably known, or the new state cannot be written. Call it on the thread the
+        strategy's callbacks run on."""
+        return self._risk_control_coordinator.reset_peak(operator, reason)
 
     # ---- Convenience methods (for subclasses to use in calculate_signal) ----
 

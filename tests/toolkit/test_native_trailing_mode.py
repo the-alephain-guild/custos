@@ -234,6 +234,7 @@ def test_handle_order_filled_dispatches_native_trailing():
         _get_effective_capital=lambda: Decimal("1000"),
         _get_risk_equity=lambda: Decimal("1000"),
         _risk_controller=MagicMock(),
+        _risk_control_coordinator=MagicMock(),
         _order_signal_map={},
         _mode=SLTPMode.NATIVE_TRAILING,
         _sltp_coordinator=SimpleNamespace(
@@ -271,6 +272,7 @@ def test_foreign_fill_does_not_consume_pending_entry_or_its_protection():
         config=MagicMock(position=MagicMock(capital_mode="compound")),
         _get_risk_equity=lambda: Decimal("1000"),
         _risk_controller=MagicMock(),
+        _risk_control_coordinator=MagicMock(),
         _reconciler=MagicMock(),
         order_factory=MagicMock(trader_id="CUSTOS-harness"),
         _mode=SLTPMode.NATIVE_TRAILING,
@@ -315,6 +317,7 @@ def test_partial_entry_fills_keep_correlation_and_protect_each_exposure_lot():
         cache=cache,
         config=MagicMock(position=MagicMock(capital_mode="fixed")),
         _risk_controller=MagicMock(),
+        _risk_control_coordinator=MagicMock(),
         _order_signal_map={},
         _mode=mode,
     )

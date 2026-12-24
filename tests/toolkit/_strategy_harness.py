@@ -130,6 +130,7 @@ class Harness:
         self._order_signal_map: dict[str, str] = {}
         self._capital_allocator = None
         self._risk_controller = MagicMock()
+        self._risk_control_coordinator = MagicMock()
         self._risk_manager = MagicMock()
         self.config = NS(
             position=NS(limits=NS(max_total_positions=0), capital_mode="fixed_capital"),

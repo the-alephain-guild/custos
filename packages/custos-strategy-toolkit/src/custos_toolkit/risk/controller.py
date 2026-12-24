@@ -31,6 +31,28 @@ class RiskState:
     # Epoch-ns timestamp of the next daily reset boundary. 0 = not yet observed
     # (initialized lazily on the first timestamped check, without resetting).
     next_reset_ns: int = 0
+    # Why no new risk is taken until somebody resets the peak; "" while it is.
+    stop_reason: str = ""
+    # When that began, and what the account was worth then (0: not known).
+    stopped_at_ns: int = 0
+    stopped_equity: Decimal = field(default_factory=lambda: Decimal("0"))
+
+
+@dataclass(frozen=True)
+class DrawdownStop:
+    """No new position is opened until the peak is reset. What is open is managed as ever.
+
+    ``reason`` is ``max_drawdown`` when the account fell that far below its peak; otherwise
+    it says why the risk state of the run before could not be taken over.
+    """
+
+    reason: str
+    at_ns: int
+    peak_equity: Decimal
+    equity: Decimal
+
+
+MAX_DRAWDOWN = "max_drawdown"
 
 
 class RiskController:
@@ -111,6 +133,8 @@ class RiskController:
         self,
         current_equity: Decimal,
         current_ts: int = 0,
+        *,
+        reliable: bool = True,
     ) -> tuple[bool, str]:
         """
         Check all risk limits.
@@ -118,6 +142,8 @@ class RiskController:
         Args:
             current_equity: Current account equity (Decimal)
             current_ts: Current timestamp in nanoseconds
+            reliable: Whether ``current_equity`` is what the account is worth. A drawdown
+                read off a guess refuses this entry and does not begin a drawdown stop.
 
         Returns:
             (allowed, reason) - True if trading allowed, reason if blocked
@@ -128,6 +154,9 @@ class RiskController:
         # only; current_ts==0 means "time unknown" and must not trigger a reset).
         if current_ts > 0:
             self._maybe_daily_reset(current_ts)
+
+        if self._state.stop_reason and self._state.stop_reason != MAX_DRAWDOWN:
+            return False, f"No new risk until the peak is reset ({self._state.stop_reason})"
 
         # Check pause
         if self._state.paused_until > 0 and current_ts < self._state.paused_until:
@@ -153,11 +182,11 @@ class RiskController:
                 return False, f"Daily profit target ({max_profit:.1%}) reached"
 
         # Check drawdown
+        if reliable:
+            self._stop_at_max_drawdown(equity, current_ts)
         max_dd = config_value(self.config, "max_drawdown", 0.0)
-        if max_dd > 0:
-            dd_pct = self._calculate_drawdown(equity)
-            if dd_pct >= Decimal(str(max_dd)):
-                return False, f"Max drawdown ({max_dd:.1%}) reached"
+        if self._state.stop_reason or self._exceeds_max_drawdown(equity):
+            return False, f"Max drawdown ({max_dd:.1%}) reached"
 
         # Check consecutive losses
         max_consec = config_value(self.config, "consecutive_loss_pause", 0)
@@ -169,6 +198,53 @@ class RiskController:
             return False, "Trading paused (consecutive losses)"
 
         return True, ""
+
+    def _exceeds_max_drawdown(self, equity: Decimal) -> bool:
+        max_dd = config_value(self.config, "max_drawdown", 0.0)
+        return max_dd > 0 and self._calculate_drawdown(equity) >= Decimal(str(max_dd))
+
+    def _stop_at_max_drawdown(self, equity: Decimal, current_ts: int) -> None:
+        if not self._state.stop_reason and self._exceeds_max_drawdown(equity):
+            self.stop_new_risk(MAX_DRAWDOWN, equity, current_ts)
+
+    def observe_equity(self, equity: Decimal, current_ts: int = 0) -> None:
+        """Take a reliable reading of what the account is worth: raise the peak to it, and
+        stop new risk if it is ``max_drawdown`` below the peak.
+
+        That stop stays: not the recovery of the position, not a new day and not a restart
+        that restores this state ends it, only a reset of the peak."""
+        self.update_peak_equity(equity)
+        self._stop_at_max_drawdown(equity, current_ts)
+
+    def stop_new_risk(self, reason: str, equity: Decimal, current_ts: int = 0) -> None:
+        """Take no new risk until the peak is reset."""
+        self._state.stop_reason = reason
+        self._state.stopped_at_ns = current_ts
+        self._state.stopped_equity = equity
+
+    def forget_peak(self) -> None:
+        """No reliable reading yet: the first one is the peak, whatever was assumed before."""
+        if self.capital_mode == "compound":
+            self._state.peak_equity = Decimal("0")
+
+    def state_with_new_peak(self, equity: Decimal, current_ts: int) -> dict[str, str]:
+        """The state as it will be once the peak is reset to ``equity`` (``restore_state``
+        takes it over). The day's loss, the losing streak and a pause stay as they are.
+
+        Where the state of the run before was lost, today's loss was lost with it. New risk
+        then waits for the next day as well, or the reset would hand out the day's whole
+        loss limit again."""
+        state = self.export_state()
+        if self._state.stop_reason != MAX_DRAWDOWN:
+            next_day = self._compute_next_reset_ns(current_ts)
+            state["paused_until"] = str(max(self._state.paused_until, next_day))
+        state |= {
+            "peak_equity": str(equity),
+            "stop_reason": "",
+            "stopped_at_ns": "0",
+            "stopped_equity": "0",
+        }
+        return state
 
     def _calculate_drawdown(self, current_equity: Decimal) -> Decimal:
         """Calculate drawdown based on capital mode."""
@@ -228,6 +304,9 @@ class RiskController:
             "paused_until": str(self._state.paused_until),
             "peak_equity": str(self._state.peak_equity),
             "next_reset_ns": str(self._state.next_reset_ns),
+            "stop_reason": self._state.stop_reason,
+            "stopped_at_ns": str(self._state.stopped_at_ns),
+            "stopped_equity": str(self._state.stopped_equity),
         }
 
     def restore_state(self, state: Mapping[str, str]) -> None:
@@ -246,6 +325,9 @@ class RiskController:
         self._state.paused_until = int(state.get("paused_until", "0"))
         self._state.peak_equity = Decimal(state.get("peak_equity", str(self.initial_capital)))
         self._state.next_reset_ns = int(state.get("next_reset_ns", "0"))
+        self._state.stop_reason = state.get("stop_reason", "")
+        self._state.stopped_at_ns = int(state.get("stopped_at_ns", "0"))
+        self._state.stopped_equity = Decimal(state.get("stopped_equity", "0"))
 
     def update_peak_equity(self, current_equity: Decimal) -> None:
         """
@@ -307,3 +389,19 @@ class RiskController:
     def peak_equity(self) -> Decimal:
         """Get peak equity value."""
         return self._state.peak_equity
+
+    @property
+    def drawdown_stop(self) -> DrawdownStop | None:
+        """Why and since when no new position is opened, if so."""
+        if not self._state.stop_reason:
+            return None
+        return DrawdownStop(
+            self._state.stop_reason,
+            self._state.stopped_at_ns,
+            self._state.peak_equity,
+            self._state.stopped_equity,
+        )
+
+    def drawdown_at(self, equity: Decimal) -> Decimal:
+        """How far ``equity`` is below the peak, as a fraction."""
+        return self._calculate_drawdown(equity)

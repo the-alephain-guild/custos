@@ -180,6 +180,20 @@ become stricter for every strategy. Read these before upgrading:
 
 ### Changed
 
+- **Breaking: the maximum drawdown stops new positions until somebody resets the peak.** In a
+  strategy built on the toolkit, `risk.global.max_drawdown` let entries out again as soon as the
+  equity recovered, and a restart began with a new peak, no loss of the day and no losing
+  streak, which lifted the limit too. Now neither a recovery nor a new day nor a restart does.
+  Open positions are managed as before. On testnet and live the peak, the day's result, the
+  losses in a row, a pause and the stop are kept in `risk-state.json` in the deployment's
+  directory; a file that is damaged or cannot be written keeps new positions out. What to
+  expect:
+  - **The default is 10%.** A strategy that sets nothing stops there as well.
+  - **Backtests change.** After the maximum drawdown a backtest stays out of the market to its
+    end. `strategy.drawdown_stop` says after the run whether, when and at what equity.
+  - `reset_drawdown_peak(operator=..., reason=...)` ends the stop, for a command a person gives
+    to the runner. With `capital_mode: fixed_capital` it is refused.
+  See [stops, profits and risk limits](https://custos.alephain.com/toolkit/stops-and-limits).
 - **Breaking: a reversal is two orders.** When a toolkit strategy signals an entry against its
   open position, that position is closed first with a reduce-only market order, and the entry
   goes out as soon as the close has filled, not at the next bar. One order used to do both. When

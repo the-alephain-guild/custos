@@ -89,7 +89,8 @@ class SnapshotCoordinator:
         """Put the daily budget back from the snapshot's own risk section."""
         s = self._strategy
         controller = s._risk_controller
-        if controller is None:
+        if controller is None or s._risk_control_coordinator.keeper.keeps:
+            # Where the state is kept in its own file, a snapshot is the older of the two.
             return
         risk_state = snapshot.get("risk")
         if not risk_state:

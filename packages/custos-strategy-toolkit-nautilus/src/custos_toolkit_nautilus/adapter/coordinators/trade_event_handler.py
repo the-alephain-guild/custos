@@ -147,8 +147,7 @@ class TradeEventHandler:
 
         pos_config = s.config.position
         if pos_config.capital_mode == "compound":
-            equity = s._get_risk_equity()
-            cast(RiskController, s._risk_controller).update_peak_equity(equity)
+            s._risk_control_coordinator.observe_equity()
 
         if pending_signal is not None and protection_quantity > 0:
             signal = pending_signal
@@ -220,6 +219,7 @@ class TradeEventHandler:
         # loss along with yesterday's.
         closed_at = int(event.ts_event)
         cast(RiskController, s._risk_controller).record_trade(realized_pnl, closed_at)
+        s._risk_control_coordinator.save()
 
         if s._capital_allocator:
             s._capital_allocator.release(ctx.pair, ctx.allocated_capital)
