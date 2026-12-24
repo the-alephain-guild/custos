@@ -92,47 +92,47 @@
         {
           "local_path": "docs/authority/conformance/runner-opening-release-command-v1.boundary-vectors.json",
           "producer_path": "docs/authority/golden/crucible-runner-opening-release-command-v1-boundary-vectors.json",
-          "sha256": "33cd971ed8270e9fca62048e2ee3aff184be7d12cef6f5e1acc9bfe9c5b6793e",
-          "size_bytes": 121486
+          "sha256": "dd518f175033f0953b51b94da397070c19dc826f368e19e4063cbde561fd5eb5",
+          "size_bytes": 142267
         },
         {
           "local_path": "docs/authority/conformance/runner-opening-release-command-v1.boundary-vectors.json.sha256",
           "producer_path": "docs/authority/golden/crucible-runner-opening-release-command-v1-boundary-vectors.json.sha256",
-          "sha256": "76d90c7794c04cd3e624b45e4c60be020d6d38c62f9524344d58fdb07f5ca672",
+          "sha256": "cbfbd75016e83315c6207abf2efb4a27586fc5c9d5581ccb0fab49ef7d173bad",
           "size_bytes": 65
         },
         {
           "local_path": "docs/authority/vendor/runner-opening-release-command-v1.golden.json",
           "producer_path": "docs/authority/golden/crucible-runner-opening-release-command-v1.json",
-          "sha256": "d5156d0fedd51321a876eb3630ac024138436a8d8ac484b59bcfab3d412f4d7b",
-          "size_bytes": 17974
+          "sha256": "573e1c3751dd07fd998a72466ec3a640c5e5e7a9c958fb948c0d0402adcd596f",
+          "size_bytes": 26396
         },
         {
           "local_path": "docs/authority/vendor/runner-opening-release-command-v1.golden.json.sha256",
           "producer_path": "docs/authority/golden/crucible-runner-opening-release-command-v1.json.sha256",
-          "sha256": "7118f1739e145a57ae3b4389c68b9c4c9f0b5f8ee2e17bf8c17a6d5969974ae5",
+          "sha256": "f2a4c0d15be1364ba8b87fdcfe5a4008c86fd7a9a659344f09a70cfdbea19aae",
           "size_bytes": 65
         },
         {
           "local_path": "docs/authority/vendor/runner-opening-release-command-v1.schema.json",
           "producer_path": "docs/authority/schemas/crucible-runner-opening-release-command-v1.schema.json",
-          "sha256": "bfbae83b126021bc3019e0d31f98ef30483dda1865147fd022ecbfa76edc2aa4",
-          "size_bytes": 12417
+          "sha256": "bd9fdaceb8eba50efb6d2434915d35bd6906868931972f02d31ae5f4e6662a22",
+          "size_bytes": 14715
         },
         {
           "local_path": "docs/authority/vendor/runner-opening-release-command-v1.schema.json.sha256",
           "producer_path": "docs/authority/schemas/crucible-runner-opening-release-command-v1.schema.json.sha256",
-          "sha256": "798385c518c8ed3e49148c71e09fecd40a52d541b77bf214684e46db3130149c",
+          "sha256": "eacf317fc9d5f88cd267a281db9a3af0cfed68b540a2c05994256e01d2464e43",
           "size_bytes": 65
         }
       ],
       "producer_authority": "alephain.crucible",
-      "revision": 2,
+      "revision": 3,
       "revision_carrier": "schema",
       "schema_local_path": "docs/authority/vendor/runner-opening-release-command-v1.schema.json",
       "vectors_local_path": "docs/authority/conformance/runner-opening-release-command-v1.boundary-vectors.json",
-      "vectors_sha256": "33cd971ed8270e9fca62048e2ee3aff184be7d12cef6f5e1acc9bfe9c5b6793e",
-      "wire_sha256": "54dd31c248324b43d700135836e79cd812bcefea0be67277399290b1ed6beacd"
+      "vectors_sha256": "dd518f175033f0953b51b94da397070c19dc826f368e19e4063cbde561fd5eb5",
+      "wire_sha256": "68d15152dafd4a41e678bbe4a6af169f0a20d712f7e731aec5234833e3903b9d"
     },
     "alephain.crucible.runner_safety_policy.v1": {
       "assets": [

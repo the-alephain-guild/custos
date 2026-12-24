@@ -1,6 +1,6 @@
 {
   "contract_id": "alephain.crucible.runner_opening_release_command.v1",
-  "contract_revision": 2,
+  "contract_revision": 3,
   "fixtures": [
     {
       "envelope": {
@@ -215,6 +215,110 @@
         "tenant_id": "tenant-a"
       },
       "name": "papertrade_live",
+      "subject": "crucible.runner.opening-release.v1.tenant-a.00000000-0000-0000-0000-000000000003.live"
+    },
+    {
+      "envelope": {
+        "event_bytes": "eyJzY2hlbWFfdmVyc2lvbiI6MSwiZXZlbnRfaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDIiLCJ0ZW5hbnRfaWQiOiJ0ZW5hbnQtYSIsImV2ZW50X3BsYW5lIjp7ImtpbmQiOiJtb2RlIiwidHJhZGluZ19tb2RlIjoidGVzdG5ldCJ9LCJib3VuZGVkX2NvbnRleHQiOiJkZXBsb3ltZW50IiwiYWdncmVnYXRlX3R5cGUiOiJydW5uZXJfb3BlbmluZ19yZWxlYXNlIiwiYWdncmVnYXRlX2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAxIiwiYWdncmVnYXRlX3ZlcnNpb24iOjEsImV2ZW50X3R5cGUiOiJSdW5uZXJPcGVuaW5nUmVsZWFzZUNvbW1hbmQudjEiLCJwYXlsb2FkIjp7ImFjY291bnRfaWRlbnRpdHkiOnsiYWNjb3VudF91aWQiOjEyMzQ1Njc4OSwia2luZCI6ImJpbmFuY2VfYWNjb3VudCIsIm5ldHdvcmsiOiJ0ZXN0bmV0In0sImJhc2lzX2Ftb3VudCI6IjQwMDAwLjAwMDAwMDAxIiwiYmFzaXNfdmVyc2lvbl9kaWdlc3QiOiJkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkIiwiY3JlZGVudGlhbF9zY29wZV9kaWdlc3QiOiJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiIiwiY3JlZGVudGlhbF9zY29wZV9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwNiIsImN1cnJlbmN5IjoiVVNEVCIsImRlcGxveW1lbnRfaW5zdGFuY2VfaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDQiLCJkZXBsb3ltZW50X3NwZWNfZGlnZXN0IjoiYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSIsImRlcGxveW1lbnRfc3BlY19pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwNSIsImdlbmVyYXRpb24iOjE3LCJpc3N1ZWRfYXQiOiIyMDI2LTExLTExVDA1OjAwOjAwLjEyMzQ1Njc4OVoiLCJvcGVuaW5nX3ZhbHVhdGlvbl9ldmVudF9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwOCIsInJlbGVhc2VfaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDEiLCJydW5uZXJfaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDMiLCJzY2hlbWFfdmVyc2lvbiI6MSwidGVuYW50X2lkIjoidGVuYW50LWEiLCJ0cmFkaW5nX21vZGUiOiJ0ZXN0bmV0In0sImNvcnJlbGF0aW9uX2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDA5IiwiYWN0b3JfYXNzZXJ0aW9uX2p0aSI6bnVsbCwib2NjdXJyZWRfYXQiOiIyMDI2LTExLTExVDA1OjAwOjAwLjEyMzQ1Njc4OVoifQ",
+        "event_encoding": "application/json;base64url",
+        "schema_version": 1,
+        "signature": "1Us7bE1ppHoHfbgbWh0eiRPq3RqmYyBcDAJLxPX4QT1pokI0ur9YB4Zu8ibRdsF_EdHUlHktZGWXxpg6aulBCg",
+        "signature_key_id": "opening-release-contract-fixture",
+        "signature_profile": "crucible-domain-event-v1-exact-bytes"
+      },
+      "event": {
+        "actor_assertion_jti": null,
+        "aggregate_id": "00000000-0000-0000-0000-000000000001",
+        "aggregate_type": "runner_opening_release",
+        "aggregate_version": 1,
+        "bounded_context": "deployment",
+        "correlation_id": "00000000-0000-0000-0000-000000000009",
+        "event_id": "00000000-0000-0000-0000-000000000002",
+        "event_plane": {
+          "kind": "mode",
+          "trading_mode": "testnet"
+        },
+        "event_type": "RunnerOpeningReleaseCommand.v1",
+        "occurred_at": "2026-11-11T05:00:00.123456789Z",
+        "payload": {
+          "account_identity": {
+            "account_uid": 123456789,
+            "kind": "binance_account",
+            "network": "testnet"
+          },
+          "basis_amount": "40000.00000001",
+          "basis_version_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "credential_scope_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "credential_scope_id": "00000000-0000-0000-0000-000000000006",
+          "currency": "USDT",
+          "deployment_instance_id": "00000000-0000-0000-0000-000000000004",
+          "deployment_spec_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "deployment_spec_id": "00000000-0000-0000-0000-000000000005",
+          "generation": 17,
+          "issued_at": "2026-11-11T05:00:00.123456789Z",
+          "opening_valuation_event_id": "00000000-0000-0000-0000-000000000008",
+          "release_id": "00000000-0000-0000-0000-000000000001",
+          "runner_id": "00000000-0000-0000-0000-000000000003",
+          "schema_version": 1,
+          "tenant_id": "tenant-a",
+          "trading_mode": "testnet"
+        },
+        "schema_version": 1,
+        "tenant_id": "tenant-a"
+      },
+      "name": "binance_testnet",
+      "subject": "crucible.runner.opening-release.v1.tenant-a.00000000-0000-0000-0000-000000000003.testnet"
+    },
+    {
+      "envelope": {
+        "event_bytes": "eyJzY2hlbWFfdmVyc2lvbiI6MSwiZXZlbnRfaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDIiLCJ0ZW5hbnRfaWQiOiJ0ZW5hbnQtYSIsImV2ZW50X3BsYW5lIjp7ImtpbmQiOiJtb2RlIiwidHJhZGluZ19tb2RlIjoibGl2ZSJ9LCJib3VuZGVkX2NvbnRleHQiOiJkZXBsb3ltZW50IiwiYWdncmVnYXRlX3R5cGUiOiJydW5uZXJfb3BlbmluZ19yZWxlYXNlIiwiYWdncmVnYXRlX2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAxIiwiYWdncmVnYXRlX3ZlcnNpb24iOjEsImV2ZW50X3R5cGUiOiJSdW5uZXJPcGVuaW5nUmVsZWFzZUNvbW1hbmQudjEiLCJwYXlsb2FkIjp7ImFjY291bnRfaWRlbnRpdHkiOnsiYWNjb3VudF91aWQiOjEyMzQ1Njc4OSwia2luZCI6ImJpbmFuY2VfYWNjb3VudCIsIm5ldHdvcmsiOiJtYWlubmV0In0sImJhc2lzX2Ftb3VudCI6IjQwMDAwLjAwMDAwMDAxIiwiYmFzaXNfdmVyc2lvbl9kaWdlc3QiOiJkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkIiwiY3JlZGVudGlhbF9zY29wZV9kaWdlc3QiOiJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiIiwiY3JlZGVudGlhbF9zY29wZV9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwNiIsImN1cnJlbmN5IjoiVVNEVCIsImRlcGxveW1lbnRfaW5zdGFuY2VfaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDQiLCJkZXBsb3ltZW50X3NwZWNfZGlnZXN0IjoiYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSIsImRlcGxveW1lbnRfc3BlY19pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwNSIsImdlbmVyYXRpb24iOjE3LCJpc3N1ZWRfYXQiOiIyMDI2LTExLTExVDA1OjAwOjAwLjEyMzQ1Njc4OVoiLCJvcGVuaW5nX3ZhbHVhdGlvbl9ldmVudF9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwOCIsInJlbGVhc2VfaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDEiLCJydW5uZXJfaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDMiLCJzY2hlbWFfdmVyc2lvbiI6MSwidGVuYW50X2lkIjoidGVuYW50LWEiLCJ0cmFkaW5nX21vZGUiOiJsaXZlIn0sImNvcnJlbGF0aW9uX2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDA5IiwiYWN0b3JfYXNzZXJ0aW9uX2p0aSI6bnVsbCwib2NjdXJyZWRfYXQiOiIyMDI2LTExLTExVDA1OjAwOjAwLjEyMzQ1Njc4OVoifQ",
+        "event_encoding": "application/json;base64url",
+        "schema_version": 1,
+        "signature": "U1Qp2q6NrfNSc1_MyQ0181NsB5u9N7U7s_rh29n1jrVQw73MOwyUCjZXgx6RsR-kqSJneGm0fslWcT-aVVV5AA",
+        "signature_key_id": "opening-release-contract-fixture",
+        "signature_profile": "crucible-domain-event-v1-exact-bytes"
+      },
+      "event": {
+        "actor_assertion_jti": null,
+        "aggregate_id": "00000000-0000-0000-0000-000000000001",
+        "aggregate_type": "runner_opening_release",
+        "aggregate_version": 1,
+        "bounded_context": "deployment",
+        "correlation_id": "00000000-0000-0000-0000-000000000009",
+        "event_id": "00000000-0000-0000-0000-000000000002",
+        "event_plane": {
+          "kind": "mode",
+          "trading_mode": "live"
+        },
+        "event_type": "RunnerOpeningReleaseCommand.v1",
+        "occurred_at": "2026-11-11T05:00:00.123456789Z",
+        "payload": {
+          "account_identity": {
+            "account_uid": 123456789,
+            "kind": "binance_account",
+            "network": "mainnet"
+          },
+          "basis_amount": "40000.00000001",
+          "basis_version_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "credential_scope_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "credential_scope_id": "00000000-0000-0000-0000-000000000006",
+          "currency": "USDT",
+          "deployment_instance_id": "00000000-0000-0000-0000-000000000004",
+          "deployment_spec_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "deployment_spec_id": "00000000-0000-0000-0000-000000000005",
+          "generation": 17,
+          "issued_at": "2026-11-11T05:00:00.123456789Z",
+          "opening_valuation_event_id": "00000000-0000-0000-0000-000000000008",
+          "release_id": "00000000-0000-0000-0000-000000000001",
+          "runner_id": "00000000-0000-0000-0000-000000000003",
+          "schema_version": 1,
+          "tenant_id": "tenant-a",
+          "trading_mode": "live"
+        },
+        "schema_version": 1,
+        "tenant_id": "tenant-a"
+      },
+      "name": "binance_live",
       "subject": "crucible.runner.opening-release.v1.tenant-a.00000000-0000-0000-0000-000000000003.live"
     }
   ],
