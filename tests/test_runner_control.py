@@ -12,6 +12,7 @@ import threading
 from uuid import UUID, uuid4
 
 import pytest
+from structlog.testing import capture_logs
 
 from custos.cli.subcommands import control
 from custos.core import runner_control
@@ -189,7 +190,11 @@ def test_a_failed_handler_is_reported_as_unknown_and_the_entry_lives_on(address)
         assert "secret" not in str(unknown.value)
         return await ask(address)
 
-    assert serving(address, body, fail=fail, echo=echo) == {"seen": {}}
+    with capture_logs() as events:
+        assert serving(address, body, fail=fail, echo=echo) == {"seen": {}}
+    # The caller learns nothing of the cause, so the runner's own log has to hold it.
+    failed = [row for row in events if row["event"] == "runner_control_command_failed"]
+    assert len(failed) == 1 and failed[0]["log_level"] == "error"
 
 
 @linux_only
@@ -206,6 +211,35 @@ def test_an_answer_that_never_comes_is_unknown(address):
         release.set()
 
     serving(address, body, echo=slow)
+
+
+@linux_only
+@pytest.mark.parametrize(
+    "answer",
+    [
+        b"",
+        b"[]\n",
+        b'{"ok":true}\n',
+        b'{"ok":true,"result":[]}\n',
+        b'{"code":"no","message":"no"}\n',
+        b'{"ok":0,"code":"no","message":"no"}\n',
+        b'{"ok":false,"code":5,"message":"no"}\n',
+        b'{"ok":false,"code":"no"}\n',
+        b'{"ok":true,"result":{}}',
+    ],
+)
+def test_an_answer_that_says_nothing_clear_is_unknown(address, answer):
+    async def body():
+        async def reply(reader, writer):
+            await reader.readline()
+            writer.write(answer)
+            writer.close()
+
+        async with await asyncio.start_unix_server(reply, path=address):
+            with pytest.raises(ControlOutcomeUnknown):
+                await ask(address)
+
+    asyncio.run(body())
 
 
 @linux_only

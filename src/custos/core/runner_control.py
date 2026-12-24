@@ -121,7 +121,6 @@ class RunnerControlServer:
         self._address = address
         self._handlers = dict(handlers)
         self._server: asyncio.Server | None = None
-        self._active: set[asyncio.Task[None]] = set()
 
     async def start(self) -> None:
         self._server = await asyncio.start_unix_server(
@@ -134,14 +133,11 @@ class RunnerControlServer:
         if self._server is None:
             return
         self._server.close()
-        while self._active:
-            await asyncio.wait(self._active)
+        # Returns once every accepted connection is closed, which is after its answer.
         await self._server.wait_closed()
         self._server = None
 
     async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        task = asyncio.current_task()
-        self._active.add(task)
         try:
             await self._answer(reader, writer)
         except OSError:
@@ -151,7 +147,6 @@ class RunnerControlServer:
             # Whether anything changed is not known here, so no answer claims either.
             _log.exception("runner_control_command_failed")
         finally:
-            self._active.discard(task)
             writer.close()
 
     async def _answer(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
