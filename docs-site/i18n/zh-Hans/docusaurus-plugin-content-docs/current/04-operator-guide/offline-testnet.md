@@ -64,6 +64,8 @@ uv run arx-runner start --engine nautilus \
 
 runner 放弃的订单并不等于已撤：停止或风险控制仍报告它未确认。停止的错误日志与 `stop_summary.residual_orders` 按原因列出剩余订单数，例如 `in_flight`、`not_found`、`venue_state_contradicted`、`cancel_abandoned`、`paused` 或 `backing_off`。结束监督前，应在交易所核对这些订单。
 
+策略自己发出的撤单被拒，而那张订单仍可能增加敞口时，runner 也按这张表重试。放弃之后，它还会[停发新单](/operator-guide/troubleshooting#when-the-runner-holds-new-orders)。
+
 ## 状态与停止报告中的尘埃
 
 尘埃是低于交易对最小可下单量的持有：数量低于最小下单量，或者在已知价格时，价值低于最小名义额。任何订单都卖不出、平不掉它，所以风险控制与平仓停止把它视为已平，不为它发平仓单，也不等待它消失。现货手续费以基础币扣除时，常会留下这样的余量。

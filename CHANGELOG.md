@@ -533,6 +533,33 @@ become stricter for every strategy. Read these before upgrading:
 
 ### Fixed
 
+- **An entry is not sent a second time while the exchange has not answered the first.**
+  A strategy built on the toolkit that entered while flat sent the same entry again on
+  every signal until the exchange answered: two orders when the answer came after one
+  further bar, four after three. The runner's total limit was all that ended it, and not
+  reliably: after about 25 seconds without an answer the engine assumes that an order was
+  rejected, which gives its room in the limit back whatever the exchange did with it. The
+  first fill was then not recognised, and depending on the stop mode its stop came at the
+  next bar or, in `tick`, never. The strategy now waits for the answer, and the runner
+  holds new orders back when the engine assumes one (see below). Every release from 0.3.0
+  to 0.8.0 is affected. Until the upgrade, watch for an entry the exchange has not
+  answered, and stop the strategy and check its orders at the exchange when there is one.
+- **An entry keeps its protection when the stop fires before the exchange answers it.**
+  An add that was unanswered while the stop closed the position used to fill without a
+  stop. The same held for an entry still resting when a tick exit or a refused close
+  cleared the strategy's orders.
+- **A start follows the entry an earlier run left resting.** Its fill is protected as it
+  happens, and the next entry withdraws it first. Where more than one rests, the strategy
+  follows the newest, sends no new entry until the others are gone, and says which to
+  cancel.
+- **A refused cancel of the strategy's own entry is sent again.** The runner retries it as
+  containment does, after 2, 4, 8, 16 and 32 seconds. When it gives up, when an order has
+  no answer for 30 seconds, or when the engine assumed an outcome, the runner refuses every
+  order that adds exposure with `custos_runner_new_exposure_held`, writes
+  `order_needs_attention` to the signed runtime log at ERROR and reports `degraded` in the
+  heartbeat. Exits, stops and cancels still go out. On Binance the runner asks the exchange
+  what became of an order whose outcome the engine assumed. See
+  [troubleshooting](https://custos.alephain.com/operator-guide/troubleshooting).
 - **A strategy hears that a `flatten` stop was given up.** The stop cancels the
   protective orders before it closes, and one that timed out or failed left the strategy
   as one that is being flattened. A strategy in a stop mode that rests stops at the

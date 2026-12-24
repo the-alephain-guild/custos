@@ -93,6 +93,21 @@ live 的 Binance USDT 永续引擎在三个时点之前，runner 会向 Binance 
 3. 修正 IP 白名单或网络路径，使两者重新指向同一个地址。
 4. 在 ARX 发出新的签名指令；被拒绝或被隔离的那一代不会自行重新启动。
 
+## runner 停发新单时 {#when-the-runner-holds-new-orders}
+
+订单拒绝原因是 `custos_runner_new_exposure_held`，日志里有 `nt_order_needs_attention`，心跳报告 `degraded`。这表示 runner 无法确认某张仍可能成交的订单处于什么状态，所以不放行任何会增加敞口的订单。平仓、止损和撤单照常发出。错误日志写明是哪张订单以及原因：
+
+| 原因 | 发生了什么 | 怎么处理 |
+|---|---|---|
+| `cancel_refused` | 每次撤单都被交易所拒绝 | 到交易所撤掉这张订单 |
+| `unanswered` | 订单发出 30 秒，交易所没有答复 | 检查连接，到交易所查这张订单 |
+| `unconfirmed` | 引擎不再等待答复，向交易所也查不到这张订单的结果 | 到交易所查这张订单，再重启 runner |
+| `still_at_venue` | 引擎把订单记为被拒或已撤，但它仍在交易所 | 到交易所撤掉这张订单 |
+| `fill_not_booked` | 交易所成交的数量多于引擎记录的数量 | 到交易所核对持仓和止损，再重启 runner，让它重新读取持仓 |
+| `unowned_at_start` | 策略启动时有不止一张入场单挂着，而它只能跟踪一张 | 到交易所撤掉日志写明的那张订单 |
+
+runner 确认订单已经结束后，会自行恢复放行。`unconfirmed` 和 `fill_not_booked` 可能需要重启，因为引擎不会重新打开已经结束的订单。目前只有 Binance 会被查询订单结果；在其他交易所，`unconfirmed` 会保持到重启为止。
+
 ## 金库检查
 
 ```bash

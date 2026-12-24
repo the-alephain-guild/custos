@@ -93,6 +93,21 @@ For `node_still_held`, check the instance and generation. The log can say `repla
 3. Correct the allow-list or the route, so that they name the same address again.
 4. Issue a new signed command from ARX; a refused or quarantined generation does not start again on its own.
 
+## When the runner holds new orders
+
+Order refusals carry `custos_runner_new_exposure_held`, the log has `nt_order_needs_attention`, and the heartbeat reports `degraded`. The runner cannot account for an order that may still fill, so it lets no order out that adds exposure. Exits, stops and cancels still go out. The error names the order and a reason:
+
+| Reason | What happened | What to do |
+|---|---|---|
+| `cancel_refused` | The venue refused the cancel every time it was sent | Cancel the order at the venue |
+| `unanswered` | The venue has not answered the order for 30 seconds | Check the connection and look for the order at the venue |
+| `unconfirmed` | The engine stopped waiting for an answer, and the venue could not say what became of the order | Look for the order at the venue, then restart the runner |
+| `still_at_venue` | The engine counts the order as rejected or canceled, but the venue still has it | Cancel the order at the venue |
+| `fill_not_booked` | The venue filled more of the order than the engine knows of | Check the position at the venue and its stop, then restart the runner so that it reads the position again |
+| `unowned_at_start` | More than one entry order was resting when the strategy started, and it can follow only one | Cancel the named order at the venue |
+
+The hold ends by itself once the runner sees that the order is gone. `unconfirmed` and `fill_not_booked` can need a restart, because the engine does not reopen an order it has closed. Only Binance is asked what became of an order; on other venues `unconfirmed` stays until the restart.
+
 ## Vault check
 
 ```bash
