@@ -340,7 +340,7 @@ def _parse_exact_event(*, subject: str, event_bytes: bytes) -> RunnerAggregateCa
     if previous is not None:
         if not isinstance(previous, dict):
             raise ValueError("previous must be an object or null")
-        _require_exact_keys(previous, _POLICY_REF_FIELDS, "previous", ordered=True)
+        _require_exact_keys(previous, _POLICY_REF_FIELDS, "previous")
     for field in ("policy_id", "runner_id"):
         _require_canonical_uuid(payload[field], f"policy.{field}")
     _require_timestamp(payload["effective_at"], "policy.effective_at")

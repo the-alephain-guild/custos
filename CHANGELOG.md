@@ -49,6 +49,12 @@ become stricter for every strategy. Read these before upgrading:
   account; a position is allowed then. The RunnerFact batch contract moves to revision 11
   and the opening release command to revision 3 for it. This was tested against simulated
   answers, not yet against a real account. Binance spot has no such reading.
+- **A runner reports which safety policy it works under.** Every running deployment signs
+  a runtime log fact when the runner accepts, passes over or refuses a policy, and one for
+  the policy in use after it starts. The component is `custos.safety_policy` and the
+  message `runner_safety_policy_reported`. The structured fields name the outcome, the
+  reason code, the policy that arrived and the policy in use. A message delivered again is
+  reported once. A trading mode with no running deployment reports nothing until one starts.
 - **Contracts for admitting a runtime image to live, not used by the runner yet.**
   Five documents under `docs/gateway-contract/v1/`: the candidate declaration and
   the revocation list, both at version 1, and version 2 of the two runtime
@@ -621,6 +627,39 @@ become stricter for every strategy. Read these before upgrading:
   heartbeat. Exits, stops and cancels still go out. On Binance the runner asks the exchange
   what became of an order whose outcome the engine assumed. See
   [troubleshooting](https://custos.alephain.com/operator-guide/troubleshooting).
+- **A renewed or revoked runner safety policy is accepted.** Every revision after the
+  first names the one before it, and the runner required the keys of that reference in
+  an order that Crucible does not write. It refused each such revision, a revocation
+  and a lower limit included, and kept the policy it had until that expired. The
+  signature, the digest and the exact set of keys are checked as before.
+- **A runner that missed a policy revision takes the current one.** It refused any
+  revision that did not follow the recorded one directly, so a runner that was away
+  during two changes could not start again. A later revision is now recorded, and the log
+  names the revision it had before. A revision at odds with the recorded one (another
+  policy under the same number, a reused policy id, another settlement currency, or
+  a direct successor that names another predecessor) is refused and stops every
+  order that adds risk in that trading mode, until a later revision is recorded. Orders
+  that reduce risk stay allowed.
+- **New exposure is allowed again after a fill went over a cap.** A fill that went over the
+  per-order or the total cap, by however little, stopped every new position of the runner
+  in that trading mode for good: closing the position, restarting and a new policy all
+  left it so. All releases from 0.3.0 to 0.8.0 are affected. It now ends by itself, for the
+  per-order cap when that order's position is closed or back within the cap, for the total
+  when positions and waiting orders are. Until then closing and reducing go on, and a
+  restart keeps it. Every running deployment of the mode signs a runtime log fact of the
+  component `custos.new_exposure` at the start and at the end.
+  - Such a fill no longer freezes the breaker of its deployment as well. Only an operator
+    lifts that freeze, and it said that the fill could not be accounted for, which it was.
+  - A runner that is stopped this way continues after the upgrade with its records as they
+    are. A breaker frozen by an earlier release stays frozen: check the position, then run
+    `arx-runner breaker clear`.
+  - The breaker itself is as it was: it still closes and freezes a deployment whose own
+    positions are worth more than the total cap at the current price.
+- **A policy message that can never be accepted no longer blocks the ones behind it.**
+  The runner put an out-of-date or conflicting policy back on the control stream, which
+  delivers one message at a time, so a stop or an undeploy waited behind it. An
+  out-of-date policy is now acknowledged and a conflicting one is closed. Only a failure
+  to store the policy on the host is tried again.
 - **A strategy hears that a `flatten` stop was given up.** The stop cancels the
   protective orders before it closes, and one that timed out or failed left the strategy
   as one that is being flattened. A strategy in a stop mode that rests stops at the

@@ -814,6 +814,24 @@ class RunnerStateSupersededError(RunnerStateDurabilityError):
 
 
 @dataclass(frozen=True, slots=True)
+class FillCapReading:
+    """What a cap is compared with now, and the cap in force."""
+
+    notional: Decimal
+    limit: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class RunnerFillCapLatch:
+    """What fills over a cap latched: the caps still over, or the last one that was."""
+
+    latched_at_ns: int
+    cleared_at_ns: int | None
+    order: FillCapReading | None
+    total: FillCapReading | None
+
+
+@dataclass(frozen=True, slots=True)
 class OrderReservationSnapshot:
     deployment_instance_id: UUID
     client_order_id: str
@@ -5806,9 +5824,22 @@ class _StopTerminalRequest:
     causes: frozenset[str]
 
 
+_POLICY_CONFLICT_LATCH = "runner_policy_conflict"
+_ORDER_FILL_LATCH = "per-order_fill_cap_exceeded"
+_TOTAL_FILL_LATCH = "aggregate_fill_cap_exceeded"
+# One row holds a scope's latch. Reasons that stand together are kept in it as one text, so
+# that lifting one leaves the other; an earlier release reads any text as latched.
+_LATCH_REASON_SEPARATOR = "+"
+
+
 class RunnerPolicyIdentityDecision(StrEnum):
     NEWER = "newer"
     IDEMPOTENT = "idempotent"
+    # Older than the recorded one, so it changes nothing. A late or repeated delivery.
+    SUPERSEDED = "superseded"
+    # It cannot be reconciled with the recorded one. Orders that add risk stop until a
+    # later revision is recorded.
+    CONFLICT = "conflict"
 
 
 @dataclass(frozen=True, slots=True)
@@ -5817,6 +5848,10 @@ class RunnerPolicyCommitResult:
     committed: bool
     policy_id: UUID
     policy_digest: str
+    # The revision that was current before this one arrived, or None for the first.
+    recorded_revision: int | None = None
+    # Why a conflicting policy cannot follow the recorded one.
+    reason_code: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -8137,7 +8172,11 @@ class RunnerStateStore:
     async def record_verified_runner_safety_policy(
         self, verified: VerifiedRunnerSafetyPolicy
     ) -> RunnerPolicyCommitResult:
-        """Advance one verified runner-safety policy scope head or reject the policy fail closed."""
+        """Record one verified policy unless a later revision of it is already recorded.
+
+        A runner can miss revisions: it was off, or they arrived out of order. A later
+        revision states every limit in full, so it is recorded without the ones in between.
+        """
 
         return await asyncio.to_thread(self._record_verified_runner_safety_policy, verified)
 
@@ -8162,50 +8201,35 @@ class RunnerStateStore:
                 """,
                 (self._tenant_id, policy.trading_mode, str(self._runner_id)),
             ).fetchone()
-            if head is not None:
-                head_policy = connection.execute(
-                    "SELECT settlement_currency FROM runner_cap_policy WHERE policy_id = ?",
-                    (head["policy_id"],),
-                ).fetchone()
-                if (
-                    head_policy is None
-                    or head_policy["settlement_currency"] != policy.settlement_currency
-                ):
-                    raise RunnerStateAuthorityError(
-                        "runner policy settlement currency differs from its prior revision"
-                    )
-                head_revision = int(head["policy_revision"])
-                head_digest = str(head["policy_digest"])
-                if policy.revision < head_revision:
-                    raise RunnerStateAuthorityError("runner policy revision is stale")
-                if policy.revision == head_revision:
-                    if policy.policy_digest == head_digest:
-                        connection.rollback()
-                        return RunnerPolicyCommitResult(
-                            decision=RunnerPolicyIdentityDecision.IDEMPOTENT,
-                            committed=False,
-                            policy_id=policy.policy_id,
-                            policy_digest=policy.policy_digest,
-                        )
-                    raise RunnerStateAuthorityError("runner policy revision conflict")
-                previous = policy.previous
-                if (
-                    policy.revision != head_revision + 1
-                    or previous is None
-                    or str(previous.policy_id) != head["policy_id"]
-                    or previous.revision != head_revision
-                    or previous.policy_digest != head_digest
-                ):
-                    raise RunnerStateAuthorityError("runner policy prior fence differs")
-            elif policy.revision != 1 or policy.previous is not None:
-                raise RunnerStateAuthorityError("runner policy initial fence differs")
+            recorded_revision = int(head["policy_revision"]) if head is not None else None
 
-            existing_id = connection.execute(
-                "SELECT policy_digest FROM runner_cap_policy WHERE policy_id = ?",
-                (str(policy.policy_id),),
-            ).fetchone()
-            if existing_id is not None:
-                raise RunnerStateAuthorityError("runner policy id conflict")
+            def unchanged(
+                decision: RunnerPolicyIdentityDecision, reason_code: str | None = None
+            ) -> RunnerPolicyCommitResult:
+                return RunnerPolicyCommitResult(
+                    decision=decision,
+                    committed=False,
+                    policy_id=policy.policy_id,
+                    policy_digest=policy.policy_digest,
+                    recorded_revision=recorded_revision,
+                    reason_code=reason_code,
+                )
+
+            if head is not None:
+                if policy.revision < int(head["policy_revision"]):
+                    connection.rollback()
+                    return unchanged(RunnerPolicyIdentityDecision.SUPERSEDED)
+                if (
+                    policy.revision == int(head["policy_revision"])
+                    and policy.policy_digest == head["policy_digest"]
+                ):
+                    connection.rollback()
+                    return unchanged(RunnerPolicyIdentityDecision.IDEMPOTENT)
+                conflict = self._runner_policy_conflict(connection, head, policy)
+                if conflict is not None:
+                    self._latch_runner_policy_conflict(connection, head, policy)
+                    connection.commit()
+                    return unchanged(RunnerPolicyIdentityDecision.CONFLICT, conflict)
 
             previous = policy.previous
             effective_at_ns = int(policy.effective_at.timestamp() * 1_000_000_000)
@@ -8273,12 +8297,23 @@ class RunnerStateStore:
                     consumed_at_ns,
                 ),
             )
+            self._lift_runner_risk(
+                connection,
+                {
+                    "tenant_scope": self._tenant_id,
+                    "trading_mode": policy.trading_mode,
+                    "runner_id": str(self._runner_id),
+                },
+                {_POLICY_CONFLICT_LATCH},
+                consumed_at_ns,
+            )
             connection.commit()
             return RunnerPolicyCommitResult(
                 decision=RunnerPolicyIdentityDecision.NEWER,
                 committed=True,
                 policy_id=policy.policy_id,
                 policy_digest=policy.policy_digest,
+                recorded_revision=recorded_revision,
             )
         except RunnerFactError:
             connection.rollback()
@@ -8290,6 +8325,58 @@ class RunnerStateStore:
             ) from exc
         finally:
             connection.close()
+
+    @staticmethod
+    def _runner_policy_conflict(
+        connection: sqlite3.Connection,
+        head: Mapping[str, Any],
+        policy: RunnerAggregateCapPolicyV1,
+    ) -> str | None:
+        """Why a policy that is not older than the recorded one cannot follow it."""
+
+        head_revision = int(head["policy_revision"])
+        if policy.revision == head_revision:
+            return "same_revision_differs"
+        if (
+            connection.execute(
+                "SELECT 1 FROM runner_cap_policy WHERE policy_id = ?", (str(policy.policy_id),)
+            ).fetchone()
+            is not None
+        ):
+            return "policy_id_reused"
+        currency = connection.execute(
+            "SELECT settlement_currency FROM runner_cap_policy WHERE policy_id = ?",
+            (head["policy_id"],),
+        ).fetchone()
+        if currency is None or currency["settlement_currency"] != policy.settlement_currency:
+            return "settlement_currency_differs"
+        previous = policy.previous
+        if policy.revision == head_revision + 1 and (
+            previous is None
+            or str(previous.policy_id) != head["policy_id"]
+            or previous.policy_digest != head["policy_digest"]
+        ):
+            return "predecessor_differs"
+        return None
+
+    def _latch_runner_policy_conflict(
+        self,
+        connection: sqlite3.Connection,
+        head: Mapping[str, Any],
+        policy: RunnerAggregateCapPolicyV1,
+    ) -> None:
+        """Stop orders that add risk. Reducing, cancelling and stopping do not read this.
+
+        A latch taken for another reason stands beside it: a later policy lifts this one,
+        and must not lift that one.
+        """
+        self._latch_runner_risk(
+            connection,
+            head,
+            reason_code=_POLICY_CONFLICT_LATCH,
+            source_event_id=policy.policy_digest,
+            recorded_at_ns=time.time_ns(),
+        )
 
     async def load_effective_runner_safety_policy(
         self, trading_mode: str, *, now: datetime | None = None
@@ -9029,17 +9116,22 @@ class RunnerStateStore:
                 recorded_at_ns,
             )
             if breach is not None:
+                # An order over its own cap can take the total over as well; each lifts alone.
+                over = {_ORDER_FILL_LATCH} if breach == "per_order" else set()
+                if settled_total > exposure.max_total_notional:
+                    over.add(_TOTAL_FILL_LATCH)
+                for reason_code in sorted(over):
+                    self._latch_runner_risk(
+                        connection,
+                        policy_row,
+                        reason_code=reason_code,
+                        source_event_id=event_id,
+                        recorded_at_ns=recorded_at_ns,
+                    )
                 reason = (
                     "per-order fill cap exceeded"
                     if breach == "per_order"
                     else "aggregate fill cap exceeded"
-                )
-                self._latch_runner_risk(
-                    connection,
-                    policy_row,
-                    reason_code=reason.replace(" ", "_"),
-                    source_event_id=event_id,
-                    recorded_at_ns=recorded_at_ns,
                 )
                 raise RunnerPostTradeRiskBreach(reason)
             return snapshot
@@ -9459,6 +9551,54 @@ class RunnerStateStore:
                 recorded_at_ns,
             )
             return exposure
+
+    async def settle_fill_cap_latch(self, trading_mode: str) -> RunnerFillCapLatch | None:
+        """Lift what the books no longer bear out, and say what fills over a cap latched.
+
+        None where no fill of this mode ever went over a cap. Without this a latch lifts
+        only when the next order that adds exposure asks.
+        """
+        return await asyncio.to_thread(self.settle_fill_cap_latch_sync, trading_mode)
+
+    def settle_fill_cap_latch_sync(self, trading_mode: str) -> RunnerFillCapLatch | None:
+        scope = {
+            "tenant_scope": self._tenant_id,
+            "trading_mode": trading_mode,
+            "runner_id": str(self._runner_id),
+        }
+        fill_reasons = {_ORDER_FILL_LATCH, _TOTAL_FILL_LATCH}
+        with self._outbox.scoped_connection() as connection:
+            standing = bool(self._latched_reasons(connection, scope) & fill_reasons)
+        with self._outbox.scoped_connection(write=standing) as connection:
+            if standing:
+                policy_row = self._current_policy_for_scope(
+                    connection, scope, require_admission=False
+                )
+                self._settle_fill_latch(connection, policy_row, time.time_ns())
+            row = self._risk_latch(connection, scope)
+            named = {} if row is None else str(row["reason_code"]).split(_LATCH_REASON_SEPARATOR)
+            reasons = fill_reasons.intersection(named)
+            if not reasons:
+                return None
+            policy_row = self._current_policy_for_scope(connection, scope, require_admission=False)
+            total = self._runner_exposure(connection, policy_row)
+            return RunnerFillCapLatch(
+                latched_at_ns=int(row["latched_at_ns"]),
+                cleared_at_ns=None if row["cleared_at_ns"] is None else int(row["cleared_at_ns"]),
+                order=(
+                    FillCapReading(
+                        self._largest_open_order(connection, policy_row),
+                        Decimal(str(policy_row["max_order_notional"])),
+                    )
+                    if _ORDER_FILL_LATCH in reasons
+                    else None
+                ),
+                total=(
+                    FillCapReading(total.total_exposure, total.max_total_notional)
+                    if _TOTAL_FILL_LATCH in reasons
+                    else None
+                ),
+            )
 
     async def load_order_reservation(
         self,
@@ -10035,28 +10175,107 @@ class RunnerStateStore:
             )
         return row
 
-    @staticmethod
     def _require_runner_risk_unlatched(
+        self,
         connection: sqlite3.Connection,
         policy_row: Mapping[str, Any],
     ) -> None:
-        latch = connection.execute(
-            """
-            SELECT reason_code FROM runner_risk_latch
-            WHERE tenant_scope = ? AND trading_mode = ? AND runner_id = ?
-              AND cleared_at_ns IS NULL
-            """,
-            (
-                policy_row["tenant_scope"],
-                policy_row["trading_mode"],
-                policy_row["runner_id"],
-            ),
-        ).fetchone()
-        if latch is not None:
-            raise RunnerStateAuthorityError(f"runner risk latch is active: {latch['reason_code']}")
+        reasons = self._settle_fill_latch(connection, policy_row, time.time_ns())
+        if reasons:
+            raise RunnerStateAuthorityError(
+                f"runner risk latch is active: {_LATCH_REASON_SEPARATOR.join(sorted(reasons))}"
+            )
+
+    def _settle_fill_latch(
+        self,
+        connection: sqlite3.Connection,
+        policy_row: Mapping[str, Any],
+        settled_at_ns: int,
+    ) -> frozenset[str]:
+        """Lift what a fill over a cap latched once the books are back within that cap.
+
+        ``policy_row`` is the policy in force, whose caps decide. Returns what still stands.
+        """
+        reasons = self._latched_reasons(connection, policy_row)
+        lifted = set()
+        if (
+            _TOTAL_FILL_LATCH in reasons
+            and self._runner_exposure(connection, policy_row).within_policy
+        ):
+            lifted.add(_TOTAL_FILL_LATCH)
+        if _ORDER_FILL_LATCH in reasons and self._largest_open_order(
+            connection, policy_row
+        ) <= Decimal(str(policy_row["max_order_notional"])):
+            lifted.add(_ORDER_FILL_LATCH)
+        if lifted:
+            self._lift_runner_risk(connection, policy_row, lifted, settled_at_ns)
+        return reasons - lifted
 
     @staticmethod
+    def _largest_open_order(
+        connection: sqlite3.Connection, policy_row: Mapping[str, Any]
+    ) -> Decimal:
+        """The most that is still open of what any one order opened, at its entry cost."""
+        rows = connection.execute(
+            """
+            SELECT reservation.filled_exposure FROM order_reservation AS reservation
+            JOIN runner_cap_policy AS policy ON policy.policy_id = reservation.policy_id
+            WHERE policy.tenant_scope = ? AND policy.trading_mode = ? AND policy.runner_id = ?
+              AND reservation.state IN ('partially_filled', 'filled')
+            """,
+            (policy_row["tenant_scope"], policy_row["trading_mode"], policy_row["runner_id"]),
+        )
+        return max((Decimal(str(row["filled_exposure"])) for row in rows), default=Decimal(0))
+
+    @staticmethod
+    def _risk_latch(connection: sqlite3.Connection, scope: Mapping[str, Any]) -> sqlite3.Row | None:
+        return connection.execute(
+            """
+            SELECT * FROM runner_risk_latch
+            WHERE tenant_scope = ? AND trading_mode = ? AND runner_id = ?
+            """,
+            (scope["tenant_scope"], scope["trading_mode"], scope["runner_id"]),
+        ).fetchone()
+
+    @classmethod
+    def _latched_reasons(
+        cls, connection: sqlite3.Connection, scope: Mapping[str, Any]
+    ) -> frozenset[str]:
+        row = cls._risk_latch(connection, scope)
+        if row is None or row["cleared_at_ns"] is not None:
+            return frozenset()
+        return frozenset(str(row["reason_code"]).split(_LATCH_REASON_SEPARATOR))
+
+    @classmethod
+    def _lift_runner_risk(
+        cls,
+        connection: sqlite3.Connection,
+        scope: Mapping[str, Any],
+        lifted: Iterable[str],
+        lifted_at_ns: int,
+    ) -> None:
+        """Take reasons out of the latch. The last one stays in the row, as what was lifted."""
+        reasons = cls._latched_reasons(connection, scope)
+        remaining = reasons.difference(lifted)
+        if remaining == reasons:
+            return
+        connection.execute(
+            """
+            UPDATE runner_risk_latch SET reason_code = ?, cleared_at_ns = ?
+            WHERE tenant_scope = ? AND trading_mode = ? AND runner_id = ?
+            """,
+            (
+                _LATCH_REASON_SEPARATOR.join(sorted(remaining or reasons)),
+                None if remaining else lifted_at_ns,
+                scope["tenant_scope"],
+                scope["trading_mode"],
+                scope["runner_id"],
+            ),
+        )
+
+    @classmethod
     def _latch_runner_risk(
+        cls,
         connection: sqlite3.Connection,
         policy_row: Mapping[str, Any],
         *,
@@ -10064,6 +10283,8 @@ class RunnerStateStore:
         source_event_id: str,
         recorded_at_ns: int,
     ) -> None:
+        """Add a reason. A latch that already stands keeps the time it was first taken."""
+        reasons = cls._latched_reasons(connection, policy_row)
         connection.execute(
             """
             INSERT INTO runner_risk_latch (
@@ -10074,7 +10295,11 @@ class RunnerStateStore:
                 policy_id = excluded.policy_id,
                 reason_code = excluded.reason_code,
                 source_event_id = excluded.source_event_id,
-                latched_at_ns = excluded.latched_at_ns,
+                latched_at_ns = CASE
+                    WHEN runner_risk_latch.cleared_at_ns IS NULL
+                    THEN runner_risk_latch.latched_at_ns
+                    ELSE excluded.latched_at_ns
+                END,
                 cleared_at_ns = NULL
             """,
             (
@@ -10082,7 +10307,7 @@ class RunnerStateStore:
                 policy_row["trading_mode"],
                 policy_row["runner_id"],
                 policy_row["policy_id"],
-                reason_code,
+                _LATCH_REASON_SEPARATOR.join(sorted(reasons | {reason_code})),
                 _non_empty(source_event_id, "source_event_id"),
                 recorded_at_ns,
             ),

@@ -12,6 +12,7 @@ from custos.contracts.crucible_runner_safety_policy import (
 )
 from custos.contracts.crucible_runner_safety_policy import (
     CrucibleRunnerSafetyPolicyAuthenticator,
+    RunnerAggregateCapPolicyV1,
     RunnerSafetyPolicyVerificationError,
 )
 from custos.core.log import get_logger
@@ -25,7 +26,13 @@ from custos.core.runner_command_intake import (
     CrucibleRunnerCommandAuthenticator,
 )
 from custos.core.runner_command_runtime import RunnerCommandRuntimeCoordinator
-from custos.core.runner_fact import RunnerStateAuthorityError, RunnerStateStore
+from custos.core.runner_fact import (
+    RunnerPolicyIdentityDecision,
+    RunnerStateAuthorityError,
+    RunnerStateStore,
+)
+from custos.core.runner_safety_policy import log_runner_policy_decision
+from custos.core.runner_safety_policy_report import PolicyOutcome, RunnerSafetyPolicyReporter
 
 log = get_logger("custos.runner-control")
 
@@ -77,12 +84,14 @@ class RunnerControlConsumerV1:
         state_store: RunnerStateStore,
         on_policy_committed: Callable[[str], Awaitable[None]] | None = None,
         opening_release_authenticator: CrucibleRunnerCommandAuthenticator | None = None,
+        policy_reporter: RunnerSafetyPolicyReporter | None = None,
     ) -> None:
         self._command_runtime = command_runtime
         self._policy_authenticator = policy_authenticator
         self._state_store = state_store
         self._on_policy_committed = on_policy_committed
         self._opening_release_authenticator = opening_release_authenticator
+        self._policy_reporter = policy_reporter
 
     async def run(
         self,
@@ -149,9 +158,17 @@ class RunnerControlConsumerV1:
                 error_type=type(exc).__name__,
             )
             await message.term()
+            await self._report_policy(message, "refused", reason_code=str(reason_code))
             return
         try:
-            await self._state_store.record_verified_runner_safety_policy(verified)
+            result = await self._state_store.record_verified_runner_safety_policy(verified)
+        except RunnerStateAuthorityError as exc:
+            log.error("runner_safety_policy_refused", reason_code="store_refused", reason=str(exc))
+            await message.term()
+            await self._report_policy(
+                message, "refused", policy=verified.policy, reason_code="store_refused"
+            )
+            return
         except Exception as exc:  # noqa: BLE001 - local durability failure is retryable
             log.warning(
                 "runner_safety_policy_commit_failed",
@@ -159,8 +176,44 @@ class RunnerControlConsumerV1:
             )
             await message.nak(delay=10.0)
             return
+        # The channel delivers nothing else until this message is settled, a stop
+        # included, so only a failure that another delivery can cure is put back.
+        log_runner_policy_decision(verified.policy, result)
+        if result.decision is RunnerPolicyIdentityDecision.SUPERSEDED:
+            await message.ack()
+            await self._report_policy(message, "superseded", policy=verified.policy)
+            return
+        if result.decision is RunnerPolicyIdentityDecision.CONFLICT:
+            await message.term()
+            await self._report_policy(
+                message, "refused", policy=verified.policy, reason_code=result.reason_code
+            )
+            return
         await self._notify_policy_committed(verified)
         await message.ack()
+        if result.decision is RunnerPolicyIdentityDecision.NEWER:
+            gap = verified.policy.revision > (result.recorded_revision or 0) + 1
+            await self._report_policy(
+                message, "accepted_with_gap" if gap else "accepted", policy=verified.policy
+            )
+
+    async def _report_policy(
+        self,
+        message: Any,
+        outcome: PolicyOutcome,
+        *,
+        policy: RunnerAggregateCapPolicyV1 | None = None,
+        reason_code: str | None = None,
+    ) -> None:
+        # Only once the message is settled: a report must not hold back the next one.
+        if self._policy_reporter is not None:
+            await self._policy_reporter.received(
+                str(message.subject).rpartition(".")[2],
+                bytes(message.data),
+                outcome,
+                policy=policy,
+                reason_code=reason_code,
+            )
 
     async def _notify_policy_committed(self, verified: Any) -> None:
         """Tell the live boundaries about a policy that is already durable.
