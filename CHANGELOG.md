@@ -44,6 +44,10 @@ become stricter for every strategy. Read these before upgrading:
 
 ### Added
 
+- **`risk.trade.unprotected_close_after`** closes a position that has been without its stop at
+  the exchange for that many seconds. It is 0, never, by default, and otherwise at least 60.
+- **`strategy.unprotected_positions()`** lists what no stop at the exchange covers, since when,
+  how often it was tried and why.
 - **Cash flows of a `binance_perpetual` account are reported.** The runner compares the USDⓈ-M
   wallet balance with the account's income once a minute and at each ledger period close,
   and reports every transfer with where the money came from or went to. A period says that
@@ -285,6 +289,49 @@ become stricter for every strategy. Read these before upgrading:
     `--runtime-revocation-bundle` and `--production-state-root`.
   - The capability has to promise what was approved, next to declaring the approved image.
   See [production preparation](https://custos.alephain.com/operator-guide/production-preparation#runtime-approval).
+- **Breaking: the maximum drawdown stops new positions until somebody resets the peak.** In a
+  strategy built on the toolkit, `risk.global.max_drawdown` let entries out again as soon as the
+  equity recovered, and a restart began with a new peak, no loss of the day and no losing
+  streak, which lifted the limit too. Now neither a recovery nor a new day nor a restart does.
+  Open positions are managed as before. On testnet and live the peak, the day's result, the
+  losses in a row, a pause and the stop are kept in `risk-state.json` in the deployment's
+  directory; a file that is damaged or cannot be written keeps new positions out. What to
+  expect:
+  - **The default is 10%.** A strategy that sets nothing stops there as well.
+  - **Backtests change.** After the maximum drawdown a backtest stays out of the market to its
+    end. `strategy.drawdown_stop` says after the run whether, when and at what equity.
+  - `reset_drawdown_peak(operator=..., reason=...)` ends the stop, for a command a person gives
+    to the runner. With `capital_mode: fixed_capital` it is refused.
+  See [stops, profits and risk limits](https://custos.alephain.com/toolkit/stops-and-limits).
+- **Breaking: a missing stop is placed again within seconds, and only entries wait for it.** A
+  stop that was refused, cancelled from outside or never answered was placed again on the next
+  bar, up to an hour later on hourly bars. A refusal also paused the strategy for the
+  instrument, its exits too, until somebody resumed it. Now it is placed again at once, after
+  2, 10 and 30 seconds and then every minute. Until it is there the strategy opens nothing new
+  on any instrument. Exits go on, and the hold ends by itself.
+- **Breaking: a stop is placed again where the position had it.** In `exchange` mode it was
+  computed anew with the ATR of the moment, which undid a move to break-even, and without an
+  ATR, as after a restart while indicators warm up, none was placed. Now it goes where the last
+  one was. An ATR stop without an ATR goes to the `max_loss_pct` bound.
+- **Breaking: a stop whose price the market has passed closes the position.** The exchange
+  refuses such a stop, and it was placed and refused again on every bar while the position ran
+  on. What no other stop covers is now closed at the market, reduce-only. Set
+  `risk.trade.stop_loss.close_if_passed: false` to turn this off. A stop at the default
+  `max_loss_pct`, written nowhere, closes nothing.
+- **Breaking: a lost take-profit is placed again in `exchange` mode.** One that the exchange
+  refused or that was cancelled never came back, and one that rested over a restart was not
+  followed. Now it is placed at the price it had, once a minute, until five refusals in a row. A
+  scaled take-profit, and one on a spot account, is not placed again.
+- **Breaking: in `tick` and `hybrid` mode a take-profit is taken where the configuration says.**
+  `hybrid` is the default mode. `risk.trade.take_profit.method: none` and `atr` both closed the
+  position at a gain of 4%, and so did a misspelt method, while the start logged `atr(6.0x)`.
+  `none` now takes no profit, `atr` takes it at the multiplier times the ATR of the entry, and a
+  method that does not exist refuses the start. **Check your configuration before upgrading:
+  the take-profit of a running strategy moves.** With `none` a winning position is closed only
+  by your exit signal or a stop. With `atr` the distance is no longer 4%, and can be smaller or
+  larger. A configuration that sets neither a method nor `atr.multiplier` stays at 4%, and the
+  start now says so. `exchange` mode already did what was written and does not change. A
+  backtest on bars alone never took this profit; one with ticks changes as live does.
 - **Breaking: a reversal is two orders.** When a toolkit strategy signals an entry against its
   open position, that position is closed first with a reduce-only market order, and the entry
   goes out as soon as the close has filled, not at the next bar. One order used to do both. When
@@ -688,6 +735,15 @@ become stricter for every strategy. Read these before upgrading:
   for everything up to the first row of that answer, and stops the collection with an error
   if a row had been left out. A period with fewer than 1,000 rows costs one request, as
   before.
+- **A spot position can be closed while its stop rests.** A resting stop sets its coins aside at
+  a spot exchange, so a strategy's exit, a partial exit, the close before a reversal and the
+  runner's containment found nothing free and sold nothing. `emergency_close()` cancelled the
+  stop first and still sold nothing, which left the position without a stop until the next bar.
+  Now the stop comes down, the coins are sold once the exchange has confirmed the cancel and
+  the account shows them free, and what was not sold gets its stop back at the same price
+  without waiting for a bar. This includes 0.8.0. **The position is without a stop at the
+  exchange for as long as a cancel and a market order take.** A stop moved to break-even on a
+  spot account waits for the old one to be gone in the same way. Perpetuals are not affected.
 - **An entry is not sent a second time while the exchange has not answered the first.**
   A strategy built on the toolkit that entered while flat sent the same entry again on
   every signal until the exchange answered: two orders when the answer came after one

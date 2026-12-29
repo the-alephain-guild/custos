@@ -176,7 +176,11 @@ class SignalExecutionCoordinator:
                 color=LogColor.YELLOW,
             )
             return
-        if self._entry_is_held(ctx) or not self._has_a_size(ctx, signal, size):
+        if (
+            self._entry_is_held(ctx)
+            or self._a_position_lacks_its_stop(ctx, besides=True)
+            or not self._has_a_size(ctx, signal, size)
+        ):
             return
         wanted = signal.amount if signal.amount is not None else size
         if s._capital_allocator and wanted > (
@@ -228,7 +232,7 @@ class SignalExecutionCoordinator:
         left or a close is unanswered."""
         s = self._strategy
         waiting = ctx.entry_after_close
-        if waiting is None:
+        if waiting is None or ctx.spot_release is not None:
             return
         closes = (s.cache.order(order_id) for order_id in waiting.close_order_ids)
         if any(order is not None and not order.is_closed for order in closes):
@@ -291,6 +295,13 @@ class SignalExecutionCoordinator:
             )
             return True
 
+        if ctx.spot_release is not None:
+            s.log.warning(
+                f"[{ctx.pair}] Holding this entry: an exit is taking the stops down",
+                color=LogColor.YELLOW,
+            )
+            return True
+
         if s.new_exposure_held:
             s.log.warning(
                 f"[{ctx.pair}] Holding this entry: the runner lets nothing out that adds "
@@ -299,6 +310,18 @@ class SignalExecutionCoordinator:
             )
             return True
         return False
+
+    def _a_position_lacks_its_stop(self, ctx: PairContext, *, besides: bool = False) -> bool:
+        """Whether a position lacks its stop: until it has one nothing new is opened.
+        ``besides``: other than this pair's own, which is about to be closed."""
+        s = self._strategy
+        if not s._unprotected.any(besides=ctx if besides else None):
+            return False
+        s.log.warning(
+            f"[{ctx.pair}] Holding this entry: a position waits for its stop",
+            color=LogColor.YELLOW,
+        )
+        return True
 
     def _has_a_size(self, ctx: PairContext, signal: Signal, size: Decimal) -> bool:
         """A computed size <= 0 (e.g. fixed_risk with no valid stop-loss, or check_limits
@@ -327,7 +350,7 @@ class SignalExecutionCoordinator:
             - signal.order_price_offset: Used for limit order price offset
         """
         s = self._strategy
-        if self._entry_is_held(ctx):
+        if self._entry_is_held(ctx) or self._a_position_lacks_its_stop(ctx):
             return None
 
         # Check position limits
@@ -541,6 +564,8 @@ class SignalExecutionCoordinator:
                     return False
                 size = asked
         if cash_account:
+            if s._spot_release.begin(ctx, size, lambda: self._close_position(ctx, signal, bar)):
+                return True
             # The venue sells from the free base balance, which a fee taken in base
             # leaves below the rounded position; the remainder held before the run is
             # not this exit's to sell.

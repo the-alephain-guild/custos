@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING
 
 from nautilus_trader.common import LogColor
 
+from custos_toolkit_nautilus.adapter.tick_monitor import UNWRITTEN_TAKE_PROFIT_PCT
+
 if TYPE_CHECKING:
     from custos_toolkit_nautilus.adapter.trading_strategy import NautilusTradingStrategy
 
@@ -73,7 +75,13 @@ class ConfigSummaryLogger:
             sl_str = tr.stop_loss.method
 
         tp_str = "disabled"
-        if tr.take_profit.method == "atr":
+        on_ticks = tr.sl_tp_mode in ("tick", "hybrid")
+        if on_ticks and tr.take_profit.method == "atr" and not tr.take_profit.method_written:
+            tp_str = (
+                f"fixed({UNWRITTEN_TAKE_PROFIT_PCT * 100:.1f}%, "
+                "risk.trade.take_profit.method is not set)"
+            )
+        elif tr.take_profit.method == "atr":
             tp_str = f"atr({tr.take_profit.atr.multiplier}x)"
         elif tr.take_profit.method == "fixed":
             tp_str = f"fixed({tr.take_profit.fixed.value * 100:.1f}%)"
@@ -185,7 +193,11 @@ class ConfigSummaryLogger:
         # max_loss_pct is a decimal (0.02 = 2%); render as a percent for the human log.
         s.log.info(
             f"[ACTIVE] Risk.Trade: sl_tp_mode={s._mode.value}, "
-            f"max_loss_pct={tr.max_loss_pct * 100:.2f}%",
+            f"max_loss_pct={tr.max_loss_pct * 100:.2f}%"
+            + ("" if tr.max_loss_pct_written else " (default)")
+            + f", close_if_passed={str(tr.stop_loss.close_if_passed).lower()}"
+            + f", unprotected_close_after={tr.unprotected_close_after}s"
+            + ("" if tr.unprotected_close_after else " (never)"),
             color=LogColor.GREEN,
         )
 

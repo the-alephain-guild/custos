@@ -13,6 +13,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import MagicMock
 
 from custos_toolkit_nautilus.adapter.coordinators import OrderReconciler
+from custos_toolkit_nautilus.adapter.sltp_mode import SLTPMode
 from custos_toolkit_nautilus.adapter.strategy_core import (
     BlockReason,
     BlockReasons,
@@ -96,25 +97,27 @@ def test_a_paused_bar_reaches_no_decision() -> None:
     core.on_core_bar.assert_not_called()
 
 
-def test_a_slot_refused_again_and_again_pauses_for_its_instrument() -> None:
-    h = slot_harness()
-    fill_entry(h, "1")
+def test_a_part_refused_again_and_again_pauses_for_its_instrument() -> None:
+    h = slot_harness({"addon": Decimal("95")})
+    fill_entry(h, "1", slot="addon")
     for _ in range(3):
-        reject(h, stops(h)[-1])
+        reject(h, [stop for stop in stops(h) if stop.trigger_price == Decimal("95")][-1])
         h.now_ns += 31_000_000_000
         h._protective_stops.maintain(h.ctx)
     h.pause.assert_called_once_with(BlockReason.REJECTIONS, h.ctx.instrument_id)
 
 
-def test_a_rejected_tracked_stop_pauses_for_its_instrument() -> None:
+def test_a_rejected_tracked_stop_pauses_nothing() -> None:
+    """Exits go on: only entries wait for the stop (``coordinators.unprotected``)."""
     h = slot_harness()
-    h._mode = NS(uses_strategy_stops=False)
+    h._mode = SLTPMode.EXCHANGE
     h.ctx.order_tracker.add_sl_order("SL-1", Decimal("1"))
     h.orders["SL-1"] = NS(client_order_id="SL-1", is_closed=True, is_open=False)
     OrderReconciler(h).handle_order_rejected(
         NS(instrument_id=h.instrument.id, client_order_id="SL-1", reason="refused")
     )
-    h.pause.assert_called_once_with(BlockReason.REJECTIONS, h.ctx.instrument_id)
+    h.pause.assert_not_called()
+    assert h.ctx.unprotected is not None
 
 
 def test_an_unreclaimed_position_pauses_for_its_instrument() -> None:

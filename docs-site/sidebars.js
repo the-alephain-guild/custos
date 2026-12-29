@@ -90,6 +90,7 @@ const sidebars = {
       label: 'VIII · Strategy Toolkit',
       items: [
         'toolkit/overview',
+        'toolkit/stops-and-limits',
         'toolkit/strategy-priced-stops',
         'toolkit/artifact-signing',
         'toolkit/artifact-materialization',

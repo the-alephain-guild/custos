@@ -35,6 +35,7 @@ from nautilus_trader.common import LogColor
 from nautilus_trader.model import ClientOrderId, OrderType
 
 from custos_toolkit_nautilus.adapter.protective_judgement import (
+    GuardOrder,
     HeldPosition,
     RestingOrder,
     coverage,
@@ -133,19 +134,41 @@ class SlotQuarantine:
         missing leaves now."""
         s = self._strategy
         slots = ctx.protective_slots
-        position = self._stops.open_position(ctx)
-        if position is None:
+        if self._stops.open_position(ctx) is None:
             return
         if not at_market and s.clock.timestamp_ns() < slots.repair_deadline(GUARD):
             return
-        tick_size = self._stops._tick_size(ctx)
-        if tick_size is None:
+        if self._stops._tick_size(ctx) is None:
             s.log.error(
                 f"[{ctx.pair}] The quarantined position cannot be guarded: its instrument "
                 "is not in the cache",
                 color=LogColor.RED,
             )
             return
+        needed = self._needed(ctx)
+        if needed is None:
+            return
+        s.log.error(
+            f"[{ctx.pair}] {needed.quantity} of the quarantined position is not covered; "
+            f"guarding it at {needed.price} ({needed.source.value})",
+            color=LogColor.RED,
+        )
+        self._stops._send(
+            ctx, POSITION_SLOT, needed.quantity, needed.price, at_market=at_market, guard=True
+        )
+
+    def uncovered(self, ctx: PairContext, *, confirmed: bool = False) -> Decimal:
+        """How much of the open position nothing covers, a guard on its way counted unless
+        only what the venue has ``confirmed`` is asked for."""
+        needed = self._needed(ctx, confirmed=confirmed)
+        return Decimal("0") if needed is None else needed.quantity
+
+    def _needed(self, ctx: PairContext, *, confirmed: bool = False) -> GuardOrder | None:
+        s = self._strategy
+        slots = ctx.protective_slots
+        position, tick_size = self._stops.open_position(ctx), self._stops._tick_size(ctx)
+        if position is None or tick_size is None:
+            return None
         held = held_position(position)
         section = s._checkpoint.quarantined_section(ctx)
         guards = {str(order_id) for order_id in slots.guard_ids()}
@@ -167,6 +190,9 @@ class SlotQuarantine:
             for order_id, guard in slots.guards_sent().items()
             if str(order_id) not in known and s.cache.order(order_id) is None
         ]
+        if confirmed:
+            orders = ((each, s.cache.order(ClientOrderId(each.order_id))) for each in resting)
+            resting = [each for each, order in orders if order is not None and order.is_open]
         covered = coverage(
             resting,
             section,
@@ -177,23 +203,12 @@ class SlotQuarantine:
                 *(str(order_id) for order_id in slots.retired_ids()),
             },
         )
-        needed = guard_for(
+        return guard_for(
             held,
             covered,
             recorded=recorded_stop(section, held),
             max_loss_pct=Decimal(str(s.config.risk.trade.max_loss_pct)),
             tick_size=tick_size,
-        )
-        if needed is None:
-            return
-        s.log.error(
-            f"[{ctx.pair}] {needed.quantity} of the quarantined position "
-            f"{held.quantity} is not covered; guarding it at {needed.price} "
-            f"({needed.source.value})",
-            color=LogColor.RED,
-        )
-        self._stops._send(
-            ctx, POSITION_SLOT, needed.quantity, needed.price, at_market=at_market, guard=True
         )
 
     # ---- what the venue reports ---------------------------------------------------------
@@ -238,6 +253,7 @@ class SlotQuarantine:
             f"({reason})",
             color=LogColor.RED,
         )
+        s._unprotected.refused(ctx, reason)
         if at_once and was_stop:
             self.guard(ctx, at_market=True)
         self._release_when_done(ctx)

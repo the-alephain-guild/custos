@@ -191,6 +191,7 @@ def test_a_repair_that_submits_nothing_leaves_one_look_ahead_that_polls_do_not_m
         h._shutdown_repair.repair(h.ctx)
         h.sent.clear()
     elif branch == "no stop priced":
+        h.config.risk.trade.stop_loss.method = "indicator"
         h.ctx.indicators = {}
     elif branch == "repair fails":
 
@@ -236,6 +237,7 @@ def test_a_stop_whose_cancel_is_under_way_is_no_cover_and_the_repair_fills_the_g
     h = _exchange()
     leaving = h.order(
         OrderType.STOP_MARKET,
+        trigger_price=Decimal("96"),
         quantity=h.instrument.make_qty(Decimal("1")),
         order_side=OrderSide.SELL,
         reduce_only=True,
@@ -313,9 +315,11 @@ def test_what_a_failure_says_in_the_log_is_its_type_not_its_text(where) -> None:
 
 def test_the_look_ahead_repairs_without_a_bar_or_a_poll() -> None:
     h = _exchange()
+    h.config.risk.trade.stop_loss.method = "indicator"  # nothing here prices one of these
     h.ctx.indicators = {}
     h._shutdown_repair.repair(h.ctx)
     assert _sent_stops(h) == []
+    h.config.risk.trade.stop_loss.method = "atr"
     h.ctx.indicators = {"atr": NS(initialized=True, value=Decimal("2"))}
     h.clock.advance(10 * _S)
     assert len(_sent_stops(h)) == 1, "the timer repaired it"

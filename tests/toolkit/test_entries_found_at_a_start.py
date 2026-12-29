@@ -57,7 +57,8 @@ def _started(mode: SLTPMode = SLTPMode.EXCHANGE, *, held: str | None = None) -> 
     h.cache.account_for_venue = lambda _venue: NS(account_type="MARGIN")
     h.config.risk.trade.max_loss_pct = D("0.05")
     h.config.risk.trade.stop_loss = NS(
-        trailing=NS(trailing_pct=D("0.01"), activation_pct=D("0.01"), trigger_price_type="last")
+        method="atr",
+        trailing=NS(trailing_pct=D("0.01"), activation_pct=D("0.01"), trigger_price_type="last"),
     )
     h.order_factory.trailing_stop_market = lambda **kw: h.order(
         OrderType.TRAILING_STOP_MARKET, **kw
@@ -337,7 +338,8 @@ def test_the_fill_of_an_order_not_followed_is_covered_at_once_and_said(mode, nam
         assert h.ctx.tick_monitor.is_active
     else:
         assert _covered(h) == [D("3")]
-    assert "does not follow" in _errors(h)[-1] and str(order.client_order_id) in _errors(h)[-1]
+    (said,) = [error for error in _errors(h) if "does not follow" in error]
+    assert str(order.client_order_id) in said
     assert _unfollowed(h) == [str(order.client_order_id)]
     assert _unfollowed(h) == [], "each is handed over once"
 

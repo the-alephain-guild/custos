@@ -641,7 +641,7 @@ def test_a_guard_held_back_by_whoever_stands_between_stays_back_in_a_flatten(tmp
 
     def shut_down(s: _Watched, _ctx) -> None:
         del s.submit_order
-        (guard,) = seen["held"]
+        guard = seen["held"][-1]
         _shut_down_flat(s, seen, first_ms=100)
         seen["answer"] = s.submit_order(guard)
 
@@ -838,7 +838,7 @@ def test_a_guard_sent_on_later_by_whoever_stands_between_still_goes_out(tmp_path
 
     def hand_on(s: _Watched, _ctx) -> None:
         del s.submit_order
-        (guard,) = seen["held"]
+        guard = seen["held"][-1]
         seen["answer"] = s.submit_order(guard)
         seen["guard"] = guard.client_order_id
 

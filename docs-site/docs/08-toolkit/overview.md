@@ -51,7 +51,7 @@ Before upgrading the runner image or its engine, republish every live strategy a
 
 ## Stops
 
-`risk.trade.sl_tp_mode` decides how a position is protected. In `exchange` and `hybrid` the toolkit rests a stop at the exchange that it prices from the configuration, in `native_trailing` the exchange trails it, and in `tick` there is no stop loss. In `strategy` your strategy sets the prices itself; see [strategy-priced stops](/toolkit/strategy-priced-stops).
+`risk.trade.sl_tp_mode` decides how a position is protected. In `exchange` and `hybrid` the toolkit rests a stop at the exchange that it prices from the configuration, in `native_trailing` the exchange trails it, and in `tick` there is no stop loss. In `strategy` your strategy sets the prices itself; see [strategy-priced stops](/toolkit/strategy-priced-stops). What the toolkit does by itself about stops, take-profits and risk limits is in [stops, profits and risk limits](/toolkit/stops-and-limits).
 
 ## Reversing a position
 

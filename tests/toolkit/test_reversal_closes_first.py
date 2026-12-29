@@ -83,10 +83,17 @@ class _Gated(_Scripted):
         return held, sum((o.quantity.as_decimal() for o in resting), Decimal(0))
 
 
-def _in_mode(tmp_path, mode: str, script, kind: type[_Gated] = _Gated) -> _Gated:
+_TAKE_PROFIT = "    take_profit:\n      method:\n        value: fixed\n"
+
+
+def _in_mode(
+    tmp_path, mode: str, script, kind: type[_Gated] = _Gated, *, take_profit: str = _TAKE_PROFIT
+) -> _Gated:
     _config(tmp_path, max_loss_pct="0.05", direction="both")
     path = tmp_path / "config.yaml"
     text = path.read_text(encoding="utf-8").replace("value: strategy", f"value: {mode}")
+    assert _TAKE_PROFIT in text
+    text = text.replace(_TAKE_PROFIT, take_profit)
     path.write_text(text, encoding="utf-8")
     config = NautilusTradingStrategyConfig(**build_nautilus_base_config(load_config(path)))
     return kind(config, script, {})
@@ -192,7 +199,8 @@ def test_an_old_stop_that_fires_first_neither_closes_twice_nor_opens_more(tmp_pa
     script = {0: _enter("600"), 3: _enter_short("300")}
     fills, _, strategy = _run(tmp_path, mode, script, latency=latency, quotes=quotes)
     assert fills[:3] == [("entry", Decimal("6")), ("stop", Decimal("0")), ("entry", Decimal("-3"))]
-    assert all(what == "target" for what, _ in fills[3:])
+    # The bar's own price is far above the short's stop, which rests by then.
+    assert fills[3:] == [("stop", Decimal("0"))]
 
 
 # ---- what keeps the entry from following ----------------------------------------------

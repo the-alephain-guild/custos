@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, cast
 from nautilus_trader.common import LogColor
 from nautilus_trader.model import OrderSide, QuoteTick, TimeInForce, TradeTick
 
+from custos_toolkit_nautilus.adapter.coordinators.trade_event_handler import protection_atr
 from custos_toolkit_nautilus.adapter.orders import _CLOSE_INFLIGHT_TIMEOUT_NS
 from custos_toolkit_nautilus.adapter.strategy_core import build_close_order, read_order_form
 from custos_toolkit_nautilus.adapter.spot_inventory import size_spot_exit
@@ -113,6 +114,14 @@ class ExecutionCoordinator:
         monitor = ctx.tick_monitor
         if monitor is None:
             return
+        if monitor.lacks_atr:
+            atr = protection_atr(ctx)
+            if atr is not None:
+                monitor.give_atr(atr)
+                s.log.info(
+                    f"[{ctx.pair}] take_profit_atr={atr}: taken now, the position had none",
+                    color=LogColor.CYAN,
+                )
         offered: set[int] = set()
         while True:
             positions = s.cache.positions_open(instrument_id=ctx.instrument_id)
@@ -185,6 +194,15 @@ class ExecutionCoordinator:
             return
         form = read_order_form(s.cache, ctx.instrument_id, s.log.warning)
         if form.submitted:
+            if s._spot_release.begin(
+                ctx,
+                min(raw_exit_qty, remaining),
+                lambda: self._execute_partial_exit_for_pair(
+                    ctx, position, exit_pct, reason, level, price
+                ),
+                abandon_level,
+            ):
+                return
             # A cash account: sell no more than is free above the starting remainder.
             sized = size_spot_exit(
                 s.cache, ctx.instrument_id, raw_exit_qty, ctx.spot_reserved_remainder, price
@@ -255,6 +273,15 @@ class ExecutionCoordinator:
 
         position = positions[0]
 
+        # A cash account sells nothing its stops hold: they come down first, and this is
+        # called again once their coins are free.
+        if s._spot_release.begin(
+            ctx,
+            Decimal(str(position.quantity)),
+            lambda: self._execute_trailing_stop_exit_for_pair(ctx, current_price, reason),
+        ):
+            return
+
         # Protection 2: decide from the venue's actual open-order state whether
         # protection is still resting. If so, cancel first, skip the close this tick,
         # and close on the next tick once the cancel takes effect. A protective lot is
@@ -268,6 +295,7 @@ class ExecutionCoordinator:
             if o.client_order_id in protection or o.is_reduce_only
         ]
         if resting_protection:
+            ctx.exit_expected_until_ns = now_ns + _CLOSE_INFLIGHT_TIMEOUT_NS
             s._sltp_coordinator.cancel_sl_tp_orders(ctx)
             s.log.info(
                 f"[{ctx.pair}] TICK EXIT pending: cancelling "

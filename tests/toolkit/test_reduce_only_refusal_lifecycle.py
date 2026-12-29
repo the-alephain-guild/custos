@@ -166,6 +166,7 @@ _CLOSE_METHODS = (
     "close_all_positions_with_fallback",
     "_close_position_with_fallback",
     "_close_order_built",
+    "_spot_exit_waits",
     "_log_warning",
     "spot_reserve_for",
 )

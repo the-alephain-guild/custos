@@ -107,6 +107,8 @@ class TestTheDrawdownBaselineTracksTheMarket:
             _shutdown_position_policy=None,
             _log_error=MagicMock(),
             on_core_bar=MagicMock(),
+            clock=NS(timestamp_ns=lambda: 10**9),
+            _checkpoint_directory=None,
         )
         if paused:
             NautilusStrategyCore.pause(strategy)
@@ -115,14 +117,11 @@ class TestTheDrawdownBaselineTracksTheMarket:
         strategy._risk_control_coordinator = RiskControlCoordinator(strategy)
         # The strategy is abstract, so the methods under test are bound onto the
         # double by hand rather than inherited. Both are the real implementations:
-        # the hygiene pass is what has to call the sampler, and the sampler is what
+        # the hygiene pass is what has to call the reading, and the reading is what
         # has to apply the reliability guard.
-        for name in ("_on_bar_risk_hygiene", "_sample_drawdown_baseline"):
-            setattr(
-                strategy,
-                name,
-                getattr(NautilusTradingStrategy, name).__get__(strategy, NS),
-            )
+        strategy._on_bar_risk_hygiene = NautilusTradingStrategy._on_bar_risk_hygiene.__get__(
+            strategy, NS
+        )
         return strategy, controller
 
     @staticmethod
@@ -167,6 +166,34 @@ class TestTheDrawdownBaselineTracksTheMarket:
         NautilusStrategyCore.on_bar(strategy, self._bar())
 
         assert controller.peak_equity == Decimal("1000")
+
+    def test_an_unreliable_equity_does_not_begin_a_stop(self):
+        """Such a stop is only lifted by hand, so a guess must not begin one. The entry it
+        was asked for is refused all the same."""
+        strategy, controller = self._strategy("500", reliable=False)
+
+        NautilusStrategyCore.on_bar(strategy, self._bar())
+
+        assert strategy._risk_control_coordinator.check_risk_limits(0) is False
+        assert controller.drawdown_stop is None
+
+    def test_a_reading_is_judged_by_itself_and_not_by_the_one_before(self):
+        """One unreliable reading used to hold back every one after it."""
+        strategy, controller = self._strategy("1100")
+        readings = iter([("0", False), ("1100", True)])
+        strategy.last = True
+
+        def read():
+            equity, strategy.last = next(readings)
+            return Decimal(equity)
+
+        strategy._get_risk_equity = read
+        strategy._equity_provider = NS(is_risk_equity_reliable=lambda: strategy.last)
+
+        NautilusStrategyCore.on_bar(strategy, self._bar())
+        assert controller.peak_equity == Decimal("1000")
+        NautilusStrategyCore.on_bar(strategy, self._bar())
+        assert controller.peak_equity == Decimal("1100")
 
     def test_a_new_high_is_not_itself_a_drawdown(self):
         strategy, controller = self._strategy("1100")

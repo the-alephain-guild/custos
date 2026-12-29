@@ -51,7 +51,7 @@ runner 会持续尝试签这条日志，直到记录下来；部署停止时若�
 
 ## 止损 {#stops}
 
-持仓怎样保护由 `risk.trade.sl_tp_mode` 决定。`exchange` 与 `hybrid` 模式下，工具包按配置算出止损价并挂到交易所；`native_trailing` 模式由交易所追踪；`tick` 模式没有止损。`strategy` 模式下由你的策略自己定价，见[策略自定价格的止损](/toolkit/strategy-priced-stops)。
+持仓怎样保护由 `risk.trade.sl_tp_mode` 决定。`exchange` 与 `hybrid` 模式下，工具包按配置算出止损价并挂到交易所；`native_trailing` 模式由交易所追踪；`tick` 模式没有止损。`strategy` 模式下由你的策略自己定价，见[策略自定价格的止损](/toolkit/strategy-priced-stops)。工具包自己怎样处理止损、止盈和风险限额，见[止损、止盈和风险限额](/toolkit/stops-and-limits)。
 
 ## 反手 {#reversing-a-position}
 

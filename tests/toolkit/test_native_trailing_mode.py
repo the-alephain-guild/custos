@@ -156,10 +156,12 @@ def _native_submit_stub(cache):
         config=MagicMock(),
         log=MagicMock(),
         submit_order=MagicMock(),
+        _mode=SLTPMode.NATIVE_TRAILING,
         _order_signal_map={},
         _shutdown_position_policy=None,
     )
     stub._shutdown_repair = ShutdownRepair(stub)
+    stub._unprotected = MagicMock()
     return stub
 
 
@@ -234,6 +236,7 @@ def test_handle_order_filled_dispatches_native_trailing():
         _get_effective_capital=lambda: Decimal("1000"),
         _get_risk_equity=lambda: Decimal("1000"),
         _risk_controller=MagicMock(),
+        _risk_control_coordinator=MagicMock(),
         _order_signal_map={},
         _mode=SLTPMode.NATIVE_TRAILING,
         _sltp_coordinator=SimpleNamespace(
@@ -271,6 +274,7 @@ def test_foreign_fill_does_not_consume_pending_entry_or_its_protection():
         config=MagicMock(position=MagicMock(capital_mode="compound")),
         _get_risk_equity=lambda: Decimal("1000"),
         _risk_controller=MagicMock(),
+        _risk_control_coordinator=MagicMock(),
         _reconciler=MagicMock(),
         order_factory=MagicMock(trader_id="CUSTOS-harness"),
         _mode=SLTPMode.NATIVE_TRAILING,
@@ -315,6 +319,7 @@ def test_partial_entry_fills_keep_correlation_and_protect_each_exposure_lot():
         cache=cache,
         config=MagicMock(position=MagicMock(capital_mode="fixed")),
         _risk_controller=MagicMock(),
+        _risk_control_coordinator=MagicMock(),
         _order_signal_map={},
         _mode=mode,
     )
@@ -428,6 +433,7 @@ def test_restart_reclaims_every_partial_fill_protection_lot(mode, order_type, tr
             submit_stop_loss=MagicMock(),
             submit_safety_stop_loss=MagicMock(),
             submit_native_trailing=MagicMock(),
+            remember_stop=MagicMock(),
         ),
     )
     reconciler = OrderReconciler(strategy)
@@ -670,6 +676,7 @@ def test_rejected_partial_fill_stop_preserves_entry_and_other_protection():
         _order_signal_map={},
         cancel_all_orders=MagicMock(),
         pause=MagicMock(),
+        _unprotected=MagicMock(),
     )
     event = SimpleNamespace(
         instrument_id=ctx.instrument_id,
@@ -684,7 +691,8 @@ def test_rejected_partial_fill_stop_preserves_entry_and_other_protection():
     assert ctx.order_tracker.exchange_sl_order_ids == ["stop-lot-1"]
     assert ctx.order_tracker.protected_quantity(exchange_managed=True) == Decimal("0.0015")
     strategy.cancel_all_orders.assert_not_called()
-    strategy.pause.assert_called_once()
+    strategy.pause.assert_not_called()
+    strategy._unprotected.refused.assert_called_once_with(ctx, event.reason)
     assert ctx.order_tracker.close_reject_count == 0
 
 
