@@ -149,3 +149,76 @@ def test_live_instance_appearing_after_start_prevents_submission(managed):
     assert task.advance(APPROVAL) == "review_required"
     assert not env.sends
     assert json.loads(env.stops[0])["local_reject_reason"] == "live_instance_running"
+
+
+@pytest.mark.parametrize(
+    "failure", ["live", "account", "scope", "approval", "absent", "ok", "recovery"]
+)
+def test_machine_preflight_and_background_pickup(managed, failure):
+    from uuid import uuid4
+
+    from custos.core.probe_worker import ProbeWorker
+
+    task, env = managed
+    worker = ProbeWorker(task.execution.authority, env, lambda: env.now)
+    client = worker.verifier.client
+    base_post = client.post.side_effect
+    uid = EXPECTED.binance_uid
+    posts = []
+
+    def post(path, body, *, correlation_id):
+        if path.endswith("/check-in"):
+            posts.append(body)
+            assert set(body) == {
+                "binance_uid",
+                "instrument_id",
+                "credential_scope_id",
+                "credential_scope_digest",
+                "schema_version",
+            }
+            assert body["binance_uid"] == uid
+            item = {
+                "approval_id": EXPECTED.approval_id,
+                "execution_id": EXPECTED.execution_id,
+                "approval_digest": EXPECTED.approval_digest,
+                "signed_approval": APPROVAL,
+            }
+            if failure == "approval":
+                item["approval_digest"] = "a" * 64
+            return {
+                "schema_version": 1,
+                "target_id": str(uuid4()),
+                "assignment": None if failure == "absent" else item,
+            }
+        return base_post(path, body, correlation_id=correlation_id)
+
+    client.post.side_effect = post
+    from custos.core import account_verification as checks
+
+    account = checks.BinanceAccountReader.return_value
+    account.clock.return_value.value = env.clock_sample()
+    if failure == "live":
+        env.has_live_instance = lambda _: True
+    if failure == "account":
+        account.account.return_value.value = replace(
+            account.account.return_value.value, open_orders=(object(),)
+        )
+    if failure == "scope":
+        worker.verifier.vault.decrypt.return_value["scope_digest"] = "a" * 64
+    if failure in ("live", "account", "scope", "approval"):
+        with pytest.raises(ValueError):
+            worker.advance()
+        assert not env.starts and not env.sends
+        return
+    if failure == "absent":
+        assert worker.advance() == "awaiting_approval"
+        assert not env.sends
+        return
+    if failure == "recovery":
+        env.lost = "order"
+        with pytest.raises(TimeoutError):
+            worker.advance()
+        env.lost = None
+        account.clock.side_effect = AssertionError("recovery must precede preflight")
+    assert replace(worker).advance() == "handed_off"
+    assert len(env.sends) == len(env.cancels) == len(posts) == 1

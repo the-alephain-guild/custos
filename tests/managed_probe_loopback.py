@@ -13,9 +13,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from custos.core.credential_availability import RegisteredCapability
 from custos.core.machine_credential_vault import MachineCredential, MachineCredentialHttpClient
-from custos.core.managed_probe import FinalObservation, ManagedProbe
-from custos.core.order_probe_evidence import ConfirmedProbe, ProbeKey
-from custos.core.order_probe_execution import Execution, OrderRead, Proposal
+from custos.core.managed_probe import FinalObservation
+from custos.core.order_probe_evidence import ProbeKey
+from custos.core.order_probe_execution import OrderRead, Proposal
+from custos.core.probe_worker import ProbeWorker
 from custos.engines.nautilus.binance_account_reader import VenueClock
 from tests.engines.nautilus.test_binance_key_restrictions import _accepted
 from tests.test_managed_account import job
@@ -81,21 +82,11 @@ class Simulated:
 def exercise(data, root, patch):
     port = data["port"]
     assert type(port) is int and 1024 < port <= 65535
-    case, approval = data["case"], data["approval"]
-    expected = ConfirmedProbe(
-        case["tenant_id"],
-        case["runner_id"],
-        case["credential_scope_id"],
-        case["credential_scope_digest"],
-        VENUE.binance_uid,
-        approval["approval_id"],
-        str(uuid4()),
-        approval["approval_digest"],
-    )
+    case = data["case"]
     # Test-only seeds match the synthetic signing identities in CR's fixture.
     identity = MachineCredential(
-        expected.tenant_id,
-        UUID(expected.runner_id),
+        case["tenant_id"],
+        UUID(case["runner_id"]),
         UUID(data["credential_id"]),
         data["version"],
         datetime.fromisoformat(data["expires"]),
@@ -122,15 +113,14 @@ def exercise(data, root, patch):
         control=control,
         registered=registered,
         client=client,
-        scope_id=UUID(expected.credential_scope_id),
+        scope_id=UUID(case["credential_scope_id"]),
     )
     venue = Simulated()
     assert verifier.refresh(now=now()) == "awaiting_probe"
-    for _ in range(2):
-        worker = ManagedProbe(Execution(expected, verifier, now), venue)
-        assert worker.advance(data["signed_approval"]) == "handed_off"
+    account.clock.return_value.value = clock()
+    assert ProbeWorker(verifier, venue, now).advance() == "handed_off"
+    assert ProbeWorker(verifier, venue, now).advance() == "awaiting_approval"
     assert venue.sent == venue.canceled == 1
-    verifier.vault.decrypt.assert_not_called()
     account.clock.return_value.value = clock()
     assert verifier.refresh(now=now()) == "published"
     assert verifier.refresh(now=now() + timedelta(seconds=1)) == "current"

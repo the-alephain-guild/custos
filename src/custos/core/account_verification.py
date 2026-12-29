@@ -115,10 +115,25 @@ class AccountVerifier:
                 (pair, render_utc(signed_at)),
             )
 
-    def _read_account(self, expected: ConfirmedProbe, now: datetime) -> None:
-        credential = self.vault.decrypt(str(self.scope_id))
+    def probe_candidate(self, now: datetime) -> tuple[str, str]:
+        """Local preflight for a new account. This cannot mint an availability document."""
+        identity = self.client.credential
+        identity.assert_active(now=now)
         _require(
-            credential.get("scope_digest") == expected.credential_scope_digest
+            identity.machine_key_id == self.registered.key.key_id
+            and identity.public_key_bytes == self.registered.key.public_key
+        )
+        self.client.verify_active(require_live=True)
+        return self._read_account(None, now)
+
+    def _read_account(self, expected: ConfirmedProbe | None, now: datetime) -> tuple[str, str]:
+        credential = self.vault.decrypt(str(self.scope_id))
+        digest = credential.get("scope_digest")
+        _require(
+            isinstance(digest, str)
+            and len(digest) == 64
+            and all(c in "0123456789abcdef" for c in digest)
+            and (expected is None or digest == expected.credential_scope_digest)
             and credential.get("permission_scope") == "trade_no_withdraw"
         )
         proxy = venue_proxy_from_environment(os.environ)
@@ -135,7 +150,9 @@ class AccountVerifier:
         )
         permissions = BinanceKeyRestrictionsReader(credential, proxy=proxy).read()
         _require(judge_key_restrictions(permissions).accepted)
-        _require(str(reader.account_uid().value) == expected.binance_uid)
+        uid = reader.account_uid().value
+        _require(type(uid) is int and 0 < uid < 2**53)
+        _require(expected is None or str(uid) == expected.binance_uid)
         minimum = reader.perpetual_minimum_notional(self.symbol).value
         snapshot = reader.account([self.symbol]).value
         _require(snapshot.multi_assets_margin is False and snapshot.dual_side_position is False)
@@ -153,6 +170,10 @@ class AccountVerifier:
             and usdt[0] >= minimum > 0
             and all(balance == 0 for code, balance in snapshot.assets if code != "USDT")
         )
+
+        if expected is None:
+            _require(not snapshot.positions and not snapshot.open_orders)
+        return str(uid), digest
 
     def _issue(self, expected: ConfirmedProbe, now: datetime, deadline: datetime) -> dict[str, Any]:
         doc = {
