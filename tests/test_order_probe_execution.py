@@ -483,3 +483,89 @@ def test_approval_cannot_be_retried_after_a_late_final_order_check(context):
     assert json.loads(execution.reconcile(env))["result"] == "terminal_unknown"
     assert not replace(execution).dispatch_once(APPROVAL, env, env)
     assert len(env.sends) == 1
+
+
+def test_machine_control_signs_a_new_nonce_for_identical_durable_notifications(
+    context, monkeypatch
+):
+    import hashlib
+    from io import BytesIO
+    from unittest.mock import Mock
+
+    from custos.core.machine_credential_vault import MachineCredentialHttpClient
+    from custos.core.order_probe_control import MachineProbeControl
+
+    execution, env = context
+    identity = replace(
+        execution.authority.client.credential,
+        credential_valid_until=AT.replace(year=2099),
+    )
+    http = MachineCredentialHttpClient("https://local.invalid", identity)
+    execution = replace(execution, authority=replace(execution.authority, client=http))
+    control = MachineProbeControl(execution, env.close)
+    seen = []
+
+    def respond(request, *, timeout):
+        path = request.selector
+        body = request.data
+        headers = {k.lower(): v for k, v in request.header_items()}
+        assert headers["x-crucible-body-sha256"] == hashlib.sha256(body).hexdigest()
+        assert headers["x-crucible-deployment-instance-id"] == "-"
+        if path == "/api/v1/runner-credentials/verify":
+            reply = json.loads(body) | {
+                "state": "active",
+                "scope": 3,
+                "paper_only": False,
+                "machine_key_id": identity.machine_key_id,
+                "credential_valid_until": identity.credential_valid_until.isoformat(),
+            }
+        else:
+            seen.append((headers["x-crucible-request-id"], headers["x-crucible-machine-signature"]))
+            if path == "/api/v1/runner-order-probes/started":
+                reply = env.started(body)
+            else:
+                assert path == "/api/v1/runner-order-probes/stopped"
+                reply = env.stopped(body)
+        return BytesIO(json.dumps(reply).encode())
+
+    monkeypatch.setattr("urllib.request.build_opener", lambda *_: Mock(open=respond))
+    env.lost = "start"
+    with pytest.raises(TimeoutError):
+        execution.dispatch_once(APPROVAL, control, env)
+    with pytest.raises(ProbeRefused):
+        control.started(b"{}")
+    env.lost = None
+    env.reply["replayed"] = True
+    assert execution.dispatch_once(APPROVAL, control, env)
+    with pytest.raises(ProbeRefused):
+        control.started(env.starts[0])
+    env.now = AT + timedelta(seconds=58)
+    execution.reconcile(env)
+    env.now = CLOSE
+    assert execution.deliver(control) == "awaiting_signature"
+    with pytest.raises(ProbeRefused):
+        control.close(b"{}")
+    assert execution.deliver(control, PASSED) == "handed_off"
+    assert len(env.sends) == len(env.cancels) == len(env.closes) == 1
+    assert env.starts[0] == env.starts[1] and env.stops[0] == env.stops[1]
+    assert len({nonce for nonce, _ in seen}) == 4
+    assert len({signature for _, signature in seen}) == 4
+
+
+def test_machine_control_refusal_stops_without_contacting_the_venue(context):
+    from custos.core.machine_credential_vault import MachineCredentialRejectedError
+    from custos.core.order_probe_control import MachineProbeControl
+
+    execution, env = context
+    control = MachineProbeControl(execution, env.close)
+    execution.authority.client.post.side_effect = MachineCredentialRejectedError("conflict")
+    with pytest.raises(ProbeRefused):
+        execution.dispatch_once(APPROVAL, control, env)
+    assert not execution.dispatch_once(APPROVAL, control, env)
+    assert not env.sends
+    assert execution.authority.client.post.call_count == 1
+    execution.authority.client.post.side_effect = None
+    assert execution.deliver(control) == "review_required"
+    route, stop = execution.authority.client.post.call_args.args
+    assert route == "/api/v1/runner-order-probes/stopped"
+    assert stop["local_reject_reason"] == "start_not_confirmed"
