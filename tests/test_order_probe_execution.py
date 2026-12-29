@@ -88,6 +88,8 @@ class Local:
         self.stops.append(body)
         if self.lost == "stop":
             raise TimeoutError
+        if body in self.stops[:-1]:
+            return WIRE["stopped"]["response"] | {"effect": "replayed"}
         return WIRE["stopped"]["response"]
 
     def close(self, body):
@@ -391,6 +393,26 @@ def test_a_stopped_answer_for_another_operation_never_closes_the_case(context):
     env.stopped = lambda _body: WIRE["stopped"]["response"] | {"execution_id": str(uuid4())}
     with pytest.raises(ProbeRefused):
         execution.deliver(env, PASSED)
+    assert not env.closes
+    assert execution.authority.refresh(now=env.now) == "awaiting_probe"
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"effect": "different_execution_id_moved_to_review"},
+        {"effect": "unconfirmed_local_reject_recorded"},
+        {"effect": "replayed", "alerted": True},
+        {"effect": "replayed", "execution_id": str(uuid4())},
+    ],
+)
+def test_replayed_or_late_stop_cannot_bypass_a_hold(context, overrides):
+    execution, env = context
+    complete(execution, env)
+    assert execution.deliver(env) == "awaiting_signature"
+    env.stopped = lambda _body: WIRE["stopped"]["response"] | overrides
+    with pytest.raises(ProbeRefused):
+        replace(execution).deliver(env, PASSED)
     assert not env.closes
     assert execution.authority.refresh(now=env.now) == "awaiting_probe"
 

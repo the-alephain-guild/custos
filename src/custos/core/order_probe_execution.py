@@ -492,7 +492,10 @@ class Execution:
                 and response["schema_version"] == 1
                 and response["approval_id"] == e.approval_id
                 and response["execution_id"] == e.execution_id
-                and response["effect"] == "matched_confirmed_execution"
+                # A lost reply or a delayed receipt may require submitting
+                # the same stored stop again. The signed evidence and the
+                # exact confirmed execution in the closed case remain mandatory.
+                and response["effect"] in ("matched_confirmed_execution", "replayed")
                 and response["alerted"] is False
                 and _time(stopped["stopped_at"]) <= _time(response["received_at"]) <= self._now()
             )
