@@ -2061,6 +2061,17 @@ async def run_daemon(args: argparse.Namespace) -> int:
             )
         )
 
+        verification_dir = os.environ.get("CUSTOS_ACCOUNT_VERIFICATION_DIR")
+        if verification_dir and "live" in args.enabled_modes:
+            from custos.core.account_verification import configured_verifier
+
+            verifier = configured_verifier(
+                directory=Path(verification_dir),
+                client=MachineCredentialHttpClient(metadata.backend_url, machine_credential),
+                vault=_build_vault(args),
+                capability=capability,
+            )
+            tasks.append(asyncio.create_task(verifier.run(stop), name="runner-account-verification"))
         await _supervise_long_running_tasks(tasks, stop)
     finally:
         readiness.clear()

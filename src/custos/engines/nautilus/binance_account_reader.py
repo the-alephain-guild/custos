@@ -538,23 +538,43 @@ class BinanceAccountReader:
 
         return self._read(compose)
 
+    @staticmethod
+    def _market(requests: _Requests, symbol: str) -> Row:
+        answer = _row(requests.ask("/fapi/v1/exchangeInfo", {}, signed=False), "rules")
+        found = [
+            row for row in _rows(answer.get("symbols"), "symbols") if row.get("symbol") == symbol
+        ]
+        if len(found) != 1:
+            raise _unusable("Binance lists no single symbol of that name")
+        return found[0]
+
+    def perpetual_minimum_notional(self, symbol: str) -> Reading[Decimal]:
+        """The minimum for an active USDT perpetual. A spot or dated market cannot qualify."""
+
+        def compose(requests: _Requests) -> Decimal:
+            market = self._market(requests, symbol)
+            for field, expected in (
+                ("status", "TRADING"),
+                ("contractType", "PERPETUAL"),
+                ("quoteAsset", "USDT"),
+                ("marginAsset", "USDT"),
+            ):
+                _same(market, field, expected)
+            filters = _rows(market.get("filters"), "filters")
+            return _positive(_filter(filters, "MIN_NOTIONAL"), "notional")
+
+        return self._read(compose)
+
     def symbol_rules(self, symbol: str) -> Reading[SymbolRules]:
         def compose(requests: _Requests) -> SymbolRules:
-            answer = _row(requests.ask("/fapi/v1/exchangeInfo", {}, signed=False), "rules")
-            found = [
-                row
-                for row in _rows(answer.get("symbols"), "symbols")
-                if row.get("symbol") == symbol
-            ]
-            if len(found) != 1:
-                raise _unusable("Binance lists no single symbol of that name")
-            filters = _rows(found[0].get("filters"), "filters")
+            market_info = self._market(requests, symbol)
+            filters = _rows(market_info.get("filters"), "filters")
             price, lot = _filter(filters, "PRICE_FILTER"), _filter(filters, "LOT_SIZE")
             market = _filter(filters, "MARKET_LOT_SIZE")
             bounds = _filter(filters, "PERCENT_PRICE")
             return SymbolRules(
                 symbol=symbol,
-                status=_text(found[0], "status"),
+                status=_text(market_info, "status"),
                 tick_size=_positive(price, "tickSize"),
                 lowest_price=_amount(price, "minPrice"),
                 highest_price=_positive(price, "maxPrice"),

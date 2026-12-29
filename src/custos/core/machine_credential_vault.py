@@ -596,7 +596,7 @@ class MachineCredentialHttpClient:
             )
         return document
 
-    def verify_active(self) -> None:
+    def verify_active(self, *, require_live: bool = False) -> None:
         correlation_id = _new_uuid4()
         body = {
             "tenant_id": self.credential.tenant_id,
@@ -620,6 +620,12 @@ class MachineCredentialHttpClient:
         }
         if any(response.get(field) != value for field, value in expected.items()):
             raise MachineCredentialError("machine authority binding is not active")
+        if require_live and (
+            response.get("paper_only") is not False
+            or type(response.get("scope")) is not int
+            or response["scope"] <= 0
+        ):
+            raise MachineCredentialError("machine authority is not enabled for live verification")
         valid_until = _timestamp(response.get("credential_valid_until"), "credential_valid_until")
         if valid_until != self.credential.credential_valid_until:
             raise MachineCredentialError("machine authority expiry binding mismatch")

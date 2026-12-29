@@ -1,0 +1,268 @@
+"""No network: replay CONTROL vectors through the background account check."""
+
+import base64
+import json
+from dataclasses import replace
+from datetime import timedelta
+from decimal import Decimal
+from unittest.mock import Mock
+from uuid import UUID, uuid4
+
+import pytest
+
+from custos.core import account_verification as checks
+from custos.core.credential_availability import verify_availability_bundle
+from custos.core.machine_credential_vault import (
+    MachineCredential,
+    MachineCredentialError,
+    MachineCredentialHttpClient,
+)
+from custos.engines.nautilus.binance_account_reader import (
+    BinanceAccountReader,
+    VenueClock,
+)
+from custos.engines.nautilus.binance_rest import BinanceUnavailable
+from custos.engines.nautilus.binance_takeover import SymbolSettings, VenueAccount
+from tests.engines.nautilus.test_binance_account_reader import Venue, reader
+from tests.engines.nautilus.test_binance_key_restrictions import _accepted
+from tests.test_credential_availability import CAPABILITY
+from tests.test_order_probe_evidence import APPROVAL, EXPECTED, NOW, PASSED, key
+
+PROBE = checks.CompletedProbe(EXPECTED, APPROVAL, PASSED)
+
+
+@pytest.fixture
+def job(tmp_path, monkeypatch):
+    identity = MachineCredential(
+        tenant_id=EXPECTED.tenant_id,
+        runner_id=UUID(EXPECTED.runner_id),
+        credential_id=uuid4(),
+        credential_version=1,
+        credential_valid_until=NOW + timedelta(days=9),
+        machine_key_id=CAPABILITY.key.key_id,
+        machine_credential="rkc1.test",
+        private_key_bytes=b"\x52" * 32,
+    )
+
+    def publish(path, body, *, correlation_id):
+        assert path == "/api/v1/runner/account-verifications"
+        assert set(body) == {"document", "signature_base64"}
+        assert "private" not in json.dumps(body)
+        return {"account_verification_id": body["document"]["availability_receipt_id"]}
+
+    client = Mock(credential=identity)
+    client.post.side_effect = publish
+    vault = Mock()
+    vault.decrypt.return_value = {
+        "permission_scope": "trade_no_withdraw",
+        "scope_digest": "b" * 64,
+        "api_key": "private",
+    }
+    account = Mock(spec=BinanceAccountReader)
+    account.clock.return_value.value = VenueClock(int(NOW.timestamp()) * 1000, 0, 0)
+    account.account_uid.return_value.value = int(EXPECTED.binance_uid)
+    account.perpetual_minimum_notional.return_value.value = Decimal("6")
+    account.account.return_value.value = VenueAccount(
+        (("USDT", Decimal("100")),),
+        (),
+        (),
+        (SymbolSettings("XRPUSDT", "ISOLATED", 3),),
+        False,
+        False,
+    )
+    monkeypatch.setattr(checks, "BinanceRestClient", Mock())
+    restrictions = Mock()
+    restrictions.read.return_value = _accepted()
+    monkeypatch.setattr(checks, "BinanceAccountReader", Mock(return_value=account))
+    monkeypatch.setattr(checks, "BinanceKeyRestrictionsReader", Mock(return_value=restrictions))
+    monkeypatch.setattr(checks, "venue_proxy_from_environment", lambda _: None)
+    worker = checks.AccountVerifier(
+        tmp_path / "private.sqlite3",
+        key("control"),
+        CAPABILITY,
+        client,
+        vault,
+        UUID(EXPECTED.credential_scope_id),
+        "XRPUSDT",
+    )
+    return worker, account, restrictions
+
+
+def test_wait_for_signed_probe_then_check_and_renew_without_orders(job):
+    worker, account, _ = job
+    assert worker.refresh(now=NOW) == "awaiting_probe"
+    worker.vault.decrypt.assert_not_called()
+    worker.record_completed_probe(PROBE, now=NOW)
+    assert worker.refresh(now=NOW) == "published"
+    first = worker.client.post.call_args.args[1]
+    verify_availability_bundle(
+        approval=APPROVAL,
+        receipt=PASSED,
+        availability=first,
+        expected=EXPECTED,
+        control=key("control"),
+        registered=CAPABILITY,
+        now=NOW,
+    )
+    worker.record_completed_probe(PROBE, now=NOW)
+    assert worker.refresh(now=NOW + timedelta(minutes=10)) == "current"
+    worker.vault.decrypt.assert_called_once_with(EXPECTED.credential_scope_id)
+    later = NOW + timedelta(hours=23)
+    account.clock.return_value.value = VenueClock(int(later.timestamp()) * 1000, 0, 0)
+    assert worker.refresh(now=later) == "published"
+    assert worker.client.post.call_count == 2
+    assert worker.client.post.call_args.args[1] != first
+    with pytest.raises(ValueError):
+        worker.refresh(now=NOW + timedelta(days=7))
+    assert worker.client.post.call_count == 2
+    assert b"private" not in worker.database.read_bytes()
+
+
+def test_restart_after_lost_reply_reuses_exact_evidence_with_fresh_request_id(job):
+    worker, _, _ = job
+    worker.record_completed_probe(PROBE, now=NOW)
+    publish = worker.client.post.side_effect
+    worker.client.post.side_effect = TimeoutError()
+    with pytest.raises(TimeoutError):
+        worker.refresh(now=NOW)
+    worker.client.post.side_effect = publish
+    assert replace(worker).refresh(now=NOW + timedelta(seconds=1)) == "published"
+    first, second = worker.client.post.call_args_list
+    assert first.args == second.args
+    assert first.kwargs != second.kwargs
+
+
+@pytest.mark.parametrize(
+    "problem",
+    ["withdrawal", "uid", "clock", "mode", "leverage", "wallet", "scope", "signature", "deadline"],
+)
+def test_unsafe_account_never_reaches_publication(job, problem):
+    worker, account, restrictions = job
+    if problem == "withdrawal":
+        restrictions.read.return_value["enableWithdrawals"] = True
+    if problem == "uid":
+        account.account_uid.return_value.value = 1
+    if problem == "clock":
+        account.clock.return_value.value = VenueClock(int(NOW.timestamp()) * 1000 - 30001, 0, 0)
+    current = account.account.return_value.value
+    if problem == "mode":
+        account.account.return_value.value = replace(current, multi_assets_margin=True)
+    if problem == "leverage":
+        account.account.return_value.value = replace(
+            current, settings=(SymbolSettings("XRPUSDT", "ISOLATED", 4),)
+        )
+    if problem == "wallet":
+        account.account.return_value.value = replace(current, assets=(("USDT", Decimal("0")),))
+    if problem == "scope":
+        worker.vault.decrypt.return_value["scope_digest"] = "a" * 64
+    with pytest.raises(ValueError):
+        probe = (
+            replace(PROBE, receipt=PASSED | {"signature": "broken"})
+            if problem == "signature"
+            else PROBE
+        )
+        worker.record_completed_probe(
+            probe, now=NOW + timedelta(days=7) if problem == "deadline" else NOW
+        )
+        worker.refresh(now=NOW)
+    worker.client.post.assert_not_called()
+
+
+def test_market_rule_requires_the_exact_active_usdt_perpetual():
+    row = {
+        "symbol": "XRPUSDT",
+        "contractType": "PERPETUAL",
+        "status": "TRADING",
+        "marginAsset": "USDT",
+        "quoteAsset": "USDT",
+        "filters": [{"filterType": "MIN_NOTIONAL", "notional": "6.0"}],
+    }
+    venue = Venue(exchangeInfo={"symbols": [row]})
+    assert reader(venue).perpetual_minimum_notional("XRPUSDT").value == Decimal("6")
+    assert venue.unsigned == ["/fapi/v1/exchangeInfo"]
+    for change in [
+        {"contractType": "CURRENT_QUARTER"},
+        {"quoteAsset": "BTC"},
+        {"symbol": "OTHER"},
+        {"status": "BREAK"},
+        {"marginAsset": "BTC"},
+        {"filters": []},
+        {"filters": [{"filterType": "MIN_NOTIONAL", "notional": "NaN"}]},
+    ]:
+        with pytest.raises(BinanceUnavailable):
+            reader(Venue(exchangeInfo={"symbols": [row | change]})).perpetual_minimum_notional(
+                "XRPUSDT"
+            )
+
+
+def test_machine_refusal_is_checked_before_any_venue_access(job):
+    worker, _, _ = job
+    worker.record_completed_probe(PROBE, now=NOW)
+    worker.client.verify_active.side_effect = MachineCredentialError("paper account")
+    with pytest.raises(MachineCredentialError):
+        worker.refresh(now=NOW)
+    worker.client.verify_active.assert_called_once_with(require_live=True)
+    worker.vault.decrypt.assert_not_called()
+    worker.client.post.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "paper,scope", [(True, 1), (None, 1), (0, 1), (False, 0), (False, True), (False, None)]
+)
+def test_only_a_positive_non_paper_authority_is_eligible(job, monkeypatch, paper, scope):
+    worker, _, _ = job
+    identity = worker.client.credential
+    client = MachineCredentialHttpClient("https://control.example.test", identity)
+    response = {
+        "tenant_id": identity.tenant_id,
+        "runner_id": str(identity.runner_id),
+        "credential_id": str(identity.credential_id),
+        "credential_version": identity.credential_version,
+        "machine_key_id": identity.machine_key_id,
+        "state": "active",
+        "credential_valid_until": identity.credential_valid_until.isoformat(),
+        "scope": scope,
+        "paper_only": paper,
+    }
+    monkeypatch.setattr(client, "post", Mock(return_value=response))
+    with pytest.raises(MachineCredentialError, match="not enabled"):
+        client.verify_active(require_live=True)
+
+
+def test_configured_worker_uses_the_pinned_key_and_the_registered_machine(
+    job, monkeypatch, tmp_path
+):
+    worker, _, _ = job
+    tmp_path.chmod(0o700)
+    monkeypatch.setenv("CUSTOS_PROBE_CONTROL_KEY_ID", worker.control.key_id)
+    monkeypatch.setenv(
+        "CUSTOS_PROBE_CONTROL_PUBLIC_KEY", base64.b64encode(worker.control.public_key).decode()
+    )
+    monkeypatch.setenv("CUSTOS_ACCOUNT_ENGINE_BINDING_ID", CAPABILITY.engine_binding_id)
+    monkeypatch.setenv("CUSTOS_ACCOUNT_SCOPE_ID", str(worker.scope_id))
+    monkeypatch.setenv("CUSTOS_ACCOUNT_SYMBOL", worker.symbol)
+    identity = worker.client.credential
+    capability = Mock(
+        tenant_id=identity.tenant_id,
+        runner_id=identity.runner_id,
+        key_id=identity.machine_key_id,
+        capability_version_id=CAPABILITY.version_id,
+        capability_version=CAPABILITY.version,
+        manifest_digest=CAPABILITY.manifest_digest,
+        binding_status="validated",
+    )
+
+    def load():
+        return checks.configured_verifier(
+            directory=tmp_path, client=worker.client, vault=worker.vault, capability=capability
+        )
+
+    load().record_completed_probe(PROBE, now=NOW)
+    assert load().refresh(now=NOW) == "published"
+    tmp_path.chmod(0o755)
+    with pytest.raises(ValueError):
+        load()
+    tmp_path.chmod(0o700)
+    capability.binding_status = "pending"
+    with pytest.raises(ValueError):
+        load()
