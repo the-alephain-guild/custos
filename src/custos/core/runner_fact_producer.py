@@ -5,14 +5,21 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
+from functools import partial
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 from uuid import UUID
 
+from custos.core.ledger_progress import (
+    WalletTrail,
+    advance_wallet_trail,
+    record_reported_through,
+)
 from custos.core.log import get_logger
 from custos.core.opening_observation import (
     IndependentRiskSample,
@@ -42,6 +49,7 @@ from custos.core.runner_fact import (
     venue_ledger_snapshot_facts,
 )
 from custos.core.utc_time import render_utc, render_utc_nanos
+from custos.core.wallet_watch import UnexplainedRow, WalletObservation, WalletReports
 
 if TYPE_CHECKING:
     from custos.core.okx_ledger_binding import OkxLedgerAccountBinding, OkxLedgerObservationOwner
@@ -129,6 +137,14 @@ class VenueLedgerEvidence:
     valuation_wallet_type: str | None = None
     valuation_sub_account: str | None = None
     wallet_ledger: VenueWalletLedgerWindow | None = None
+    # The wallet balance after this read, when the account's income explains it; kept
+    # together with the period.
+    wallet_trail: WalletTrail | None = None
+    # The cash flows are incomplete, but nothing in the way needs a person: rows or records
+    # the venue posts late may still complete them.
+    cash_flows_may_settle: bool = False
+    # Transfers and other rows the period could not account for, said to a person.
+    unexplained_rows: tuple[UnexplainedRow, ...] = ()
 
     def __post_init__(self) -> None:
         if self.venue_wallet_balances is not None and self.valuation_wallet_type is None:
@@ -227,6 +243,14 @@ class RunnerFactHost(Protocol):
     async def runner_fact_venue_ledger(
         self, deployment_instance_id: str, coverage_from: datetime, closed_at: datetime
     ) -> VenueLedgerEvidence | OwnedOkxLedgerEvidence: ...
+
+
+class WalletWatchHost(Protocol):
+    """What following a wallet between period closes takes beyond ``RunnerFactHost``."""
+
+    async def runner_fact_wallet(self, deployment_instance_id: str) -> WalletObservation | None: ...
+
+    def sign_runner_report(self, deployment_instance_id: str, **report: Any) -> None: ...
 
 
 class RunnerRuntimeLogPort(Protocol):
@@ -1312,6 +1336,44 @@ def opening_fact_plan(
     )
 
 
+# The span an independent ledger is asked for at most, less than any venue keeps.
+_MAX_LEDGER_PERIOD: Final = timedelta(days=85)
+_LATE_ROW_GRACE: Final = timedelta(hours=1)
+# An early close waits this long, so that rows posted a little after their time are in.
+_EARLY_CLOSE_WAIT: Final = timedelta(minutes=2)
+
+
+# How often a followed wallet is compared with the account's income between closes.
+_WALLET_WATCH_SECS: Final = 60
+
+
+class LedgerProgressStore(Protocol):
+    async def load_reported_through(
+        self, deployment_instance_id: UUID, generation: int
+    ) -> datetime | None: ...
+
+    def advance_wallet_trail_sync(
+        self, deployment_instance_id: UUID, wallet: WalletTrail
+    ) -> bool: ...
+
+
+def _next_month(moment: datetime) -> datetime:
+    first = moment.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    return (first + timedelta(days=32)).replace(day=1)
+
+
+def _record_progress(
+    authority: RunnerFactAuthority,
+    through: datetime,
+    wallet: WalletTrail | None,
+    connection: sqlite3.Connection,
+) -> None:
+    instance = authority.deployment_instance_id
+    record_reported_through(connection, instance, authority.generation, through)
+    if wallet is not None:
+        advance_wallet_trail(connection, instance, wallet)
+
+
 class RunnerFactProductionLoop:
     def __init__(
         self,
@@ -1325,6 +1387,7 @@ class RunnerFactProductionLoop:
             [RunnerFactDeployment, OpeningObservationBundle], Awaitable[None]
         ]
         | None = None,
+        progress: LedgerProgressStore | None = None,
     ) -> None:
         if snapshot_interval_secs <= 0 or period_retry_secs <= 0 or period_secs < 60:
             raise ValueError("RunnerFact intervals must be positive and period_secs >= 60")
@@ -1345,6 +1408,15 @@ class RunnerFactProductionLoop:
         self._pending_month_closes: dict[str, tuple[str, datetime]] = {}
         self._emitted_month_closes: dict[str, str] = {}
         self._period_coverage_starts: dict[str, datetime] = {}
+        # What survives a restart of the two maps above; None keeps them in memory only.
+        self._progress = progress
+        # The generation whose period each start belongs to.
+        self._period_generations: dict[str, int] = {}
+        # When a deployment's running period is to end, where that is before its boundary.
+        # One that is not after the start of the period belongs to an earlier one.
+        self._early_closes: dict[str, datetime] = {}
+        # What was said of each followed wallet, by the watch and by the period close.
+        self._wallet_reports: dict[str, WalletReports] = {}
 
     async def run_observability(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
@@ -1609,41 +1681,174 @@ class RunnerFactProductionLoop:
                 if key in active_keys
             }
             for deployment in active:
-                if self._awaits_start(deployment):
-                    continue
-                key = deployment.authority.stream_key
-                start = self._period_starts.setdefault(key, self._floor_period(now))
-                coverage_from = self._period_coverage_starts.setdefault(
-                    key,
-                    min(deployment.reconciliation_coverage_started_at or start, start),
-                )
-                closed_at = start + timedelta(seconds=self._period_secs)
-                if now < closed_at:
-                    continue
-                if now - closed_at > timedelta(seconds=self._period_secs):
-                    _log.error(
-                        "runner_fact_period_gap_not_fabricated",
-                        deployment_instance_id=deployment.deployment_instance_id,
-                        deployment_spec_id=str(deployment.authority.deployment_spec_id),
-                        missed_period_started_at=start.isoformat(),
-                    )
-                    resumed_at = self._floor_period(now)
-                    self._period_starts[key] = resumed_at
-                    self._period_coverage_starts[key] = resumed_at
-                    continue
-                if await self._close_reconciliation_period(
-                    deployment,
-                    start,
-                    closed_at,
-                    coverage_from=coverage_from,
-                ):
-                    self._period_starts[key] = closed_at
-                    self._period_coverage_starts[key] = closed_at
-                    if self._note_month_boundary(key, start, closed_at):
-                        await self._owe_month_close(deployment)
+                if not self._awaits_start(deployment):
+                    await self._close_due_period(deployment, now)
             for deployment in active:
                 await self._close_pending_month(deployment)
             await self._wait(stop, self._period_retry_secs)
+
+    async def run_wallet_watch(self, stop: asyncio.Event) -> None:
+        """Follow every wallet that can be followed, and report what does not add up.
+
+        A transfer that the balance explains ends the running period early, so that whoever
+        waits for the money to be seen does not wait for the next boundary.
+        """
+        while not stop.is_set():
+            active = tuple(self._host.runner_fact_deployments())
+            names = {deployment.deployment_instance_id for deployment in active}
+            for name in self._wallet_reports.keys() - names:
+                del self._wallet_reports[name]
+            for deployment in active:
+                if self._awaits_start(deployment):
+                    continue
+                try:
+                    await self._watch_wallet(deployment)
+                except Exception as exc:  # noqa: BLE001 - the next round asks again
+                    _log.error(
+                        "runner_wallet_watch_failed",
+                        deployment_instance_id=deployment.deployment_instance_id,
+                        error=str(exc),
+                    )
+            await self._wait(stop, _WALLET_WATCH_SECS)
+
+    def _reports_of(self, deployment_instance_id: str) -> WalletReports:
+        if deployment_instance_id not in self._wallet_reports:
+            host = cast("WalletWatchHost", self._host)
+            self._wallet_reports[deployment_instance_id] = WalletReports(
+                partial(host.sign_runner_report, deployment_instance_id),
+                clock=time.monotonic,
+                now_ns=_now_ns,
+            )
+        return self._wallet_reports[deployment_instance_id]
+
+    async def _watch_wallet(self, deployment: RunnerFactDeployment) -> None:
+        host = cast("WalletWatchHost", self._host)
+        instance = deployment.deployment_instance_id
+        seen = await host.runner_fact_wallet(instance)
+        if seen is None:
+            return
+        start = self._period_starts.get(deployment.authority.stream_key)
+        missed = tuple(
+            late
+            for late in seen.late
+            if start is not None and late.occurred_ms < start.timestamp() * 1000
+        )
+        # Said before the balance moves on: afterwards these rows are not read again.
+        self._reports_of(instance).observe(
+            replace(seen, unexplained=(*seen.unexplained, *(late.row for late in missed)))
+        )
+        if any(late.transfer for late in missed):
+            # Left for the period close to come across: that period says it is incomplete.
+            return
+        if seen.matched and self._progress is not None:
+            await asyncio.to_thread(
+                self._progress.advance_wallet_trail_sync,
+                deployment.authority.deployment_instance_id,
+                seen.wallet,
+            )
+        if seen.transferred:
+            self.request_period_close(instance)
+
+    def _report_rows(
+        self, deployment: RunnerFactDeployment, evidence: VenueLedgerEvidence, *, last: bool
+    ) -> None:
+        if not evidence.unexplained_rows:
+            return
+        try:
+            self._reports_of(deployment.deployment_instance_id).observe_period(
+                evidence.unexplained_rows, last=last
+            )
+        except Exception as exc:  # noqa: BLE001 - the period does not wait for its report
+            _log.error(
+                "runner_wallet_period_report_failed",
+                deployment_instance_id=deployment.deployment_instance_id,
+                rows=[row.number for row in evidence.unexplained_rows],
+                error=str(exc),
+            )
+
+    def request_period_close(self, deployment_instance_id: str) -> None:
+        """End this deployment's running ledger period now, not at its boundary.
+
+        For a movement of money that somebody waits to see reported. The next period starts
+        where this one ends and ends at the usual boundary, so none is lost or counted twice.
+        It is reported two minutes later, when the rows up to now have been posted. What is
+        asked for in the meantime moves the end on.
+        """
+        self._early_closes[deployment_instance_id] = datetime.now(UTC).replace(microsecond=0)
+
+    async def _close_due_period(self, deployment: RunnerFactDeployment, now: datetime) -> None:
+        key = deployment.authority.stream_key
+        instance = deployment.deployment_instance_id
+        generation = getattr(deployment.authority, "generation", None)
+        if key not in self._period_starts:
+            reported = None
+            if self._progress is not None:
+                try:
+                    reported = await self._progress.load_reported_through(
+                        deployment.authority.deployment_instance_id, generation
+                    )
+                except Exception as exc:
+                    # Starting anywhere else would leave a hole or report a span twice.
+                    _log.error(
+                        "runner_fact_period_progress_unreadable",
+                        deployment_instance_id=instance,
+                        error_type=type(exc).__name__,
+                    )
+                    return
+            start = self._floor_period(now) if reported is None else reported
+            self._period_starts[key] = start
+            self._period_coverage_starts[key] = (
+                min(deployment.reconciliation_coverage_started_at or start, start)
+                if reported is None
+                else start
+            )
+            self._period_generations[key] = generation
+        start = self._period_starts[key]
+        period = timedelta(seconds=self._period_secs)
+        # Periods end at the same boundaries wherever they start, also after an early close.
+        boundary = closed_at = self._floor_period(start) + period
+        if now < closed_at:
+            asked = self._early_closes.get(instance)
+            if asked is None or asked <= start or now - asked < _EARLY_CLOSE_WAIT:
+                return
+            closed_at = asked
+        elif now - closed_at > period:
+            if self._period_generations.get(key) != generation or now - start > _MAX_LEDGER_PERIOD:
+                _log.error(
+                    "runner_fact_period_gap_not_fabricated",
+                    deployment_instance_id=instance,
+                    deployment_spec_id=str(deployment.authority.deployment_spec_id),
+                    missed_period_started_at=start.isoformat(),
+                )
+                resumed_at = self._floor_period(now)
+                self._period_starts[key] = resumed_at
+                self._period_coverage_starts[key] = resumed_at
+                self._period_generations[key] = generation
+                return
+            # Nobody read the ledger at the boundaries in between. The venue still answers
+            # for the whole span, so it is reported as one longer period; the next one has
+            # to begin where the last one ended. A month still ends where it ends.
+            boundary = closed_at = min(self._floor_period(now), _next_month(start))
+            _log.warning(
+                "runner_fact_period_extended",
+                deployment_instance_id=instance,
+                period_started_at=start.isoformat(),
+                closed_at=closed_at.isoformat(),
+            )
+        # A row the venue posts late is waited for: at an early close until the boundary, at
+        # the boundary for a while. After that the period goes out with its flows incomplete.
+        if await self._close_reconciliation_period(
+            deployment,
+            start,
+            closed_at,
+            coverage_from=self._period_coverage_starts[key],
+            wait_for_late_rows=now < boundary + _LATE_ROW_GRACE,
+        ):
+            self._period_starts[key] = closed_at
+            self._period_coverage_starts[key] = closed_at
+            self._period_generations[key] = generation
+            if self._note_month_boundary(key, start, closed_at):
+                await self._owe_month_close(deployment)
 
     def _note_month_boundary(self, key: str, started_at: datetime, closed_at: datetime) -> bool:
         month_start = closed_at.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
@@ -1712,6 +1917,7 @@ class RunnerFactProductionLoop:
         closed_at: datetime,
         *,
         coverage_from: datetime | None = None,
+        wait_for_late_rows: bool = False,
     ) -> bool:
         authority = deployment.authority
         period = f"{started_at:%Y%m%dT%H%M%SZ}_{closed_at:%Y%m%dT%H%M%SZ}"
@@ -1733,6 +1939,15 @@ class RunnerFactProductionLoop:
             if owned is not None:
                 owned.owner.assert_current()
                 evidence = owned.evidence
+            waits = evidence.cash_flows_may_settle and wait_for_late_rows
+            self._report_rows(deployment, evidence, last=not waits)
+            if waits:
+                _log.warning(
+                    "runner_fact_period_waits_for_cash_flows",
+                    deployment_instance_id=deployment.deployment_instance_id,
+                    period=period,
+                )
+                return False
             if (
                 evidence.venue == "OKX"
                 or getattr(deployment, "venue", None) == "OKX"
@@ -1893,13 +2108,18 @@ class RunnerFactProductionLoop:
                     ),
                 ),
             )
+            record: dict[str, Any] = {}
+            if self._progress is not None:
+                record["record"] = partial(
+                    _record_progress, authority, closed_at, evidence.wallet_trail
+                )
             if owned is not None:
                 capture = owned.owner.freeze_group(
                     authority, owned.account_binding, owned.raw_window.content_digest, batches
                 )
-                await self._emitter.emit_ledger_group(authority, capture)
+                await self._emitter.emit_ledger_group(authority, capture, **record)
             else:
-                await self._emitter.emit_group(authority, tuple(batches))
+                await self._emitter.emit_group(authority, tuple(batches), **record)
             return True
         except Exception as exc:
             _log.error(

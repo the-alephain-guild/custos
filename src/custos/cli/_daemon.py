@@ -1930,6 +1930,7 @@ async def run_daemon(args: argparse.Namespace) -> int:
                 period_secs=args.runner_fact_period_secs,
                 period_retry_secs=args.runner_fact_period_retry_secs,
                 opening_release_observer=opening_release_observer,
+                progress=state_store,
             )
             tasks.extend(
                 (
@@ -1944,6 +1945,10 @@ async def run_daemon(args: argparse.Namespace) -> int:
                     asyncio.create_task(
                         fact_production.run_periods(stop),
                         name="runner-fact-periods",
+                    ),
+                    asyncio.create_task(
+                        fact_production.run_wallet_watch(stop),
+                        name="runner-wallet-watch",
                     ),
                     asyncio.create_task(
                         _run_signed_safety_supervision(
