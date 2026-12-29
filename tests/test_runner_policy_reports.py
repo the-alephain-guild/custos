@@ -74,9 +74,7 @@ class Runner:
             state_store=self.store,
             policy_reporter=self.reporter,
         )
-        await consumer.run(
-            client=_PolicyClient(), subscription=channel, stop=SimpleNamespace(is_set=lambda: False)
-        )
+        await consumer.run(client=_PolicyClient(), subscription=channel, stop=channel.stop)
         return channel
 
     def facts(self) -> list[tuple[str, dict]]:
@@ -292,9 +290,7 @@ async def test_a_message_is_settled_before_it_is_reported(runner) -> None:
         state_store=runner.store,
         policy_reporter=runner.reporter,
     )
-    await consumer.run(
-        client=_PolicyClient(), subscription=channel, stop=SimpleNamespace(is_set=lambda: False)
-    )
+    await consumer.run(client=_PolicyClient(), subscription=channel, stop=channel.stop)
     assert channel_state == [["ack"], ["ack", "ack"], ["ack", "ack", "term"]]
 
 

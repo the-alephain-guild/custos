@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 from collections import deque
@@ -294,26 +295,30 @@ class _Channel:
         self._waiting = deque(messages)
         self.settled: list[str] = []
 
-    @property
-    async def messages(self):
-        while self._waiting:
-            if len(self.settled) > 20:
-                raise AssertionError(f"the channel is stuck: {self.settled}")
-            subject, data = self._waiting[0]
-            yield SimpleNamespace(
-                subject=subject,
-                data=data,
-                ack=self._settle("ack"),
-                term=self._settle("term"),
-                nak=self._settle("nak"),
-                metadata=SimpleNamespace(num_delivered=1),
-            )
+        self.stop = asyncio.Event()
+        self._seq = 1
+
+    async def next_msg(self, timeout: float):
+        if len(self.settled) > 20:
+            raise AssertionError(f"the channel is stuck: {self.settled}")
+        subject, data = self._waiting[0]
+        return SimpleNamespace(
+            subject=subject,
+            data=data,
+            ack=self._settle("ack"),
+            term=self._settle("term"),
+            nak=self._settle("nak"),
+            metadata=SimpleNamespace(num_delivered=1, sequence=SimpleNamespace(stream=self._seq)),
+        )
 
     def _settle(self, outcome: str):
         async def settle(delay: float | None = None) -> None:
             self.settled.append(outcome)
             if outcome != "nak":
                 self._waiting.popleft()
+                self._seq += 1
+                if not self._waiting:
+                    self.stop.set()
 
         return settle
 
@@ -348,7 +353,7 @@ async def _consume(store: object, *messages: tuple[str, bytes], notified: list |
     await consumer.run(
         client=_PolicyClient(),
         subscription=channel,
-        stop=SimpleNamespace(is_set=lambda: False),
+        stop=channel.stop,
     )
     return channel.settled, commands.received
 

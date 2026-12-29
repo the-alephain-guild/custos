@@ -407,3 +407,46 @@ def test_readiness_rejects_a_hidden_failed_transport_mode(tmp_path: Path) -> Non
     assert state is not None
     assert state["ready"] is False
     assert _health(argparse.Namespace(ready_file=ready_path, json=True)) == 1
+
+
+@pytest.mark.asyncio
+async def test_command_loss_and_live_admission_are_independent_readiness_gates(tmp_path: Path):
+    ready = tmp_path / "ready.json"
+    metrics = await RunnerFactOutbox(tmp_path / "runner.sqlite3").runtime_metrics()
+    file = ReadinessFile(
+        ready,
+        "tenant-a",
+        "runner-a",
+        "00000000-0000-4000-8000-000000000001",
+        1,
+        "2099-01-01T00:00:00Z",
+        "machine-key-a",
+    )
+    unheard = {
+        "unheard_since": "2020-01-01T00:00:00Z",
+        "unhealthy_from": "2020-01-01T00:03:00Z",
+        "reason": "consumer unavailable",
+    }
+    heard = dict.fromkeys(unheard)
+    for admission, commands, expected in (
+        ("accepted", heard, True),
+        ("accepted", unheard, False),
+        ("refused(runtime_revoked)", heard, False),
+        ("accepted", heard, True),
+    ):
+        file.mark_ready(
+            strategy_id=None,
+            nats_connected=True,
+            deployment_subscription=commands is heard,
+            transport_modes={"live": True},
+            runtime_metrics=metrics.to_dict(),
+            live_admission=admission,
+            commands=commands,
+        )
+        record = read_health_file(ready)
+        assert record["ready"] is expected
+        assert record["commands"] == commands
+        ready.write_text(json.dumps({**record, "ready": True}))
+        assert is_ready_file(ready) is expected
+    ready.write_text(json.dumps({**record, "commands": {**heard, "reason": "unknown"}}))
+    assert read_health_file(ready) is None

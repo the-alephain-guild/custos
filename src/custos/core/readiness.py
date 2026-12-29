@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+HEALTH_GRACE_SECS = 180.0
 _FILE_MODE = 0o600
 _DIR_MODE = 0o700
 
@@ -33,6 +34,7 @@ class ReadinessFile:
         deployment_subscription: bool,
         transport_modes: Mapping[str, bool],
         runtime_metrics: Mapping[str, object],
+        commands: Mapping[str, str | None] | None = None,
         live_admission: str = "absent",
         promotion_expires_at: str | None = None,
         runtime_admission: Mapping[str, object] | None = None,
@@ -69,6 +71,10 @@ class ReadinessFile:
             "promotion_expires_at": promotion_expires_at,
             "runtime_admission": None if runtime_admission is None else dict(runtime_admission),
         }
+        if commands is not None:
+            state["commands"] = dict(commands)
+            if commands_overdue(state):
+                state["ready"] = False
         self._atomic_write(json.dumps(state, separators=(",", ":")).encode("utf-8"))
 
     def clear(self) -> None:
@@ -101,7 +107,9 @@ def read_health_file(path: Path) -> dict[str, Any] | None:
         state = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
-    if not isinstance(state, dict) or set(state) != set(_FIELDS):
+    if not isinstance(state, dict) or set(state) - {"commands"} != set(_FIELDS):
+        return None
+    if "commands" in state and not _are_commands(state["commands"]):
         return None
     if not isinstance(state.get("ready"), bool) or not isinstance(
         state.get("nats_connected"), bool
@@ -159,6 +167,7 @@ def is_ready_state(state: Mapping[str, Any]) -> bool:
     metrics = state["runtime_metrics"]
     return bool(
         state["ready"] is True
+        and not commands_overdue(state)
         and state["nats_connected"] is True
         and state["credential_state"] == "active"
         and state["credential_binding_valid"] is True
@@ -168,6 +177,27 @@ def is_ready_state(state: Mapping[str, Any]) -> bool:
         and metrics["invalid_transport_authorities"] == 0
         and _live_can_run(transport_modes, str(state["live_admission"]))
     )
+
+
+def _are_commands(value: object) -> bool:
+    return (
+        isinstance(value, dict)
+        and set(value) == {"unheard_since", "unhealthy_from", "reason"}
+        and (
+            all(v is None for v in value.values())
+            or all(isinstance(v, str) and v for v in value.values())
+        )
+    )
+
+
+def commands_overdue(state: Mapping[str, Any]) -> bool:
+    commands = state.get("commands")
+    if commands is None:
+        return False
+    if not _are_commands(commands):
+        return True
+    deadline = commands["unhealthy_from"]
+    return deadline is not None and _expired(deadline)
 
 
 def _live_can_run(modes: Mapping[str, bool], live_admission: str) -> bool:

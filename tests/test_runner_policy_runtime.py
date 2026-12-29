@@ -184,6 +184,8 @@ class _PolicyMessage:
 
 
 class _PolicyClient:
+    trading_mode = "sandbox"
+
     def assert_policy_binding(self, subject: str, policy: object) -> None:
         assert subject.startswith("crucible.runner.policy.v1.")
         assert policy is not None

@@ -6097,7 +6097,9 @@ class RunnerStateStore:
                 remember_platform_history_grant(
                     connection, command, verification_receipt.verified_event_bytes_sha256
                 )
-            if decision is CommandIdentityDecision.IDEMPOTENT:
+            if decision is not CommandIdentityDecision.NEWER:
+                # A consumer that was made anew brings every command again that the stream holds.
+                # What was decided for one stands, and is not said a second time.
                 outcome = connection.execute(
                     """
                     SELECT durable_disposition FROM command_outcomes
@@ -6113,6 +6115,20 @@ class RunnerStateStore:
                 ).fetchone()
                 if outcome is not None:
                     replay_disposition = InboundCommandDisposition(outcome["durable_disposition"])
+                elif decision is CommandIdentityDecision.STALE and (
+                    connection.execute(
+                        "SELECT 1 FROM runner_opening_lifecycle WHERE instance_id = ? "
+                        "AND generation = ? AND command_fingerprint = ?",
+                        (
+                            str(command.deployment_instance_id),
+                            command.generation,
+                            command_fingerprint,
+                        ),
+                    ).fetchone()
+                    is not None
+                ):
+                    # It was the desired command once, and was replaced before it had an outcome.
+                    replay_disposition = InboundCommandDisposition.ACK
             connection.commit()
             return DesiredCommandRecord(
                 deployment_instance_id=command.deployment_instance_id,
@@ -6948,7 +6964,7 @@ class RunnerStateStore:
             )
         )
         with self._outbox._connect() as connection:
-            cursor = connection.execute(
+            connection.execute(
                 """
                 INSERT OR IGNORE INTO command_outcomes (
                     outcome_id, delivery_id, tenant_id, runner_id, exact_subject,
@@ -6971,7 +6987,8 @@ class RunnerStateStore:
             outcome_id=outcome_id,
             outcome=CommandTerminalOutcome.UNTRUSTED_REJECTION,
             durable_disposition=InboundCommandDisposition.TERM,
-            committed=cursor.rowcount == 1,
+            # Also where the row was there already: the same bytes may come again.
+            committed=True,
         )
 
     async def commit_verified_terminal_outcome(

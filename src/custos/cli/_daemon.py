@@ -1438,7 +1438,7 @@ async def _publish_runtime_readiness(
     clients: dict[str, CrucibleNatsClient],
     transport_profiles: Mapping[str, RunnerNatsConnectionProfile],
     fact_publisher: RunnerFactJetStreamPublisher,
-    deployment_subscription: bool,
+    control: RunnerControlConsumerV1 | None,
     artifact_cache_dir: Path,
     artifact_activation_dir: Path,
     artifact_quarantine_dir: Path,
@@ -1462,7 +1462,8 @@ async def _publish_runtime_readiness(
         readiness.mark_ready(
             strategy_id=None,
             nats_connected=bool(transport_modes) and all(transport_modes.values()),
-            deployment_subscription=deployment_subscription,
+            deployment_subscription=control is not None and control.bound,
+            commands=control.commands() if control is not None else None,
             transport_modes=transport_modes,
             runtime_metrics=metrics.to_dict(),
             **live_admission.health(),
@@ -1772,7 +1773,7 @@ async def run_daemon(args: argparse.Namespace) -> int:
                 name="crucible-runner-fact-publisher",
             )
         )
-        deployment_subscription = False
+        control_consumer = None
         if args.reconcile:
             key_id = str(args.crucible_domain_key_id).strip()
             if not key_id:
@@ -2041,7 +2042,6 @@ async def run_daemon(args: argparse.Namespace) -> int:
                         name="runner-external-source-subscription",
                     )
                 )
-            deployment_subscription = True
         tasks.append(
             asyncio.create_task(
                 _publish_runtime_readiness(
@@ -2052,7 +2052,7 @@ async def run_daemon(args: argparse.Namespace) -> int:
                     clients=clients,
                     transport_profiles=transport_profiles,
                     fact_publisher=fact_publisher,
-                    deployment_subscription=deployment_subscription,
+                    control=control_consumer,
                     artifact_cache_dir=args.artifact_cache_dir.expanduser().resolve(),
                     artifact_activation_dir=args.artifact_activation_dir.expanduser().resolve(),
                     artifact_quarantine_dir=args.artifact_quarantine_dir.expanduser().resolve(),
@@ -2071,7 +2071,9 @@ async def run_daemon(args: argparse.Namespace) -> int:
                 vault=_build_vault(args),
                 capability=capability,
             )
-            tasks.append(asyncio.create_task(verifier.run(stop), name="runner-account-verification"))
+            tasks.append(
+                asyncio.create_task(verifier.run(stop), name="runner-account-verification")
+            )
         await _supervise_long_running_tasks(tasks, stop)
     finally:
         readiness.clear()
