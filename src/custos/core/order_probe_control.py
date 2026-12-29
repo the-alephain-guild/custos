@@ -23,7 +23,15 @@ class MachineProbeControl:
             raise ProbeRefused("unknown probe notification")
         with job._write() as db:
             row = job._record(db)
-            if row[kind] != raw or row["closed"] is not None:
+            if row["closed"] is not None:
+                raise ProbeRefused("execution has already been closed")
+            if row[kind] != raw and (
+                kind != "stopped"
+                or not db.execute(
+                    "SELECT 1 FROM order_probe_observations WHERE approval_id=? AND review_notice=?",
+                    (job.expected.approval_id, raw),
+                ).fetchone()
+            ):
                 raise ProbeRefused("notification differs from recorded execution")
             if kind == "started" and (row["attempt"] is not None or row["stopped"] is not None):
                 raise ProbeRefused("execution has already been attempted or stopped")

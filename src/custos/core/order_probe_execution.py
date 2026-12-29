@@ -131,6 +131,12 @@ class Execution:
             )""")
             db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS one_pending_probe_per_account
                 ON order_probe_execution(venue_uid) WHERE closed IS NULL""")
+            db.execute("""CREATE TABLE IF NOT EXISTS order_probe_observations (
+                approval_id TEXT PRIMARY KEY REFERENCES order_probe_execution(approval_id),
+                venue_time_check BLOB NOT NULL,
+                review_notice BLOB,
+                review_acknowledged INTEGER NOT NULL DEFAULT 0 CHECK (review_acknowledged IN (0,1))
+            )""")
             yield db
 
     def _record(self, db: sqlite3.Connection) -> sqlite3.Row:
@@ -146,7 +152,9 @@ class Execution:
         _require(now.utcoffset() is not None)
         return now.astimezone(UTC)
 
-    def _begin(self, approval: bytes, doc: dict[str, Any]) -> tuple[bytes, bool] | None:
+    def _begin(
+        self, approval: bytes, doc: dict[str, Any], venue_time_check: bytes | None
+    ) -> tuple[bytes, bool] | None:
         e = self.expected
         with self._write() as db:
             now = self._now()
@@ -185,8 +193,20 @@ class Execution:
                 raise ProbeRefused(
                     "another probe already holds this account or execution"
                 ) from None
+            if venue_time_check is not None and created.rowcount == 1:
+                db.execute(
+                    "INSERT INTO order_probe_observations(approval_id,venue_time_check) VALUES(?,?)",
+                    (e.approval_id, venue_time_check),
+                )
             row = self._record(db)
             _require(row["approval"] == approval)
+            if venue_time_check is not None:
+                # Retrying must never attach a new clock to a pre-existing attempt.
+                original = db.execute(
+                    "SELECT venue_time_check FROM order_probe_observations WHERE approval_id=?",
+                    (e.approval_id,),
+                ).fetchone()
+                _require(original is not None)
             if row["attempt"] is not None or row["stopped"] is not None:
                 return None
             return row["started"], created.rowcount == 1
@@ -202,10 +222,17 @@ class Execution:
         with self._exclusive():
             return self._dispatch(_canonical(approval), control, venue)
 
-    def _dispatch(self, raw: bytes, control: ProbeControl, venue: ProbeVenue) -> bool:
+    def _dispatch(
+        self,
+        raw: bytes,
+        control: ProbeControl,
+        venue: ProbeVenue,
+        venue_time_check: bytes | None = None,
+        has_live_instance: Callable[[str], bool] | None = None,
+    ) -> bool:
         envelope = json.loads(raw)
         doc = _confirmed_approval(envelope, self.authority.control, self.expected)
-        prepared = self._begin(raw, doc)
+        prepared = self._begin(raw, doc, venue_time_check)
         if prepared is None:
             return False
         start, fresh = prepared
@@ -303,6 +330,16 @@ class Execution:
                           WHERE approval_id=?""",
                 (confirmation_bytes, attempt, self.expected.approval_id),
             )
+        # The account may have become active while waiting for start confirmation.
+        if has_live_instance is not None:
+            try:
+                active = has_live_instance(self.expected.binance_uid)
+            except (OSError, ValueError):
+                self._stop("local_rejected", "0", "venue_query_failed")
+                raise
+            if active is not False:
+                self._stop("local_rejected", "0", "live_instance_running")
+                raise ProbeRefused("live instance may be active")
         # Recheck after the durable commit. A stalled fsync must not extend the window.
         if not now <= self._now() <= deadline:
             self._stop("local_rejected", "0", "local_deadline_passed")
@@ -319,7 +356,14 @@ class Execution:
         )
         return True
 
-    def _stop(self, result: str, filled: str, reason: str | None = None) -> bytes:
+    def _stop(
+        self,
+        result: str,
+        filled: str,
+        reason: str | None = None,
+        *,
+        observed_at: datetime | None = None,
+    ) -> bytes:
         """Record before notifying. A later observation may not turn a refusal into a pass."""
         with self._write() as db:
             row = self._record(db)
@@ -333,7 +377,7 @@ class Execution:
                     "result": result,
                     "local_reject_reason": reason,
                     "filled_quantity": filled,
-                    "stopped_at": render_utc(self._now()),
+                    "stopped_at": render_utc(observed_at or self._now()),
                 }
             )
             db.execute(
@@ -411,6 +455,7 @@ class Execution:
             pass
         try:
             terminal = lookup()
+            observed_at = self._now()
         except (TimeoutError, OSError, ValueError):
             return self._stop("terminal_unknown", first.filled_quantity)
         if first.venue_order_id != terminal.venue_order_id:
@@ -431,19 +476,30 @@ class Execution:
             or first.position_delta != "0"
             or terminal.position_delta != "0"
             or not timedelta() <= cancel_at - reserved <= timedelta(seconds=60)
-            or not cancel_at <= self._now() <= reserved + timedelta(seconds=90)
+            or not cancel_at <= observed_at <= reserved + timedelta(seconds=90)
         ):
             return self._stop("terminal_unknown", "0")
-        return self._stop("passed", "0")
+        return self._stop("passed", "0", observed_at=observed_at)
 
     def deliver(self, control: ProbeControl, receipt: dict[str, Any] | None = None) -> str:
         """Replay immutable evidence. Only a confirmed close can feed account verification."""
         with self._exclusive():
             return self._deliver(control, receipt)
 
-    def _deliver(self, control: ProbeControl, receipt: dict[str, Any] | None) -> str:
+    def _deliver(
+        self,
+        control: ProbeControl,
+        receipt: dict[str, Any] | None,
+        *,
+        stop_reply: dict[str, Any] | None = None,
+    ) -> str:
         with self._write() as db:
             row = self._record(db)
+            if db.execute(
+                "SELECT 1 FROM order_probe_observations WHERE approval_id=? AND review_notice IS NOT NULL",
+                (self.expected.approval_id,),
+            ).fetchone():
+                return "review_required"
         _require(row["stopped"] is not None)
         stopped = json.loads(row["stopped"])
         e = self.expected
@@ -485,7 +541,7 @@ class Execution:
                 (envelope, e.approval_id),
             )
         if row["closed"] is None:
-            response = control.stopped(row["stopped"])
+            response = stop_reply if stop_reply is not None else control.stopped(row["stopped"])
             _uuid(response["notice_id"])
             _require(
                 type(response["schema_version"]) is int
