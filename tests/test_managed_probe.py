@@ -160,6 +160,8 @@ def test_machine_preflight_and_background_pickup(managed, failure):
     from custos.core.probe_worker import ProbeWorker
 
     task, env = managed
+    env.pending = lambda _approval_id: False
+    env.process = lambda job, approval: ManagedProbe(job, env).advance(approval)
     worker = ProbeWorker(task.execution.authority, env, lambda: env.now)
     client = worker.verifier.client
     base_post = client.post.side_effect

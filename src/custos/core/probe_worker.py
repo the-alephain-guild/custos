@@ -7,19 +7,24 @@ from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, Protocol
 from uuid import uuid4
 
 from custos.core.account_verification import AccountVerifier, _db
-from custos.core.managed_probe import ManagedProbe, ManagedVenue
 from custos.core.order_probe_evidence import ConfirmedProbe, _confirmed_approval, _uuid
 from custos.core.order_probe_execution import Execution, ProbeRefused
+
+
+class ProbeHost(Protocol):
+    def has_live_instance(self, binance_uid: str) -> bool: ...
+    def pending(self, approval_id: str) -> bool: ...
+    def process(self, job: Execution, approval: dict[str, Any]) -> str: ...
 
 
 @dataclass(frozen=True, repr=False)
 class ProbeWorker:
     verifier: AccountVerifier
-    venue: ManagedVenue
+    host: ProbeHost
     clock: Callable[[], datetime]
 
     def _resume(self) -> tuple[ConfirmedProbe, dict[str, Any]] | None:
@@ -43,11 +48,15 @@ class ProbeWorker:
             binding = json.loads(row[0])
             if row[2] is not None:
                 current = db.execute("SELECT pair FROM current_probe WHERE id=1").fetchone()
-                if current and json.loads(current[0])["expected"] == binding:
+                if (
+                    current
+                    and json.loads(current[0])["expected"] == binding
+                    and not self.host.pending(binding["approval_id"])
+                ):
                     return None
             return ConfirmedProbe(**binding), json.loads(row[1])
 
-    def advance(self) -> str:
+    def advance(self, *, allow_new: bool = True) -> str:
         v = self.verifier
         identity = v.client.credential
         prior = self._resume()
@@ -61,9 +70,11 @@ class ProbeWorker:
                 raise ProbeRefused("pending execution belongs to another identity")
             # Recover an attempted order before requiring a clean account or a
             # working control connection. Execution verifies order ownership.
-            return ManagedProbe(Execution(expected, v, self.clock), self.venue).advance(approval)
+            return self.host.process(Execution(expected, v, self.clock), approval)
+        if not allow_new:
+            return "idle"
         uid, digest = v.probe_candidate(self.clock())
-        if self.venue.has_live_instance(uid) is not False:
+        if self.host.has_live_instance(uid) is not False:
             raise ProbeRefused("account may already be live")
         instrument = f"{v.symbol}-PERP.BINANCE"
         reply = v.client.post(
@@ -108,4 +119,4 @@ class ProbeWorker:
         doc = _confirmed_approval(approval, v.control, expected)
         if doc["instrument_id"] != instrument:
             raise ProbeRefused("probe assignment is for another instrument")
-        return ManagedProbe(Execution(expected, v, self.clock), self.venue).advance(approval)
+        return self.host.process(Execution(expected, v, self.clock), approval)

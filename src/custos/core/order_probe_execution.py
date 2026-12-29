@@ -69,8 +69,10 @@ class OrderRead:
     binance_uid: str
     status: str
     filled_quantity: str
-    trade_count: int
-    position_delta: str
+    # A resting read may defer expensive account and history queries until
+    # after the cancel. A terminal read can never omit them.
+    trade_count: int | None
+    position_delta: str | None
     side: str
     price: str
     quantity: str
@@ -421,8 +423,18 @@ class Execution:
                 and read.quantity == attempt["quantity"]
                 and isinstance(read.venue_order_id, str)
                 and bool(read.venue_order_id)
-                and type(read.trade_count) is int
-                and read.trade_count >= 0
+                and (
+                    (
+                        read.status == "open"
+                        and read.trade_count is None
+                        and read.position_delta is None
+                    )
+                    or (
+                        type(read.trade_count) is int
+                        and read.trade_count >= 0
+                        and isinstance(read.position_delta, str)
+                    )
+                )
             )
             if read.filled_quantity != "0":
                 _positive(read.filled_quantity)
@@ -473,7 +485,7 @@ class Execution:
             terminal.status != "canceled"
             or first.trade_count
             or terminal.trade_count
-            or first.position_delta != "0"
+            or first.position_delta not in (None, "0")
             or terminal.position_delta != "0"
             or not timedelta() <= cancel_at - reserved <= timedelta(seconds=60)
             or not cancel_at <= observed_at <= reserved + timedelta(seconds=90)

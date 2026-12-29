@@ -1,11 +1,16 @@
 """Invoked by CR's managed_probe_custos_loopback with an ephemeral test enrollment."""
 
 import json
+import re
 import sys
+import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from urllib.parse import parse_qsl, urlsplit
 from uuid import UUID, uuid4
 
 import pytest
@@ -13,14 +18,16 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from custos.core.credential_availability import RegisteredCapability
 from custos.core.machine_credential_vault import MachineCredential, MachineCredentialHttpClient
-from custos.core.managed_probe import FinalObservation
 from custos.core.order_probe_evidence import ProbeKey
-from custos.core.order_probe_execution import OrderRead, Proposal
+from custos.core.platform_process_fence import PlatformProcessRegistry
+from custos.core.probe_fence import ProbeFence
 from custos.core.probe_worker import ProbeWorker
+from custos.engines.nautilus import binance_order_probe as adapter
 from custos.engines.nautilus.binance_account_reader import VenueClock
+from custos.engines.nautilus.binance_rest import BinanceRefused, BinanceRestClient
 from tests.engines.nautilus.test_binance_key_restrictions import _accepted
+from tests.engines.nautilus.test_binance_order_probe import Exchange
 from tests.test_managed_account import job
-from tests.test_order_probe_rehearsal import VENUE
 
 
 def now():
@@ -32,51 +39,66 @@ def clock():
     return VenueClock(int(instant.timestamp()) * 1000 + instant.microsecond // 1000, 0, 1)
 
 
-class Simulated:
-    sent = 0
-    canceled = 0
+class Simulated(Exchange):
+    def now(self):
+        return now()
 
-    def has_live_instance(self, uid):
-        assert uid == VENUE.binance_uid
-        return False
+    def on_post(self):
+        time.sleep(0.003)
 
-    def clock_sample(self):
-        return clock()
+    def on_cancel(self):
+        pass
 
-    def observe(self, instrument, since, client_order_id):
-        assert instrument == VENUE.instrument
-        return Proposal(VENUE, _accepted(), "1.9", "6", True, True)
 
-    def submit_post_only(self, order):
-        assert not self.sent
-        self.sent += 1
-        self.submitted = now()
-        self.order = OrderRead(
-            order.client_order_id,
-            "test-order-101",
-            order.instrument,
-            VENUE.binance_uid,
-            "open",
-            "0",
-            0,
-            "0",
-            order.side,
-            order.price,
-            order.quantity,
-            "limit",
-            "GTX",
+class MemoryConnection:
+    """Exercise actual signing, response decoding and account reads with no exchange network."""
+
+    sock = None
+
+    def __init__(self, venue):
+        self.venue = venue
+
+    def connect(self):
+        pass
+
+    def close(self):
+        pass
+
+    def request(self, method, target, headers):
+        url = urlsplit(target)
+        fields = dict(parse_qsl(url.query))
+        assert not url.netloc
+        if "X-MBX-APIKEY" in headers:
+            assert headers["X-MBX-APIKEY"] == "private"
+            assert fields.pop("recvWindow") == "5000"
+            assert fields.pop("timestamp").isdigit()
+            assert fields.pop("signature")
+        else:
+            assert method == "GET"
+        status = 200
+        if method == "GET":
+            for name in ("startTime", "endTime", "limit", "orderId"):
+                if name in fields:
+                    fields[name] = int(fields[name])
+            try:
+                payload = self.venue.get(url.path, fields).payload
+            except BinanceRefused as err:
+                status = err.status
+                payload = {"code": err.code}
+        else:
+            if method == "POST":
+                self.venue.client_id = fields["newClientOrderId"]
+                assert re.fullmatch("op1-[a-f0-9]{32}", self.venue.client_id)
+            else:
+                fields["orderId"] = int(fields["orderId"])
+            self.venue.send(method, url.path, fields, within_secs=5)
+            payload = {"orderId": 77}
+        self.response = SimpleNamespace(
+            status=status, headers={}, length=0, read1=BytesIO(json.dumps(payload).encode()).read1
         )
 
-    def lookup(self, instrument, client_order_id):
-        assert self.order.instrument == instrument and self.order.client_order_id == client_order_id
-        return self.order
-
-    def cancel(self, instrument, client_order_id):
-        self.order = replace(self.lookup(instrument, client_order_id), status="canceled")
-        self.canceled += 1
-
-    def final_observation(self, instrument, client_order_id):
-        return FinalObservation(self.lookup(instrument, client_order_id), self.submitted, 0, True)
+    def getresponse(self):
+        return self.response
 
 
 def exercise(data, root, patch):
@@ -115,16 +137,39 @@ def exercise(data, root, patch):
         client=client,
         scope_id=UUID(case["credential_scope_id"]),
     )
-    venue = Simulated()
+    venue = Simulated(SimpleNamespace(current=SimpleNamespace(venue_order_id="77")))
+    verifier.vault.decrypt.return_value["api_secret"] = "test-only"
+
+    def transport(**options):
+        return BinanceRestClient(
+            **options, connection=lambda _host, _timeout: MemoryConnection(venue)
+        )
+
+    patch.setattr(adapter, "BinanceRestClient", transport)
+    patch.setattr(
+        adapter,
+        "BinanceKeyRestrictionsReader",
+        lambda credential, proxy: SimpleNamespace(read=_accepted),
+    )
+    registry = PlatformProcessRegistry.initialize(root / "registry", host_scope_id=uuid4())
+    try:
+        fence = ProbeFence(registry, verifier.database, identity.machine_key_id)
+        host = adapter.BinanceProbeHost(fence, str(verifier.scope_id), lambda: True)
+        run_probe(verifier, account, host, venue, data)
+    finally:
+        registry.close()
+
+
+def run_probe(verifier, account, host, venue, data):
     assert verifier.refresh(now=now()) == "awaiting_probe"
     account.clock.return_value.value = clock()
     if data.get("preflight_only"):
-        assert ProbeWorker(verifier, venue, now).advance() == "awaiting_approval"
-        assert venue.sent == venue.canceled == 0
+        assert ProbeWorker(verifier, host, now).advance() == "awaiting_approval"
+        assert len(venue.sent) == len(venue.cancelled) == 0
         return
-    assert ProbeWorker(verifier, venue, now).advance() == "handed_off"
-    assert ProbeWorker(verifier, venue, now).advance() == "awaiting_approval"
-    assert venue.sent == venue.canceled == 1
+    assert ProbeWorker(verifier, host, now).advance() == "handed_off"
+    assert ProbeWorker(verifier, host, now).advance() == "awaiting_approval"
+    assert len(venue.sent) == len(venue.cancelled) == 1
     account.clock.return_value.value = clock()
     assert verifier.refresh(now=now()) == "published"
     assert verifier.refresh(now=now() + timedelta(seconds=1)) == "current"
@@ -132,4 +177,4 @@ def exercise(data, root, patch):
 
 if __name__ == "__main__":
     with TemporaryDirectory() as work, pytest.MonkeyPatch.context() as monkeypatch:
-        exercise(json.load(sys.stdin), Path(work), monkeypatch)
+        exercise(json.load(sys.stdin), Path(work).resolve(), monkeypatch)
