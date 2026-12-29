@@ -328,6 +328,7 @@ async def test_no_order_goes_out_when_binance_kept_another_leverage(at) -> None:
         with pytest.raises(EngineDeploymentRefused) as refused:
             await host.wait_ready(authority, timeout_secs=20)
         assert refused.value.reason_code == "leverage_mismatch"
+        assert isinstance(host._leverage_findings[instance], subject.LeverageFinding)
         assert strategy.calls == []
         assert exchange.asked("POST", "/fapi/v1/leverage") >= 1
         assert not exchange.asked("POST", "/fapi/v1/order")

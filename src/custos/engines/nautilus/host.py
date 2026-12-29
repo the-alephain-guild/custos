@@ -874,7 +874,7 @@ class NtTradingNodeHost:
         self._order_watches: dict[str, OrderWatch] = {}
         # What compares the account's leverage with the signed one as the last run started.
         # It outlives a run that it ended, to say why.
-        self._leverage_checks: dict[str, LeverageCheck] = {}
+        self._leverage_findings: dict[str, LeverageFinding] = {}
         self._partition_gates: dict[tuple[str, str], PartitionGate] = {}
         self._safety_clock: Callable[[], float] = time.monotonic
         # deployment_instance_id -> the unpriced dust last signed as a runtime log, so
@@ -1221,6 +1221,8 @@ class NtTradingNodeHost:
 
     def _report_leverage(self, deployment_instance_id: str, finding: LeverageFinding) -> None:
         """Say on both logs why the start ended. A fact that fails is said here only."""
+        # Keep only a sanitized finding after a run, never the reader or its credential.
+        self._leverage_findings[deployment_instance_id] = finding
         mismatch = finding.reason_code == LEVERAGE_MISMATCH
         level = "ERROR" if mismatch else "WARN"
         read_at = datetime.fromtimestamp(finding.read_at_ms / 1000, UTC)
@@ -2172,7 +2174,7 @@ class NtTradingNodeHost:
                 reconciliation=reconciliation,
             )
             # The last hook on ``on_start``, so that nothing of the strategy runs before it.
-            self._leverage_checks.pop(deployment_instance_id, None)
+            self._leverage_findings.pop(deployment_instance_id, None)
             if needs_leverage_check(identity.connector, trading_mode):
                 check = LeverageCheck(
                     venue.build_binance_futures_leverages(spec),
@@ -2180,7 +2182,6 @@ class NtTradingNodeHost:
                     functools.partial(self._report_leverage, deployment_instance_id),
                 )
                 check.install(strategy)
-                self._leverage_checks[deployment_instance_id] = check
         except Exception:
             self._dispose_and_release_node(deployment_instance_id, node)
             raise
@@ -4559,9 +4560,9 @@ class NtTradingNodeHost:
                 raise RuntimeError("engine readiness authority differs from deployed instance")
             runtime = self._active_nodes.get(instance_id)
             if runtime is None:
-                leverage = self._leverage_checks.get(instance_id)
-                if leverage is not None and leverage.failure is not None:
-                    raise leverage.failure
+                leverage = self._leverage_findings.get(instance_id)
+                if leverage is not None:
+                    raise leverage.refusal()
                 raise RuntimeError("engine task exited before readiness")
             if (
                 authority.trading_mode == "live"

@@ -49,6 +49,11 @@ class LeverageFinding:
     read_at_ms: int
     detail: str
 
+    def refusal(self) -> EngineDeploymentRefused | LeverageUnread:
+        if self.reason_code == LEVERAGE_MISMATCH:
+            return EngineDeploymentRefused(self.reason_code, self.detail)
+        return LeverageUnread(self.detail)
+
     def __str__(self) -> str:
         return self.detail
 
@@ -130,11 +135,7 @@ class LeverageCheck:
         if finding is None:
             self.failure = None
             return
-        self.failure = (
-            EngineDeploymentRefused(finding.reason_code, finding.detail)
-            if finding.reason_code == LEVERAGE_MISMATCH
-            else LeverageUnread(finding.detail)
-        )
+        self.failure = finding.refusal()
         self._report(finding)
         raise self.failure
 
