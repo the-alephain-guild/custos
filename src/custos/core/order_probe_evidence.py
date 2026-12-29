@@ -256,6 +256,7 @@ def verify_probe_pair(
     runner: ProbeKey,
     expected: ConfirmedProbe,
     now: datetime,
+    expected_instrument: str | None = None,
 ) -> datetime:
     """Check a completed live probe pair offline. Never use this as permission to send."""
     _require(
@@ -265,6 +266,8 @@ def verify_probe_pair(
     a = _confirmed_approval(approval, control, expected)
     r = _verified(receipt, runner, receipt=True)
     _require(all(a[name] == r[name] for name in _BOUND))
+    if expected_instrument is not None:
+        _require(a["instrument_id"] == expected_instrument)
     _require(
         r["execution_id"] == expected.execution_id
         and r["approval_digest"] == expected.approval_digest

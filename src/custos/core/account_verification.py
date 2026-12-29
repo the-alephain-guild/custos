@@ -92,6 +92,7 @@ class AccountVerifier:
             control=self.control,
             runner=self.registered.key,
             now=now,
+            expected_instrument=f"{self.symbol}-PERP.BINANCE",
         )
         _require(now < signed_at + timedelta(days=7))
         return signed_at

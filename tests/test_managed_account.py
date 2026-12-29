@@ -266,3 +266,15 @@ def test_configured_worker_uses_the_pinned_key_and_the_registered_machine(
     capability.binding_status = "pending"
     with pytest.raises(ValueError):
         load()
+
+
+def test_a_valid_probe_cannot_qualify_another_contract_after_a_restart(job):
+    worker, _, _ = job
+    changed = replace(worker, symbol="ETHUSDT")
+    with pytest.raises(ValueError):
+        changed.record_completed_probe(PROBE, now=NOW)
+    worker.record_completed_probe(PROBE, now=NOW)
+    with pytest.raises(ValueError):
+        changed.refresh(now=NOW)
+    worker.vault.decrypt.assert_not_called()
+    worker.client.post.assert_not_called()
