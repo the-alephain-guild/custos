@@ -173,8 +173,28 @@ def test_enroll_rejects_insecure_non_loopback_http(
     argv = _base_argv(tmp_path)
     argv[argv.index(_BACKEND)] = "http://crucible.internal:8000"
 
-    assert main(argv) == 1
+    with mock.patch.object(enroll_command, "_read_enrollment_token") as read:
+        assert main(argv) == 1
+        read.assert_not_called()
     post.assert_not_called()
+
+
+def test_invalid_recipient_stops_before_opening_the_enrollment_file(tmp_path, monkeypatch):
+    post, _ = _wire_enrollment(monkeypatch)
+    argv = _base_argv(tmp_path)
+    argv[argv.index("--age-recipient") + 1] = "invalid"
+    with mock.patch.object(enroll_command, "_read_enrollment_token") as read:
+        assert main(argv) == 1
+        read.assert_not_called()
+    post.assert_not_called()
+
+
+def test_https_service_name_reaches_the_local_test_authority(tmp_path, monkeypatch):
+    post, _ = _wire_enrollment(monkeypatch)
+    argv = _base_argv(tmp_path)
+    argv[argv.index(_BACKEND)] = "https://runner-api.example.test:8443"
+    assert main(argv) == 0
+    post.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -214,9 +234,13 @@ def test_enroll_never_prints_raw_token(
     assert token not in captured.err
 
 
-def test_enroll_rejects_token_argv() -> None:
+def test_enroll_requires_the_full_file_option(tmp_path, monkeypatch) -> None:
+    post, _ = _wire_enrollment(monkeypatch)
+    argv = _base_argv(tmp_path)
+    argv[argv.index("--token-file")] = "--token"
     with pytest.raises(SystemExit):
-        main(["enroll", "--token", "secret"])
+        main(argv)
+    post.assert_not_called()
 
 
 def test_enroll_rejects_overexposed_token_file(

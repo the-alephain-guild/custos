@@ -8,8 +8,9 @@ import hashlib
 import json
 import os
 import sys
+from importlib.metadata import version
 from pathlib import Path
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from custos.core.machine_credential_vault import (
     MachineCredentialError,
@@ -17,14 +18,16 @@ from custos.core.machine_credential_vault import (
     MachineCredentialVault,
 )
 from custos.core.runner_fact import (
+    RunnerCapabilityReceipt,
     RunnerFactError,
     RunnerFactIdentity,
     capability_binding_evidence_digest,
     capability_scope_binding_values,
     normalize_capability_scope_bindings,
+    runner_fact_capability_shape,
 )
 from custos.core.runner_toml import RunnerToml, require_attested
-from custos.core.runtime_identity import declare_runtime, observe_runtime_identity
+from custos.core.runtime_identity import OCI_IMAGE, declare_runtime, observe_runtime_identity
 
 _PUBLICATION_PATH = "/api/v1/runner/capability-publications"
 
@@ -34,7 +37,19 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         "publish-capability",
         help="Publish the next Runner capability revision with the enrolled machine key.",
     )
-    parser.add_argument("--manifest", required=True, type=Path)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--manifest", type=Path)
+    source.add_argument(
+        "--initial-onboarding",
+        nargs=3,
+        metavar=("TENANT", "RUNNER", "REVISION"),
+        help="Publish the first unbound image capability once or read back its exact receipt.",
+    )
+    parser.add_argument(
+        "--existing-only",
+        action="store_true",
+        help="Require a matching initial receipt without contacting the service.",
+    )
     parser.add_argument("--runner-toml", type=Path, default=Path.home() / ".arx" / "runner.toml")
     parser.add_argument(
         "--authority-path",
@@ -48,15 +63,121 @@ def register(subparsers: argparse._SubParsersAction) -> None:
 
 
 def run(args: argparse.Namespace) -> int:
+    initial = getattr(args, "initial_onboarding", None)
+    # Serialize the local receipt check and installation across one-off containers.
+    import fcntl
+
+    try:
+        args.runner_toml = args.runner_toml.expanduser()
+        args.authority_path = args.authority_path.expanduser()
+        root = args.authority_path.resolve().parent
+        if initial is None:
+            if getattr(args, "existing_only", False):
+                raise ValueError("existing-only is limited to initial publication")
+            root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        elif (
+            args.runner_toml.resolve() != root / "runner.toml"
+            or args.authority_path.resolve() != root / "runner-capability.json"
+            or args.authority_path.is_symlink()
+            or args.manifest is not None
+            or args.capability_version is not None
+            or args.capability_version_id is not None
+            or args.idempotency_key is not None
+        ):
+            raise ValueError("unexpected initial publication input")
+        descriptor = os.open(root, os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return _publish(args, initial=initial)
+        finally:
+            os.close(descriptor)
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        print("Runner capability publication unavailable.", file=sys.stderr)
+        return 1
+
+
+def _initial_manifest() -> dict[str, object]:
+    projectors, contracts = runner_fact_capability_shape(opening_release=True)
+    return {
+        "schema_version": 1,
+        "agent_version": version("custos-runner"),
+        "contract": "custos.runner_fact.capability.v1",
+        "closed_fact_union": True,
+        "unknown_fact_kind": "terminal_unsupported_contract",
+        "fact_kind_projectors": projectors,
+        "runner_fact_contracts": contracts,
+    }
+
+
+def _initial_result(path: Path, expected: dict[str, object], tenant: str, state: str) -> int:
+    if not path.is_file() or path.is_symlink():
+        raise ValueError("initial receipt must be a regular file")
+    receipt = RunnerCapabilityReceipt.load(path)
+    document = json.loads(path.read_bytes())
+    if (
+        receipt.tenant_id != tenant
+        or not _is_lower_sha256(document.get("key_authority_digest"))
+        or not _is_lower_sha256(document.get("proof_digest"))
+        or not isinstance(document.get("valid_from"), str)
+        or receipt.scope_bindings
+        or any(document.get(field) != value for field, value in expected.items())
+        or document.get("restart_required") is not True
+    ):
+        raise ValueError("initial receipt differs from this runner or image")
+    print(
+        json.dumps(
+            {
+                "state": state,
+                "tenant_id": tenant,
+                "runner_id": str(receipt.runner_id),
+                "capability_version": receipt.capability_version,
+                "capability_version_id": str(receipt.capability_version_id),
+                "manifest_digest": receipt.manifest_digest,
+                "restart_required": True,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    )
+    return 0
+
+
+def _publish(args: argparse.Namespace, *, initial: list[str] | None) -> int:
     try:
         observed_runtime = observe_runtime_identity(os.environ)
         runner = require_attested(
             RunnerToml.read(args.runner_toml), action="publish a capability receipt"
         )
+        if initial is not None and (
+            Path(runner.machine_vault_path).expanduser().resolve()
+            != args.runner_toml.parent.resolve() / "vault/runner-machine.enc"
+        ):
+            raise ValueError("unexpected machine vault path")
         credential = MachineCredentialVault(Path(runner.machine_vault_path)).load()
         credential.assert_binding(runner)
-        MachineCredentialHttpClient(runner.backend_url, credential).verify_active()
-        document = json.loads(args.manifest.read_text(encoding="utf-8"))
+        if initial is None:
+            document = json.loads(args.manifest.read_text(encoding="utf-8"))
+            capability_version = _next_capability_version(
+                args.authority_path, args.capability_version
+            )
+            capability_id = args.capability_version_id
+            idempotency = args.idempotency_key
+        else:
+            tenant, runner_id, revision = initial
+            if (
+                tenant != runner.tenant_id
+                or runner_id != runner.runner_id
+                or observed_runtime["distribution"] != OCI_IMAGE
+                or observed_runtime["source_revision"] != revision
+            ):
+                raise ValueError("initial publication identity differs")
+            document = _initial_manifest()
+            capability_version = 1
+            # A lost response or a failed local write must repeat the same operation.
+            # A changed body then conflicts at the owner instead of advancing the head.
+            coordinate = f"custos.runner-capability.v1/{tenant}/{runner_id}/1"
+            capability_id = uuid5(NAMESPACE_URL, coordinate + "/version")
+            idempotency = uuid5(NAMESPACE_URL, coordinate + "/publication")
         if not isinstance(document, dict):
             raise ValueError("manifest root must be an object")
         document = declare_runtime(document, observed_runtime)
@@ -64,21 +185,17 @@ def run(args: argparse.Namespace) -> int:
         identity = RunnerFactIdentity.from_private_bytes(
             credential.private_key_bytes, credential.machine_key_id
         )
-        capability_version = _next_capability_version(args.authority_path, args.capability_version)
         request_body = identity.publication_request(
             tenant_id=runner.tenant_id,
             runner_id=UUID(runner.runner_id),
             capability_manifest=document,
             capability_version=capability_version,
-            capability_version_id=args.capability_version_id,
-            idempotency_key=args.idempotency_key,
-        )
-        response = MachineCredentialHttpClient(runner.backend_url, credential).post(
-            _PUBLICATION_PATH,
-            request_body.body,
-            correlation_id=request_body.idempotency_key,
+            capability_version_id=capability_id,
+            idempotency_key=idempotency,
         )
     except (OSError, ValueError, TypeError, RunnerFactError, MachineCredentialError) as exc:
+        if initial is not None:
+            raise
         print(f"Runner capability publication failed: {exc}", file=sys.stderr)
         return 1
 
@@ -93,9 +210,37 @@ def run(args: argparse.Namespace) -> int:
             base64.b64decode(request_body.body["public_key_base64"], validate=True)
         ).hexdigest(),
     }
-    if any(response.get(field) != value for field, value in expected.items()):
+    if initial is not None:
+        expected["proof_digest"] = hashlib.sha256(
+            base64.b64decode(request_body.body["proof_signature_base64"], validate=True)
+        ).hexdigest()
+        if os.path.lexists(args.authority_path):
+            return _initial_result(args.authority_path, expected, runner.tenant_id, "existing")
+        if args.existing_only:
+            raise ValueError("initial receipt is missing")
+    try:
+        client = MachineCredentialHttpClient(runner.backend_url, credential)
+        client.verify_active()
+        response = client.post(
+            _PUBLICATION_PATH, request_body.body, correlation_id=request_body.idempotency_key
+        )
+    except (OSError, ValueError, TypeError, RunnerFactError, MachineCredentialError) as exc:
+        if initial is not None:
+            raise
+        print(f"Runner capability publication failed: {exc}", file=sys.stderr)
+        return 1
+    if not isinstance(response, dict) or any(
+        response.get(field) != value for field, value in expected.items()
+    ):
         print("Runner capability response does not match signed authority", file=sys.stderr)
         return 1
+    if initial is not None and (
+        response.get("restart_required") is not True
+        or response.get("binding_status") != "validated"
+        or type(response["capability_version"]) is not int
+        or type(response["key_version"]) is not int
+    ):
+        raise ValueError("incomplete initial publication response")
     binding_status = response.get("binding_status")
     binding_evidence_digest = response.get("binding_evidence_digest")
     if (
@@ -132,8 +277,12 @@ def run(args: argparse.Namespace) -> int:
     try:
         _write_receipt(args.authority_path, receipt)
     except OSError as exc:
+        if initial is not None:
+            raise
         print(f"Cannot persist Runner capability receipt: {exc}", file=sys.stderr)
         return 1
+    if initial is not None:
+        return _initial_result(args.authority_path, expected, runner.tenant_id, "published")
     print(
         "Runner capability published: "
         f"capability_version_id={expected['capability_version_id']} "

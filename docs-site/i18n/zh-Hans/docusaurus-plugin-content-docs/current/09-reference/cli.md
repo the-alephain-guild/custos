@@ -42,6 +42,28 @@ sidebar_position: 1
 
 能力回执声明的运行时与当前运行的不一致时，`start` 拒绝启动签名通道。更换镜像或引擎之后，在新的运行环境里重新发布能力并重启。详见[运行时身份](/operator-guide/production-preparation#runtime-identity)。
 
+### 首次发布镜像能力
+
+已接入但尚无部署实例的 testnet Runner 使用 `publish-capability --initial-onboarding TENANT RUNNER REVISION`。三个参数依次为租户、Runner 标识和镜像源码的完整提交号。按普通发布方式设置镜像索引摘要，在同一状态根下使用默认文件名。该选项与清单、代次和幂等参数互斥。
+
+首次发布声明开账放行通道，实例绑定和已合格账户模型均为空。能力版本固定为 1。进程丢失响应时，重试沿用同一组操作标识。本地回执完全匹配时返回 `state=existing`，不再发请求。回执不符时停止。首次发布和续跑均需另行核对后端重启及消费者就绪。不要删除已有回执来申请新版本。
+
+重启后只读核对时，在 `--initial-onboarding` 后加 `--existing-only`。回执缺失时命令失败，不会重新发布。首次发布和普通发布使用同一把目录排他锁，已有发布操作时应等其结束后再试。
+
+## 首次接入 testnet 传输
+
+确认后端重启后，在 `nats-transport enroll` 命令中加上 `--initial-onboarding TENANT RUNNER`，使用接入时记录的同一个 HTTPS 地址和已批准的首次签发授权编号。该选项要求标准状态路径和支持开账放行、尚未绑定实例的第一代镜像能力。它不适用于轮换、撤销或 live 模式。
+
+中断后重复原命令。只有同一授权编号、租户、Runner 和 testnet 模式的首次签发才能续跑。第一代已经生效时只返回本地状态 `existing`，不提交本次提供的授权编号。不能据此认定新的授权已被消费。须另行向运维人员核对当前代次并执行下方的只读检查。另两种成功状态为首次签发 `issued` 和续跑完成 `resumed`。
+
+返回的传输配置无法承载已声明的开账通道时，本机保留原来的待办。停止接入，请运维人员向服务端核对同一笔授权的状态。不要删除待办或再次发起签发。如果服务端已完成，须先由运维人员处理两侧差异，再决定何时继续原操作。
+
+## 核对本机接入状态
+
+在 testnet 镜像中执行 `nats-transport verify` 时加上 `--onboarding-readback`，可以核对本机身份、能力回执、实际镜像运行时和当前传输状态。使用同一状态根下的 `runner.toml`、`vault/runner-machine.enc`、`runner-capability.json` 和 `vault/runner-nats-transport`，镜像索引摘要设置须与发布能力时一致。
+
+成功时输出一行 JSON，包含 `tenant_id`、`runner_id`、`capability_version`、`enabled_mode` 和 `nats_credential_generation`。状态不一致或传输操作尚未完成时失败，不输出摘要。该命令只在本机核对，不连接控制面，也不启动 Runner。启动前应另行取得控制面的读回结果并逐项比较。
+
 ## 控制运行中的部署 {#controlling-a-running-deployment}
 
 `control` 通过本机 socket 与运行中的守护进程通信。要在 runner 的容器里、以 runner 自己的用户运行。守护进程没有运行时，什么也不会改变。
@@ -268,7 +290,9 @@ Custos 目前还不能自行导出这份材料。请向部署管理员索取每�
 
 | 参数 | 要求 | 默认值 | 可选值 / 重复 |
 |---|---|---|---|
-| `--manifest` | 必填 | — | — |
+| `--manifest` | 同组选一 | — | — |
+| `--initial-onboarding` | 同组选一 | — | — |
+| `--existing-only` | 可选 | `False` | — |
 | `--runner-toml` | 可选 | `~/.arx/runner.toml` | — |
 | `--authority-path` | 可选 | `~/.arx/runner-capability.json` | — |
 | `--idempotency-key` | 可选 | — | — |
@@ -541,6 +565,7 @@ Custos 目前还不能自行导出这份材料。请向部署管理员索取每�
 | `--authorization-intent-id` | 必填 | — | — |
 | `--operation-timeout-secs` | 可选 | `300.0` | — |
 | `--age-recipient` | 可选 | — | — |
+| `--initial-onboarding` | 可选 | — | — |
 
 ### nats-transport rotate
 
@@ -608,6 +633,7 @@ Custos 目前还不能自行导出这份材料。请向部署管理员索取每�
 | `--nats-server-name` | 必填 | — | — |
 | `--verification-timeout-secs` | 可选 | `30.0` | — |
 | `--issuer-public-key` | 可选 | — | — |
+| `--onboarding-readback` | 可选 | `False` | — |
 
 ### start
 
