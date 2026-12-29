@@ -152,11 +152,6 @@
       "contract_only": true
     },
     {
-      "role": "runtime_candidate_promotion_receipt_schema_v1",
-      "path": "docs/gateway-contract/v1/runtime_candidate_promotion_receipt_v1.schema.json",
-      "contract_only": true
-    },
-    {
       "role": "runtime_candidate_acceptance_schema_v2",
       "path": "docs/gateway-contract/v1/runtime_candidate_acceptance_v2.schema.json",
       "contract_only": true
@@ -179,6 +174,18 @@
       "contract_only": false,
       "capability_ready": true,
       "promotion_receipt_published": false
+    },
+    {
+      "role": "runtime_acceptance_approval_policy_v1",
+      "path": "docs/authority/runtime-acceptance/approval-policy.json"
+    },
+    {
+      "role": "runtime_revocation_entries_v1",
+      "path": "docs/authority/runtime-admission/revocations.json"
+    },
+    {
+      "role": "runtime_revocation_list",
+      "path": "docs/authority/runtime-revocation-list.md"
     },
     {
       "role": "runtime_candidate_publication_receipt_v1",

@@ -55,9 +55,9 @@ Pass one `--material` file per live instance; repeat the option. Each file is a 
 
 The BOM is checked against its digest before it is read; a BOM that does not match, or that lacks its toolkit or engine record, is reported as unreadable. `testnet_qualification` is a hint only: the check says whether it names the target image and engine. An instance that is already running is not promoted again when the runner restarts, but a strategy republished for the new image is, and its testnet qualification then has to come from the target image.
 
-The other five options are the target image's runtime approval, the same inputs `start` takes for live (see [production preparation](/operator-guide/production-preparation#runtime-approval)). The check fails as a whole unless they verify and approve the image named by `--runtime-image-digest`.
+The other options are the target image's runtime approval, the seven inputs `start` takes for live and the same `--production-state-root` (see [production preparation](/operator-guide/production-preparation#runtime-approval)). The check fails as a whole unless a start of the image named by `--runtime-image-digest` would open live with them. It only reads the state root.
 
-Output is one JSON line per instance, then one line with the overall result. An instance line carries `deployment_instance_id`, `state` (`consistent`, `differs`, `runtime_source_build` or `build_unreadable`), `mismatches`, `refusal_reason` (the reason live would give, or `null`), the build's toolkit digest prefix (`build_toolkit_manifest`) and engine version (`build_engine_version`), the image's toolkit version and engine version (`runtime_engine_version`), and `qualification_image_is_target` and `qualification_engine_is_target` (`null` when the material carries no qualification). The overall line carries `overall` (`pass` or `fail`), `instances`, `not_consistent`, `image_admitted`, `admission_error`, `target_image_digest` and the image's toolkit and engine versions. Diagnostics, such as why the image's toolkit identity is not trusted, go to standard error.
+Output is one JSON line per instance, then one line with the overall result. An instance line carries `deployment_instance_id`, `state` (`consistent`, `differs`, `runtime_source_build` or `build_unreadable`), `mismatches`, `refusal_reason` (the reason live would give, or `null`), the build's toolkit digest prefix (`build_toolkit_manifest`) and engine version (`build_engine_version`), the image's toolkit version and engine version (`runtime_engine_version`), and `qualification_image_is_target` and `qualification_engine_is_target` (`null` when the material carries no qualification). The overall line carries `overall` (`pass` or `fail`), `instances`, `not_consistent`, `image_admitted`, `admission_error` (the reason code of the refusal, or `null`), `target_image_digest` and the image's toolkit and engine versions. Diagnostics, such as why the image's toolkit identity is not trusted, go to standard error.
 
 | Exit code | Meaning |
 |---|---|
@@ -564,6 +564,9 @@ The following tables are generated from the actual parser. Defaults are shown wi
 | `--runtime-promotion-receipt` | required | — | — |
 | `--runtime-promotion-bundle` | required | — | — |
 | `--runtime-sigstore-trusted-root` | required | — | — |
+| `--runtime-revocation-list` | required | — | — |
+| `--runtime-revocation-bundle` | required | — | — |
+| `--production-state-root` | required | — | — |
 
 ### vault
 

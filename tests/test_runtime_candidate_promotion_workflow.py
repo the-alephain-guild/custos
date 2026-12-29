@@ -1,74 +1,150 @@
+"""The promotion workflow: who may run it, what it verifies, and in which order."""
+
 from __future__ import annotations
 
-from pathlib import Path
+import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
-WORKFLOW = ROOT / ".github/workflows/promote-runtime-candidate.yml"
+from custos.contracts.runtime_candidate_receipts import DEPLOYED, PROMOTION, SELF
+from tests.workflow_shape import ROOT, Workflow, option
 
-
-def test_runtime_candidate_promotion_is_environment_gated_and_read_only() -> None:
-    source = WORKFLOW.read_text(encoding="utf-8")
-
-    assert "workflow_dispatch:" in source
-    assert "environment: v1-team-runtime-promotion" in source
-    assert "contents: read" in source
-    assert "packages: read" in source
-    assert "id-token: write" in source
-    assert "packages: write" not in source
-    assert "contents: write" not in source
-    for mutation in (
-        "docker build ",
-        "docker push ",
-        "docker tag ",
-        "imagetools create",
-        "crane tag ",
-    ):
-        assert mutation not in source
+ISSUER = "https://token.actions.githubusercontent.com"
 
 
-def test_runtime_candidate_promotion_requires_both_signed_owner_receipts() -> None:
-    source = WORKFLOW.read_text(encoding="utf-8")
-
-    assert (
-        "docs/authority/external/crucible-rust/"
-        "runtime-candidate-deployed-round-trip-acceptance-v1.json"
-    ) in source
-    assert (
-        "docs/authority/external/philosophers-stone/runtime-candidate-acceptance-v1.json"
-    ) in source
-    assert 'test -s "$CRUCIBLE_ACCEPTANCE"' in source
-    assert 'test -s "$CRUCIBLE_ACCEPTANCE_BUNDLE"' in source
-    assert 'test -s "$STRATEGY_OWNER_ACCEPTANCE"' in source
-    assert 'test -s "$STRATEGY_OWNER_ACCEPTANCE_BUNDLE"' in source
-    assert (
-        "https://github.com/tesseract-trading-ltd/crucible-rust/"
-        ".github/workflows/accept-custos-runtime-candidate.yml@refs/heads/main"
-    ) in source
-    assert (
-        "https://github.com/alchymia-labs/philosophers-stone/"
-        ".github/workflows/custos-runtime-acceptance.yml@refs/heads/main"
-    ) in source
-    assert "python3 scripts/runtime_candidate_promote.py" in source
+@pytest.fixture(scope="module")
+def workflow() -> Workflow:
+    return Workflow("promote-runtime-candidate.yml")
 
 
-def test_candidate_is_reverified_and_promotion_receipt_is_signed() -> None:
-    source = WORKFLOW.read_text(encoding="utf-8")
-
-    assert source.count("cosign verify ") == 2
-    assert "cosign sign-blob --yes --bundle" in source
-    assert source.count("cosign verify-blob") == 3
-    assert '--observed-manifest-digest-before "$CANDIDATE_DIGEST"' in source
-    assert '--observed-manifest-digest-after "$CANDIDATE_DIGEST"' in source
-    assert "if-no-files-found: error" in source
+def test_it_is_the_workflow_that_the_contract_names(workflow: Workflow) -> None:
+    assert workflow.path.relative_to(ROOT).as_posix() == PROMOTION.workflow
+    assert workflow.job["environment"] == PROMOTION.environment
+    assert workflow.job["env"]["PROMOTION_IDENTITY"] == PROMOTION.workflow_identity
+    assert workflow.job["env"]["ISSUER"] == ISSUER
 
 
-def test_workflow_is_locked_to_the_current_multi_platform_candidate() -> None:
-    source = WORKFLOW.read_text(encoding="utf-8")
+def test_it_runs_by_hand_on_main_on_a_hosted_machine(workflow: Workflow) -> None:
+    assert list(workflow.triggers) == ["workflow_dispatch"]
+    assert list(workflow.triggers["workflow_dispatch"]["inputs"]) == ["candidate"]
+    assert workflow.job["if"] == (
+        "github.repository == 'the-alephain-guild/custos' && github.ref == 'refs/heads/main'"
+    )
+    assert workflow.job["runs-on"] == "ubuntu-24.04"
+    assert workflow.value["concurrency"]["cancel-in-progress"] is False
 
-    digest = "2e9081c14df31cac15112ba0a38100da94cb271a6bbaf7f9ad3c1096548c6753"
-    receipt_sha256 = "b7fca7c14deba4ad3b0566684a2bdad02fb2374102190dfb0e2fe4095ce51194"
-    assert f"group: runtime-candidate-promotion-sha256-{digest}" in source
-    assert f"CANDIDATE_DIGEST: sha256:{digest}" in source
-    assert f"PUBLICATION_RECEIPT_SHA256: {receipt_sha256}" in source
-    assert "d66c25345c869ed25d93791bcb98357c7d33c44a3330cee2312dfe377c762690" not in source
-    assert "aa0cd73656128059a53f2aa5db21ac2fbd4fa012c31b30c6d07830c1909d7ead" not in source
+
+def test_it_can_change_nothing(workflow: Workflow) -> None:
+    assert workflow.value["permissions"] == {
+        "contents": "read",
+        "actions": "read",
+        "pull-requests": "read",
+        "id-token": "write",
+    }
+    assert "permissions" not in workflow.job
+    assert all(
+        row[:5] == ["docker", "buildx", "imagetools", "inspect", "--raw"]
+        for row in workflow.commands("docker")
+    )
+    signing = {row[1] for row in workflow.commands("cosign")}
+    assert signing == {"verify", "verify-blob", "sign-blob"}
+    assert not workflow.commands("git", "push")
+
+
+def test_every_step_is_pinned_and_takes_values_from_its_environment(workflow: Workflow) -> None:
+    workflow.require_safe_steps()
+    checkout = workflow.steps[0]
+    assert checkout["uses"].startswith("actions/checkout@")
+    assert checkout["with"] == {"fetch-depth": 0, "persist-credentials": False}
+    # The candidate is named by the input. Nothing else about it is.
+    assert workflow.text.count("inputs.candidate") == 3
+
+
+def test_the_steps_are_in_order(workflow: Workflow) -> None:
+    order = [
+        workflow.at("scripts.runtime_candidate_inputs"),
+        workflow.at("git fetch --no-tags origin refs/heads/main"),
+        workflow.at("verify crucible-acceptance"),
+        workflow.at('index-before.json"\n'),
+        workflow.at("scripts.runtime_acceptance_approval"),
+        workflow.at('> "$RUNNER_TEMP/index-after.json'),
+        workflow.at("runtime_candidate_promote write"),
+        workflow.at("cosign sign-blob"),
+    ]
+    assert order == sorted(order)
+    assert workflow.at("runtime_candidate_promote check") == order[-1]
+    assert "actions/upload-artifact@" in workflow.steps[order[-1] + 1]["uses"]
+    assert len(workflow.steps) == order[-1] + 2
+
+
+def test_both_acceptances_are_verified_with_their_own_identity(workflow: Workflow) -> None:
+    calls = {call[1]: call[2:] for call in workflow.commands("verify")}
+    assert calls == {
+        "crucible-acceptance": [DEPLOYED.repository, DEPLOYED.workflow],
+        "custos-acceptance": [SELF.repository, SELF.workflow],
+    }
+    (command,) = [
+        row for row in workflow.commands("cosign", "verify-blob") if "$RECEIPTS/$1.json" in row
+    ]
+    assert option(command, "--bundle") == "$RECEIPTS/$1.sigstore.json"
+    assert option(command, "--certificate-identity") == "https://github.com/$2/$3@refs/heads/main"
+    assert option(command, "--certificate-oidc-issuer") == "$ISSUER"
+    assert option(command, "--certificate-github-workflow-repository") == "$2"
+    assert option(command, "--certificate-github-workflow-ref") == "refs/heads/main"
+    assert option(command, "--certificate-github-workflow-trigger") == "workflow_dispatch"
+
+
+def test_the_image_is_verified_twice_against_the_commit_that_built_it(workflow: Workflow) -> None:
+    commands = workflow.commands("cosign", "verify")
+    assert len(commands) == 2
+    for command, when in zip(commands, ("before", "after"), strict=True):
+        assert option(command, "--certificate-identity") == "$BUILD_IDENTITY"
+        assert option(command, "--certificate-oidc-issuer") == "$ISSUER"
+        assert option(command, "--certificate-github-workflow-repository") == SELF.repository
+        assert option(command, "--certificate-github-workflow-ref") == "$SOURCE_REF"
+        assert option(command, "--certificate-github-workflow-sha") == "$SOURCE_REVISION"
+        assert option(command, "--certificate-github-workflow-trigger") == "$BUILD_TRIGGER"
+        assert command[-3:] == ["$REFERENCE", ">", f"$RUNNER_TEMP/signature-{when}.json"]
+        (index,) = [row for row in workflow.commands("docker") if when in row[-1]]
+        assert index[:5] == ["docker", "buildx", "imagetools", "inspect", "--raw"]
+        assert index[5:] == ["$REFERENCE", ">", f"$RUNNER_TEMP/index-{when}.json"]
+    outputs = {
+        "REFERENCE": "reference",
+        "SOURCE_REVISION": "source_revision",
+        "SOURCE_REF": "source_ref",
+        "BUILD_IDENTITY": "build_identity",
+        "BUILD_TRIGGER": "build_trigger",
+    }
+    for step in workflow.steps:
+        if "docker buildx" in step.get("run", ""):
+            assert step["env"] == {
+                name: f"${{{{ steps.inputs.outputs.{output} }}}}"
+                for name, output in outputs.items()
+            }
+
+
+def test_the_approval_is_of_this_environment(workflow: Workflow) -> None:
+    (command,) = [
+        row
+        for row in workflow.commands("uv", "run")
+        if "scripts.runtime_acceptance_approval" in row
+    ]
+    assert option(command, "--environment") == PROMOTION.environment
+    assert option(command, "--declaration") == "$DECLARATION"
+
+
+def test_the_promotion_is_signed_for_the_runner_and_verified_twice(workflow: Workflow) -> None:
+    (sign,) = workflow.commands("cosign", "sign-blob")
+    assert sign[2:] == [
+        "--yes",
+        "--use-signing-config=false",
+        "--bundle",
+        "$bundle",
+        "$promotion",
+    ]
+    (verify,) = [
+        row for row in workflow.commands("cosign", "verify-blob") if row[-1] == "$promotion"
+    ]
+    assert option(verify, "--certificate-identity") == "$PROMOTION_IDENTITY"
+    assert option(verify, "--certificate-github-workflow-sha") == "$GITHUB_SHA"
+    assert option(verify, "--certificate-github-workflow-trigger") == "workflow_dispatch"
+    text = workflow.steps[workflow.at("cosign sign-blob")]["run"]
+    assert text.index("sign-blob") < text.index("verify-blob") < text.index("promote check")

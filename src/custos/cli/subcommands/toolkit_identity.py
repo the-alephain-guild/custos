@@ -6,8 +6,8 @@ verifies the release BOM against its digest and runs the same judgement live
 applies before it activates an artifact, so an instance it reports as consistent
 passes that toolkit and engine check on the upgraded runner. Whether it then
 starts depends on the other gates as well, which this check does not evaluate.
-It also requires the target image digest to carry a runtime promotion receipt,
-the input live admission requires.
+It also asks what a start of this image would decide about live: the runtime
+promotion receipt with its signatures, and the current revocation list.
 
 It reads only the files it is given and the image it runs in: it does not reach a
 venue, read a credential or write any state.
@@ -39,7 +39,7 @@ from custos.core.runner_material_authority import (
     RunnerMaterialResolutionError,
     _verified_canonical_document,
 )
-from custos.core.runtime_admission import RuntimeAdmission, load_runtime_admission
+from custos.core.runtime_admission import AdmissionDecision, AdmissionInputs, evaluate
 from custos.core.toolkit_identity import (
     BuildToolkitIdentity,
     RuntimeToolkitIdentity,
@@ -73,6 +73,9 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     check.add_argument("--runtime-promotion-receipt", required=True, type=Path)
     check.add_argument("--runtime-promotion-bundle", required=True, type=Path)
     check.add_argument("--runtime-sigstore-trusted-root", required=True, type=Path)
+    check.add_argument("--runtime-revocation-list", required=True, type=Path)
+    check.add_argument("--runtime-revocation-bundle", required=True, type=Path)
+    check.add_argument("--production-state-root", required=True, type=Path)
     check.set_defaults(handler=_check)
 
 
@@ -140,26 +143,34 @@ def check_instance(
     }
 
 
+def _admission(args: Any) -> AdmissionDecision:
+    inputs = AdmissionInputs(
+        promotion_receipt=args.runtime_promotion_receipt,
+        promotion_bundle=args.runtime_promotion_bundle,
+        sigstore_trusted_root=args.runtime_sigstore_trusted_root,
+        image_digest=args.runtime_image_digest,
+        source_revision=args.runtime_source_revision,
+        revocation_list=args.runtime_revocation_list,
+        revocation_bundle=args.runtime_revocation_bundle,
+    )
+    return evaluate(inputs, args.production_state_root).decision
+
+
 def run_check(
     material_paths: Sequence[Path],
     admission_args: object,
     *,
     runtime: Callable[[], RuntimeToolkitIdentity] | None = None,
-    load_admission: Callable[[object], RuntimeAdmission | None] | None = None,
+    load_admission: Callable[[object], AdmissionDecision] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Judge every material against this image and check the image's admission."""
 
     runtime = runtime or (lambda: observe_runtime_toolkit_identity(report=_report_to_stderr))
-    load_admission = load_admission or load_runtime_admission
+    load_admission = load_admission or _admission
     materials = [_read_material(path) for path in material_paths]
     target_image_digest = str(getattr(admission_args, "runtime_image_digest", ""))
-    admission_error: str | None = None
-    try:
-        admission = load_admission(admission_args)
-    except Exception as error:  # noqa: BLE001 - any failure leaves the image unadmitted
-        admission = None
-        admission_error = str(error)
-    admitted = admission is not None and admission.image_digest == target_image_digest
+    admission = load_admission(admission_args)
+    admitted = admission.accepted and admission.candidate_digest == target_image_digest
     observed = runtime()
     lines = [check_instance(material, observed, target_image_digest) for material in materials]
     not_consistent = [
@@ -170,7 +181,7 @@ def run_check(
         "instances": len(lines),
         "not_consistent": not_consistent,
         "image_admitted": admitted,
-        "admission_error": admission_error,
+        "admission_error": admission.reason_code,
         "target_image_digest": target_image_digest,
         "runtime_candidate_version": observed.candidate_version if observed.trusted else None,
         "runtime_engine_version": observed.engine_version,

@@ -23,6 +23,7 @@ from custos.core.engine_protocol import (
     EngineReadyReceipt,
     EngineTerminalEvent,
 )
+from tests.live_admission_fixture import Admitting
 
 INSTANCE = UUID("20000000-0000-4000-8000-000000000002")
 SPEC = UUID("30000000-0000-4000-8000-000000000003")
@@ -1002,6 +1003,7 @@ def _restriction_supervisor(
     *,
     sleeps: list[float] | None = None,
     identity: object = None,
+    live_admission: object = Admitting(),
 ) -> EngineLifecycleSupervisor:
     async def same_account(_spec, _credential) -> None:
         return None
@@ -1020,11 +1022,11 @@ def _restriction_supervisor(
             restart_budget=2,
             restart_backoff_initial_secs=0.001,
             restart_backoff_max_secs=0.01,
-            live_execution_enabled=True,
         ),
         sleep=no_sleep,
         clock_ns=lambda: 10,
         venue_account_identity=None if identity is _NOT_COMPOSED else identity or same_account,
+        live_admission=live_admission,
         **composed,
     )
 

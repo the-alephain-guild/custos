@@ -21,7 +21,7 @@ A container cannot see its own image digest, so pass it in the runner's environm
 
 Without the variable the runner declares a development runtime, with no image digest and no source revision. A development runtime can run sandbox, but ARX never counts testnet runs on it toward live promotion. Run testnet acceptance on the released image you intend to take live.
 
-The signed lane starts only when its capability receipt declares the runtime running now. After you change the image or the engine, publish the capability again from the new runtime, then restart the runner; until then it refuses to start. When live approval is configured, the capability must also declare the approved image and revision.
+The signed lane starts only when its capability receipt declares the runtime running now. After you change the image or the engine, publish the capability again from the new runtime, then restart the runner; until then it refuses to start. Live also needs the capability to declare the approved image and revision; otherwise live stays closed.
 
 ## Runtime approval
 
@@ -47,17 +47,67 @@ Do not rely on automatic reduce-only containment to close inherited positions
 while preparation is closed. Testnet and production rollout must wait for the
 release protocol, account evidence and restart acceptance to be delivered.
 
-The signed daemon accepts these inputs together:
+Live needs seven inputs together. Each comes from its environment variable. The first five also have an option of `start`, which goes before the variable.
 
-| Input | Purpose |
+| Environment variable | Option | Purpose |
+|---|---|---|
+| `CUSTOS_RUNTIME_PROMOTION_RECEIPT` | `--runtime-promotion-receipt` | Signed approval document for the selected runtime; it carries both acceptances |
+| `CUSTOS_RUNTIME_PROMOTION_BUNDLE` | `--runtime-promotion-bundle` | Signature and verification evidence for that document |
+| `CUSTOS_RUNTIME_SIGSTORE_TRUSTED_ROOT` | `--runtime-sigstore-trusted-root` | Trusted verification roots provisioned by the operator |
+| `CUSTOS_RUNTIME_ADMISSION_IMAGE_DIGEST` | `--runtime-image-digest` | Exact image digest selected by deployment configuration |
+| `CUSTOS_RUNTIME_ADMISSION_SOURCE_REVISION` | `--runtime-source-revision` | Source revision recorded by that image |
+| `CUSTOS_RUNTIME_REVOCATION_LIST` | none | The newest signed list of revoked approvals |
+| `CUSTOS_RUNTIME_REVOCATION_BUNDLE` | none | Signature and verification evidence for that list |
+
+`CUSTOS_RUNTIME_IMAGE_DIGEST` says what the runner is. It never stands in for the approved digest.
+
+The runner also needs `--production-state-root`: it remembers there the highest number of a revocation list it has accepted, in `runtime-admission/revocation-sequence.json`, and refuses an older list.
+
+Use release-provided verification roots; a downloaded document must not supply its own trust authority. Mount the files read-only and readable by the container user. Two rules follow from how they are read:
+
+- Each one is a regular file. A symbolic link is refused.
+- The runner reads the revocation list again while it runs. Mount its **directory**, not the single file, and replace the files inside it by renaming a new one into place, the bundle first. A single mounted file keeps showing the old content.
+
+#### What a start decides
+
+Before it reads any key, `start` writes one line to standard error: `custos-runtime-admission-v1` and a JSON object with `outcome` (`accepted`, `refused` or `absent`), `reason_code` and the expiry dates. When the published capability declares another image, or promises something else than what was approved, a second line with `"stage":"binding"` says so.
+
+Anything but `accepted` closes live and nothing else. The runner starts, sandbox and testnet run, and live commands are refused. That holds without the inputs as well as with a missing file, an altered document, an unexpected signer or another image. A runner that serves live alone then reports unready.
+
+An approval that was not accepted at the start stays closed until the runner is restarted.
+
+#### While the runner runs
+
+| Situation | An expired approval or list, or a list that cannot be read | A list that names this runtime |
+|---|---|---|
+| A live deployment that runs | Goes on | Goes on, and `runtime_admission_revoked` is reported: stop it yourself |
+| It crashed and the runner restarts it | Restarts | Stays down and is quarantined |
+| The runner itself was restarted | Refused | Refused |
+| A new deployment, or a new generation | Refused | Refused |
+
+There is one exception to the first row. When a new generation of a running deployment is refused, the running one is stopped first, by its shutdown policy, and is not started again. With `preserve` its position stays at the exchange with nobody to look after it. So do not send a new generation while the approval or the list is not valid.
+
+A deployment refused this way is quarantined with the reason `live_admission_refused:<code>`. It is not tried again, also not after the files are put right: deploy it again. A revocation counts for as long as a list names the runtime, also after that list has expired.
+
+So a runner restarted without valid files leaves its live deployments down, with whatever positions they hold. Keep the files current, and look at them before every planned restart.
+
+- **Every day:** replace the revocation list. It lasts 72 hours.
+- **Before the approval expires:** replace the approval and its bundle in the mounted directory. No restart is needed for it to count at the next start.
+- **To see where you stand:** `arx-runner health --json` shows when the approval expires and whether a restart now would be refused, see [readiness](/operator-guide/readiness-health#runtime-approval).
+
+Every five minutes the runner judges the mounted files as a start would. It reports these events in its log, and signs them for the live deployments that run:
+
+| Event | What to do |
 |---|---|
-| `--runtime-promotion-receipt` | Signed approval document for the selected runtime |
-| `--runtime-promotion-bundle` | Signature and verification evidence for that document |
-| `--runtime-sigstore-trusted-root` | Trusted verification roots provisioned by the operator |
-| `--runtime-image-digest` | Exact image digest selected by deployment configuration |
-| `--runtime-source-revision` | Source revision recorded by that image |
+| `runtime_promotion_receipt_expiring` | Less than 72 hours left: replace the approval |
+| `runtime_revocation_list_expiring` | Less than 24 hours left: replace the list |
+| `runtime_admission_mounted_refused` | A restart now would close live; `reason_code` says why |
+| `runtime_admission_revoked` | This runtime was revoked: stop its live deployments |
+| `runtime_revocation_stale_hit` | The mounted list is older than one the runner knows, and names this runtime: mount the newest list |
+| `runtime_revocation_check_unavailable` | A crashed deployment was restarted although the list could not be read |
+| `revocation_state_write_failed` | The number of the list could not be saved: check the state root before a restart |
 
-No approval inputs leaves live disabled. Partial inputs, altered documents, an unexpected signer or a different image/revision fail startup. Use release-provided verification roots; a downloaded document must not supply its own trust authority. Keep these files readable only by the operator/runtime as appropriate.
+`revocation_state_unreadable` at a start means that the number file is damaged. Do not delete it: without it an old list would be accepted. Write `{"schema_version":1,"sequence":N}` in its place, where `N` is the number of the newest published list, then restart. While the runner runs it repairs the file itself.
 
 Select `--enabled-mode live` only in the prepared signed configuration. This selects a transport session; it does not bypass approval. Per-deployment signed promotion, verified strategy material and an active runner risk policy remain mandatory. Runtime approval alone does not certify the whole production system.
 

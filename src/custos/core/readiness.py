@@ -33,6 +33,9 @@ class ReadinessFile:
         deployment_subscription: bool,
         transport_modes: Mapping[str, bool],
         runtime_metrics: Mapping[str, object],
+        live_admission: str = "absent",
+        promotion_expires_at: str | None = None,
+        runtime_admission: Mapping[str, object] | None = None,
     ) -> None:
         if _expired(self.credential_valid_until):
             self.clear()
@@ -45,6 +48,7 @@ class ReadinessFile:
             and all(mode_state.values())
             and metrics.get("sqlite_quick_check") == "ok"
             and metrics.get("invalid_transport_authorities") == 0
+            and _live_can_run(mode_state, live_admission)
         )
         state = {
             "ready": ready,
@@ -61,6 +65,9 @@ class ReadinessFile:
             "deployment_subscription": deployment_subscription,
             "transport_modes": mode_state,
             "runtime_metrics": metrics,
+            "live_admission": live_admission,
+            "promotion_expires_at": promotion_expires_at,
+            "runtime_admission": None if runtime_admission is None else dict(runtime_admission),
         }
         self._atomic_write(json.dumps(state, separators=(",", ":")).encode("utf-8"))
 
@@ -137,6 +144,13 @@ def read_health_file(path: Path) -> dict[str, Any] | None:
         or not isinstance(metrics.get("sqlite_quick_check"), str)
     ):
         return None
+    if (
+        not isinstance(state["live_admission"], str)
+        or not state["live_admission"]
+        or not isinstance(state["promotion_expires_at"], str | None)
+        or not isinstance(state["runtime_admission"], dict | None)
+    ):
+        return None
     return state
 
 
@@ -152,7 +166,13 @@ def is_ready_state(state: Mapping[str, Any]) -> bool:
         and all(transport_modes.values())
         and metrics["sqlite_quick_check"] == "ok"
         and metrics["invalid_transport_authorities"] == 0
+        and _live_can_run(transport_modes, str(state["live_admission"]))
     )
+
+
+def _live_can_run(modes: Mapping[str, bool], live_admission: str) -> bool:
+    """A runner for live only is of no use while live is closed. Other modes still are."""
+    return set(modes) != {"live"} or live_admission == "accepted"
 
 
 _FIELDS = (
@@ -170,6 +190,9 @@ _FIELDS = (
     "deployment_subscription",
     "transport_modes",
     "runtime_metrics",
+    "live_admission",
+    "promotion_expires_at",
+    "runtime_admission",
 )
 
 _RUNTIME_METRIC_FIELDS = (

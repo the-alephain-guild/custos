@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "versions": [
+    {
+      "approval_mode": "self",
+      "cooling_period_hours": 24,
+      "effective_at": "2026-12-24T00:00:00Z"
+    }
+  ]
+}

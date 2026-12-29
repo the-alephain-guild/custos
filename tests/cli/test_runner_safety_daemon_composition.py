@@ -470,11 +470,16 @@ def test_the_daemon_lifecycle_refuses_a_live_start_without_a_passing_reading(
 ) -> None:
     from custos.cli._daemon import _build_engine_lifecycle
     from custos.core.engine_lifecycle import EngineLifecycleRefused
+    from tests.live_admission_fixture import Admitting
 
     store = _LifecycleStoreForDaemon()
     host = _LiveCapableHost()
     lifecycle = _build_engine_lifecycle(
-        engine=engine, host=host, state_store=store, live_enabled=True, venue_proxy=None
+        engine=engine,
+        host=host,
+        state_store=store,
+        live_admission=Admitting(),
+        venue_proxy=None,
     )
 
     with pytest.raises(EngineLifecycleRefused) as caught:
@@ -522,11 +527,11 @@ def test_the_daemon_composes_one_proxy_and_one_lifecycle_through_the_helpers() -
     assert keyword.value.func.id == "_venue_credential_restrictions"
     # run_daemon composes the host and the lifecycle through the one helper the
     # behaviour tests below drive, handing it the process environment and the
-    # live admission it loaded, not a value of its own.
+    # live admission it decided on, not a value of its own.
     (composed,) = calls("_compose_host_and_lifecycle")
     arguments = {k.arg: k.value for k in composed.keywords}
     assert ast.unparse(arguments["environ"]) == "os.environ"
-    assert ast.unparse(arguments["runtime_admission"]) == "runtime_admission"
+    assert ast.unparse(arguments["live_admission"]) == "live_admission"
     assert len(calls("_build_engine_lifecycle")) == 1
     assert len(calls("_daemon_venue_proxy")) == 1
 
@@ -535,7 +540,7 @@ class _RecordingHost(_LiveCapableHost):
     pass
 
 
-def _compose(monkeypatch, environ: dict, runtime_admission):
+def _compose(monkeypatch, environ: dict, *, live: bool):
     import custos.cli._daemon as daemon
     import custos.engines.nautilus.binance_key_restrictions as restrictions
 
@@ -556,7 +561,7 @@ def _compose(monkeypatch, environ: dict, runtime_admission):
     host, lifecycle = daemon._compose_host_and_lifecycle(
         SimpleNamespace(engine="nautilus"),
         environ=environ,
-        runtime_admission=runtime_admission,
+        live_admission=SimpleNamespace(decision=SimpleNamespace(accepted=live)),
         state_store=_LifecycleStoreForDaemon(),
         fact_emitter="emitter",
     )
@@ -567,7 +572,7 @@ def test_the_host_and_the_reading_take_the_one_proxy_the_daemon_read(monkeypatch
     host, lifecycle, seen = _compose(
         monkeypatch,
         {"CUSTOS_VENUE_PROXY_URL": "http://proxy.example:3128"},
-        runtime_admission=object(),
+        live=True,
     )
 
     assert seen["host_proxy"] is not None
@@ -578,7 +583,7 @@ def test_the_host_and_the_reading_take_the_one_proxy_the_daemon_read(monkeypatch
 
 
 def test_a_composition_without_a_venue_proxy_connects_both_direct(monkeypatch) -> None:
-    _, _, seen = _compose(monkeypatch, {}, runtime_admission=object())
+    _, _, seen = _compose(monkeypatch, {}, live=True)
 
     assert seen["host_proxy"] is None
     assert seen["reading_proxy"] is None
@@ -587,18 +592,18 @@ def test_a_composition_without_a_venue_proxy_connects_both_direct(monkeypatch) -
 @pytest.mark.parametrize("name", ["HTTPS_PROXY", "no_proxy"])
 def test_a_live_composition_refuses_a_process_wide_proxy_variable(monkeypatch, name) -> None:
     with pytest.raises(SystemExit, match=name.lower()):
-        _compose(monkeypatch, {name: "http://elsewhere.example:3128"}, runtime_admission=object())
+        _compose(monkeypatch, {name: "http://elsewhere.example:3128"}, live=True)
 
 
 def test_a_composition_without_live_keeps_process_wide_proxy_variables(monkeypatch) -> None:
     _, lifecycle, _ = _compose(
-        monkeypatch, {"HTTPS_PROXY": "http://elsewhere.example:3128"}, runtime_admission=None
+        monkeypatch, {"HTTPS_PROXY": "http://elsewhere.example:3128"}, live=False
     )
 
-    assert lifecycle._config.live_execution_enabled is False
+    assert lifecycle._live_admission.decision.accepted is False
 
 
-def test_a_live_composition_enables_live_in_the_lifecycle(monkeypatch) -> None:
-    _, lifecycle, _ = _compose(monkeypatch, {}, runtime_admission=object())
+def test_a_live_composition_hands_its_admission_to_the_lifecycle(monkeypatch) -> None:
+    _, lifecycle, _ = _compose(monkeypatch, {}, live=True)
 
-    assert lifecycle._config.live_execution_enabled is True
+    assert lifecycle._live_admission.decision.accepted is True

@@ -46,6 +46,7 @@ from custos.engines.nautilus import host as nautilus_host  # noqa: E402
 from custos.engines.nautilus.host import NtTradingNodeHost  # noqa: E402
 from tests.fixtures.fake_live_node import FakeBuilder, FakeLiveNode, FakeLiveNodeType  # noqa: E402
 from tests.fixtures.toolkit_identity import release_artifact, release_bom, running  # noqa: E402
+from tests.live_admission_fixture import Admitting
 from tests.test_engine_lifecycle import _capability, _Store  # noqa: E402
 from tests.test_nt_trading_node_host import _StrategyDouble  # noqa: E402
 
@@ -271,10 +272,9 @@ def _compose(tmp_path: Path, store: _Store, *, bom: dict, loader: _Loader, verif
         engine=host,
         state_store=store,
         artifact_capability=_capability(),
-        config=EngineLifecycleConfig(
-            readiness_timeout_secs=0.01, restart_budget=3, live_execution_enabled=True
-        ),
+        config=EngineLifecycleConfig(readiness_timeout_secs=0.01, restart_budget=3),
         sleep=lambda _delay: _no_sleep(),
+        live_admission=Admitting(),
     )
     artifacts = _ArtifactRuntime(tmp_path, bom)
     coordinator = RunnerCommandRuntimeCoordinator(
