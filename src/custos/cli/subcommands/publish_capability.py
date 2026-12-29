@@ -95,7 +95,10 @@ def run(args: argparse.Namespace) -> int:
         descriptor = os.open(root, os.O_DIRECTORY | os.O_RDONLY)
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if initial is None and os.path.lexists(pending_path(args.authority_path)):
+            if initial is None and (
+                os.path.lexists(pending_path(args.authority_path))
+                or os.path.lexists(draft_path(args.authority_path))
+            ):
                 raise ValueError("a live scope still awaits validation")
             return _publish(args, initial=initial)
         finally:
@@ -323,6 +326,10 @@ def _publish(args: argparse.Namespace, *, initial: list[str] | None) -> int:
         f"key_id={identity.key_id} restart_required={receipt['restart_required']}"
     )
     return 0
+
+
+def draft_path(path: Path) -> Path:
+    return path.with_name(path.name + ".preparing-live")
 
 
 def pending_path(path: Path) -> Path:

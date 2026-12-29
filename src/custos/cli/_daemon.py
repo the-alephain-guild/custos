@@ -1628,6 +1628,27 @@ async def run_daemon(args: argparse.Namespace) -> int:
     Interrupted probes get a local reconciliation pass before remote
     admission. New attempts require the separate supervised live lane.
     """
+    from custos.core.runtime_admission import admit
+
+    terminate = asyncio.Event()
+    while not terminate.is_set():
+        reload_scope = asyncio.Event()
+        await _run_session(args, terminate, reload_scope)
+        if terminate.is_set() or not reload_scope.is_set():
+            break
+        # Only the dedicated, unbound session requests a reload. Tear down
+        # its process fence and consumers before reopening with the new key scope.
+        args.runtime_admission = await asyncio.to_thread(
+            admit, args.runtime_admission.inputs, args.production_state_root
+        )
+        if not args.runtime_admission.decision.accepted:
+            raise RuntimeError("live scope reload refused by runtime admission")
+    return 0
+
+
+async def _run_session(
+    args: argparse.Namespace, terminate: asyncio.Event, reload_scope: asyncio.Event
+) -> None:
     _require_source_runner_lane(args)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     args.ready_file.expanduser().resolve().unlink(missing_ok=True)
@@ -1688,7 +1709,12 @@ async def run_daemon(args: argparse.Namespace) -> int:
         from custos.cli.subcommands.publish_capability import confirm_pending_live, pending_path
 
         capability_path = Path(args.runner_capability)
-        if os.path.lexists(pending_path(capability_path)):
+        if os.path.lexists(pending_path(capability_path)) and not (
+            probe_capability is not None
+            and not probe_capability.scope_bindings
+            and args.reconcile
+            and tuple(args.enabled_modes) == ("live",)
+        ):
             probe_capability = await asyncio.to_thread(
                 confirm_pending_live,
                 capability_path,
@@ -1818,8 +1844,15 @@ async def run_daemon(args: argparse.Namespace) -> int:
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
+
+    def request_shutdown() -> None:
+        terminate.set()
+        stop.set()
+
     for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, stop.set)
+        loop.add_signal_handler(sig, request_shutdown)
+    if terminate.is_set():
+        stop.set()
 
     tasks: list[asyncio.Task] = []
     host: object | None = None
@@ -2157,6 +2190,33 @@ async def run_daemon(args: argparse.Namespace) -> int:
             tasks.append(
                 asyncio.create_task(verifier.run(stop), name="runner-account-verification")
             )
+            if (
+                args.reconcile
+                and tuple(args.enabled_modes) == ("live",)
+                and args.engine == "nautilus"
+                and not capability.scope_bindings
+                and getattr(args, "production_state_root", None) is not None
+                and live_admission.decision.accepted
+            ):
+                from custos.cli.live_preparation import LocalBinding, watch
+
+                tasks.append(
+                    asyncio.create_task(
+                        watch(
+                            Path(args.runner_capability),
+                            capability,
+                            machine_client,
+                            identity,
+                            live_admission,
+                            stop,
+                            reload_scope,
+                            LocalBinding(
+                                verifier.scope_id, UUID(verifier.registered.engine_binding_id)
+                            ),
+                        ),
+                        name="runner-live-preparation",
+                    )
+                )
         await _supervise_long_running_tasks(tasks, stop)
     finally:
         readiness.clear()
@@ -2176,4 +2236,3 @@ async def run_daemon(args: argparse.Namespace) -> int:
             except PlatformFenceError as error:
                 _slog.warning("platform_process_registry_retained", reason_code=error.reason_code)
         log.info("runner_stopped")
-    return 0
