@@ -24,7 +24,9 @@ sidebar_position: 1
 
 ## Starting a runner
 
-Signed deployment consumption requires `--reconcile`, enrolled identity, capability and trust inputs, and at least one `--enabled-mode`. Repeat the latter for additional signed transport sessions. The Nautilus host still allows one active node per event loop.
+Use `--reconcile` to consume signed deployment commands. This requires enrolled identity, capability and trust inputs, and at least one `--enabled-mode`. Repeat the latter for additional signed transport sessions. The Nautilus host allows one active node per event loop.
+
+For a single mode with `--production-state-root`, the Nautilus host also accepts an explicit choice in place of `--reconcile`. Use `--deployment-subscription=transport` to establish transport only. After the safety policy is active, restart with `--deployment-subscription=signed` to request the same verified command path as `--reconcile`. Confirm the actual subscription in `health --json`. Neither choice grants trading permission.
 
 Offline operation requires `--reconcile-strategy-id`, an existing local identity and `--nats-url`. It reads mode from the spec, uses `--offline-state` for its own database and reports under `--runner-label` (runner UUID by default). It rejects live. `--production-state-root` is for the signed lane and cannot select offline composition.
 
@@ -517,6 +519,7 @@ The following tables are generated from the actual parser. Defaults are shown wi
 | `--nats-live-issuer-public-key` | optional | — | — |
 | `--vault-dir` | optional | `~/.arx/vault` | — |
 | `--reconcile` | optional | `False` | — |
+| `--deployment-subscription` | optional | — | `transport`, `signed`; repeatable |
 | `--reconcile-strategy-id` | optional | — | — |
 | `--runner-label` | optional | — | — |
 | `--nats-url` | optional | `nats://localhost:4222` | — |
