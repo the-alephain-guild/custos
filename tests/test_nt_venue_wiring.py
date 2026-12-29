@@ -36,6 +36,7 @@ from custos.engines.nautilus.venue_binance import (  # noqa: E402
     binance_account_id,
     build_binance_futures_leverages,
     build_data_client_config,
+    build_data_client_config_for_mode,
     build_exec_client_config_live,
     build_exec_client_config_sandbox,
     build_exec_client_config_testnet,
@@ -236,11 +237,23 @@ def test_sandbox_spot_reads_the_public_json_feed() -> None:
     assert cfg.spot_market_data_mode == BinanceSpotMarketDataMode.Json
 
 
-def test_testnet_spot_keeps_the_authenticated_default_feed() -> None:
+def test_testnet_spot_reads_the_json_feed_because_sbe_has_only_a_live_host() -> None:
+    # The SBE client dials the production stream whatever the environment says, so a
+    # testnet deployment on it would price Demo orders off the live book.
     spec = _spec("binance")
     spec["trading_mode"] = "testnet"
 
-    cfg = build_data_client_config(spec, _credential())
+    cfg = build_data_client_config_for_mode(spec, _credential(), "testnet")
+
+    assert cfg.environment == BinanceEnvironment.DEMO
+    assert cfg.spot_market_data_mode == BinanceSpotMarketDataMode.Json
+
+
+def test_live_spot_keeps_the_authenticated_default_feed() -> None:
+    spec = _spec("binance")
+    spec["trading_mode"] = "live"
+
+    cfg = build_data_client_config_for_mode(spec, _credential(), "live")
 
     assert cfg.spot_market_data_mode == BinanceSpotMarketDataMode.Sbe
 
@@ -280,14 +293,14 @@ def test_unsupported_connector_notimpl() -> None:
 
 def test_testnet_env_pin() -> None:
     cfg = build_exec_client_config_testnet(_spec("binance_perpetual"), _credential())
-    assert cfg.environment == BinanceEnvironment.TESTNET
+    assert cfg.environment == BinanceEnvironment.DEMO
     assert cfg.product_type == BinanceProductType.USD_M
     assert cfg.account_id == binance_account_id()
 
 
 def test_testnet_env_pin_spot() -> None:
     cfg = build_exec_client_config_testnet(_spec("binance"), _credential())
-    assert cfg.environment == BinanceEnvironment.TESTNET
+    assert cfg.environment == BinanceEnvironment.DEMO
     assert cfg.product_type == BinanceProductType.SPOT
 
 
@@ -319,9 +332,9 @@ def test_live_invalid_evidence_digest_rejected() -> None:
 
 def test_data_environment_for_mode() -> None:
     # Sandbox drives local sim with real-time live prices; testnet must feed
-    # testnet market data so instruments match the testnet exec venue.
+    # Demo market data so instruments match the exec venue, which is Demo.
     assert data_environment_for_mode("sandbox") == BinanceEnvironment.LIVE
-    assert data_environment_for_mode("testnet") == BinanceEnvironment.TESTNET
+    assert data_environment_for_mode("testnet") == BinanceEnvironment.DEMO
     assert data_environment_for_mode("live") == BinanceEnvironment.LIVE
 
 
@@ -337,8 +350,8 @@ def test_data_environment_for_mode_unknown_maps_live() -> None:
 def test_build_data_client_config_testnet_env() -> None:
     spec = _spec("binance_perpetual")
     spec["trading_mode"] = "testnet"
-    cfg = build_data_client_config(spec, _credential(), BinanceEnvironment.TESTNET)
-    assert cfg.environment == BinanceEnvironment.TESTNET
+    cfg = build_data_client_config(spec, _credential(), BinanceEnvironment.DEMO)
+    assert cfg.environment == BinanceEnvironment.DEMO
 
 
 def test_testnet_pins_the_declared_leverage() -> None:
@@ -442,7 +455,7 @@ def test_the_data_client_refuses_it_too() -> None:
     credential = dict(_credential(), key_type="RSA")
 
     with pytest.raises(RuntimeError, match="key type 'RSA' is not supported"):
-        build_data_client_config(spec, credential, BinanceEnvironment.TESTNET)
+        build_data_client_config(spec, credential, BinanceEnvironment.DEMO)
 
 
 def test_the_config_objects_do_not_read_the_credential_back() -> None:
@@ -457,7 +470,7 @@ def test_the_config_objects_do_not_read_the_credential_back() -> None:
     credential = {"api_key": "key-material-abc", "api_secret": "secret-material-xyz"}
 
     exec_cfg = build_exec_client_config_testnet(spec, credential)
-    data_cfg = build_data_client_config(spec, credential, BinanceEnvironment.TESTNET)
+    data_cfg = build_data_client_config(spec, credential, BinanceEnvironment.DEMO)
 
     for cfg in (exec_cfg, data_cfg):
         assert not hasattr(cfg, "api_key")

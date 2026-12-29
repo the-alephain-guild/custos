@@ -9,13 +9,14 @@ from decimal import Decimal
 from typing import TYPE_CHECKING
 
 from custos_toolkit.position import PositionTracker
-from nautilus_trader.model import BarType, InstrumentId
+from nautilus_trader.model import BarType, ClientOrderId, InstrumentId
 
 from custos_toolkit_nautilus.adapter.orders import OrderTracker
 from custos_toolkit_nautilus.adapter.protective_slots import ProtectiveSlots
 from custos_toolkit_nautilus.adapter.tick_monitor import TickMonitorManager
 
 if TYPE_CHECKING:
+    from custos_toolkit_nautilus.adapter.coordinators.signal_execution import EntryAfterClose
     from custos_toolkit_nautilus.adapter.execution import ExecutionManager
     from custos_toolkit_nautilus.adapter.filter_manager import FilterManager
     from custos_toolkit_nautilus.adapter.orders import (
@@ -90,16 +91,23 @@ class PairContext:
     # State flags
     warmed_up: bool = False
     break_even_applied: bool = False
-    sl_tp_submitted_for_reversal: bool = False
-    # Set by SignalExecutionCoordinator.execute_entry_for_pair when the entry is a
-    # reversal; consumed by on_order_filled so sl_tp_submitted_for_reversal is
-    # only raised for reversal entries (normal closes must cancel SL/TP).
-    pending_entry_is_reversal: bool = False
+    # The price reached the break-even trigger while the runner would have refused the new
+    # stop: the move is still owed, also if the price has come back below the trigger.
+    break_even_due: bool = False
+    # An entry on the other side that waits for the open position to be closed.
+    entry_after_close: "EntryAfterClose | None" = None
 
     # Entry signal id of the current position (set on entry), used to link subsequent
     # SL/TP orders back to that signal -- both as an order tag and in
     # strategy._order_signal_map. See adapter/signal_correlation.py.
     active_signal_id: str | None = None
+
+    # Entry orders found resting at the start that this strategy cannot follow: the tracker
+    # holds one. No entry goes out while one of them can still fill.
+    unowned_entry_order_ids: set[ClientOrderId] = field(default_factory=set)
+    # Orders this strategy does not follow whose fill added to its position, until the
+    # runner has taken them for its alert.
+    unfollowed_fills: list[tuple[ClientOrderId, InstrumentId]] = field(default_factory=list)
 
     # Stale-order sweep rate guard: client_order_id -> last cancel attempt (ns)
     stale_cancel_attempts: dict[object, int] = field(default_factory=dict)
@@ -119,8 +127,8 @@ class PairContext:
         self.indicators.clear()
         self.warmed_up = False
         self.break_even_applied = False
-        self.sl_tp_submitted_for_reversal = False
-        self.pending_entry_is_reversal = False
+        self.break_even_due = False
+        self.entry_after_close = None
         self.active_signal_id = None
         self.allocated_capital = Decimal("0")
         self.stale_cancel_attempts.clear()

@@ -130,6 +130,11 @@ class CommandDeliveryPolicy:
             raise ValueError("delivered_count must be a positive integer")
         return self.backoff_seconds[min(delivered_count - 1, len(self.backoff_seconds) - 1)]
 
+    def waits_before_last(self, attempt: int) -> float:
+        """Seconds of back-off between a failed ``attempt`` and the last one."""
+
+        return sum(self.backoff_for(number) for number in range(attempt, self.max_deliver))
+
 
 @dataclass(frozen=True, slots=True)
 class CommandVerificationReceipt:

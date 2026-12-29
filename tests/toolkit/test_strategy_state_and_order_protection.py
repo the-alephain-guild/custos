@@ -860,17 +860,15 @@ class TestScaledExitsAgreeAcrossAllThreePaths:
 class TestARefusedEntryLeavesOldProtectionAlone:
     """EE-2: a refusal must not cost the position its stop.
 
-    Introduced by the ST-5 fix: the reversal branch cancels every open order for
-    the instrument before the capital reservation is asked for, so a refusal that
-    correctly sends no entry still leaves the old position bare.
+    An entry on the other side closes the open position first. Capital that will not be
+    there after the close either is known before it, so nothing is closed for it.
     """
 
     @staticmethod
     def _long_with_a_stop(capital: str = "100") -> tuple[Harness, object]:
         """An open long of 1 at 100, its only stop at 95, and `capital` total.
 
-        Reversing costs 100 (new short) + 100 (closing the long) = 200, so the
-        default capital of 100 -- already held by the open long -- cannot cover it.
+        The long holds 100, which its close gives back. The new short asks for 200.
         """
         from custos_toolkit_nautilus.adapter.capital_allocator import CapitalAllocator
         from custos_toolkit_nautilus.adapter.config.allocation import AllocationConfig
@@ -899,11 +897,11 @@ class TestARefusedEntryLeavesOldProtectionAlone:
         SignalExecutionCoordinator(h).execute_entry_for_pair(
             h.ctx,
             Signal.enter_short(price=100.0),
-            size=Decimal("100"),
+            size=Decimal("200"),
             bar=NS(close=Decimal("100")),
         )
 
-    def test_a_refused_reversal_sends_no_entry(self):
+    def test_a_refused_reversal_sends_nothing(self):
         h, _ = self._long_with_a_stop()
 
         self._reverse(h)
@@ -921,23 +919,26 @@ class TestARefusedEntryLeavesOldProtectionAlone:
         assert h.ctx.order_tracker.exchange_sl_order_ids == [stop.client_order_id]
         assert h.ctx.order_tracker.protected_quantity(exchange_managed=True) == Decimal("1")
 
-    def test_a_refused_reversal_leaves_no_reversal_flag_behind(self):
+    def test_a_refused_reversal_leaves_no_entry_waiting(self):
         h, _ = self._long_with_a_stop()
 
         self._reverse(h)
 
-        assert not h.ctx.pending_entry_is_reversal, (
-            "a reversal that never happened must not arm the reversal handling"
-        )
+        assert h.ctx.entry_after_close is None
 
-    def test_an_affordable_reversal_still_clears_the_way(self):
-        """The cancel must still happen when the entry actually proceeds."""
-        h, stop = self._long_with_a_stop(capital="1000")  # 900 spare covers the 200
+    def test_an_affordable_reversal_closes_first_and_keeps_the_stop_meanwhile(self):
+        h, stop = self._long_with_a_stop(capital="200")
+        h.cache.account_for_venue = lambda _venue: NS(account_type="MARGIN")
+        h.ctx.execution_manager.create_exit_order = lambda **kw: h.order(
+            OrderType.MARKET, order_side=OrderSide.SELL, quantity=kw["size"], reduce_only=True
+        )
 
         self._reverse(h)
 
-        assert len(h.sent) == 1
-        assert stop.client_order_id in h.cancelled
+        (close,) = h.sent
+        assert close.is_reduce_only and Decimal(str(close.quantity)) == Decimal("1")
+        assert stop.client_order_id not in h.cancelled
+        assert h.ctx.entry_after_close is not None
 
 
 class TestAnEntryRefusedLocallyIsRolledBack:
@@ -1060,12 +1061,11 @@ class TestTheExitBaseFollowsTheWholeEntry:
         assert h.ctx.tick_monitor.level_state(1) is TakeProfitLevelState.PENDING
 
 
-class TestReversalSizingRespectsTheContractMultiplier:
+class TestAReversalRespectsTheContractMultiplier:
     """RS-1: contract units are not quote amounts.
 
-    A linear contract's notional is quantity * price * multiplier. Reversal sizing
-    wrote quantity * price, so the closing half of the reversal was inflated by
-    1 / multiplier before quantity_from_notional divided the multiplier back out.
+    A linear contract's notional is quantity * price * multiplier. The close is sized in
+    contracts and the entry after it by its own notional, so neither carries the other's.
     """
 
     @staticmethod
@@ -1094,13 +1094,19 @@ class TestReversalSizingRespectsTheContractMultiplier:
         h.ctx.execution_manager = ExecutionManager(h.order_factory, h.cache, h.log)
         h.position.quantity = Decimal(open_contracts)
         h.position.is_long, h.position.is_short = False, True  # an open short
-        SignalExecutionCoordinator(h).execute_entry_for_pair(
+        h.cache.account_for_venue = lambda _venue: NS(account_type="MARGIN")
+        h._entry_gates_pass = lambda *_args: True
+        coordinator = SignalExecutionCoordinator(h)
+        coordinator.execute_entry_for_pair(
             h.ctx,
             Signal.enter_long(price=100.0),
             size=Decimal(target_notional),
             bar=NS(close=Decimal("100")),
         )
-        return h, Decimal(str(h.sent[0].quantity))
+        h.sent[0].is_open, h.sent[0].is_closed = False, True
+        h.flat()
+        coordinator.enter_after_close(h.ctx)
+        return [Decimal(str(order.quantity)) for order in h.sent]
 
     @pytest.mark.parametrize(
         "multiplier,open_contracts,target_notional,expected_net",
@@ -1114,17 +1120,8 @@ class TestReversalSizingRespectsTheContractMultiplier:
     def test_the_reversal_reaches_the_target_net_position(
         self, multiplier, open_contracts, target_notional, expected_net
     ):
-        """Accept on the net position left open, not on the order size."""
-        _, submitted = self._reverse_with_multiplier(multiplier, open_contracts, target_notional)
-
-        net_after = submitted - Decimal(open_contracts)
-        assert net_after == Decimal(expected_net)
-
-    def test_a_multiplier_contract_is_not_inflated_a_hundredfold(self):
-        """The headline case from the review, stated as the order actually sent."""
-        _, submitted = self._reverse_with_multiplier(".01", "10", "10")
-
-        assert submitted == Decimal("20"), "ten to close plus ten to open"
+        sent = self._reverse_with_multiplier(multiplier, open_contracts, target_notional)
+        assert sent == [Decimal(open_contracts), Decimal(expected_net)]
 
 
 class TestARefusedProtectionIsNotCoverage:
@@ -1194,8 +1191,8 @@ class TestARefusedProtectionIsNotCoverage:
 class TestCloseCleanupRespectsWhatSurvives:
     """RS-7: a close tidies up after one position, not after the pair.
 
-    Two things can outlive it. A netting reversal has already opened the new
-    position by the time the old PositionClosed arrives, and a partly filled
+    Two things can outlive it. A fill larger than the position has already opened the
+    other side by the time the old PositionClosed arrives, and a partly filled
     entry is still sitting at the venue when the half it did fill gets stopped
     out.
     """
@@ -1204,9 +1201,9 @@ class TestCloseCleanupRespectsWhatSurvives:
     def _closed_event(h: Harness):
         # PositionClosed always carries ts_event; the double has to as well, or it
         # proves the handler works against something the venue never sends.
-        return NS(instrument_id=h.instrument.id, realized_pnl=None, ts_event=0)
+        return NS(instrument_id=h.instrument.id, realized_pnl=None, ts_event=0, entry=OrderSide.BUY)
 
-    def test_a_reversal_keeps_the_new_position_s_tick_protection(self):
+    def test_a_fill_that_crosses_over_keeps_the_new_position_s_tick_protection(self):
         monitor = scaled_monitor(1)
         h = Harness(monitor=monitor)
         # The new short is already in the cache and its protection is seeded.

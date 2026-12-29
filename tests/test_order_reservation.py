@@ -868,3 +868,55 @@ async def test_restart_rebuild_reconciles_trusted_open_exposure_and_reservations
     stale = await store.load_order_reservation(INSTANCE_A, "stale-order")
     assert stale.state == "released"
     assert stale.reserved_notional == Decimal("0")
+
+
+def test_what_the_cap_does_about_orders_nobody_has_answered(tmp_path: Path) -> None:
+    """Every order sent takes room from the runner's cap, answered or not, so repeating one
+    stops where the cap ends: with a cap of 150 and orders of 40, at three times the size.
+
+    A rejection gives the room back. The one the engine writes down when it stops waiting is
+    a rejection like any other here, whatever the venue did with the order -- which is why
+    the host holds new exposure on it (``custos.engines.nautilus.order_watch``)."""
+
+    class Semantics:
+        @staticmethod
+        def order_reduces_exposure(_order) -> bool:
+            return False
+
+    class OrderRejected:
+        def __init__(self, order_id: str) -> None:
+            self.client_order_id = order_id
+            self.event_id = f"rejected-{order_id}"
+            self.reason = "INFLIGHT_TIMEOUT"
+
+    store = PlatformReservationStore(
+        _store(tmp_path / "unanswered.sqlite3"), deployment_instance_id=INSTANCE_A
+    )
+
+    def send(index: int) -> bool:
+        try:
+            store.reserve_order_notional_sync(
+                event_id=f"reserve-{index}",
+                runtime_id=INSTANCE_A,
+                client_order_id=f"entry-{index}",
+                policy_id=POLICY_ID,
+                requested_notional=Decimal("40"),
+            )
+        except RunnerStateAuthorityError:
+            return False
+        return True
+
+    assert [send(index) for index in range(10)] == [True] * 3 + [False] * 7
+
+    boundary = RunnerReservationBoundary(
+        store=store,
+        runtime_id=INSTANCE_A,
+        policy_id=POLICY_ID,
+        fallback_breaker=FallbackBreaker(
+            FallbackBreakerConfig(max_drawdown_pct=Decimal("10"), max_notional=Decimal("150"))
+        ),
+        trading_mode="sandbox",
+        semantics=Semantics(),
+    )
+    boundary.on_order_event(OrderRejected("entry-0"))
+    assert [send(index) for index in (10, 11)] == [True, False]

@@ -58,6 +58,39 @@ The ordinary order route does not establish coverage of TWAP, conditional or
 other hosted order categories. Pagination hints can report more data but cannot
 prove endpoint exhaustion.
 
+## Binance USD-M account
+
+`BinanceOpeningInventoryCollector.collect` reads one USD-M futures account for a
+testnet or live `binance_perpetual` deployment. Binance has no request that
+returns the whole account at one time. The collector reads balances, positions,
+account modes, open orders and open conditional orders, then the exchange clock,
+then the same again. Two equal states within ten seconds are one capture,
+`binance_usdm_bracket`, and its time is that exchange time. Fields that move with
+the market price are not compared. Different states are read again, at most three
+times in one collection and only while the request weight leaves room for orders.
+What still differs is reported without a capture and proves nothing.
+
+An inventory is complete only with every dimension proven, no position, no order
+and no asset other than USDT. Multi-assets mode and hedge mode have no capture. A
+dimension with more than 192 rows, or with a row that does not fit the contract,
+is reported as unavailable and never shortened.
+
+The source and the identity carry the network and the account UID. The UID is the
+one this process read from Binance with the deployment's own key, never the value
+of the specification. A host clock more than one second from the exchange clock
+ends the collection, and no equity is signed from it. The capability declares the
+model as complete. An observation is accepted only when its
+`runtime_artifact_digest` is the image that the same capability declares.
+
+A release is acknowledged only after two consecutive complete captures at least
+five seconds apart. After a restart a later capture of the same account continues
+the release: every dimension must be proven and the exchange time must have moved
+on, and a position is allowed.
+
+These rules follow Binance's public documentation and were tested against
+simulated answers. No real Binance account has been read yet, on Demo or in
+production.
+
 ## Native sandbox owner
 
 For a sandbox execution client, the host obtains

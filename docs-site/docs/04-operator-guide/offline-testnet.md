@@ -13,6 +13,12 @@ Use this path to run compatible strategy code against a venue's testnet without 
 4. Provision testnet-only exchange credentials in the local vault. Match tenant and `provenance_ref.credential_id`.
 5. Use a Binance connector supported by your testnet account. For SoDEX, first read its [input limitation](/engines/sodex).
 
+### Binance Demo Trading
+
+On `binance` and `binance_perpetual`, `testnet` means Binance Demo Trading: orders, prices, account events and the runner's own account reads all go to its `demo-` hosts. Create the API key on the Demo Trading site, with trading enabled and withdrawal disabled. A key made on Binance's older spot testnet does not work there, and neither does a production key.
+
+Orders go out over REST. The WebSocket order channel is off, on testnet and live alike.
+
 ## Configure and validate
 
 Start from your strategy's offline spec, which must declare `"spec_version": 2`; `arx-runner deployment schema` prints the version your runner accepts. Set `trading_mode` to `testnet`, remove the `sandbox` object and choose explicit risk limits. The spec does not carry the connector, pairs or leverage: the runner reads them from the `trading` section of `config.yaml` under `strategy_path`, the same values the strategy reads, and refuses a spec that still sets them. Confirm those three suit your testnet account before publishing. `risk_config` accepts only `max_total_notional` and `max_drawdown_pct`; values must be positive decimal strings or integers. Limits apply per deployment.
@@ -57,6 +63,8 @@ Containment and stop withdraw orders one at a time and read each refusal before 
 Only SoDEX refusal texts are classified today; on other venues every refusal is handled as "any other refusal". On SoDEX the safety path also keeps to ten requests at once and then one a second per account, leaving the rest of the account's order allowance to whatever else trades on it.
 
 An order the runner gave up on is not cancelled: the stop or containment still reports it as unconfirmed. The stop's error log and `stop_summary.residual_orders` count what is left by reason, such as `in_flight`, `not_found`, `venue_state_contradicted`, `cancel_abandoned`, `paused` or `backing_off`. Check those orders at the venue before ending supervision.
+
+The runner applies the same table to a cancel the strategy sent itself, when the venue refuses it and the order can still add exposure. If it gives up, it also [holds new orders](/operator-guide/troubleshooting#when-the-runner-holds-new-orders).
 
 ## Dust in status and stop reports
 

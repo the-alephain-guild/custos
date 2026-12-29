@@ -13,15 +13,16 @@ it delegates the signal-execution steps (entry/exit/manage) to this component.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import TYPE_CHECKING, cast
 
 from custos_toolkit.position.dust import below_tradable_minimum, floor_to_step
-from custos_toolkit.signals.types import SignalDirection
+from custos_toolkit.signals.types import Signal, SignalDirection
 from nautilus_trader.common import LogColor
-from nautilus_trader.model import Bar
+from nautilus_trader.model import Bar, ClientOrderId
 
+from custos_toolkit_nautilus.adapter.coordinators.entry_reservation import unowned_entry_orders
 from custos_toolkit_nautilus.adapter.execution import ExecutionManager
 from custos_toolkit_nautilus.adapter.orders import _CLOSE_INFLIGHT_TIMEOUT_NS
 from custos_toolkit_nautilus.adapter.runtime_types import Indicator, Order
@@ -29,7 +30,7 @@ from custos_toolkit_nautilus.adapter.signal_correlation import (
     make_signal_tag,
     make_target_delivery_tag,
 )
-from custos_toolkit_nautilus.adapter.sizing import notional_from_quantity, quantity_from_notional
+from custos_toolkit_nautilus.adapter.sizing import quantity_from_notional
 from custos_toolkit_nautilus.adapter.spot_inventory import read_tradable_minimum, size_spot_exit
 from custos_toolkit_nautilus.adapter.strategy_core import (
     CloseAttempt,
@@ -39,43 +40,44 @@ from custos_toolkit_nautilus.adapter.strategy_core import (
 )
 
 if TYPE_CHECKING:
-    from custos_toolkit.signals.types import Signal
-
     from custos_toolkit_nautilus.adapter.pair_context import PairContext
     from custos_toolkit_nautilus.adapter.trading_strategy import NautilusTradingStrategy
 
 
-@dataclass(frozen=True, slots=True)
-class EntrySizing:
-    """How big an entry is once a possible reversal's close leg is counted in."""
+# How long an entry waits for the position on the other side to be closed. The close is a
+# market order and normally fills within a second. After 30 seconds without an answer the
+# runner no longer counts on an order either, and the price the signal was about is gone.
+ENTRY_AFTER_CLOSE_SECS = 30
 
+
+@dataclass(frozen=True, slots=True)
+class EntryAfterClose:
+    """An entry on the other side, waiting for the open position to be closed.
+
+    It lives in this process only: after a restart nothing opens a position on a signal
+    from before it."""
+
+    signal: Signal
     size: Decimal
-    is_reversal: bool
-    close_quantity: Decimal
+    bar: Bar
+    expires_ns: int
+    # The closes on their way when it began to wait. While one is unanswered it may still
+    # trade, also when something else has closed the position.
+    close_order_ids: tuple[ClientOrderId, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class EntryPlan:
-    """An entry that has passed every check that could still refuse it.
-
-    The split this represents is load-bearing, not cosmetic. Clearing the way for a
-    reversal cancels the old position's protection; doing that before the last
-    refusal leaves the old position open with no stop and no replacement on the way.
-    That ordering used to be held by a comment in the middle of one long method.
-    Now it is the boundary between :meth:`SignalExecutionCoordinator._plan_entry`,
-    which only reads, and :meth:`SignalExecutionCoordinator._commit_entry`, which
-    cannot refuse because it is only ever called with one of these.
+    """An entry that has passed every check of the strategy's own.
 
     ``reserved_capital`` is already spent by the time this exists: the allocator is
-    the last gate, and passing it takes the money. The commit phase owns returning
-    it if the local execution gate refuses the order before it reaches the venue.
+    the planning's last gate, and passing it takes the money. The commit phase owns
+    returning it if the order gate refuses the order before it reaches the venue.
     """
 
     order: Order
     size: Decimal
     order_type: str
-    is_reversal: bool
-    reversal_close_quantity: Decimal
     signal_id: str | None
     reserved_capital: Decimal
 
@@ -102,10 +104,10 @@ class SignalExecutionCoordinator:
         race condition where the order fills on the exchange before our
         cancel request arrives.
 
-        Returns True while the previous entry is still live at the venue, i.e. the
-        cancel has been requested but not confirmed. The tracker holds one entry
-        identity, so submitting a replacement in that window would overwrite the
-        old order's identity while it can still fill.
+        Returns True while the previous entry is still live, i.e. the venue has not
+        answered it yet, or its cancel has been requested but not confirmed. The
+        tracker holds one entry identity, so submitting a replacement in that window
+        would overwrite the old order's identity while it can still fill.
         """
         s = self._strategy
         entry_order_id = ctx.order_tracker.entry_order_id
@@ -113,6 +115,11 @@ class SignalExecutionCoordinator:
             return False
 
         order = s.cache.order(entry_order_id)
+
+        # The venue has not answered yet: the order may still be accepted and fill, and a
+        # cancel sent now could reach the venue before the order does. Wait for the answer.
+        if order and order.is_inflight and not order.is_open:
+            return True
 
         # If order is still open, send cancel request
         if order and order.is_open:
@@ -134,14 +141,176 @@ class SignalExecutionCoordinator:
     ) -> None:
         """Execute entry trade for a specific pair.
 
-        Two phases with a hard boundary: decide, then commit. Everything that can
-        still refuse this entry lives in :meth:`_plan_entry`, which only reads.
-        Once it hands back a plan, nothing may refuse -- see :class:`EntryPlan`.
+        Two phases: decide, then commit. Everything the strategy can refuse this entry for
+        lives in :meth:`_plan_entry`, which only reads. What the runner's order gate
+        refuses is settled in :meth:`_commit_entry`.
+
+        With a position open on the other side, that position is closed first and the entry
+        follows its close (:meth:`enter_after_close`).
         """
+        ctx.entry_after_close = None  # the newest signal decides
+        positions = self._strategy.cache.positions_open(instrument_id=ctx.instrument_id)
+        if positions and positions[0].is_long != (signal.direction == SignalDirection.ENTER_LONG):
+            self._close_before_entering(ctx, signal, size, bar)
+            return
         plan = self._plan_entry(ctx, signal, size, bar)
         if plan is None:
             return
         self._commit_entry(ctx, signal, bar, plan)
+
+    def _close_before_entering(
+        self, ctx: PairContext, signal: Signal, size: Decimal, bar: Bar
+    ) -> None:
+        """Close the position a new entry is against, and leave the entry waiting for it.
+
+        One order that closes and opens would open the old position's size on top whenever
+        the old stop fired first. Two orders cannot: the close only reduces, and the entry is
+        sent when there is nothing left to close, with its own size. The old position keeps
+        its stop until it is closed. What is known now to refuse the entry leaves the old
+        position alone; what refuses it after the close leaves the account flat."""
+        s = self._strategy
+        if s._mode.uses_strategy_stops:
+            s.log.warning(
+                f"[{ctx.pair}] sl_tp_mode=strategy does not close a position for an entry; "
+                "exit the open position before entering the other side",
+                color=LogColor.YELLOW,
+            )
+            return
+        if self._entry_is_held(ctx) or not self._has_a_size(ctx, signal, size):
+            return
+        wanted = signal.amount if signal.amount is not None else size
+        if s._capital_allocator and wanted > (
+            s._capital_allocator.get_available_capital(ctx.pair) + ctx.allocated_capital
+        ):
+            s.log.warning(
+                f"[{ctx.pair}] Capital for size={wanted:.4f} is not there even with the open "
+                "position closed; skipping entry",
+                color=LogColor.YELLOW,
+            )
+            return
+        now_ns = s.clock.timestamp_ns()
+        expires_ns = now_ns + ENTRY_AFTER_CLOSE_SECS * 1_000_000_000
+        if signal.timestamp is not None and signal.max_lag is not None:
+            expires_ns = min(expires_ns, signal.timestamp + signal.max_lag * 1_000_000_000)
+        leaving = Signal(
+            direction=(
+                SignalDirection.EXIT_SHORT
+                if signal.direction == SignalDirection.ENTER_LONG
+                else SignalDirection.EXIT_LONG
+            ),
+            price=signal.price,
+            pair=ctx.pair,
+            metadata={
+                key: value
+                for key, value in (signal.metadata or {}).items()
+                if key == "_signal_id"
+            },
+        )
+        # Waiting before the close is sent: its fill can arrive during the call.
+        ctx.entry_after_close = EntryAfterClose(signal, size, bar, expires_ns)
+        if not self._close_position(ctx, leaving, bar):
+            ctx.entry_after_close = None
+            return
+        if ctx.entry_after_close is not None:
+            ctx.entry_after_close = replace(
+                ctx.entry_after_close, close_order_ids=tuple(ctx.order_tracker.close_order_ids)
+            )
+            s.log.info(
+                f"[{ctx.pair}] {signal.direction.name} waits until the open position is closed",
+                color=LogColor.YELLOW,
+            )
+
+    def enter_after_close(self, ctx: PairContext) -> None:
+        """Send the entry that waited for the position on the other side to be closed.
+
+        Called when the position has closed, whatever closed it, and when an order of this
+        instrument has ended without a fill. Nothing is sent while a part of the position is
+        left or a close is unanswered."""
+        s = self._strategy
+        waiting = ctx.entry_after_close
+        if waiting is None:
+            return
+        closes = (s.cache.order(order_id) for order_id in waiting.close_order_ids)
+        if any(order is not None and not order.is_closed for order in closes):
+            return
+        ctx.entry_after_close = None
+        what = f"[{ctx.pair}] {waiting.signal.direction.name}"
+        if s.cache.positions_open(instrument_id=ctx.instrument_id):
+            s.log.warning(
+                f"{what} is dropped: the close has ended and a position is still open",
+                color=LogColor.YELLOW,
+            )
+            return
+        if s._shutdown_position_policy is not None:
+            return
+        if s.clock.timestamp_ns() > waiting.expires_ns:
+            s.log.warning(
+                f"{what} is dropped: closing the position took longer than the signal is good "
+                "for. The account stays flat",
+                color=LogColor.YELLOW,
+            )
+            return
+        # The close has changed the balance and booked a result: ask the risk limits again.
+        plan = (
+            self._plan_entry(ctx, waiting.signal, waiting.size, waiting.bar)
+            if s._entry_gates_pass(ctx, waiting.bar, waiting.signal.direction)
+            else None
+        )
+        if plan is None:
+            s.log.warning(
+                f"{what} is refused after the position was closed. The account stays flat",
+                color=LogColor.YELLOW,
+            )
+            return
+        self._commit_entry(ctx, waiting.signal, waiting.bar, plan)
+
+    def _entry_is_held(self, ctx: PairContext) -> bool:
+        """Whether an earlier order, or the runner, keeps any entry back just now."""
+        s = self._strategy
+        # Cancel any previous pending entry order before submitting new one
+        if self._cancel_pending_entry_order(ctx):
+            # The order or its cancel is unconfirmed. Entering now would point the single
+            # tracked identity at the new order while the old one can still fill --
+            # that fill would then look external and receive no protection. The signal
+            # is re-evaluated every bar, so this waits rather than forfeits.
+            s.log.warning(
+                f"[{ctx.pair}] Holding this entry until the previous order's "
+                "answer or cancellation arrives",
+                color=LogColor.YELLOW,
+            )
+            return True
+
+        unowned = unowned_entry_orders(s, ctx)
+        if unowned:
+            s.log.error(
+                f"[{ctx.pair}] Holding this entry: {len(unowned)} entry order(s) from before "
+                "the start can still fill and are not followed "
+                f"({', '.join(str(order.client_order_id) for order in unowned)}); cancel them "
+                "at the venue",
+                color=LogColor.RED,
+            )
+            return True
+
+        if s.new_exposure_held:
+            s.log.warning(
+                f"[{ctx.pair}] Holding this entry: the runner lets nothing out that adds "
+                "exposure until it knows what became of an earlier order",
+                color=LogColor.YELLOW,
+            )
+            return True
+        return False
+
+    def _has_a_size(self, ctx: PairContext, signal: Signal, size: Decimal) -> bool:
+        """A computed size <= 0 (e.g. fixed_risk with no valid stop-loss, or check_limits
+        below min_order_size) must not become an exchange-rejected make_qty(0)."""
+        final_size = signal.amount if signal.amount is not None else size
+        if final_size > 0:
+            return True
+        self._strategy.log.warning(
+            f"[{ctx.pair}] computed entry size <= 0 ({final_size}); skipping entry",
+            color=LogColor.YELLOW,
+        )
+        return False
 
     def _plan_entry(
         self, ctx: PairContext, signal: Signal, size: Decimal, bar: Bar
@@ -156,25 +325,9 @@ class SignalExecutionCoordinator:
             - signal.amount: Overrides the calculated size
             - signal.order_type: Overrides config order_type
             - signal.order_price_offset: Used for limit order price offset
-
-        Reversal Sizing:
-            In netting accounts, reversing from Short to Long (or vice versa)
-            requires closing the current position + opening new position.
-            This method automatically adds current position quantity to achieve
-            proper reversal (close + open = base_size + current_qty).
         """
         s = self._strategy
-        # Cancel any previous pending entry order before submitting new one
-        if self._cancel_pending_entry_order(ctx):
-            # The cancel is out but unconfirmed. Entering now would point the single
-            # tracked identity at the new order while the old one can still fill --
-            # that fill would then look external and receive no protection. The signal
-            # is re-evaluated every bar, so this waits rather than forfeits.
-            s.log.warning(
-                f"[{ctx.pair}] Holding this entry until the previous order's "
-                "cancellation is confirmed",
-                color=LogColor.YELLOW,
-            )
+        if self._entry_is_held(ctx):
             return None
 
         # Check position limits
@@ -184,38 +337,10 @@ class SignalExecutionCoordinator:
                 s.log.warning(f"[{ctx.pair}] Max open positions reached")
                 return None
 
+        if not self._has_a_size(ctx, signal, size):
+            return None
         # Signal Override: amount > calculated size
         final_size = signal.amount if signal.amount is not None else size
-
-        # Reversal sizing only reads the position. Clearing the way for a reversal
-        # cancels the old position's protection, and that belongs to the commit phase.
-        ctx.pending_entry_is_reversal = False
-        sizing = self._size_against_open_position(ctx, signal, bar, final_size)
-        if sizing is None:
-            return None
-        final_size = sizing.size
-        is_reversal = sizing.is_reversal
-        reversal_close_quantity = sizing.close_quantity
-        if is_reversal and s._mode.uses_strategy_stops:
-            # One order that closes the old side and opens the new one would leave the
-            # old position's slot stops to be sorted out mid-fill; exit first instead.
-            s.log.warning(
-                f"[{ctx.pair}] sl_tp_mode=strategy does not reverse in one order; "
-                "exit the open position before entering the other side",
-                color=LogColor.YELLOW,
-            )
-            return None
-
-        # A computed size <= 0 (e.g. fixed_risk with no valid stop-loss, or check_limits
-        # below min_order_size) must not become an exchange-rejected make_qty(0) — skip this
-        # entry. Reversal sizing already added the close quantity, so a real reversal keeps
-        # final_size > 0.
-        if final_size <= 0:
-            s.log.warning(
-                f"[{ctx.pair}] computed entry size <= 0 ({final_size}); skipping entry",
-                color=LogColor.YELLOW,
-            )
-            return None
 
         # Signal Override: order_type > config
         order_type = signal.order_type or s.config.trading.order_type
@@ -271,84 +396,20 @@ class SignalExecutionCoordinator:
             order=order,
             size=final_size,
             order_type=order_type,
-            is_reversal=is_reversal,
-            reversal_close_quantity=reversal_close_quantity,
             signal_id=_sig_id,
             reserved_capital=final_size,
         )
 
-    def _size_against_open_position(
-        self, ctx: PairContext, signal: Signal, bar: Bar, base_size: Decimal
-    ) -> EntrySizing | None:
-        """How big this entry has to be, counting a close leg if it reverses.
-
-        A netting account reverses by closing and opening in one order, so the entry
-        carries the old position's notional too. Returns ``None`` when the instrument
-        needed to convert that close quantity into notional is missing -- sizing a
-        reversal off base quantity would be adding BTC to USDT.
-        """
-        s = self._strategy
-        flat = EntrySizing(base_size, is_reversal=False, close_quantity=Decimal("0"))
-        positions = s.cache.positions_open(instrument_id=ctx.instrument_id)
-        if not positions:
-            return flat
-        position = positions[0]
-        reverses = (signal.direction == SignalDirection.ENTER_LONG and position.is_short) or (
-            signal.direction == SignalDirection.ENTER_SHORT and position.is_long
-        )
-        if not reverses:
-            return flat
-
-        instrument = s.cache.instrument(ctx.instrument_id)
-        if instrument is None:
-            s.log.error(
-                f"[{ctx.pair}] Instrument not found; cannot size the reversal",
-                color=LogColor.RED,
-            )
-            return None
-        close_quantity = Decimal(str(position.quantity))
-        close_notional = notional_from_quantity(instrument, close_quantity, Decimal(str(bar.close)))
-        s.log.info(
-            f"[{ctx.pair}] Reversal sizing: base={base_size:.3f} USDT, "
-            f"close_qty={close_quantity} ({close_notional:.3f} USDT), "
-            f"total={base_size + close_notional:.3f} USDT"
-        )
-        return EntrySizing(
-            base_size + close_notional, is_reversal=True, close_quantity=close_quantity
-        )
-
     def _commit_entry(self, ctx: PairContext, signal: Signal, bar: Bar, plan: EntryPlan) -> None:
-        """Put a decided entry into the world. Nothing here may refuse it.
-
-        Reaching this means every check has passed, so it is finally safe to take
-        down the old position's protection for a reversal.
-        """
+        """Put a decided entry into the world. Only the runner's order gate may refuse it."""
         s = self._strategy
         order = plan.order
         final_size = plan.size
-        is_reversal = plan.is_reversal
-        reversal_close_quantity = plan.reversal_close_quantity
         order_type = plan.order_type
         _sig_id = plan.signal_id
 
-        # Past every refusal. Only now is it safe to take down the old position's
-        # protection, because this entry is going out.
-        if is_reversal:
-            ctx.pending_entry_is_reversal = True
-            # Cancel ALL open orders for this instrument before reversal.
-            # Using cancel_all_orders instead of tracker-based cancellation to also cover
-            # untracked orders (e.g., TP orders not recovered after strategy restart).
-            # NOTE: this is an async fire-and-forget command — a venue failure leaves
-            # orphans behind; OrderReconciler.sweep_stale_orders_for_pair() reconciles
-            # them per bar.
-            s.cancel_all_orders(ctx.instrument_id)
-            ctx.order_tracker.clear()
-            s.log.info(
-                f"[{ctx.pair}] Requested cancel of all open orders before reversal",
-                color=LogColor.YELLOW,
-            )
-
         # Use context's position_tracker
+        before = ctx.position_tracker.entry_state()
         ctx.position_tracker.record_entry(Decimal(str(bar.close)), final_size)
 
         # Track allocated capital for correct release on position close
@@ -369,9 +430,10 @@ class SignalExecutionCoordinator:
                 s._capital_allocator.release(ctx.pair, final_size)
             ctx.allocated_capital = max(ctx.allocated_capital - final_size, Decimal("0"))
             ctx.position_tracker.clear_pending_signal()
+            # With a position open the attempt must not count as one more entry into it.
+            ctx.position_tracker.restore_entry_state(before)
             if not s.cache.positions_open(instrument_id=ctx.instrument_id):
                 ctx.position_tracker.reset()
-            ctx.pending_entry_is_reversal = False
             s.log.warning(
                 f"[{ctx.pair}] ENTRY was refused locally before dispatch; "
                 f"returned the {final_size:.4f} it had reserved",
@@ -391,7 +453,6 @@ class SignalExecutionCoordinator:
         ctx.order_tracker.set_entry_order(
             order.client_order_id,
             entry_side,
-            exposure_offset_quantity=reversal_close_quantity,
             reserved_capital=final_size,
             order_quantity=order.quantity,
         )
@@ -404,11 +465,17 @@ class SignalExecutionCoordinator:
 
     def execute_exit_for_pair(self, ctx: PairContext, signal: Signal, bar: Bar) -> None:
         """Execute exit trade for a specific pair."""
+        ctx.entry_after_close = None  # the newest signal wants out, and nothing after it
+        self._close_position(ctx, signal, bar)
+
+    def _close_position(self, ctx: PairContext, signal: Signal, bar: Bar) -> bool:
+        """Close the open position, or the part the signal names. Whether a close is on its
+        way now."""
         s = self._strategy
         positions = s.cache.positions_open(instrument_id=ctx.instrument_id)
         position = positions[0] if positions else None
         if position is None or position.is_closed:
-            return
+            return False
 
         # In-flight gate: the exit is a market IOC order, but its fill event lags back to
         # the local cache, so within that window the decoupled reversal-EXIT path (which
@@ -417,7 +484,7 @@ class SignalExecutionCoordinator:
         # close in flight per position, shared with the tick exit path.
         now_ns = s.clock.timestamp_ns()
         if not ctx.order_tracker.can_submit_close(now_ns):
-            return
+            return True
 
         execution_manager = cast(ExecutionManager, ctx.execution_manager)
         # A cash account closes with a plain order: it cannot sell what it does not hold,
@@ -448,7 +515,7 @@ class SignalExecutionCoordinator:
                 f"submitted; not re-sending. If the position is still open, its state at "
                 f"the venue needs a look rather than another order",
             )
-            return
+            return False
         form = decide_order_form(cash_account=cash_account, attempt=attempt)
         size = Decimal(str(position.quantity))
         price: Decimal | None = None
@@ -458,7 +525,7 @@ class SignalExecutionCoordinator:
             instrument = s.cache.instrument(ctx.instrument_id)
             if instrument is None:
                 s.log.error(f"Instrument not found: {ctx.instrument_id}")
-                return
+                return False
             price = Decimal(str(bar.close))
             asked = floor_to_step(
                 quantity_from_notional(instrument, signal.amount, price),
@@ -471,7 +538,7 @@ class SignalExecutionCoordinator:
                         f"[{ctx.pair}] exit_amount_not_sent amount={signal.amount} "
                         f"price={price} quantity={asked} reason=below_minimum_{refusal}"
                     )
-                    return
+                    return False
                 size = asked
         if cash_account:
             # The venue sells from the free base balance, which a fee taken in base
@@ -488,7 +555,7 @@ class SignalExecutionCoordinator:
             )
             sized.announce(ctx.pair, warning=s.log.warning, info=s.log.info)
             if sized.refused:
-                return
+                return False
             size = sized.quantity
         order = execution_manager.create_exit_order(
             instrument_id=ctx.instrument_id,
@@ -511,7 +578,7 @@ class SignalExecutionCoordinator:
                     f"[{ctx.pair}] EXIT was refused locally before dispatch; "
                     "the close attempt remains available",
                 )
-                return
+                return False
             if _sig_id:
                 s._order_signal_map[str(order.client_order_id)] = _sig_id
             if form.spends_hatch:
@@ -526,6 +593,8 @@ class SignalExecutionCoordinator:
                 f"[{ctx.pair}] EXIT: {signal.direction.name} | size={size}",
                 color=LogColor.MAGENTA,
             )
+            return True
+        return False
 
     def manage_positions_for_pair(self, ctx: PairContext, bar: Bar) -> None:
         """Manage stop loss and take profit for open positions of a specific pair."""
@@ -549,10 +618,25 @@ class SignalExecutionCoordinator:
             # capacity risk) and conflict with native_trailing semantics.
             and s._mode.allows_break_even
         ):
-            if s._risk_manager.should_move_to_break_even(
+            reached = s._risk_manager.should_move_to_break_even(
                 entry_price,
                 current_price,
                 position.is_long,
                 trade_risk.stop_loss.break_even.activation_pct,
-            ):
-                s._sltp_coordinator.move_stop_to_break_even(ctx, position, entry_price)
+            )
+            in_profit = (current_price > entry_price) == position.is_long
+            if reached or (ctx.break_even_due and in_profit):
+                ctx.break_even_due = self._break_even_would_be_refused(ctx)
+                if not ctx.break_even_due:
+                    s._sltp_coordinator.move_stop_to_break_even(ctx, position, entry_price)
+
+    def _break_even_would_be_refused(self, ctx: PairContext) -> bool:
+        """Whether moving the stop now would take it down with nothing in its place.
+
+        The old stop is cancelled first and still counts against the position while that is
+        under way. On a cash account the new one is a plain sale, so for that moment it is
+        one that adds exposure, and the runner refuses it while it holds those back."""
+        s = self._strategy
+        if not s.new_exposure_held:
+            return False
+        return read_cash_account(s.cache, ctx.instrument_id, s.log.warning) is not False

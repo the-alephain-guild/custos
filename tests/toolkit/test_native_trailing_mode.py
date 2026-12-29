@@ -256,7 +256,7 @@ def test_handle_order_filled_dispatches_native_trailing():
     stub._sltp_coordinator.submit_take_profit.assert_not_called()
 
 
-def test_foreign_fill_does_not_consume_pending_entry_or_submit_protection():
+def test_foreign_fill_does_not_consume_pending_entry_or_its_protection():
     ctx = _make_ctx()
     pending = Signal.enter_long(price=100.0)
     ctx.position_tracker.set_pending_signal(pending, None)
@@ -271,6 +271,8 @@ def test_foreign_fill_does_not_consume_pending_entry_or_submit_protection():
         config=MagicMock(position=MagicMock(capital_mode="compound")),
         _get_risk_equity=lambda: Decimal("1000"),
         _risk_controller=MagicMock(),
+        _reconciler=MagicMock(),
+        order_factory=MagicMock(trader_id="CUSTOS-harness"),
         _mode=SLTPMode.NATIVE_TRAILING,
         _sltp_coordinator=SimpleNamespace(
             submit_native_trailing=MagicMock(),
@@ -282,11 +284,14 @@ def test_foreign_fill_does_not_consume_pending_entry_or_submit_protection():
     event.instrument_id = ctx.instrument_id
     event.client_order_id = "foreign-entry"
     event.last_px = 100.0
+    cache.order.return_value = SimpleNamespace(is_reduce_only=False)
 
     TradeEventHandler.handle_order_filled(SimpleNamespace(_strategy=stub), event)
 
     assert ctx.position_tracker.pending_signal is pending
     assert ctx.order_tracker.entry_order_id == "owned-entry"
+    # What it opened is covered from the position, not from the pending entry's signal.
+    stub._reconciler.protect_unowned_fill.assert_called_once_with(ctx, event)
     stub._sltp_coordinator.submit_native_trailing.assert_not_called()
     stub._sltp_coordinator.submit_stop_loss.assert_not_called()
     stub._sltp_coordinator.submit_take_profit.assert_not_called()
@@ -456,6 +461,7 @@ def _break_even_stub(sl_tp_mode, cache, risk_manager):
         config=config,
         _mode=SLTPMode(sl_tp_mode),
         _risk_manager=risk_manager,
+        new_exposure_held=False,
         _sltp_coordinator=SimpleNamespace(move_stop_to_break_even=MagicMock()),
     )
 

@@ -1331,6 +1331,13 @@ class PlatformProcessLease:
                     or capture["native_checkpoint_revision"] > journal.minimum_revision
                 ):
                     raise PlatformFenceError("platform_storage_binding_differs")
+        elif binding["connector"] == "binance_perpetual":
+            if source != {
+                "kind": "binance_usdm_account",
+                "network": binding["network"],
+                "account_uid": binding["account_uid"],
+            }:
+                raise PlatformFenceError("platform_adapter_identity_differs")
         elif (
             source["kind"] != "sodex_venue_account"
             or source["main_wallet"].lower() != binding["wallet_address"].lower()

@@ -5,9 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Literal, get_args
+from typing import Any, Literal, get_args
 from uuid import UUID
 
 from custos.core.engine_protocol import EngineLifecycleAuthority
@@ -399,6 +400,24 @@ def papertrade_opening_account(context: PlatformProcessContext) -> RuntimeAccoun
         raise RuntimeAuthorityError("platform opening account is invalid") from error
 
 
+# Largest account id a consumer that reads JSON numbers as doubles still keeps exact.
+_BINANCE_ACCOUNT_UID_MAX = 2**53 - 1
+_BINANCE_ACCOUNT_UID = re.compile(r"[1-9][0-9]{0,15}")
+
+
+def specified_binance_uid(spec: Mapping[str, Any]) -> int:
+    """The Binance account a signed specification names: a decimal string, exactly."""
+
+    config = spec.get("nautilus_config")
+    venue = config.get("venue") if isinstance(config, Mapping) else None
+    value = venue.get("binance_uid") if isinstance(venue, Mapping) else None
+    if not isinstance(value, str) or _BINANCE_ACCOUNT_UID.fullmatch(value) is None:
+        raise ValueError("the specification names no exact Binance account")
+    if int(value) > _BINANCE_ACCOUNT_UID_MAX:
+        raise ValueError("the specified Binance account is outside its exact range")
+    return int(value)
+
+
 def signed_account_aliases(context: PlatformProcessContext) -> tuple[PlatformAccountAlias, ...]:
     mode = context.authority.trading_mode
     spec = context.spec
@@ -419,6 +438,20 @@ def signed_account_aliases(context: PlatformProcessContext) -> tuple[PlatformAcc
             PlatformAccountAlias(
                 mode, "platform_instance", str(context.authority.deployment_instance_id)
             ),
+        )
+    if spec["connector"] in {"binance", "binance_perpetual"}:
+        try:
+            uid = specified_binance_uid(spec)
+            scope = UUID(str(spec["credential_scope"]["scope_id"]))
+            if scope.int == 0:
+                raise ValueError("credential scope must not be nil")
+        except (KeyError, TypeError, ValueError) as error:
+            raise PlatformFenceError("platform_account_identity_invalid") from error
+        # Spot and perpetual are one account, so the prefix is the exchange and never
+        # the venue name a specification may choose.
+        return (
+            PlatformAccountAlias(mode, "credential_scope", str(scope)),
+            PlatformAccountAlias(mode, "venue_binance_uid", f"binance:{uid}"),
         )
     if spec["connector"] not in {"sodex", "sodex_perpetual"}:
         raise PlatformFenceError("unsupported_account_identity")
@@ -506,6 +539,16 @@ class PlatformAccountAliases:
                 or value["account_id"] in {"", "None"}
                 or value["account_type"] not in {"CASH", "MARGIN", "BETTING", "WALLET"}
             ):
+                raise PlatformFenceError("platform_adapter_identity_differs")
+        elif connector in {"binance", "binance_perpetual"}:
+            if value != {
+                "connector": connector,
+                "network": (
+                    "testnet" if self.context.authority.trading_mode == "testnet" else "mainnet"
+                ),
+                "product": "usdm" if connector == "binance_perpetual" else "spot",
+                "account_uid": specified_binance_uid(self.context.spec),
+            }:
                 raise PlatformFenceError("platform_adapter_identity_differs")
         else:
             expected_network = (

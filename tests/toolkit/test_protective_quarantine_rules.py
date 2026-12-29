@@ -689,16 +689,12 @@ def test_an_order_that_is_no_close_gives_no_attempt_back(tmp_path) -> None:
 
 
 @pytest.mark.parametrize("tracked", [True, False])
-def test_an_entry_taken_back_is_no_reversal_any_more(tmp_path, tracked) -> None:
-    """The next close of the position would otherwise be taken for the entry's first half.
-    An order that is not the entry leaves the entry's flag alone."""
+def test_only_the_entry_taken_back_is_forgotten(tmp_path, tracked) -> None:
     h, _directory, _stop = _long_of_two(tmp_path)
     order = _order(h, OrderSide.SELL, "4")
     entry = order if tracked else _order(h, OrderSide.SELL, "4")
     h.ctx.order_tracker.set_entry_order(entry.client_order_id, -1)
-    h.ctx.pending_entry_is_reversal = True
     OrderReconciler(h).settle_withheld(h.ctx, order)
-    assert h.ctx.pending_entry_is_reversal is not tracked
     assert (h.ctx.order_tracker.entry_order_id is None) is tracked
 
 

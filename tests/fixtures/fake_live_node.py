@@ -46,6 +46,10 @@ class FakeCache:
         self.in_flight: list = []
         self.emulated: list = []
 
+    def order(self, client_order_id):
+        held = (*self.orders, *self.in_flight, *self.emulated)
+        return next((o for o in held if o.client_order_id == str(client_order_id)), None)
+
     def orders_inflight(self) -> list:
         return list(self.in_flight)
 

@@ -15,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.error import HTTPError, URLError
+from uuid import UUID
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
@@ -26,17 +27,71 @@ from custos.engines.nautilus.cash_inventory import book_mid, cash_inventory, sco
 from custos.engines.nautilus.cex_recovery import CexTerminalOrder, recovery_credential_digest
 from custos.engines.nautilus.external_target_flat_observation import VenueFlatObservation
 from custos.engines.nautilus.ledger_http import USER_AGENT, venue_opener
+from custos.engines.nautilus.order_watch import VenueOrderStanding
 
 _SPOT_LIVE = "https://api.binance.com"
-_SPOT_TESTNET = "https://testnet.binance.vision"
+# What the testnet mode reads: Binance Demo Trading, the environment it trades in.
+_SPOT_DEMO = "https://demo-api.binance.com"
 _FUTURES_LIVE = "https://fapi.binance.com"
-_FUTURES_TESTNET = "https://demo-fapi.binance.com"
+_FUTURES_DEMO = "https://demo-fapi.binance.com"
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _PAGE_SIZE = 1000
+_NO_SUCH_ORDER = -2013
+# The broker prefix the engine's Binance adapter puts before every client order id it sends.
+_BROKER_ID = {True: "aHRE4BCj", False: "TD67BGP9"}
+_BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
 
 class BinanceVenueLedgerError(RuntimeError):
-    pass
+    """``code`` is Binance's own error number, when the answer carried one."""
+
+    code: int | None = None
+
+
+def venue_client_order_id(client_order_id: str, *, futures: bool) -> str:
+    """The id Binance knows an order by: a UUID, packed behind the adapter's broker prefix.
+
+    Only the UUID form is written here, the one every strategy the runner deploys uses; any
+    other is refused rather than looked up under a name Binance never saw."""
+    try:
+        value = UUID(client_order_id)
+    except ValueError as exc:
+        raise BinanceVenueLedgerError("client order id is not a UUID") from exc
+    if client_order_id == str(value):
+        signal = "U"
+    elif client_order_id == value.hex:
+        signal = "u"
+    else:
+        raise BinanceVenueLedgerError("client order id is not a canonical UUID")
+    number, digits = value.int, ""
+    for _ in range(22):
+        number, digit = divmod(number, 62)
+        digits = _BASE62[digit] + digits
+    return f"x-{_BROKER_ID[futures]}-{signal}{digits}"
+
+
+def _error_code(body: str) -> int | None:
+    try:
+        code = json.loads(body).get("code")
+    except (ValueError, AttributeError):
+        return None
+    return code if isinstance(code, int) else None
+
+
+def sign_request(key_type: str, secret: str, payload: bytes) -> str:
+    """The signature Binance expects of a signed request, by the kind of key."""
+
+    if key_type == "HMAC":
+        return hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+    try:
+        private_key = serialization.load_pem_private_key(secret.encode("utf-8"), password=None)
+        if key_type == "ED25519":
+            signature = private_key.sign(payload)
+        else:
+            signature = private_key.sign(payload, padding.PKCS1v15(), hashes.SHA256())
+    except (TypeError, ValueError) as exc:
+        raise BinanceVenueLedgerError("Binance private signing key is invalid") from exc
+    return base64.b64encode(signature).decode("ascii")
 
 
 class BinanceVenueLedgerSource:
@@ -54,6 +109,7 @@ class BinanceVenueLedgerSource:
         "_symbols",
         "_currencies",
         "_settlement_currencies",
+        "_used_weight",
     )
 
     def __init__(
@@ -77,8 +133,9 @@ class BinanceVenueLedgerSource:
         # direct connection; never the proxy the process inherited. That is the
         # route the engine's own clients to this venue take.
         self._opener = venue_opener(proxy)
+        self._used_weight: int | None = None
         self._base_url = (
-            (_FUTURES_TESTNET if self._futures else _SPOT_TESTNET)
+            (_FUTURES_DEMO if self._futures else _SPOT_DEMO)
             if mode == "testnet"
             else (_FUTURES_LIVE if self._futures else _SPOT_LIVE)
         )
@@ -116,12 +173,34 @@ class BinanceVenueLedgerSource:
         return await asyncio.to_thread(self._observe_flat, pair)
 
     @property
+    def used_weight(self) -> int | None:
+        """The request weight this address had used this minute, as last answered."""
+
+        return self._used_weight
+
+    def opening_account(self) -> Any:
+        return self._signed_get("/fapi/v3/account", {})
+
+    def opening_account_config(self) -> Any:
+        return self._signed_get("/fapi/v1/accountConfig", {})
+
+    # Without a symbol both answer every open order of the account and have no pages.
+    def opening_orders(self) -> list[dict[str, Any]]:
+        return self._expect_list(self._signed_get("/fapi/v1/openOrders", {}))
+
+    def opening_algo_orders(self) -> list[dict[str, Any]]:
+        return self._expect_list(self._signed_get("/fapi/v1/openAlgoOrders", {}))
+
+    def server_time_ms(self) -> int:
+        return self._server_time_ms()
+
+    @property
     def recovery_connector(self) -> str:
         return "binance_perpetual" if self._futures else "binance"
 
     @property
     def recovery_mode(self) -> str:
-        return "testnet" if self._base_url in {_FUTURES_TESTNET, _SPOT_TESTNET} else "live"
+        return "testnet" if self._base_url in {_FUTURES_DEMO, _SPOT_DEMO} else "live"
 
     @property
     def recovery_credential(self) -> str:
@@ -148,6 +227,34 @@ class BinanceVenueLedgerSource:
                 "Binance recovery order lookup differs from the bound pair"
             )
         return await asyncio.to_thread(self._recovery_order, symbol, client_order_id)
+
+    async def order_standing(self, instrument_id: str, client_order_id: str) -> VenueOrderStanding:
+        """What Binance says of one regular order of this deployment, by the engine's id."""
+        symbol = instrument_id.rpartition(".")[0].removesuffix("-PERP")
+        if symbol not in self._symbols:
+            raise BinanceVenueLedgerError("order lookup is outside the deployment's pairs")
+        venue_id = venue_client_order_id(client_order_id, futures=self._futures)
+        return await asyncio.to_thread(self._order_standing, symbol, venue_id)
+
+    def _order_standing(self, symbol: str, venue_id: str) -> VenueOrderStanding:
+        path = "/fapi/v1/order" if self._futures else "/api/v3/order"
+        try:
+            row = self._signed_get(path, {"symbol": symbol, "origClientOrderId": venue_id})
+        except BinanceVenueLedgerError as exc:
+            if exc.code == _NO_SUCH_ORDER:
+                return VenueOrderStanding("absent")
+            raise
+        if (
+            not isinstance(row, dict)
+            or row.get("symbol") != symbol
+            or row.get("clientOrderId") != venue_id
+        ):
+            raise BinanceVenueLedgerError("Binance order response lacks an exact identity")
+        filled = Decimal(self._decimal(row.get("executedQty"), "executedQty"))
+        status = row.get("status")
+        if status in {"FILLED", "CANCELED", "REJECTED", "EXPIRED", "EXPIRED_IN_MATCH"}:
+            return VenueOrderStanding("over", filled)
+        return VenueOrderStanding("resting", filled)
 
     def _recovery_order(self, symbol: str, client_order_id: str) -> CexTerminalOrder | None:
         row = self._signed_get(
@@ -674,21 +781,7 @@ class BinanceVenueLedgerSource:
         return self._request_json(url, headers={"X-MBX-APIKEY": self._api_key})
 
     def _sign(self, payload: bytes) -> str:
-        if self._key_type == "HMAC":
-            return hmac.new(
-                self._credential_secret.encode("utf-8"), payload, hashlib.sha256
-            ).hexdigest()
-        try:
-            private_key = serialization.load_pem_private_key(
-                self._credential_secret.encode("utf-8"), password=None
-            )
-            if self._key_type == "ED25519":
-                signature = private_key.sign(payload)
-            else:
-                signature = private_key.sign(payload, padding.PKCS1v15(), hashes.SHA256())
-        except (TypeError, ValueError) as exc:
-            raise BinanceVenueLedgerError("Binance private signing key is invalid") from exc
-        return base64.b64encode(signature).decode("ascii")
+        return sign_request(self._key_type, self._credential_secret, payload)
 
     def _request_json(self, url: str, *, headers: Mapping[str, str]) -> Any:
         request = urllib.request.Request(
@@ -699,9 +792,17 @@ class BinanceVenueLedgerSource:
         try:
             with self._opener.open(request, timeout=10) as response:
                 payload = response.read(_MAX_RESPONSE_BYTES + 1)
+                weight = str(
+                    (getattr(response, "headers", None) or {}).get("X-MBX-USED-WEIGHT-1M") or ""
+                )
+                self._used_weight = (
+                    int(weight) if weight.isascii() and weight.isdecimal() else self._used_weight
+                )
         except HTTPError as exc:
             body = exc.read(512).decode("utf-8", errors="replace")
-            raise BinanceVenueLedgerError(f"Binance HTTP {exc.code}: {body}") from exc
+            error = BinanceVenueLedgerError(f"Binance HTTP {exc.code}: {body}")
+            error.code = _error_code(body)
+            raise error from exc
         except URLError as exc:
             raise BinanceVenueLedgerError(f"Binance venue API unavailable: {exc.reason}") from exc
         if len(payload) > _MAX_RESPONSE_BYTES:

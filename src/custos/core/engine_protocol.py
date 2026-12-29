@@ -609,6 +609,20 @@ class EngineNodeHolder:
 
 
 @runtime_checkable
+class EngineStartEquity(Protocol):
+    """An engine whose venue must report an equity before anything else it reports.
+
+    The supervisor asks it only for a start that is not recorded yet. The equity is
+    committed in one transaction with that start; until then no fact of the instance
+    leaves the runner, and a start with no equity to commit has failed.
+    """
+
+    def requires_start_equity(self, runtime_spec: Mapping[str, Any]) -> bool: ...
+
+    async def observe_start_equity(self, authority: EngineLifecycleAuthority) -> Any: ...
+
+
+@runtime_checkable
 class EngineNodeCapacity(Protocol):
     """An engine that runs at most one deployment instance per runner process.
 

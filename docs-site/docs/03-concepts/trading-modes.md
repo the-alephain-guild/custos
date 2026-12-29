@@ -11,6 +11,8 @@ Custos accepts three trading modes.
 | `testnet` | Venue testnet | Venue testnet orders | Test funds |
 | `live` | Production venue | Production orders | Real funds; currently blocked by daemon admission |
 
+On Binance, `testnet` trades on [Binance Demo Trading](/operator-guide/offline-testnet#binance-demo-trading), spot and futures alike.
+
 ## Lane and process selection
 
 The signed lane requires one or more `--enabled-mode` arguments. Repeating the flag creates mode-scoped transport sessions; the mode in each signed command must belong to that configured set.

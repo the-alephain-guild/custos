@@ -20,6 +20,7 @@ from custos_toolkit.signals.types import Signal
 from nautilus_trader.common import LogColor
 from nautilus_trader.model import OrderSide, Quantity
 
+from custos_toolkit_nautilus.adapter.coordinators.entry_reservation import clear_settled_orders
 from custos_toolkit_nautilus.adapter.signal_correlation import make_signal_tag
 from custos_toolkit_nautilus.adapter.orders import StopLossSubmitter, TakeProfitSubmitter
 from custos_toolkit_nautilus.adapter.runtime_types import Order, Position
@@ -205,7 +206,7 @@ class SLTPCoordinator:
         if preserve_entry:
             ctx.order_tracker.clear_protection_orders()
         else:
-            ctx.order_tracker.clear()
+            clear_settled_orders(s, ctx)
         return cancelled
 
     def cancel_exchange_safety_sl(self, ctx: PairContext) -> bool:

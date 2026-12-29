@@ -20,6 +20,7 @@ Start with the selected lane, source/image revision, CLI arguments and local JSO
 | `strategy config ... does not set trading.<key>` | `config.yaml` under the spec's `strategy_path` | Set `trading.connector`, `trading.pairs` and `trading.leverage` in that file; built-in defaults are not used |
 | Signed deployment quarantined with `strategy_trading_scope_mismatch` | The connector, instruments and leverage in the refusal, strategy side against deployment side | Create the deployment with the scope the strategy release declares; the runner does not run a strategy on instruments or leverage its deployment did not authorize |
 | Quarantined with `strategy_trading_scope_undeclared` or `signed_strategy_config_overrides_trading` | The strategy's config, and the signed strategy config | The strategy must declare `trading` in its config; the signed strategy config may not carry a `trading` section |
+| Quarantined with `leverage_mismatch`, or an offline deployment that is healthy but runs nothing after `nt_leverage_mismatch` | The pair and the two figures in that line, and the refusal in the engine log above it | Correct the leverage at Binance or in the deployment, then deploy again; see [the Binance connector](/engines/binance#the-leverage-is-read-back-before-a-perpetual-starts) |
 | Live deployment quarantined with `runtime_toolkit_differs_from_build`, `runtime_engine_differs_from_build`, `runtime_toolkit_source_build` or `build_toolkit_unreadable` | The runner's local warning `runtime_toolkit_refused_before_activation`: its `build_*` and `runtime_*` fields give the release's and the runner image's toolkit and engine (the signed quarantine record carries only the reason); whether the runner runs an official release image | Republish the strategy against the runner image's toolkit and engine and promote it; the refusal is not retried. See [upgrade paths](/release-governance/upgrade-paths#live-runner-upgrades) |
 | Local warning `runtime_toolkit_differs` on testnet or sandbox | `mismatches` and the two sides' versions in the warning; the matching signed [runtime log](/operator-guide/runtime-log-observability), one per deployment, and one more for the recovery deployment after a runner restart | The deployment runs; republish the strategy for this image before it goes live |
 | Local error `runtime_toolkit_differs_fact_failed` | An attempt to sign the deployment's `runtime_toolkit_differs` log failed; `error_type` gives only the type of the failure | Nothing to do at once: the runner signs it again at the next valuation, or at stop. If it is still unsigned when the deployment stops, `runtime_toolkit_differs_unsigned_at_stop` follows |
@@ -54,6 +55,22 @@ Before a live Binance USDT-perpetual engine starts, before a new generation repl
 | `binance_key_ip_unrestricted`, `binance_key_futures_disabled`, `binance_key_reading_disabled` | A required setting is off | Turn on the IP allow-list, futures trading or reading |
 | `binance_key_field_missing`, `binance_key_field_invalid`, `binance_key_unknown_field` | The answer does not match what the runner judges | Keep the key out of live and report the runtime log |
 | `binance_rate_limited`, `binance_ip_banned`, `binance_clock_skew`, `binance_unreachable`, `binance_http_error`, `binance_read_deadline_exceeded`, `binance_response_unreadable`, `binance_response_unrecognised` | The reading could not be taken | Retried: five attempts, 10, 30, 60 and 120 seconds apart. Check the route, the host clock and the request weight |
+
+### Binance account check
+
+On testnet and live, spot and perpetual, the runner also compares the account the key belongs to with the `binance_uid` of the deployment ([Binance connector](/engines/binance#name-the-account)). It does so at the same three points: before a start, before a replacement, and before a crashed engine restarts. The runtime log events are `venue_account_identity_refused` and `venue_account_identity_unread`. The local refusal reason is again `venue_credential_rejected:<reason>`.
+
+| Reason | Meaning | Action |
+|---|---|---|
+| `binance_account_uid_differs` | The key belongs to another account | Seal the right account's key, or correct the UID in the deployment |
+| `binance_account_uid_unspecified` | The deployment names no valid UID | Issue a deployment that names it |
+| `binance_account_uid_unread` | Binance answered without a UID, or did not answer in time | Retried. If it stays, check the route to Binance and report the runtime log |
+
+The key, signature and transport reasons of the table above can also appear here.
+
+A deployment that is started again, after a runner restart or a crash, may still have a position. When its account cannot be read, the attempts end after about four minutes. Each retry line (`durable_command_recovery_retry_scheduled`, or `engine_restart_credential_reading_retry_scheduled` after a crash) says when the last attempt is due and that nothing watches the positions after it. When the runner gives up, at once for the reasons that are not retried, it logs the error `deployment_given_up_positions_unwatched`. Go to the exchange then and handle open positions and orders there. A deployment without a UID meets this at the first start after an upgrade; see [upgrade paths](/release-governance/upgrade-paths#binance-deployments-that-name-no-account).
+
+### What a refusal does
 
 A refusal for good is final: the command is refused, a crashed engine is quarantined instead of restarted, and a replacement stops the generation it was to replace before the refusal is signed, with the same key or a new one.
 
@@ -92,6 +109,46 @@ For `node_still_held`, check the instance and generation. The log can say `repla
 2. Check positions and open orders at Binance and handle them by hand if no engine is managing them.
 3. Correct the allow-list or the route, so that they name the same address again.
 4. Issue a new signed command from ARX; a refused or quarantined generation does not start again on its own.
+
+## When the runner holds new orders
+
+Order refusals carry `custos_runner_new_exposure_held`, the log has `nt_order_needs_attention`, and the heartbeat reports `degraded`. The runner cannot account for an order that may still fill, so it lets no order out that adds exposure. Exits, stops and cancels still go out. The error names the order and a reason:
+
+| Reason | What happened | What to do |
+|---|---|---|
+| `cancel_refused` | The venue refused the cancel every time it was sent | Cancel the order at the venue |
+| `unanswered` | The venue has not answered the order for 30 seconds | Check the connection and look for the order at the venue |
+| `unconfirmed` | The engine stopped waiting for an answer, and the venue could not say what became of the order | Look for the order at the venue, then restart the runner |
+| `still_at_venue` | The engine counts the order as rejected or canceled, but the venue still has it | Cancel the order at the venue |
+| `fill_not_booked` | The venue filled more of the order than the engine knows of | Check the position at the venue and its stop, then restart the runner so that it reads the position again |
+| `unowned_at_start` | When the strategy started, an entry order was resting that it does not follow ([which ones](#entry-orders-found-at-a-start)). Only entries on that instrument wait | Cancel the named order at the venue, or let it fill |
+| `unfollowed_fill` | An order the strategy does not follow filled and added to its position. The strategy protects the larger position already, and nothing is held | Check at the venue that the position has the size you want |
+
+The hold ends by itself once the runner sees that the order is gone. What that takes depends on the venue:
+
+- **Binance.** The runner asks what became of the order. If Binance never had it, new orders go out again about 36 seconds after it was sent. If the order still rests, filled without the engine knowing, or Binance cannot be reached, somebody has to look: `unconfirmed` and `fill_not_booked` can need a restart, because the engine does not reopen an order it has closed.
+- **Other venues.** They cannot be asked. After `unconfirmed` new orders stay held until the runner is restarted.
+
+A refused cancel, like every reason here, is written to the logs and makes the heartbeat `degraded`. The runner sends no message to anybody: watch the heartbeat, or the log, with your own alerting.
+
+When the engine assumes that an order was rejected, the order's share of the runner's total limit is free again although the order may still fill. The hold covers the deployment that sent it, not the others on the same runner. In the worst case each of N deployments on a runner fills the whole limit once: N times the limit.
+
+### Entry orders found at a start
+
+A start follows only an entry order it can prove to be its own. Its orders carry a mark in their id that is made from the deployment, so the mark is the same after a restart.
+
+| Resting order | What the strategy does |
+|---|---|
+| Its own | Follows it: a fill is protected at once, and the next entry withdraws it first. With more than one it follows the newest, and the others count as the next row |
+| From this toolkit, without this deployment's mark: sent by a version before the mark existed, by an earlier deployment, or by another one on the same account | Does not follow it, does not cancel it, and sends no entry on that instrument until it is gone |
+| Any other, for example one you placed by hand | Leaves it alone, and goes on entering beside it |
+
+The second row waits because an exchange account has one position per instrument: if both the old order and a new one filled, the position would be twice the size. The id cannot say whether the deployment that sent it is still running. To end the wait, cancel the order named in the log, or let it fill. No restart is needed. On Binance the runner first asks how much of it filled.
+
+Whoever sent an order, when it fills and adds to the position, the strategy protects the whole position at once, the way its `sl_tp_mode` does (`tick` has no stop loss), and reports `unfollowed_fill`.
+
+- **Run one deployment per account and instrument.** Two of them share one position, and each start of one waits for the entry the other has resting.
+- **Before you upgrade from a version without the mark,** cancel resting entry orders at the venue, or the first start waits for them. Upgrade all deployments of an account together: one that is not upgraded makes the others wait at every start.
 
 ## Vault check
 

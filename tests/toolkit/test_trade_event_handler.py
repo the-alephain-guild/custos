@@ -20,6 +20,12 @@ requires_nautilus = pytest.mark.skipif(
 )
 
 
+def _buy():
+    from nautilus_trader.model import OrderSide
+
+    return OrderSide.BUY
+
+
 # (callback on Strategy, method on TradeEventHandler)
 _DELEGATIONS = [
     ("on_order_canceled", "handle_order_canceled"),
@@ -113,7 +119,6 @@ def test_handle_position_closed_resets_close_reject_count():
         pair="BTC-USDT",
         instrument_id="BTCUSDT.BINANCE",
         order_tracker=tracker,
-        sl_tp_submitted_for_reversal=False,
         allocated_capital=Decimal("0"),
         position_tracker=MagicMock(),
         break_even_applied=True,
@@ -126,10 +131,12 @@ def test_handle_position_closed_resets_close_reject_count():
         cache=SimpleNamespace(positions_open=lambda **_kw: [], order=lambda _oid: None),
         _risk_controller=MagicMock(),
         _capital_allocator=None,
-        _sltp_coordinator=SimpleNamespace(cancel_sl_tp_orders=lambda _c: 0),
+        _sltp_coordinator=SimpleNamespace(cancel_sl_tp_orders=lambda _c, **_kw: 0),
         on_trade_closed=MagicMock(),
+        _signal_execution_coordinator=MagicMock(),
     )
     event = SimpleNamespace(
+        entry=_buy(),
         instrument_id="BTCUSDT.BINANCE",
         ts_event=0,
         realized_pnl=SimpleNamespace(as_decimal=lambda: Decimal("0")),
@@ -141,7 +148,7 @@ def test_handle_position_closed_resets_close_reject_count():
 
 
 @requires_nautilus
-def test_position_close_preserves_partial_reversal_entry_before_new_exposure():
+def test_position_close_keeps_an_entry_that_may_still_fill():
     from decimal import Decimal
 
     from custos_toolkit.position.tracker import PositionTracker
@@ -164,8 +171,6 @@ def test_position_close_preserves_partial_reversal_entry_before_new_exposure():
         pair="BTC-USDT",
         instrument_id="BTCUSDT.BINANCE",
         order_tracker=tracker,
-        sl_tp_submitted_for_reversal=False,
-        pending_entry_is_reversal=True,
         allocated_capital=Decimal("0"),
         position_tracker=position_tracker,
         break_even_applied=False,
@@ -182,13 +187,17 @@ def test_position_close_preserves_partial_reversal_entry_before_new_exposure():
         _mode=SLTPMode.EXCHANGE,
         _get_context_from_instrument=lambda _iid: ctx,
         log=MagicMock(),
-        cache=SimpleNamespace(positions_open=lambda **_kw: [], order=lambda _oid: None),
+        cache=SimpleNamespace(
+            positions_open=lambda **_kw: [], order=lambda _oid: SimpleNamespace(is_closed=False)
+        ),
         _risk_controller=MagicMock(),
         _capital_allocator=None,
         _sltp_coordinator=SimpleNamespace(cancel_sl_tp_orders=cancel_sl_tp_orders),
         on_trade_closed=MagicMock(),
+        _signal_execution_coordinator=MagicMock(),
     )
     event = SimpleNamespace(
+        entry=_buy(),
         instrument_id="BTCUSDT.BINANCE",
         ts_event=0,
         realized_pnl=SimpleNamespace(as_decimal=lambda: Decimal("0")),
@@ -202,11 +211,10 @@ def test_position_close_preserves_partial_reversal_entry_before_new_exposure():
     assert tracker.exchange_sl_order_ids == []
     assert position_tracker.pending_signal is pending
     assert position_tracker.pending_entry_atr == Decimal("2")
-    assert ctx.pending_entry_is_reversal is False
 
 
 @requires_nautilus
-def test_position_close_keeps_new_protection_during_nonterminal_reversal_fill():
+def test_a_fill_that_crosses_over_keeps_the_new_sides_protection():
     from decimal import Decimal
 
     from custos_toolkit.position.tracker import PositionTracker
@@ -229,8 +237,6 @@ def test_position_close_keeps_new_protection_during_nonterminal_reversal_fill():
         pair="BTC-USDT",
         instrument_id="BTCUSDT.BINANCE",
         order_tracker=tracker,
-        sl_tp_submitted_for_reversal=True,
-        pending_entry_is_reversal=False,
         allocated_capital=Decimal("0"),
         position_tracker=position_tracker,
         break_even_applied=False,
@@ -238,15 +244,21 @@ def test_position_close_keeps_new_protection_during_nonterminal_reversal_fill():
     )
     cancel = MagicMock(return_value=0)
     strategy = SimpleNamespace(
+        _mode=SLTPMode.EXCHANGE,
         _get_context_from_instrument=lambda _iid: ctx,
         log=MagicMock(),
-        cache=SimpleNamespace(positions_open=lambda **_kw: [], order=lambda _oid: None),
+        cache=SimpleNamespace(
+            positions_open=lambda **_kw: [SimpleNamespace(is_long=False)],
+            order=lambda _oid: SimpleNamespace(is_closed=False),
+        ),
         _risk_controller=MagicMock(),
         _capital_allocator=None,
         _sltp_coordinator=SimpleNamespace(cancel_sl_tp_orders=cancel),
         on_trade_closed=MagicMock(),
+        _signal_execution_coordinator=MagicMock(),
     )
     event = SimpleNamespace(
+        entry=_buy(),
         instrument_id="BTCUSDT.BINANCE",
         ts_event=0,
         realized_pnl=SimpleNamespace(as_decimal=lambda: Decimal("0")),
@@ -258,7 +270,6 @@ def test_position_close_keeps_new_protection_during_nonterminal_reversal_fill():
     assert tracker.entry_order_id == "reverse-entry"
     assert tracker.exchange_sl_order_ids == ["new-short-stop"]
     assert position_tracker.pending_signal is pending
-    assert ctx.sl_tp_submitted_for_reversal is False
 
 
 # opened had no body once the retired event lane went: its whole job was publishing.

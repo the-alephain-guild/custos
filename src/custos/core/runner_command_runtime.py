@@ -32,11 +32,13 @@ from custos.artifacts.runtime import (
     StrategyArtifactRuntimeV1,
 )
 from custos.core.engine_lifecycle import (
+    UNWATCHED_AFTER_LAST_ATTEMPT,
     EngineLifecycleBlocked,
     EngineLifecycleQuarantined,
     EngineLifecycleRefused,
     EngineLifecycleSupervisor,
     EngineStopIncomplete,
+    report_left_unwatched,
 )
 from custos.core.engine_protocol import EngineNodeCapacity, EngineNodeHolder, EngineReadyReceipt
 from custos.core.log import get_logger
@@ -577,9 +579,20 @@ class RunnerCommandRuntimeCoordinator:
             max_attempts=self._policy.max_deliver,
             retry_in_seconds=retry_in,
             reason_code=failure.reason_code,
+            **self._after_last_attempt(verified, attempt),
             **_failure_detail(error, failure),
         )
         return retry_in
+
+    def _after_last_attempt(self, verified: VerifiedRunnerCommand, attempt: int) -> dict[str, Any]:
+        """When the last attempt is due, and what a start that fails then leaves behind."""
+
+        if verified.command.lifecycle_state != "running":
+            return {}
+        return {
+            "last_attempt_in_seconds": self._policy.waits_before_last(attempt),
+            "consequence": UNWATCHED_AFTER_LAST_ATTEMPT,
+        }
 
     async def _report_recovery_failure(
         self,
@@ -636,6 +649,8 @@ class RunnerCommandRuntimeCoordinator:
                 reason_code=str(error) if failure.kind is _FailureKind.QUARANTINED else None,
                 **_failure_detail(error, failure),
             )
+            if lifecycle_state == "running":
+                report_left_unwatched(_slog, verified, str(error))
             return
 
         async def commit_refusal() -> None:
@@ -672,6 +687,8 @@ class RunnerCommandRuntimeCoordinator:
             reason_code=reason_code,
             **_failure_detail(error, failure),
         )
+        if lifecycle_state == "running":
+            report_left_unwatched(_slog, verified, reason_code)
 
     async def recover(self, verified: VerifiedRunnerCommand) -> EngineReadyReceipt | None:
         """Restore one durable command without an inbound ACK boundary.

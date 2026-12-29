@@ -53,6 +53,18 @@ Before upgrading the runner image or its engine, republish every live strategy a
 
 `risk.trade.sl_tp_mode` decides how a position is protected. In `exchange` and `hybrid` the toolkit rests a stop at the exchange that it prices from the configuration, in `native_trailing` the exchange trails it, and in `tick` there is no stop loss. In `strategy` your strategy sets the prices itself; see [strategy-priced stops](/toolkit/strategy-priced-stops).
 
+## Reversing a position
+
+When a strategy signals an entry against its open position, the toolkit closes that position with a reduce-only market order and sends the entry as soon as the close has filled, without waiting for the next bar or another signal. The stop of the old position rests until the position is closed.
+
+- **A reversal is two orders,** also when `order_type` is `limit`: the close always trades at the market and pays the taker fee.
+- **The entry is sent only when nothing is left to close.** It is dropped when the close fills in part or is refused, and it waits while the exchange has not answered the close.
+- **The signal is good for 30 seconds from when it was acted on,** or until its own `max_lag` runs out, if that is sooner. A market order normally fills within a second. After 30 seconds without an answer the runner no longer counts on an order, and the price behind the signal is gone.
+- **The account can stay flat.** Risk limits, filters and a hold on new orders are checked again after the close. What is known to refuse the entry beforehand leaves the old position and its stop alone.
+- **After a restart** nothing is opened on a signal from before it.
+
+A backtest runs the same code. Results change for a strategy that reversed directly with limit entries. In our tests with market entries on the simulated exchange, the position and the balance were the same as with one order. A strategy that exits first and enters later is not affected, and `sl_tp_mode: strategy` still refuses such an entry.
+
 ## Development checks
 
 `make toolkit-typecheck` checks the base and Nautilus packages. Run the relevant contract tests when changing strategy integration, and use matching toolkit package versions.

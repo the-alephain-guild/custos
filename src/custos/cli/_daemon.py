@@ -24,7 +24,7 @@ from collections.abc import Collection, Mapping
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from typing import Any, Final, Protocol
+from typing import TYPE_CHECKING, Any, Final, Protocol
 from uuid import UUID
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -135,6 +135,9 @@ from custos.core.venue_proxy import (
     venue_proxy_from_environment,
 )
 from custos.engines.nautilus.runtime_loader import NautilusRuntimeEntryPointLoaderV1
+
+if TYPE_CHECKING:
+    from custos.engines.nautilus.binance_account_uid import BinanceAccountUids
 
 log = logging.getLogger("custos")
 # New code logs through structlog: this module's stdlib logger is configured with
@@ -404,6 +407,7 @@ def _build_host(
     ledger_credential_resolver=None,
     papertrade_stop_credential_resolver=None,
     venue_proxy: VenueProxy | None | object = _PROXY_FROM_ENVIRONMENT,
+    venue_account_uids: BinanceAccountUids | None = None,
 ) -> RunnerExecutionHost:
     """Pick the execution engine host from the clean-break ``--engine`` enum.
 
@@ -449,6 +453,7 @@ def _build_host(
             ledger_credential_resolver=ledger_credential_resolver,
             papertrade_stop_credential_resolver=papertrade_stop_credential_resolver,
             venue_proxy=venue_proxy,
+            venue_account_uids=venue_account_uids,
             source_inbox_path=(
                 args.source_runner_options.inbox_path
                 if getattr(args, "source_runner_options", None) is not None
@@ -525,6 +530,16 @@ def _venue_credential_restrictions(
     return binance_credential_restrictions_check(proxy=venue_proxy)
 
 
+def _venue_account_uids(engine: str, venue_proxy: VenueProxy | None) -> BinanceAccountUids | None:
+    """The accounts this process reads, shared by the start check and the engine host."""
+
+    if engine != "nautilus":
+        return None
+    from custos.engines.nautilus.binance_account_uid import BinanceAccountUids
+
+    return BinanceAccountUids(proxy=venue_proxy)
+
+
 def _build_engine_lifecycle(
     *,
     engine: str,
@@ -532,6 +547,7 @@ def _build_engine_lifecycle(
     state_store: object,
     live_enabled: bool,
     venue_proxy: VenueProxy | None,
+    venue_account_uids: BinanceAccountUids | None = None,
 ) -> EngineLifecycleSupervisor:
     return EngineLifecycleSupervisor(
         engine=host,
@@ -539,6 +555,9 @@ def _build_engine_lifecycle(
         artifact_capability=ArtifactRuntimeCapabilityV1.production_ready(),
         config=EngineLifecycleConfig(live_execution_enabled=live_enabled),
         venue_credential_restrictions=_venue_credential_restrictions(engine, venue_proxy),
+        venue_account_identity=(
+            venue_account_uids.require if venue_account_uids is not None else None
+        ),
     )
 
 
@@ -561,13 +580,21 @@ def _compose_host_and_lifecycle(
     engine = getattr(args, "engine", "nautilus")
     live_enabled = runtime_admission is not None
     venue_proxy = _daemon_venue_proxy(environ, engine=engine, live_enabled=live_enabled)
-    host = _build_host(args, state_store=state_store, venue_proxy=venue_proxy, **host_options)
+    venue_account_uids = _venue_account_uids(engine, venue_proxy)
+    host = _build_host(
+        args,
+        state_store=state_store,
+        venue_proxy=venue_proxy,
+        venue_account_uids=venue_account_uids,
+        **host_options,
+    )
     lifecycle = _build_engine_lifecycle(
         engine=engine,
         host=host,
         state_store=state_store,
         live_enabled=live_enabled,
         venue_proxy=venue_proxy,
+        venue_account_uids=venue_account_uids,
     )
     return host, lifecycle
 

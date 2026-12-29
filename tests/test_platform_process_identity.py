@@ -286,3 +286,62 @@ async def test_identity_does_not_accept_mutable_aliases_or_byte_buffers(tmp_path
         replace(account, adapter_binding=bytearray(account.adapter_binding))
     with pytest.raises(PlatformFenceError):
         replace(account.context, _spec_bytes=bytearray(account.context._spec_bytes))
+
+
+@pytest.mark.parametrize("mode", ["testnet", "live"])
+async def test_spot_and_perpetual_of_one_binance_account_exclude_each_other(tmp_path, mode):
+    """One UID is one account whatever is traded in it, and two credentials do not split it."""
+
+    pytest.importorskip("nautilus_trader")
+    from custos.core.platform_process_fence import PlatformProcessRegistry
+    from custos.engines.nautilus.platform_account_identity import resolve_platform_account_identity
+    from custos.engines.nautilus.venue_binance import (
+        build_exec_client_config_live,
+        build_exec_client_config_testnet,
+    )
+    from tests.integration.platform_process_fence_worker import signed_process_store
+
+    async def deployment(name, connector, uid):
+        store, verified = await signed_process_store(
+            tmp_path / f"{name}.sqlite3",
+            {
+                "trading_mode": mode,
+                "connector": connector,
+                "scope_id": str(uuid4()),
+                "runner_id": str(uuid4()),
+                "instance_id": str(uuid4()),
+                "venue": {"binance_uid": uid},
+                "promotion_id": str(uuid4()),
+            },
+        )
+        context = store.platform_process_snapshot(
+            EngineLifecycleAuthority.from_verified_command(verified)
+        ).context
+        credential = {"api_key": "key", "api_secret": "secret", "key_type": "HMAC"}
+        build = {
+            "testnet": build_exec_client_config_testnet,
+            "live": build_exec_client_config_live,
+        }[mode]
+        config = build(context.spec, credential)
+        return store, resolve_platform_account_identity(context, config)
+
+    spot_store, spot = await deployment("spot", "binance", "34567890")
+    perpetual_store, perpetual = await deployment("perpetual", "binance_perpetual", "34567890")
+    other_store, other = await deployment("other", "binance_perpetual", "34567891")
+
+    def account(aliases):
+        return [alias for alias in aliases.aliases if alias.kind == "venue_binance_uid"]
+
+    assert [alias.value for alias in account(spot)] == ["binance:34567890"]
+    assert account(perpetual) == account(spot) != account(other)
+
+    registry = PlatformProcessRegistry.initialize(tmp_path / "authority", host_scope_id=uuid4())
+    for store in (spot_store, perpetual_store, other_store):
+        registry.register_store(store)
+    held = registry.claim_closed(spot_store, spot)
+    with pytest.raises(PlatformFenceError, match="platform_account_occupied"):
+        registry.claim_closed(perpetual_store, perpetual)
+    registry.claim_closed(other_store, other).close()
+    held.close()
+    registry.claim_closed(perpetual_store, perpetual).close()
+    registry.close()

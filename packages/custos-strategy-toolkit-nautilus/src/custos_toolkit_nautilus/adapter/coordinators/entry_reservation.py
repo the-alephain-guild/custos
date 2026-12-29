@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 from nautilus_trader.common import LogColor
 
 if TYPE_CHECKING:
+    from custos_toolkit_nautilus.adapter.runtime_types import Order
     from custos_toolkit_nautilus.adapter.pair_context import PairContext
     from custos_toolkit_nautilus.adapter.trading_strategy import NautilusTradingStrategy
 
@@ -51,3 +52,28 @@ def release_unfilled_entry(strategy: NautilusTradingStrategy, ctx: PairContext) 
     if ctx.position_tracker.entry_count > 0:
         ctx.position_tracker.reset()
         ctx.allocated_capital = Decimal("0")
+
+
+def clear_settled_orders(strategy: NautilusTradingStrategy, ctx: PairContext) -> None:
+    """Forget the tracked orders after they were cancelled together -- but not an entry the
+    venue has not finished with: it may fill before its cancel arrives, and a fill without
+    an owner gets no protection. Its own last event settles it."""
+    tracker = ctx.order_tracker
+    entry_id = tracker.entry_order_id
+    entry = None if entry_id is None else strategy.cache.order(entry_id)
+    if entry is None or entry.is_closed:
+        tracker.clear()
+    else:
+        tracker.clear_protection_orders()
+
+
+def unowned_entry_orders(strategy: NautilusTradingStrategy, ctx: PairContext) -> list[Order]:
+    """The entry orders found at the start that nothing here follows and that can still fill."""
+    live = []
+    for order_id in tuple(ctx.unowned_entry_order_ids):
+        order = strategy.cache.order(order_id)
+        if order is None or order.is_closed:
+            ctx.unowned_entry_order_ids.discard(order_id)
+        else:
+            live.append(order)
+    return live

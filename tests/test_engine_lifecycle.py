@@ -1001,7 +1001,11 @@ def _restriction_supervisor(
     check: object = _NOT_COMPOSED,
     *,
     sleeps: list[float] | None = None,
+    identity: object = None,
 ) -> EngineLifecycleSupervisor:
+    async def same_account(_spec, _credential) -> None:
+        return None
+
     async def no_sleep(delay: float) -> None:
         if sleeps is not None:
             sleeps.append(delay)
@@ -1020,6 +1024,7 @@ def _restriction_supervisor(
         ),
         sleep=no_sleep,
         clock_ns=lambda: 10,
+        venue_account_identity=None if identity is _NOT_COMPOSED else identity or same_account,
         **composed,
     )
 
@@ -1272,6 +1277,73 @@ async def test_a_testnet_start_is_marked_not_read_and_proceeds(composed: bool) -
         "binance_demo_has_no_sapi" if composed else "venue_credential_check_not_composed"
     )
     assert not [e for e in events if e["event"] == "venue_credential_restrictions_verified"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["testnet", "live"])
+@pytest.mark.parametrize("final", [True, False])
+async def test_an_account_that_differs_or_cannot_be_read_starts_no_engine(
+    mode: str, final: bool
+) -> None:
+    from structlog.testing import capture_logs
+
+    from custos.core.engine_lifecycle import (
+        EngineLifecycleCredentialRejected,
+        EngineLifecycleCredentialUnavailable,
+        VenueCredentialRestrictionsError,
+    )
+
+    async def refused(_spec, _credential) -> None:
+        raise VenueCredentialRestrictionsError("binance_account_uid_unread", violation=final)
+
+    verified = _verified(mode=mode)
+    engine = _RealVenueEngine([_ready(verified)])
+    supervisor = _restriction_supervisor(
+        _Store(), engine, _RestrictionCheck(_restrictions("verified")), identity=refused
+    )
+    with (
+        capture_logs() as events,
+        pytest.raises(
+            EngineLifecycleCredentialRejected if final else EngineLifecycleCredentialUnavailable
+        ),
+    ):
+        await supervisor.apply(
+            delivery_id="start",
+            verified=verified,
+            runtime_spec={**_LIVE_PERPETUAL_SPEC, "trading_mode": mode},
+            credential=_SCOPED_CREDENTIAL,
+            artifact=_Artifact(),
+        )
+    assert engine.events == []
+    # The first unread account is already an alert, not only the last attempt.
+    (logged,) = [e for e in events if e["event"].startswith("venue_account_identity_")]
+    assert (logged["log_level"], logged["final"]) == ("error", final)
+
+
+@pytest.mark.asyncio
+async def test_a_binance_start_without_an_account_check_is_refused_and_another_venue_is_not() -> (
+    None
+):
+    from custos.core.engine_lifecycle import EngineLifecycleCredentialRejected
+
+    verified = _verified(mode="testnet")
+    check = _RestrictionCheck(_restrictions("not_applicable"))
+    for connector, starts in (("binance", False), ("sodex_perpetual", True)):
+        engine = _RealVenueEngine([_ready(verified)])
+        supervisor = _restriction_supervisor(_Store(), engine, check, identity=_NOT_COMPOSED)
+        application = supervisor.apply(
+            delivery_id="start",
+            verified=verified,
+            runtime_spec={"trading_mode": "testnet", "connector": connector},
+            credential=_SCOPED_CREDENTIAL,
+            artifact=_Artifact(),
+        )
+        if starts:
+            await application
+        else:
+            with pytest.raises(EngineLifecycleCredentialRejected):
+                await application
+        assert bool(engine.events) is starts
 
 
 @pytest.mark.asyncio
@@ -1568,6 +1640,8 @@ async def test_a_crash_restart_whose_reading_fails_backs_off_like_a_delivery_and
 async def test_a_crash_restart_whose_reading_keeps_failing_is_quarantined_after_the_attempts() -> (
     None
 ):
+    from structlog.testing import capture_logs
+
     from custos.core.engine_lifecycle import VenueCredentialRestrictionsError
 
     verified = _verified(mode="live")
@@ -1578,7 +1652,7 @@ async def test_a_crash_restart_whose_reading_keeps_failing_is_quarantined_after_
     )
     sleeps: list[float] = []
 
-    with pytest.raises(EngineLifecycleQuarantined):
+    with capture_logs() as logs, pytest.raises(EngineLifecycleQuarantined):
         await _restriction_supervisor(store, engine, check, sleeps=sleeps).supervise_once(
             delivery_id="live-crash",
             verified=verified,
@@ -1587,6 +1661,14 @@ async def test_a_crash_restart_whose_reading_keeps_failing_is_quarantined_after_
             artifact=_Artifact(),
         )
 
+    retries = [e for e in logs if e["event"] == "engine_restart_credential_reading_retry_scheduled"]
+    assert [e["last_attempt_in_seconds"] for e in retries] == [220.0, 210.0, 180.0, 120.0]
+    assert all("nothing on this runner watches" in e["consequence"] for e in retries)
+    (given_up,) = [e for e in logs if e["event"] == "deployment_given_up_positions_unwatched"]
+    assert (given_up["log_level"], given_up["reason_code"]) == (
+        "error",
+        "venue_credential_unavailable:binance_unreachable",
+    )
     assert len(check.calls) == 5
     assert sleeps == [_ENGINE_RESTART_BACKOFF, *_DELIVERY_BACKOFF]
     assert store.events.count("restart") == 1
@@ -1912,3 +1994,89 @@ async def test_a_crash_restart_whose_cleanup_cannot_stop_the_node_ends_supervisi
     assert ended["log_level"] == "error"
     assert ended["reason_code"] == reason
     assert "host cleanup detail" not in str(logs)
+
+
+class _FirstEquityEngine(_RealVenueEngine):
+    """A venue whose start is recorded together with its first equity."""
+
+    def __init__(self, receipts, equities) -> None:
+        super().__init__(receipts)
+        self.equities = list(equities)
+
+    def requires_start_equity(self, runtime_spec) -> bool:
+        return runtime_spec["connector"] == "binance_perpetual"
+
+    async def observe_start_equity(self, authority):
+        self.events.append("observe_equity")
+        equity = self.equities.pop(0)
+        if isinstance(equity, Exception):
+            raise equity
+        return equity
+
+
+@dataclass
+class _HoldingStore(_Store):
+    committed: list[object] = field(default_factory=list)
+
+    def hold_start_facts(self, verified) -> None:
+        self.events.append("hold")
+
+    async def commit_applied_and_enqueue_lifecycle(self, **kwargs):
+        self.committed.append(kwargs.get("start_equity"))
+        await super().commit_applied_and_enqueue_lifecycle(**kwargs)
+
+
+async def _start_live(store, engine, verified):
+    return await _restriction_supervisor(
+        store, engine, _RestrictionCheck(_restrictions("verified"))
+    ).apply(
+        delivery_id="live",
+        verified=verified,
+        runtime_spec=_LIVE_PERPETUAL_SPEC,
+        credential=_SCOPED_CREDENTIAL,
+        artifact=_Artifact(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_first_start_holds_its_facts_and_is_recorded_with_its_equity() -> None:
+    verified = _verified(mode="live")
+    store = _HoldingStore()
+    engine = _FirstEquityEngine(
+        [_ready(verified), _ready(verified)], [RuntimeError("no equity yet"), "equity"]
+    )
+    await _start_live(store, engine, verified)
+    # An engine that is ready but has no equity is a failed attempt like any other.
+    assert engine.events == [
+        "deploy",
+        "wait_ready",
+        "observe_equity",
+        "stop",
+        "deploy",
+        "wait_ready",
+        "observe_equity",
+    ]
+    assert store.events == ["load_state", "hold", "lease", "restart", "lease", "commit_ready"]
+    assert store.committed == ["equity"]
+
+
+@pytest.mark.asyncio
+async def test_a_start_that_never_observes_an_equity_is_refused() -> None:
+    verified = _verified(mode="live")
+    store = _HoldingStore()
+    engine = _FirstEquityEngine([_ready(verified)] * 3, [RuntimeError("no equity")] * 3)
+    with pytest.raises(EngineLifecycleQuarantined):
+        await _start_live(store, engine, verified)
+    assert store.terminal == [("retry_exhausted", "engine_start_failed")]
+    assert engine.events[-1] == "stop"
+
+
+@pytest.mark.asyncio
+async def test_a_recorded_start_recovers_without_holding_its_facts() -> None:
+    verified = _verified(mode="live")
+    store = _HoldingStore(state=_ready_state(verified))
+    engine = _FirstEquityEngine([TimeoutError(), _ready(verified)], [])
+    await _start_live(store, engine, verified)
+    assert "hold" not in store.events
+    assert "observe_equity" not in engine.events
+    assert store.events[-1] == "commit_recovered_ready"

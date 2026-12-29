@@ -19,6 +19,10 @@ import pytest
 from structlog.testing import capture_logs
 
 from custos.artifacts.release_resolver import StrategyReleaseResolutionUnavailable
+from custos.core.engine_lifecycle import (
+    EngineLifecycleCredentialRejected,
+    EngineLifecycleQuarantined,
+)
 from custos.core.runner_command_intake import CommandDeliveryPolicy
 from custos.core.runner_command_runtime import (
     RunnerCommandRuntimeCoordinator,
@@ -105,6 +109,22 @@ def _recovery_logs(logs: list[dict]) -> list[dict]:
     return [log for log in logs if log["event"].startswith("durable_command_recover")]
 
 
+def _given_up(logs: list[dict]) -> list[dict]:
+    return [log for log in logs if log["event"] == "deployment_given_up_positions_unwatched"]
+
+
+def test_the_last_attempt_is_due_after_the_waits_that_remain() -> None:
+    policy = CommandDeliveryPolicy()
+
+    assert [policy.waits_before_last(attempt) for attempt in range(1, 6)] == [
+        220.0,
+        210.0,
+        180.0,
+        120.0,
+        0,
+    ]
+
+
 @pytest.mark.asyncio
 async def test_a_recovery_whose_dependency_is_briefly_unavailable_starts_on_a_retry() -> None:
     events: list[str] = []
@@ -129,11 +149,48 @@ async def test_a_recovery_whose_dependency_is_briefly_unavailable_starts_on_a_re
     assert retry["max_attempts"] == 3
     assert retry["retry_in_seconds"] == 0.01
     assert retry["reason_code"] == REASON
+    # An operator reads from the first failure when the runner gives up, and what then.
+    assert retry["last_attempt_in_seconds"] == 0.02
+    assert "nothing on this runner watches any position or order" in retry["consequence"]
     # The cause has to be readable from the log: the type alone did not say
     # which dependency failed or how.
     assert retry["error_type"] == "StrategyReleaseResolutionUnavailable"
     assert retry["error_message"] == "authenticated OCI registry blob request failed"
     assert retry["error_cause_types"] == ["URLError"]
+    assert _given_up(logs) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("quarantined", [True, False])
+async def test_a_recovery_refused_for_good_says_at_once_that_nothing_watches(
+    quarantined: bool,
+) -> None:
+    """A Binance deployment that names no account meets this on its first start."""
+
+    code = "binance_account_uid_unspecified"
+
+    class _Refusing(_Lifecycle):
+        async def apply(self, **_kwargs):
+            raise (
+                EngineLifecycleQuarantined(code)
+                if quarantined
+                else EngineLifecycleCredentialRejected(code)
+            )
+
+    events: list[str] = []
+    subject = _subject(
+        events,
+        _FlakyResolver(events, failures=0),
+        policy=_policy(attempts=3, backoff=60.0),
+        lifecycle=_Refusing(events),
+    )
+
+    with capture_logs() as logs:
+        subject.schedule_recovery(VERIFIED)
+        await asyncio.wait_for(subject.recoveries_settled(), timeout=5)
+
+    (given_up,) = _given_up(logs)
+    assert given_up["reason_code"] == (code if quarantined else f"venue_credential_rejected:{code}")
 
 
 @pytest.mark.asyncio
@@ -172,6 +229,10 @@ async def test_a_recovery_whose_dependency_stays_unavailable_is_refused_and_repo
         ("durable_command_recovery_retry_scheduled", REASON),
         ("durable_command_recovery_refused", reason_code),
     ]
+    (given_up,) = _given_up(logs)
+    assert (given_up["log_level"], given_up["reason_code"]) == ("error", reason_code)
+    assert given_up["deployment_instance_id"] == str(verified.command.deployment_instance_id)
+    assert "check the venue now" in given_up["action"]
     state = await store.load_engine_lifecycle_state(verified)
     assert state.desired_status == "quarantined"
     assert state.quarantine_reason == reason_code

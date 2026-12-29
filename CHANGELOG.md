@@ -41,6 +41,14 @@ become stricter for every strategy. Read these before upgrading:
 
 ### Added
 
+- **A new testnet or live deployment on `binance_perpetual` can prove its account before it
+  opens a position.** The runner reads the whole USDⓈ-M account twice around one exchange
+  clock reading and reports it in the opening inventory, for the control plane to decide on.
+  The account must be in one-way and single-asset mode, hold USDT only and have no position
+  and no order. After a restart the runner reads it again to show that it is still the same
+  account; a position is allowed then. The RunnerFact batch contract moves to revision 11
+  and the opening release command to revision 3 for it. This was tested against simulated
+  answers, not yet against a real account. Binance spot has no such reading.
 - **Contracts for admitting a runtime image to live, not used by the runner yet.**
   Five documents under `docs/gateway-contract/v1/`: the candidate declaration and
   the revocation list, both at version 1, and version 2 of the two runtime
@@ -151,8 +159,8 @@ become stricter for every strategy. Read these before upgrading:
     with a margin account in one-way mode, in a backtest and on testnet. On live a
     request to move a resting stop is refused, and the stop stays where it was
     first placed.** The testnet entry was measured on 2026-12-22 on Binance's USD-M
-    futures demo exchange, which takes the same API key as the testnet and shows
-    the same account; nothing has been measured on the production exchange yet. On
+    futures demo exchange, where testnet deployments trade; nothing has been
+    measured on the production exchange yet. On
     testnet a move also needs the runner's state root, so the offline lane refuses
     it too.
   - A backtest has to declare itself with `declare_run_environment` before it
@@ -180,6 +188,51 @@ become stricter for every strategy. Read these before upgrading:
 
 ### Changed
 
+- **Breaking: a reversal is two orders.** When a toolkit strategy signals an entry against its
+  open position, that position is closed first with a reduce-only market order, and the entry
+  goes out as soon as the close has filled, not at the next bar. One order used to do both. When
+  the old stop fired before it, the order opened the old position's size on top of its own.
+  The old stop was also cancelled before the order was sent, so a refused reversal left the
+  old position without a stop, and a resting limit reversal did for up to one bar. Now the old
+  stop rests until the position is closed. Every release from 0.3.0 to 0.8.0 is affected. What
+  to expect:
+  - With `order_type: limit`, which is the default, the close trades at the market and pays the
+    taker fee. Backtests of strategies that reverse directly with limit entries change.
+  - If the entry is refused after the close, by a risk limit or a hold on new orders, the
+    account stays flat. A close that fills in part or takes longer than 30 seconds drops the
+    entry too.
+  - Strategies that exit first and enter on a later signal are not affected, and
+    `sl_tp_mode: strategy` refuses such an entry as before. See
+    [the strategy toolkit](https://custos.alephain.com/toolkit/overview).
+- **Breaking: a signed testnet or live deployment on Binance names its account.** Set
+  `nautilus_config.venue.binance_uid` to the account's UID, as a decimal string; for a
+  sub-account, its own UID. Before the engine starts, the runner asks Binance which account
+  the key belongs to and refuses the deployment when it is another one. A deployment without
+  the UID, or one whose account cannot be read, does not start. Sandbox and the offline lane
+  are not affected. **Before you upgrade, close the positions of every Binance deployment that
+  names no UID and stop it.** The upgraded runner refuses it for good, and a position it still
+  has is then watched by nothing. See
+  [the Binance connector](https://custos.alephain.com/engines/binance) and
+  [upgrade paths](https://custos.alephain.com/release-governance/upgrade-paths).
+- **The log says when a deployment is given up.** A start after a restart or a crash that keeps
+  failing is tried for about four minutes. Each retry now says when the last attempt is due and
+  that nothing watches the deployment's positions after it. The end is an error of its own,
+  `deployment_given_up_positions_unwatched`.
+- **A Binance deployment reports its first equity together with its start.** The two are
+  committed at once, so a deployment is never shown as started without an equity.
+- **Breaking: on Binance, `testnet` trades on Binance Demo Trading.** Orders, prices,
+  account events and the runner's account reads all go to the Demo hosts, for spot
+  and futures. Until now futures orders and prices went to the older futures testnet
+  while the runner checked them against the Demo account, and spot used the spot
+  testnet. A spot deployment needs a new API key, made on the Demo Trading site: a
+  spot testnet key is not valid there.
+- **Binance orders go out over REST on testnet and live.** The adapter's WebSocket
+  order channel is off. On futures it has no Demo host and would send Demo orders to
+  the older testnet; live uses the same path, so that a testnet run exercises the
+  path live orders take.
+- **Spot prices on testnet come from the JSON stream.** The adapter's default spot
+  stream has a single host, the production one, and needs an Ed25519 key. Live keeps
+  that default.
 - **Breaking: the state root is checked before a strategy starts on testnet or
   live.** This holds for every strategy built on the new toolkit, whatever its stop
   mode. Each level of
@@ -520,6 +573,54 @@ become stricter for every strategy. Read these before upgrading:
 
 ### Fixed
 
+- **An entry is not sent a second time while the exchange has not answered the first.**
+  A strategy built on the toolkit that entered while flat sent the same entry again on
+  every signal until the exchange answered: two orders when the answer came after one
+  further bar, four after three. The runner's total limit was all that ended it, and not
+  reliably: after about 25 seconds without an answer the engine assumes that an order was
+  rejected, which gives its room in the limit back whatever the exchange did with it. The
+  first fill was then not recognised, and depending on the stop mode its stop came at the
+  next bar or, in `tick`, never. The strategy now waits for the answer, and the runner
+  holds new orders back when the engine assumes one (see below). Every release from 0.3.0
+  to 0.8.0 is affected. Until the upgrade, watch for an entry the exchange has not
+  answered, and stop the strategy and check its orders at the exchange when there is one.
+- **A Binance perpetual starts only at the leverage it was deployed with.** When Binance
+  refuses the leverage the engine sets, the engine logs a warning and goes on, and the
+  account keeps the leverage it had. The runner now reads the leverage of every pair back
+  after the engine has connected and before the strategy starts, on testnet and live, in
+  both lanes. Another leverage ends the start with `leverage_mismatch` before any order,
+  and a signed deployment is quarantined. A leverage that cannot be read ends it with
+  `leverage_unread`, and the start is tried again within the restart limit. Both are
+  reported as a signed runtime log of the component `custos.leverage`. This was tested
+  against a simulated exchange, not yet against Binance.
+- **An entry keeps its protection when the stop fires before the exchange answers it.**
+  An add that was unanswered while the stop closed the position used to fill without a
+  stop. The same held for an entry still resting when a tick exit or a refused close
+  cleared the strategy's orders.
+- **A start follows the entry an earlier run left resting, if it is its own.** Entry orders
+  now carry a mark in their id that is made from the deployment; the id is a lowercase UUID
+  as before. A marked one is followed: its fill is protected as it happens, and the next
+  entry withdraws it first. One in the toolkit's form without the mark, from an earlier
+  version or another deployment, is not followed and not cancelled, and the strategy sends
+  no entry on that instrument until it is gone (`unowned_at_start`). Any other order, such as
+  one placed by hand, is left alone. **Before upgrading,** cancel resting entry orders at the
+  exchange, and upgrade all deployments of an account together.
+- **An order the strategy does not follow no longer adds to its position unprotected.** When
+  one fills, the whole position is protected at once instead of at the next bar, and the
+  runner reports `unfollowed_fill`.
+- **On a cash account a flat strategy no longer cancels a sale placed by hand.** The sweep of
+  leftover orders took it for its own stop.
+- **On a cash account the move to break-even waits while new orders are held back.** The old
+  stop was cancelled first, and the new one could then be refused. The move is made once the
+  hold ends.
+- **A refused cancel of the strategy's own entry is sent again.** The runner retries it as
+  containment does, after 2, 4, 8, 16 and 32 seconds. When it gives up, when an order has
+  no answer for 30 seconds, or when the engine assumed an outcome, the runner refuses every
+  order that adds exposure with `custos_runner_new_exposure_held`, writes
+  `order_needs_attention` to the signed runtime log at ERROR and reports `degraded` in the
+  heartbeat. Exits, stops and cancels still go out. On Binance the runner asks the exchange
+  what became of an order whose outcome the engine assumed. See
+  [troubleshooting](https://custos.alephain.com/operator-guide/troubleshooting).
 - **A strategy hears that a `flatten` stop was given up.** The stop cancels the
   protective orders before it closes, and one that timed out or failed left the strategy
   as one that is being flattened. A strategy in a stop mode that rests stops at the

@@ -15,6 +15,7 @@ from custos.core.platform_process_identity import (
     canonical_platform_bytes,
     papertrade_opening_account,
     signed_account_aliases,
+    specified_binance_uid,
 )
 from custos.core.runner_fact import RunnerStateStore
 from custos.core.runtime_authority import RuntimeAuthorityError
@@ -82,6 +83,30 @@ def resolve_platform_account_identity(
             "venue": str(exec_config.venue),
             "account_id": str(exec_config.account_id),
             "account_type": str(exec_config.account_type),
+        }
+    elif connector in {"binance", "binance_perpetual"}:
+        from nautilus_trader.adapters.binance import (
+            BinanceEnvironment,
+            BinanceExecutionClientConfig,
+            BinanceProductType,
+        )
+
+        testnet = context.authority.trading_mode == "testnet"
+        perpetual = connector == "binance_perpetual"
+        # The engine's configuration names no account; the start check read it.
+        if (
+            not isinstance(exec_config, BinanceExecutionClientConfig)
+            or exec_config.environment
+            != (BinanceEnvironment.DEMO if testnet else BinanceEnvironment.LIVE)
+            or exec_config.product_type
+            != (BinanceProductType.USD_M if perpetual else BinanceProductType.SPOT)
+        ):
+            raise PlatformFenceError("platform_adapter_identity_differs")
+        binding = {
+            "connector": connector,
+            "network": "testnet" if testnet else "mainnet",
+            "product": "usdm" if perpetual else "spot",
+            "account_uid": specified_binance_uid(spec),
         }
     else:
         from nautilus_trader.adapters.sodex import Market, Network, SodexExecClientConfig

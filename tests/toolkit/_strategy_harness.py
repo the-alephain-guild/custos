@@ -11,6 +11,7 @@ from __future__ import annotations
 from decimal import Decimal
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock
+from uuid import uuid4
 
 from custos_toolkit.position.tracker import PositionTracker
 from custos_toolkit.risk.orders import OrderPriceCalculator
@@ -114,6 +115,8 @@ class Harness:
             bar=lambda _: self.bars[0] if self.bars else None,
         )
         self.order_factory = NS(
+            trader_id="CUSTOS-harness",
+            generate_client_order_id=lambda: uuid4().hex,
             market=lambda **kw: self.order(OrderType.MARKET, **kw),
             stop_market=lambda **kw: self.order(OrderType.STOP_MARKET, **kw),
             limit=lambda **kw: self.order(OrderType.LIMIT, **kw),
@@ -123,6 +126,7 @@ class Harness:
         self._mode = mode
         # What the runner's prepare_shutdown declared, if anything.
         self._shutdown_position_policy: str | None = None
+        self.new_exposure_held = False
         self._order_signal_map: dict[str, str] = {}
         self._capital_allocator = None
         self._risk_controller = MagicMock()
@@ -150,10 +154,12 @@ class Harness:
             indicators={"atr": NS(initialized=True, value=Decimal("2"))},
             allocated_capital=Decimal("0"),
             active_signal_id=None,
-            pending_entry_is_reversal=False,
-            sl_tp_submitted_for_reversal=False,
+            entry_after_close=None,
             break_even_applied=False,
+            break_even_due=False,
+            unfollowed_fills=[],
             stale_cancel_attempts={},
+            unowned_entry_order_ids=set(),
             exchange_sl_rebuild_deadline_ns=0,
             native_trailing_rebuild_deadline_ns=0,
             spot_reserved_remainder=None,
@@ -170,9 +176,13 @@ class Harness:
         self.ctx.tp_submitter = TakeProfitSubmitter(
             self.order_factory, self.cache, self.log, self._order_calculator
         )
-        from custos_toolkit_nautilus.adapter.coordinators import SLTPCoordinator
+        from custos_toolkit_nautilus.adapter.coordinators import (
+            SignalExecutionCoordinator,
+            SLTPCoordinator,
+        )
 
         self._sltp_coordinator = SLTPCoordinator(self)
+        self._signal_execution_coordinator = SignalExecutionCoordinator(self)
         self._pair_context_coordinator = PairContextCoordinator(self)
         # Inactive until a test opens it on a directory: nothing is written.
         self._checkpoint = CheckpointKeeper(self)
@@ -205,11 +215,13 @@ class Harness:
             side=kw["order_side"],
             is_reduce_only=kw.get("reduce_only", False),
             is_open=True,
+            is_inflight=False,
             is_closed=False,
             is_pending_cancel=False,
             is_pending_update=False,
             is_quote_quantity=False,
             leaves_qty=kw["quantity"],
+            filled_qty=Decimal("0"),
             ts_init=0,
             trigger_price=kw.get("trigger_price"),
             price=kw.get("price"),

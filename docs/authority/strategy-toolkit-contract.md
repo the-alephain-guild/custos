@@ -141,8 +141,9 @@ trailing, no break-even and no exit on ticks.
 | `risk.trade.take_profit` | Not used |
 | the rest of `risk.trade.stop_loss` | Not used for a stop. `size_type: fixed_risk` still sizes an entry from it, and not from the price the strategy gives its stop |
 
-One order never reverses a position in this mode. An entry on the other side is refused
-while a position is open; the strategy exits first.
+An entry on the other side is refused in this mode while a position is open; the strategy
+exits first. In every other mode the toolkit closes the position with a reduce-only market
+order and sends the entry when that close has filled. One order never does both.
 
 ### Slots
 
@@ -190,8 +191,8 @@ registered in the toolkit, by connector, account kind, position mode and run env
 
 **`binance_perpetual` with a margin account in one-way mode is registered in two run
 environments today:** the backtest with reduce-only enforced, and testnet. The testnet entry
-rests on a measurement against Binance's USD-M futures demo venue, which accepts the same
-API key as the testnet and reports the same account state. **Live is not registered**,
+rests on a measurement against Binance's USD-M futures demo venue, over REST, which is where
+and how Custos's testnet mode trades. **Live is not registered**,
 because nothing has been measured against the production venue. Everywhere else, live
 included, a request that would move a resting stop is refused with
 `replacing a resting stop is not available on this venue`, and the stop stays at the price
