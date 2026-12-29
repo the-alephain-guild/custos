@@ -5,18 +5,23 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import sqlite3
 from dataclasses import replace
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
-from uuid import uuid4
+from unittest.mock import AsyncMock, Mock
+from uuid import UUID, uuid4
 
 import pytest
 
 pytest.importorskip("nautilus_trader")
 
+from nautilus_trader.model import ClientOrderId
+
+from custos.core import reduce_only
 from custos.core.engine_protocol import EngineLifecycleAuthority
 from custos.core.platform_process_fence import PlatformProcessRegistry
+from custos.core.runner_control import ControlRefused
 from custos.core.runner_fact import (
     RunnerFactContractError,
     RunnerFactEmitter,
@@ -26,7 +31,10 @@ from custos.core.runner_fact import (
     runner_fact_capability_shape,
 )
 from custos.core.runner_fact_producer import (
+    CONTINUITY_TIMEOUT_SECS,
+    RunnerFactEventBridge,
     RunnerFactProductionLoop,
+    continue_taken_over_release,
     observe_pending_opening_release,
 )
 from custos.engines.nautilus import host as host_module
@@ -34,7 +42,7 @@ from custos.engines.nautilus.binance_account_uid import BinanceAccountUids
 from custos.engines.nautilus.binance_ledger import BinanceVenueLedgerSource
 from custos.engines.nautilus.opening_inventory import InventoryUnavailable
 from custos.engines.nautilus.platform_account_identity import PlatformExecutionProcessFence
-from tests.engines.nautilus.test_runner_safety_execution_boundary import _GatedStrategy
+from tests.engines.nautilus.test_runner_safety_execution_boundary import _GatedStrategy, _order
 from tests.fixtures.fake_live_node import FakeLiveNodeType
 from tests.fixtures.platform_opening import closed_platform_runtime
 from tests.test_binance_account_uid import Opener
@@ -96,6 +104,8 @@ async def deployed(monkeypatch, runtime, spec, uids, venue, fence=None):
 
     strategy = Strategy(spec)
     strategy.submitted = []
+    # The double is no engine strategy, which is what has the name.
+    monkeypatch.setattr(host_module, "registered_native_strategy_id", lambda _: "Double-000")
     await host.deploy(spec, _credential(), _Artifact(strategy=strategy))
     provider = host._opening_inventory_providers[spec["deployment_instance_id"]]
     if not isinstance(provider, InventoryUnavailable):
@@ -392,6 +402,25 @@ class ReleasedAccount:
         lease = host._platform_process_leases[deployment.deployment_instance_id]
         return self.runtime.store.load_opening_gate_state_sync(lease.authority, lease)
 
+    def gate(self, host):
+        lease = host._platform_process_leases[self.spec["deployment_instance_id"]]
+        return self.runtime.store.load_opening_gate_state_sync(lease.authority, lease)
+
+    async def continued(self, host, **bounds):
+        """The takeover's own continuation, seven seconds after the last reading."""
+
+        self.venue.now_ns += 7 * 10**9
+        return await continue_taken_over_release(
+            UUID(self.spec["deployment_instance_id"]),
+            host=host,
+            state_store=self.runtime.store,
+            manifest=manifest(),
+            **{"sleep": AsyncMock(), **bounds},
+        )
+
+    def reduce_only(self):
+        return self.runtime.store.load_reduce_only_sync(UUID(self.spec["deployment_instance_id"]))
+
 
 @pytest.fixture
 async def released_account(tmp_path, monkeypatch, venue):
@@ -416,13 +445,30 @@ async def test_a_release_waits_for_two_captures_and_survives_a_restart_with_a_po
     # The position belongs to the account, not to the process that opened it.
     subject.venue.states = [{"account": account(positions=[("BTCUSDT", "BOTH", "0.01")])}]
     second = await subject.host()
-    lease = second._platform_process_leases[instance]
-    assert (
-        subject.runtime.store.load_opening_gate_state_sync(lease.authority, lease)
-        == "awaiting_release"
-    )
-    assert await subject.cycle(second) == "released"
+    assert second.takeover_in_progress(instance)
+    # The loop that observes the account leaves the release to the takeover.
+    assert await subject.cycle(second) == "awaiting_release"
+    assert await subject.cycle(second) == "awaiting_release"
+    assert subject.reduce_only() is None
+
+    identity = await subject.continued(second)
+    assert subject.gate(second) == "released"
+    entered = subject.reduce_only()
+    assert (entered.takeover_id, entered.cause, entered.generation) == (identity, "takeover", 1)
+    # Released, and still nothing leaves the node until the takeover is recorded.
+    assert second.takeover_in_progress(instance)
+    second.enter_reduce_only(instance, identity)
+    second.finish_takeover(instance)
+    assert not second.takeover_in_progress(instance)
     await second.stop(instance)
+
+    # Reduce-only is the deployment's, not the process's, and each takeover is its own.
+    third = await subject.host()
+    assert subject.reduce_only() == entered
+    again = await subject.continued(third)
+    assert again != identity
+    assert subject.reduce_only().takeover_id == again
+    await third.stop(instance)
 
 
 async def test_a_release_that_names_another_account_is_refused_and_opens_nothing(
@@ -467,13 +513,335 @@ async def test_a_replacement_process_must_prove_every_dimension(released_account
     second = await subject.host()
     # A reading no later than the released one says nothing about the account since.
     subject.venue.now_ns -= 60 * 10**9
-    assert await subject.cycle(second) == "awaiting_release"
+    with pytest.raises(RunnerStateAuthorityError):
+        await subject.continued(second)
     subject.venue.now_ns += 60 * 10**9
     subject.venue.states = [{"account": account(usdt="-1")}]
-    assert await subject.cycle(second) == "awaiting_release"
+    with pytest.raises(RunnerStateAuthorityError):
+        await subject.continued(second)
+    assert (subject.gate(second), subject.reduce_only()) == ("awaiting_release", None)
     subject.venue.states = [{}]
-    assert await subject.cycle(second) == "released"
+    await subject.continued(second)
+    assert subject.gate(second) == "released"
     await second.stop(instance)
+
+
+async def test_a_run_that_could_be_taken_over_opens_under_a_release(released_account):
+    host = await released_account.host()
+    instance = released_account.spec["deployment_instance_id"]
+
+    assert host._active_nodes[instance].opens_under_release
+    await host.stop(instance)
+
+
+def test_only_a_binance_perpetual_run_with_a_store_and_a_gate_opens_under_a_release():
+    gated = SimpleNamespace(platform_opening_gate=object())
+    ungated = SimpleNamespace(platform_opening_gate=None)
+    perpetual = {"connector": "binance_perpetual"}
+    with_store = host_module.NtTradingNodeHost(state_store=object())
+
+    assert with_store._opens_under_release(perpetual, "live", gated)
+    assert not with_store._opens_under_release({"connector": "binance"}, "live", gated)
+    assert not with_store._opens_under_release({"connector": "okx_perpetual"}, "live", gated)
+    assert not with_store._opens_under_release(perpetual, "live", ungated)
+    assert not with_store._opens_under_release(perpetual, "live", None)
+    assert not host_module.NtTradingNodeHost()._opens_under_release(perpetual, "live", gated)
+
+
+async def test_nothing_leaves_the_node_until_the_takeover_is_over(released_account):
+    """A cancel too: what the strategy would withdraw is the stop of the position it found."""
+    subject = released_account
+    instance = subject.spec["deployment_instance_id"]
+    await subject.command_release()
+    first = await subject.host()
+    await subject.cycle(first)
+    assert await subject.cycle(first) == "released"
+    await first.stop(instance)
+
+    left = []
+    for name in ("cancel_order", "cancel_orders", "cancel_all_orders", "close_position"):
+        subject.monkeypatch.setattr(
+            _GatedStrategy, name, lambda self, *_args, _name=name, **_kwargs: left.append(_name)
+        )
+    refused = []
+    subject.monkeypatch.setattr(
+        RunnerFactEventBridge,
+        "record_local_refusal",
+        lambda self, **fields: refused.append(fields["reason_code"]),
+    )
+    second = await subject.host()
+    (strategy,) = second._active_nodes[instance].strategies
+
+    def everything():
+        strategy.submit_order(_order("exit", reduce_only=True))
+        strategy.modify_order(ClientOrderId("stop"))
+        strategy.close_position(SimpleNamespace())
+        strategy.cancel_order(ClientOrderId("stop"))
+        strategy.cancel_orders([ClientOrderId("stop")])
+        strategy.cancel_all_orders("BTCUSDT-PERP.BINANCE")
+
+    everything()
+    identity = await subject.continued(second)
+    assert subject.gate(second) == "released"
+    everything()
+    assert (left, strategy.submitted) == ([], [])
+    assert set(refused) == {"custos_runner_takeover_in_progress"}
+
+    # Whoever stops it may still withdraw what could add to the position.
+    second._stopping.add(instance)
+    strategy.cancel_order(ClientOrderId("entry"))
+    assert left == ["cancel_order"]
+    second._stopping.discard(instance)
+
+    second.enter_reduce_only(instance, identity)
+    assert second.new_exposure_refusals(instance) == ("takeover_in_progress", "reduce_only")
+    second.finish_takeover(instance)
+    assert second.new_exposure_refusals(instance) == ("reduce_only",)
+    strategy.cancel_order(ClientOrderId("stop"))
+    assert left == ["cancel_order", "cancel_order"]
+    await second.stop(instance)
+
+
+async def test_a_node_follows_the_commands_and_a_later_one_starts_as_they_left_it(
+    released_account,
+):
+    subject = released_account
+    instance = subject.spec["deployment_instance_id"]
+    host = await subject.host()
+    (strategy,) = host._active_nodes[instance].strategies
+    told, asked = [], []
+    strategy.hold_new_exposure = told.append
+    subject.monkeypatch.setattr(
+        host, "_cancel_risk_increasing_orders", lambda *call: asked.append(call[::2]) or 2
+    )
+    assert host.new_exposure_refusals(instance) == ("opening_not_released",)
+
+    identity = uuid4()
+    host.enter_reduce_only(instance, identity)
+    assert host.new_exposure_refusals(instance) == ("opening_not_released", "reduce_only")
+    assert host.withdraw_added_exposure(instance, "reduce_only_requested") == 2
+    assert asked == [(instance, "reduce_only_requested")]
+    # An order that was never answered is settled meanwhile. The strategy still must not take
+    # its stop down for an order the gate refuses.
+    boundary = host._runner_safety_boundaries[instance]
+    boundary.hold_new_exposure(True)
+    boundary.hold_new_exposure(False)
+    host._tell_strategy_of_hold(boundary, strategy, False)
+    host.leave_reduce_only(instance, uuid4())
+    host.leave_reduce_only(instance, identity)
+    assert told == [True, True, True, False]
+    await host.stop(instance)
+
+    # With no node there is nothing to tell; the store says it to the next one.
+    host.enter_reduce_only(instance, identity)
+    host.leave_reduce_only(instance, identity)
+    assert host.withdraw_added_exposure(instance, "reduce_only_requested") is None
+    with subject.runtime.store._outbox.scoped_connection(write=True) as connection:
+        reduce_only.enter(connection, UUID(instance), 1, identity, "operator")
+    later = await subject.host()
+    assert "reduce_only" in later.new_exposure_refusals(instance)
+    await later.stop(instance)
+
+
+class _Refused(Exception):
+    def __init__(self, code):
+        super().__init__(f"{code}: told")
+        self.code = code
+
+
+async def test_the_strategys_drawdown_stop_is_shown_and_ended_by_the_strategy(released_account):
+    subject = released_account
+    instance = subject.spec["deployment_instance_id"]
+    host = await subject.host()
+    (strategy,) = host._active_nodes[instance].strategies
+    assert host.drawdown_stop(instance) is None
+    who = {"operator": "ops", "reason": "looked"}
+    with pytest.raises(ControlRefused) as nothing:
+        host.reset_drawdown_peak(instance, **who)
+    assert nothing.value.code == "not_stopped"
+
+    stop = SimpleNamespace(
+        reason="max_drawdown", at_ns=1_766_550_400 * 10**9, peak_equity=Decimal(1000), equity=895
+    )
+    strategy.drawdown_stop = stop
+    assert host.drawdown_stop(instance) == {
+        "stopped_at": "2025-12-24T04:26:40Z",
+        "reason": "max_drawdown",
+        "peak_equity": "1000",
+        "equity": "895",
+    }
+    assert host.new_exposure_refusals(instance)[-1] == "drawdown_reached"
+    asked = []
+
+    def ended(**by):
+        asked.append(by)
+        strategy.drawdown_stop = None
+        return SimpleNamespace(
+            peak_before=Decimal(1000), equity=Decimal("890.5"), waits_for_next_day=True
+        )
+
+    for error, raised in ((_Refused("equity_unreliable"), ControlRefused), (OSError(), OSError)):
+        strategy.reset_drawdown_peak = Mock(side_effect=error)
+        with pytest.raises(raised) as refused:
+            host.reset_drawdown_peak(instance, **who)
+    strategy.reset_drawdown_peak = Mock(side_effect=_Refused("equity_unreliable"))
+    with pytest.raises(ControlRefused) as refused:
+        host.reset_drawdown_peak(instance, **who)
+    assert refused.value.code == "strategy_equity_unreliable"
+    strategy.reset_drawdown_peak = ended
+    assert host.reset_drawdown_peak(instance, **who) == {
+        "peak_before": "1000",
+        "equity": "890.5",
+        "waits_for_next_day": True,
+    }
+    assert asked == [who]
+    # A sentence about the file is for the log of the strategy, not for a signed field.
+    stop.reason = "risk state unreadable: /arx/state/x is gone"
+    strategy.drawdown_stop = stop
+    assert host.drawdown_stop(instance)["reason"] == "risk_state_unusable"
+    await host.stop(instance)
+    assert host.drawdown_stop(instance) is None
+
+
+async def test_a_start_after_one_that_kept_its_risk_state_is_told_so(released_account):
+    subject = released_account
+    instance = subject.spec["deployment_instance_id"]
+    told, asked = [], []
+    for name in ("declare_run_environment", "declare_checkpoint_directory"):
+        subject.monkeypatch.setattr(
+            _StrategyDouble, name, lambda _self, *_said: None, raising=False
+        )
+    for name in ("require_kept_risk_state", "declare_earlier_run"):
+        subject.monkeypatch.setattr(
+            _StrategyDouble, name, lambda _self, _name=name: told.append(_name), raising=False
+        )
+    subject.monkeypatch.setattr(
+        _StrategyDouble,
+        "declare_entry_admission",
+        lambda _self, ask: asked.append(ask),
+        raising=False,
+    )
+    store = subject.runtime.store
+    first = await subject.host()
+    required = "require_kept_risk_state"
+    assert (told, store.risk_state_was_kept_sync(UUID(instance))) == ([required], False)
+    assert asked[0]() == ("opening_not_released",)
+    runtime, authority = first._active_nodes[instance], first._lifecycle_authorities[instance]
+    first._remember_kept_risk_state(authority, runtime)
+    assert not store.risk_state_was_kept_sync(UUID(instance)), "this toolkit keeps none"
+    runtime.strategies[0].risk_state_kept = True
+    first._remember_kept_risk_state(authority, runtime)
+    await first.stop(instance)
+    assert asked[0]() == ()
+
+    second = await subject.host()
+    assert told == [required, required, "declare_earlier_run"]
+    await second.stop(instance)
+
+
+async def test_what_keeps_a_node_from_adding_is_on_the_signed_log(released_account):
+    subject = released_account
+    instance = subject.spec["deployment_instance_id"]
+    signed = []
+    log = SimpleNamespace(emit_sync=lambda authority, **report: signed.append((authority, report)))
+    subject.monkeypatch.setattr(host_module, "_STANDING_REPORT_INTERVAL_SECS", 0.001)
+    subject.monkeypatch.setattr(host_module.NtTradingNodeHost, "_runtime_log", lambda _self: log)
+    host = await subject.host()
+    host._active_nodes[instance].seen.ready = True
+    await asyncio.sleep(0.02)
+    assert signed == [], "a deployment that waits for its release is held by nothing"
+    boundary = host._runner_safety_boundaries[instance]
+    boundary.hold_new_exposure(True)
+    await asyncio.sleep(0.02)
+    boundary.hold_new_exposure(False)
+    await asyncio.sleep(0.02)
+    held, resumed = signed
+    authority = host._runner_fact_contexts[instance][0].authority
+    assert held[0] == resumed[0] == authority
+    assert (held[1]["component"], held[1]["message"]) == (
+        "custos.new_exposure",
+        "new_exposure_held",
+    )
+    assert resumed[1]["message"] == "new_exposure_resumed"
+    assert held[1]["correlation_id"] == authority.deployment_instance_id
+    await host.stop(instance)
+
+
+async def test_the_engines_positions_are_read_with_their_sign_and_name(released_account):
+    host = await released_account.host()
+    instance = released_account.spec["deployment_instance_id"]
+    cache = host._active_nodes[instance].cache
+
+    def position(name, quantity, is_long):
+        return SimpleNamespace(
+            id=name, instrument_id="BTCUSDT-PERP.BINANCE", quantity=quantity, is_long=is_long
+        )
+
+    cache.positions[:] = [position("P-1", "0.030", True), position("P-2", "0.010", False)]
+    assert host.engine_positions(instance) == (
+        ("P-1", "BTCUSDT-PERP.BINANCE", Decimal("0.030")),
+        ("P-2", "BTCUSDT-PERP.BINANCE", Decimal("-0.010")),
+    )
+    cache.positions.clear()
+    await host.stop(instance)
+
+
+async def test_the_permission_and_reduce_only_are_one_commit(released_account, monkeypatch):
+    subject = released_account
+    instance = subject.spec["deployment_instance_id"]
+    await subject.command_release()
+    first = await subject.host()
+    await subject.cycle(first)
+    assert await subject.cycle(first) == "released"
+    await first.stop(instance)
+    second = await subject.host()
+
+    enter = reduce_only.enter
+    monkeypatch.setattr(reduce_only, "enter", Mock(side_effect=sqlite3.OperationalError("full")))
+    with pytest.raises(sqlite3.OperationalError):
+        await subject.continued(second)
+    # Never the permission alone: it would let this node add to the position it found.
+    assert (subject.gate(second), subject.reduce_only()) == ("awaiting_release", None)
+    monkeypatch.setattr(reduce_only, "enter", enter)
+    await subject.continued(second)
+    assert subject.gate(second) == "released"
+    assert subject.reduce_only() is not None
+    await second.stop(instance)
+
+
+async def test_an_account_that_keeps_moving_ends_the_takeover_in_time(released_account):
+    subject = released_account
+    instance = subject.spec["deployment_instance_id"]
+    await subject.command_release()
+    first = await subject.host()
+    await subject.cycle(first)
+    assert await subject.cycle(first) == "released"
+    await first.stop(instance)
+    second = await subject.host()
+    # It settles after a few readings: those before it are neither an answer nor a refusal.
+    # Each reading of the account holds up to several passes.
+    subject.venue.passes = 0
+    subject.venue.states = [{"account": account(usdt=str(n))} for n in range(1, 40)]
+    waits = []
+
+    async def wait(seconds):
+        waits.append(seconds)
+        if len(waits) == 3:
+            subject.venue.states = [{}]
+
+    await subject.continued(second, sleep=wait)
+    assert waits == [5.0, 15.0, 15.0]
+    assert CONTINUITY_TIMEOUT_SECS == 60
+    assert subject.gate(second) == "released"
+    await second.stop(instance)
+
+    third = await subject.host()
+    subject.venue.passes = 0
+    subject.venue.states = [{"account": account(usdt=str(n))} for n in range(1, 10_000)]
+    with pytest.raises(TimeoutError):
+        await subject.continued(third, timeout_secs=0.5, sleep=lambda _: asyncio.sleep(0.05))
+    assert subject.gate(third) == "awaiting_release"
+    await third.stop(instance)
 
 
 async def test_the_first_equity_precedes_the_start_and_everything_held_behind_it(

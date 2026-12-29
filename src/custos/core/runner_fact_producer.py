@@ -396,6 +396,70 @@ def strategy_signal_metadata(
     return strategy_version, timeframe
 
 
+def execution_fill_event_id(
+    authority: RunnerFactAuthority, venue: str, instrument: str, trade_id: str
+) -> UUID:
+    """The identity of a trade's fact. It keeps the trade from being signed twice."""
+    return _scoped_event_id(authority, "execution_fill", venue, instrument, trade_id)
+
+
+def order_fill_facts(
+    authority: RunnerFactAuthority,
+    *,
+    venue: str,
+    currency: str,
+    trade_id: str,
+    client_order_id: str | None,
+    venue_order_id: str,
+    instrument: str,
+    side: str,
+    quantity: str,
+    price: str,
+    average_price: str,
+    fee: str,
+    fee_currency: str,
+    order_type: str,
+    liquidity: str,
+    occurred_at: str,
+) -> tuple[dict[str, Any], ...]:
+    """The three facts of one trade, whichever way the runner learned of it."""
+    fill_id = _scoped_event_id(authority, "fill_identity", venue, instrument, trade_id)
+    return (
+        execution_fill(
+            event_id=execution_fill_event_id(authority, venue, instrument, trade_id),
+            venue=venue,
+            venue_trade_id=trade_id,
+            client_order_id=client_order_id,
+            venue_order_id=venue_order_id,
+            instrument=instrument,
+            side=side,
+            quantity=quantity,
+            price=price,
+            fee=fee,
+            fee_currency=fee_currency,
+            currency=currency,
+            occurred_at=occurred_at,
+        ),
+        settlement_fill(
+            event_id=_scoped_event_id(authority, "settlement_fill", venue, instrument, trade_id),
+            fill_id=fill_id,
+            order_type=order_type,
+            category=liquidity,
+            price=price,
+            avg_fill_price=average_price,
+            currency=currency,
+            filled_at=occurred_at,
+        ),
+        settlement_fee(
+            event_id=_scoped_event_id(authority, "settlement_fee", venue, instrument, trade_id),
+            fill_id=fill_id,
+            amount=fee,
+            currency=fee_currency,
+            assessed_at=occurred_at,
+        ),
+    )
+
+
 class RunnerFactEventBridge:
     """Synchronously commits execution events to SQLite before returning."""
 
@@ -407,6 +471,7 @@ class RunnerFactEventBridge:
         runtime_log_emitter: RunnerRuntimeLogPort | None = None,
         quantity_to_base: Callable[[str, str], str] | None = None,
         order_reduces_exposure: Callable[[str], bool | None] | None = None,
+        order_is_closed: Callable[[str], bool] | None = None,
     ) -> None:
         self._emitter = emitter
         self._deployment = deployment
@@ -414,6 +479,7 @@ class RunnerFactEventBridge:
         # The submission gate's verdict on each order it let out. Without it the
         # reduce-only flag is the only evidence, and a spot venue refuses that flag.
         self._order_reduces_exposure = order_reduces_exposure
+        self._order_is_closed = order_is_closed
         self._runtime_log_emitter = runtime_log_emitter
         self._order_directions: dict[str, str] = {}
         self._order_roles: dict[str, str] = {}
@@ -477,6 +543,25 @@ class RunnerFactEventBridge:
         if event_name != "OrderFilled":
             return
         self._emit_order_fill(event)
+        self._release_if_filled(client_order_id)
+
+    def _release_if_filled(self, client_order_id: str) -> None:
+        """Let go of an order whose last unit traded, as of one that was cancelled.
+
+        A restart asks the venue about every order that is still held, and the venue does not
+        keep old ones for ever.
+        """
+        if not client_order_id or self._order_is_closed is None:
+            return
+        try:
+            if self._order_is_closed(client_order_id):
+                self._release_order(client_order_id)
+        except Exception as exc:  # noqa: BLE001 - the fill is signed; holding on is harmless
+            _log.warning(
+                "runner_fact_filled_order_not_released",
+                client_order_id=client_order_id,
+                error_type=type(exc).__name__,
+            )
 
     def recovered_opening_facts(self, event: Any) -> tuple[dict[str, Any], ...]:
         """Build facts for a fill matched to the original reservation and Native journal."""
@@ -521,46 +606,23 @@ class RunnerFactEventBridge:
         quantity = str(data.get("last_qty") or "")
         if self._quantity_to_base is not None:
             quantity = self._quantity_to_base(instrument, quantity)
-        fill_id = _scoped_event_id(authority, "fill_identity", venue, instrument, stable_trade_id)
-        return (
-            execution_fill(
-                event_id=_scoped_event_id(
-                    authority, "execution_fill", venue, instrument, stable_trade_id
-                ),
-                venue=venue,
-                venue_trade_id=stable_trade_id,
-                client_order_id=client_order_id,
-                venue_order_id=venue_order_id,
-                instrument=instrument,
-                side=str(data.get("order_side") or ""),
-                quantity=quantity,
-                price=str(data.get("last_px") or ""),
-                fee=fee_amount,
-                fee_currency=fee_currency,
-                currency=currency,
-                occurred_at=occurred_at,
-            ),
-            settlement_fill(
-                event_id=_scoped_event_id(
-                    authority, "settlement_fill", venue, instrument, stable_trade_id
-                ),
-                fill_id=fill_id,
-                order_type=str(data.get("order_type") or "unknown"),
-                category=str(data.get("liquidity_side") or "execution"),
-                price=str(data.get("last_px") or ""),
-                avg_fill_price=str(data.get("avg_px") or data.get("last_px") or ""),
-                currency=currency,
-                filled_at=occurred_at,
-            ),
-            settlement_fee(
-                event_id=_scoped_event_id(
-                    authority, "settlement_fee", venue, instrument, stable_trade_id
-                ),
-                fill_id=fill_id,
-                amount=fee_amount,
-                currency=fee_currency,
-                assessed_at=occurred_at,
-            ),
+        return order_fill_facts(
+            authority,
+            venue=venue,
+            currency=currency,
+            trade_id=stable_trade_id,
+            client_order_id=client_order_id,
+            venue_order_id=venue_order_id,
+            instrument=instrument,
+            side=str(data.get("order_side") or ""),
+            quantity=quantity,
+            price=str(data.get("last_px") or ""),
+            average_price=str(data.get("avg_px") or data.get("last_px") or ""),
+            fee=fee_amount,
+            fee_currency=fee_currency,
+            order_type=str(data.get("order_type") or "unknown"),
+            liquidity=str(data.get("liquidity_side") or "execution"),
+            occurred_at=occurred_at,
         )
 
     def _on_order_initialized(self, event: Any) -> None:
@@ -1018,6 +1080,9 @@ async def observe_pending_opening_release(
         )
         if not await host.deployment_ready(instance):
             return
+        takeover = getattr(host, "takeover_in_progress", None)
+        if callable(takeover) and takeover(instance):
+            return  # The takeover continues the release itself, once the positions agree.
         if pending is None and not await state_store.has_opening_release_history(
             authority.deployment_instance_id
         ):
@@ -1121,6 +1186,64 @@ async def observe_pending_opening_release(
             deployment_instance_id=instance,
             error_type=type(exc).__name__,
         )
+
+
+CONTINUITY_TIMEOUT_SECS: Final = 60.0
+# The first wait lets an account that changed under the reading settle. Each reading costs
+# a twelfth of the request weight its address has in a minute.
+_CONTINUITY_WAITS_SECS: Final = (5.0, 15.0)
+
+
+async def continue_taken_over_release(
+    deployment_instance_id: UUID,
+    *,
+    host: RunnerFactHost,
+    state_store: RunnerStateStore,
+    manifest: Mapping[str, Any],
+    timeout_secs: float = CONTINUITY_TIMEOUT_SECS,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> UUID:
+    """Continue the opening release over the running node, and return the takeover's identity.
+
+    The commit that grants the permission also makes the deployment reduce-only. Raises
+    ``RunnerStateAuthorityError`` where the account is not shown to be the released one, and
+    ``TimeoutError`` where that could not be told in time.
+    """
+    from custos.core.reduce_only import takeover_id
+
+    instance = str(deployment_instance_id)
+    (deployment,) = (
+        row for row in host.runner_fact_deployments() if row.deployment_instance_id == instance
+    )
+    authority = deployment.authority
+    async with asyncio.timeout(timeout_secs):
+        waits = iter(_CONTINUITY_WAITS_SECS)
+        wait = _CONTINUITY_WAITS_SECS[-1]
+        while True:
+            token = await host.runner_fact_observation_token(authority)
+            try:
+                bundle = await host.runner_fact_opening_bundle(instance, deployment.currency)
+            except RunnerFactObservationRetired:
+                raise
+            except Exception as error:  # noqa: BLE001 - a reading that failed is taken again
+                _log.warning(
+                    "live_takeover_continuity_unread",
+                    deployment_instance_id=instance,
+                    error_type=type(error).__name__,
+                )
+            else:
+                if bundle.token == token and bundle.inventory["native_capture"] is not None:
+                    lease = await host.runner_fact_opening_process_lease(authority, token)
+                    owner = await host.runner_fact_opening_observation_owner(authority, token)
+                    await state_store.rebind_opening_release(
+                        process_lease=lease,
+                        capability_manifest=manifest,
+                        observation=bundle,
+                        observation_owner=owner,
+                    )
+                    return takeover_id(lease)
+            wait = next(waits, wait)
+            await sleep(wait)
 
 
 # One Binance account observation costs 181 of the 2,400 request weight its address

@@ -192,7 +192,7 @@ def test_signed_instants_are_rendered_by_the_runners_own_fact_paths(
         ).to_wire()
         emitter = object.__new__(RunnerRuntimeLogEmitter)
         emitter._redactor = RuntimeLogRedactor()
-        logged = emitter._fact(
+        logged = emitter.compose(
             authority,
             level=runtime_log["level"],
             component=runtime_log["component"],

@@ -71,6 +71,7 @@ def _runtime(
     portfolio_initialized: bool = True,
     strategies_running: tuple[bool, ...] = (True,),
     task=None,
+    opens_under_release: bool = False,
 ) -> _NodeRuntime:
     """What the host captured at deploy, which is what readiness now reads.
 
@@ -86,6 +87,7 @@ def _runtime(
         portfolio=SimpleNamespace(is_initialized=portfolio_initialized),
         strategies=tuple(SimpleNamespace(is_running=running) for running in strategies_running),
         reconciliation_enabled=reconciliation,
+        opens_under_release=opens_under_release,
     )
 
 
@@ -397,3 +399,20 @@ async def test_the_receipt_carries_the_checks_that_passed() -> None:
     assert receipt.checks.reconciliation_initialized
     assert receipt.checks.portfolio_initialized
     assert receipt.checks.strategy_accepting_lifecycle
+
+
+async def test_live_is_ready_only_where_a_release_holds_its_orders_back() -> None:
+    authority = _authority("live")
+    instance = str(authority.deployment_instance_id)
+
+    async def wait(**options):
+        host = _host_with(authority, _runtime(**options))
+        host._runner_safety_boundaries[instance] = object()
+        host._runner_fact_contexts[instance] = object()
+        return await host.wait_ready(authority, timeout_secs=0.05)
+
+    with pytest.raises(RuntimeError, match="live is closed"):
+        await wait()
+    assert (await wait(opens_under_release=True)).checks.ready
+    with pytest.raises(TimeoutError):
+        await wait(opens_under_release=True, node_running=False)

@@ -22,6 +22,7 @@ from custos.core.runtime_admission import (
     AdmissionDecision,
     AdmissionInputs,
     evaluate,
+    preflight,
     utc_text,
 )
 from custos.core.runtime_revocation import (
@@ -92,6 +93,23 @@ class LiveAdmission:
         if code is not None:
             self._report_refusal(entry, verified, code)
         return code
+
+    async def restart_refusal(self) -> str | None:
+        """Why a restart of this runner would not be admitted, or None. Writes nothing.
+
+        What is mounted decides then, not what this process was started with.
+        """
+        if self._capability is None:
+            return "admission_not_accepted"
+        decision = await asyncio.to_thread(
+            preflight,
+            self._inputs,
+            self._state_root,
+            self._capability,
+            now=self._clock(),
+            pause=self._pause,
+        )
+        return None if decision.accepted else decision.reason_code
 
     async def _refusal(self) -> str | None:
         if not self.decision.accepted or self.ledger is None:

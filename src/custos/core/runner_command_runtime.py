@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Protocol
+from uuid import UUID
 
 from custos.artifacts.development_runtime import (
     ActivatedDevelopmentStrategyArtifact,
@@ -170,6 +172,13 @@ class RunnerCommandRuntimeResult:
     activation_id: str | None = None
     ready_receipt: EngineReadyReceipt | None = None
     reason_code: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RunningDeployment:
+    verified: VerifiedRunnerCommand
+    runtime_spec: Mapping[str, Any]
+    credential: Mapping[str, Any] = field(repr=False)
 
 
 class RunnerCommandRuntimeCoordinator:
@@ -918,6 +927,33 @@ class RunnerCommandRuntimeCoordinator:
                 completed,
             )
         )
+
+    def running_deployment(self, instance: UUID) -> RunningDeployment | None:
+        """What runs under this instance in this process, or None."""
+        return next(
+            (
+                row
+                for row in self.running_deployments()
+                if row.verified.command.deployment_instance_id == instance
+            ),
+            None,
+        )
+
+    def running_deployments(self) -> tuple[RunningDeployment, ...]:
+        return tuple(
+            RunningDeployment(row["verified"], row["runtime_spec"], row["credential"])
+            for row in self._engine_supervision_contexts.values()
+        )
+
+    @asynccontextmanager
+    async def holding(self, instance: UUID) -> AsyncIterator[bool]:
+        """Keep starts and stops of this instance out; False, at once, while one is under way."""
+        lock = self._lifecycle_lock(instance)
+        if lock.locked():
+            yield False
+            return
+        async with lock:
+            yield True
 
     def supervised_live_commands(self) -> tuple[VerifiedRunnerCommand, ...]:
         """The live deployments that run in this process now."""

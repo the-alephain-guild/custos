@@ -641,6 +641,7 @@ def _require_binance_continuity(prior, command, inventory, captures) -> None:
 
 
 def rebind(store, lease, manifest, observation, owner=None):
+    from custos.core.reduce_only import enter, takeover_id
     from custos.core.runner_fact import RunnerStateAuthorityError
     from custos.core.utc_time import render_utc_nanos, utc_timestamp_key
 
@@ -722,6 +723,15 @@ def rebind(store, lease, manifest, observation, owner=None):
             _require_binance_continuity(prior, command, inventory, captures)
             lease.require_observed_account(inventory)
             _insert_permission(connection, lease, desired, prior["release_id"], inventory)
+            # With the permission or not at all: a position taken over may only be reduced
+            # until a person has looked at it.
+            enter(
+                connection,
+                lease.authority.deployment_instance_id,
+                lease.authority.generation,
+                takeover_id(lease),
+                "takeover",
+            )
             require_permission(store._identity, connection, lease.authority, lease)
             return prior["release_id"]
         if (
@@ -749,13 +759,22 @@ def rebind(store, lease, manifest, observation, owner=None):
         return prior["release_id"]
 
 
-def has_acknowledgement(store, instance):
+def released_generation(store, instance):
+    """The generation whose opening release this runner acknowledged last, or None.
+
+    Taken from the acknowledgement: a permission also carries a later generation that only
+    continued the release.
+    """
     with store._outbox._connect() as connection:
         row = connection.execute(
             "SELECT * FROM runner_opening_acknowledgements WHERE instance_id=? ORDER BY generation DESC LIMIT 1",
             (str(instance),),
         ).fetchone()
         if row is None:
-            return False
+            return None
         _verified_ack(store._identity, row)
-        return True
+        return int(row["generation"])
+
+
+def has_acknowledgement(store, instance):
+    return released_generation(store, instance) is not None

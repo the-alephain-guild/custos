@@ -76,6 +76,9 @@ class _Store:
     events: list[str] = field(default_factory=list)
     terminal: list[tuple[str, str]] = field(default_factory=list)
 
+    async def load_released_generation(self, _instance):
+        return None
+
     async def load_engine_lifecycle_state(self, verified):
         self.events.append("load_state")
         return self.state

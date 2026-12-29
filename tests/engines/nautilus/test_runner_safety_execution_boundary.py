@@ -5,7 +5,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from decimal import Decimal
 from types import SimpleNamespace
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -18,6 +18,7 @@ from custos.core.order_reservation_boundary import (
     ExecutionControlUnavailable,  # noqa: E402
     RunnerReservationBoundary,  # noqa: E402
 )
+from custos.core.reduce_only import REDUCE_ONLY_REFUSAL  # noqa: E402
 from custos.core.runner_fact import RunnerStateAuthorityError  # noqa: E402
 from custos.engines.nautilus.runner_safety import (  # noqa: E402
     NautilusCachedOrderSemantics,
@@ -771,6 +772,44 @@ def test_direct_submit_reserves_before_the_order_leaves() -> None:
     assert log[0][1]["runtime_id"] == DEPLOYMENT_INSTANCE_ID
     assert log[0][1]["policy_id"] == POLICY_ID
     assert log[0][1]["requested_notional"] == Decimal("25")
+
+
+def test_a_reduce_only_deployment_closes_but_does_not_add() -> None:
+    log: list[tuple] = []
+    refusals: list[OrderRefusal] = []
+    downstream = _Downstream(log)
+    boundary = _boundary(_Store(log))
+    gate = _gate(boundary, refusals)
+    first, second = uuid4(), uuid4()
+    boundary.enter_reduce_only(first)
+
+    assert gate.submit_order(downstream.submit_order, _order("entry")) is False
+    assert [row.reason_code for row in refusals] == [REDUCE_ONLY_REFUSAL]
+    assert gate.submit_order(downstream.submit_order, _order("exit", reduce_only=True)) is True
+    assert [entry[0] for entry in log] == ["submit"]
+
+    # A release names what it releases: one that was entered since stays.
+    boundary.enter_reduce_only(second)
+    boundary.leave_reduce_only(first)
+    assert boundary.reduce_only == second
+    assert gate.submit_order(downstream.submit_order, _order("entry-2")) is False
+    boundary.leave_reduce_only(second)
+    assert boundary.reduce_only is None
+    assert gate.submit_order(downstream.submit_order, _order("entry-3")) is True
+
+
+def test_every_reason_an_entry_would_be_refused_is_named() -> None:
+    log: list[tuple] = []
+    breaker = _breaker()
+    boundary = _boundary(_Store(log), fallback_breaker=breaker)
+    assert boundary.new_exposure_refusals() == ()
+    breaker.fail_closed("portfolio_snapshot_unreliable")
+    boundary.hold_new_exposure(True)
+    boundary.enter_reduce_only(uuid4())
+    named = ("breaker_frozen", "new_exposure_held", "reduce_only")
+    assert boundary.new_exposure_refusals() == named
+    # It asks; it reserves nothing and sends nothing.
+    assert log == []
 
 
 def test_a_capped_order_is_not_submitted_and_the_refusal_is_reported() -> None:

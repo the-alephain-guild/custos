@@ -54,9 +54,66 @@ REFUSAL_PENDING_STOP_DDL = """
       updated_at_ns INTEGER NOT NULL
     )
 """
-# Tables added to the runner state after the opening extensions, by DDL. A store
-# written before one of them existed is upgraded in place by creating it.
-RUNNER_STATE_EXTENSION_DDL = {REFUSAL_PENDING_STOP_TABLE: REFUSAL_PENDING_STOP_DDL}
+# The name the engine gave a deployment's strategy. It is part of the id of every position
+# of that strategy, so a fill learned before the engine runs can be booked under that id.
+# And whether a run of it has kept its risk state: one that then finds none has lost it.
+ENGINE_STRATEGY_TABLE = "runner_engine_strategy"
+ENGINE_STRATEGY_DDL = """
+    CREATE TABLE IF NOT EXISTS runner_engine_strategy (
+      deployment_instance_id TEXT PRIMARY KEY,
+      strategy_id TEXT NOT NULL,
+      recorded_at_ns INTEGER NOT NULL,
+      keeps_risk_state INTEGER NOT NULL DEFAULT 0 CHECK (keeps_risk_state IN (0, 1))
+    )
+"""
+# When a deployment could only reduce its position, why, and who let it add again.
+REDUCE_ONLY_TABLE = "runner_reduce_only"
+REDUCE_ONLY_DDL = """
+    CREATE TABLE IF NOT EXISTS runner_reduce_only (
+      takeover_id TEXT PRIMARY KEY,
+      deployment_instance_id TEXT NOT NULL,
+      generation INTEGER NOT NULL CHECK (generation > 0),
+      cause TEXT NOT NULL CHECK (cause IN ('takeover', 'operator')),
+      operator TEXT,
+      reason TEXT,
+      entered_at_ns INTEGER NOT NULL,
+      released_at_ns INTEGER,
+      released_by TEXT,
+      release_reason TEXT,
+      CHECK ((released_at_ns IS NULL) = (released_by IS NULL))
+    )
+"""
+# Restarts of the runner a person announced, so that they use up no restart of a deployment.
+PLANNED_RESTART_TABLE = "runner_planned_restart"
+PLANNED_RESTART_DDL = """
+    CREATE TABLE IF NOT EXISTS runner_planned_restart (
+      registration_id TEXT PRIMARY KEY,
+      deployment_instance_id TEXT NOT NULL,
+      generation INTEGER NOT NULL CHECK (generation > 0),
+      command_fingerprint TEXT NOT NULL,
+      cause TEXT NOT NULL CHECK (cause IN ('host_maintenance')),
+      operator TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      registered_at_ns INTEGER NOT NULL,
+      valid_until_ns INTEGER NOT NULL,
+      outcome TEXT CHECK (outcome IN ('used', 'lapsed')),
+      ended_at_ns INTEGER,
+      CHECK ((outcome IS NULL) = (ended_at_ns IS NULL))
+    )
+"""
+# Tables added to the runner state after the opening extensions, by DDL, oldest release
+# first. A store written before one of them existed is upgraded in place by creating it.
+RUNNER_STATE_EXTENSION_STEPS = (
+    {REFUSAL_PENDING_STOP_TABLE: REFUSAL_PENDING_STOP_DDL},
+    {
+        ENGINE_STRATEGY_TABLE: ENGINE_STRATEGY_DDL,
+        REDUCE_ONLY_TABLE: REDUCE_ONLY_DDL,
+        PLANNED_RESTART_TABLE: PLANNED_RESTART_DDL,
+    },
+)
+RUNNER_STATE_EXTENSION_DDL = {
+    table: ddl for step in RUNNER_STATE_EXTENSION_STEPS for table, ddl in step.items()
+}
 
 PLATFORM_STATE_TABLES = (
     frozenset(

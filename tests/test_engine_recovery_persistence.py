@@ -160,12 +160,13 @@ async def test_interrupted_recovery_persists_the_new_handle_and_keeps_supervisio
 
     _, reopened = _runner_fact_store(path)
     engine = Engine("reopened")
-    replacement = supervisor(reopened, engine)
+    replacement = supervisor(reopened, engine, budget=3)
     await replacement.apply(**kwargs)
     state = await reopened.load_engine_lifecycle_state(verified)
     assert state.observed_status == "ready"
     assert state.engine_handle == engine.handle == "reopened-1"
-    assert state.restart_count == 1
+    # The engine ended once, and then the runner, before the engine was back.
+    assert state.restart_count == 2
     runtime = RunnerCommandRuntimeCoordinator(
         intake=None,
         durability=reopened,
