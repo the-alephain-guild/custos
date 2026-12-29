@@ -118,6 +118,10 @@ def exercise(data, root, patch):
     venue = Simulated()
     assert verifier.refresh(now=now()) == "awaiting_probe"
     account.clock.return_value.value = clock()
+    if data.get("preflight_only"):
+        assert ProbeWorker(verifier, venue, now).advance() == "awaiting_approval"
+        assert venue.sent == venue.canceled == 0
+        return
     assert ProbeWorker(verifier, venue, now).advance() == "handed_off"
     assert ProbeWorker(verifier, venue, now).advance() == "awaiting_approval"
     assert venue.sent == venue.canceled == 1
