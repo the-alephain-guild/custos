@@ -160,6 +160,8 @@ def local(managed, fence, monkeypatch):
     previous = client.post.side_effect
 
     def post(path, body, *, correlation_id):
+        if path.endswith("/investigations"):
+            return {"schema_version": 1, "investigation": None}
         if path.endswith("/check-in"):
             return {
                 "target_id": EXPECTED.approval_id,

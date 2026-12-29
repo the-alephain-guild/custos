@@ -15,6 +15,7 @@ from custos.core.account_verification import AccountVerifier
 from custos.core.live_admission import LiveAdmission
 from custos.core.platform_process_fence import PlatformProcessRegistry
 from custos.core.probe_fence import ProbeFence
+from custos.core.probe_investigation import investigate
 from custos.core.probe_risk import ProbeRisk
 from custos.core.probe_worker import ProbeWorker
 from custos.core.runner_fact import RunnerStateStore
@@ -35,6 +36,7 @@ class ProbeSupervisor:
     admission: Callable[[], bool]
     alarms: AdmissionAlarms
     closing: threading.Event = field(default_factory=threading.Event)
+    recheck: Callable[[AccountVerifier, Callable[[], datetime]], bool] | None = None
 
     def poll(self, *, recovery_only: bool = False) -> Poll:
         """Consult rollout and signed policy only for new work, never to cancel."""
@@ -42,7 +44,10 @@ class ProbeSupervisor:
             status = self.worker.advance(allow_new=False)
             if status == "idle" and not recovery_only and not self.closing.is_set():
                 if self.admission() is True and not self.closing.is_set():
-                    status = self.worker.advance(allow_new=True)
+                    if self.recheck and self.recheck(self.worker.verifier, self.worker.clock):
+                        status = "investigated"
+                    elif not self.closing.is_set() and not self.stop.is_set():
+                        status = self.worker.advance(allow_new=True)
                 else:
                     status = "not_admitted"
         except Exception:
@@ -52,6 +57,18 @@ class ProbeSupervisor:
             urgent = self.worker.cancellation_pending()
         except Exception:
             return Poll("state_unavailable", True)
+        if (
+            self.recheck
+            and status == "review_required"
+            and not urgent
+            and not recovery_only
+            and not self.closing.is_set()
+            and not self.stop.is_set()
+        ):
+            try:
+                self.recheck(self.worker.verifier, self.worker.clock)
+            except Exception:
+                return Poll("unavailable", False)
         return Poll(status, urgent)
 
     def report(self, poll: Poll) -> None:
@@ -164,4 +181,4 @@ def configured_supervisor(
 
     host = BinanceProbeHost(fence, str(verifier.scope_id), allowed, risk)
     worker = ProbeWorker(verifier, host, lambda: datetime.now(UTC))
-    return ProbeSupervisor(worker, stop, allowed, admission.alarms, closing_flag)
+    return ProbeSupervisor(worker, stop, allowed, admission.alarms, closing_flag, investigate)
