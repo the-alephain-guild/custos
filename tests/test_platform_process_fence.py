@@ -16,7 +16,7 @@ from custos.core.runner_fact import RunnerFactOutbox
 from tests.test_runner_fact_store import _runner_fact_store, _verified_command
 
 
-@pytest.mark.parametrize("prior_version", [1, 2, 3])
+@pytest.mark.parametrize("prior_version", [1, 2, 3, 4])
 def test_papertrade_journal_upgrade_preserves_the_host_marker_and_old_store_binding(
     tmp_path, prior_version
 ):
@@ -33,7 +33,9 @@ def test_papertrade_journal_upgrade_preserves_the_host_marker_and_old_store_bind
     retained = marker.read_bytes()
     device_inode = marker.stat().st_dev, marker.stat().st_ino
     with sqlite3.connect(database) as connection:
-        connection.execute("DROP TABLE IF EXISTS platform_papertrade_stop_witnesses")
+        connection.execute("DROP TABLE platform_probe_holds")
+        if prior_version < 4:
+            connection.execute("DROP TABLE IF EXISTS platform_papertrade_stop_witnesses")
         if prior_version < 3:
             connection.execute("DROP TABLE platform_papertrade_native_strategies")
         legacy_journal = None
@@ -72,7 +74,7 @@ def test_papertrade_journal_upgrade_preserves_the_host_marker_and_old_store_bind
         with sqlite3.connect(database) as connection:
             assert connection.execute(
                 "SELECT schema_version FROM platform_registry_meta"
-            ).fetchone() == (4,)
+            ).fetchone() == (5,)
             assert connection.execute("SELECT * FROM platform_store_bindings").fetchone() == row
             assert (
                 connection.execute("SELECT * FROM platform_papertrade_journals").fetchone()
