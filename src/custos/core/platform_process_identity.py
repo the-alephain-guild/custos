@@ -127,6 +127,19 @@ WALLET_BALANCE_DDL = """
       PRIMARY KEY (deployment_instance_id, currency)
     )
 """
+# A probe has no deployment instance. Its outstanding amount is included in
+# the same runner exposure as normal reservations until verified closure.
+PROBE_RESERVATION_TABLE = "runner_probe_reservation"
+PROBE_RESERVATION_DDL = """
+    CREATE TABLE IF NOT EXISTS runner_probe_reservation (
+      approval_id TEXT PRIMARY KEY NOT NULL,
+      execution_id TEXT UNIQUE NOT NULL,
+      binding_digest TEXT NOT NULL CHECK(length(binding_digest)=64),
+      policy_id TEXT NOT NULL REFERENCES runner_cap_policy(policy_id),
+      reserved_notional TEXT NOT NULL,
+      released INTEGER NOT NULL DEFAULT 0 CHECK(released IN (0,1))
+    )
+"""
 # Tables added to the runner state after the opening extensions, by DDL, oldest release
 # first. A store written before one of them existed is upgraded in place by creating it.
 RUNNER_STATE_EXTENSION_STEPS = (
@@ -138,6 +151,7 @@ RUNNER_STATE_EXTENSION_STEPS = (
         LEDGER_PERIOD_TABLE: LEDGER_PERIOD_DDL,
         WALLET_BALANCE_TABLE: WALLET_BALANCE_DDL,
     },
+    {PROBE_RESERVATION_TABLE: PROBE_RESERVATION_DDL},
 )
 RUNNER_STATE_EXTENSION_DDL = {
     table: ddl for step in RUNNER_STATE_EXTENSION_STEPS for table, ddl in step.items()

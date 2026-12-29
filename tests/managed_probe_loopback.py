@@ -27,6 +27,7 @@ from custos.engines.nautilus.binance_account_reader import VenueClock
 from custos.engines.nautilus.binance_rest import BinanceRefused, BinanceRestClient
 from tests.engines.nautilus.test_binance_key_restrictions import _accepted
 from tests.engines.nautilus.test_binance_order_probe import Exchange
+from tests.probe_policy import probe_risk
 from tests.test_managed_account import job
 
 
@@ -154,7 +155,9 @@ def exercise(data, root, patch):
     registry = PlatformProcessRegistry.initialize(root / "registry", host_scope_id=uuid4())
     try:
         fence = ProbeFence(registry, verifier.database, identity.machine_key_id)
-        host = adapter.BinanceProbeHost(fence, str(verifier.scope_id), lambda: True)
+        host = adapter.BinanceProbeHost(
+            fence, str(verifier.scope_id), lambda: True, probe_risk(verifier)
+        )
         run_probe(verifier, account, host, venue, data)
     finally:
         registry.close()

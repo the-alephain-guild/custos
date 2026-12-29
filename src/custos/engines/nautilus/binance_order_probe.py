@@ -14,6 +14,8 @@ from custos.core.order_probe_evidence import _confirmed_approval, _positive, _ti
 from custos.core.order_probe_execution import Execution, Order, OrderRead, ProbeRefused, Proposal
 from custos.core.order_probe_rehearsal import VenueSnapshot, allows_probe_order
 from custos.core.probe_fence import ProbeFence, ProbeLease
+from custos.core.probe_risk import ProbeRisk
+from custos.core.runner_fact import RunnerStateAuthorityError
 from custos.core.venue_proxy import venue_proxy_from_environment
 from custos.engines.nautilus.binance_account_reader import (
     AccountReadingUnsettled,
@@ -100,6 +102,7 @@ class BinanceProbeHost:
     fence: ProbeFence
     scope_id: str
     admission: Callable[[], bool]
+    risk: ProbeRisk
 
     def has_live_instance(self, binance_uid: str) -> bool:
         return self.fence.busy(self.scope_id, binance_uid)
@@ -142,10 +145,11 @@ class BinanceProbeHost:
                 BinanceAccountReader(client.reads(), whole_secs=15),
                 lambda: BinanceKeyRestrictionsReader(credential, proxy=proxy).read(),
                 self.admission,
+                self.risk,
             )
             result = ManagedProbe(job, venue).advance(approval)
             if result == "handed_off":
-                lease.finish()
+                lease.finish(self.risk.release)
             return result
 
 
@@ -159,6 +163,7 @@ class BinanceProbeVenue:
         reader: BinanceAccountReader,
         restrictions: Callable[[], object],
         admission: Callable[[], bool],
+        risk: ProbeRisk,
     ):
         self.job = job
         self.approval = approval
@@ -167,6 +172,7 @@ class BinanceProbeVenue:
         self.reader = reader
         self.restrictions = restrictions
         self.admission = admission
+        self.risk = risk
         self.symbol = job.authority.symbol
         self.doc = _confirmed_approval(approval, job.authority.control, job.expected)
         _require(
@@ -312,6 +318,11 @@ class BinanceProbeVenue:
             _require(attempt["price"] == order.price and attempt["quantity"] == order.quantity)
         self.job.authority.require_identity(self.job.expected, now)
         _require(self.admission() is True)
+        try:
+            self.risk.reserve(self.lease, order.price, order.quantity)
+        except RunnerStateAuthorityError:
+            self.job._stop("local_rejected", "0", "notional_out_of_bounds")
+            raise ProbeRefused("runner policy refused probe notional") from None
         self.lease.arm()
         self.proposal = None
         # Re-evaluate the clock after both durable commits. No retry of POST,

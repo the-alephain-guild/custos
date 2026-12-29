@@ -13,6 +13,7 @@ from custos.engines.nautilus import binance_order_probe as adapter
 from custos.engines.nautilus.binance_rest import BinanceTimeout, RestAnswer
 from tests.engines.nautilus.test_binance_account_reader import RULES, Venue, listed, order, refused
 from tests.engines.nautilus.test_binance_key_restrictions import _accepted
+from tests.probe_policy import probe_risk
 from tests.test_managed_account import job as job
 from tests.test_managed_probe import managed as managed
 from tests.test_order_probe_evidence import APPROVAL, EXPECTED
@@ -173,7 +174,8 @@ def local(managed, fence, monkeypatch):
         return previous(path, body, correlation_id=correlation_id)
 
     client.post.side_effect = post
-    host = adapter.BinanceProbeHost(fence, EXPECTED.credential_scope_id, lambda: True)
+    risk = probe_risk(task.execution.authority)
+    host = adapter.BinanceProbeHost(fence, EXPECTED.credential_scope_id, lambda: True, risk)
     return ProbeWorker(task.execution.authority, host, lambda: env.now), venue
 
 
@@ -244,3 +246,79 @@ def test_ticks_both_sides_and_narrow_protection(local):
     assert adapter._terms(rules, book, D("2"), "sell")[:2] == (D("2.11"), D("3"))
     with pytest.raises(ProbeRefused):
         adapter._terms(rules, book, D("2.21"), "buy")
+
+
+def test_signed_cap_reserves_until_handoff_then_releases_exact_amount(local):
+    from tests.test_runner_policy_runtime import POLICY_IDS
+
+    worker, venue = local
+    risk = worker.host.risk
+    venue.fail = "lost"
+    with pytest.raises(BinanceTimeout):
+        worker.advance()
+    snapshot = risk.store._load_runner_exposure(POLICY_IDS[1])
+    assert snapshot.reserved_notional == snapshot.total_exposure == D("11.4")
+    venue.fail = ""
+    assert worker.advance(allow_new=False) == "handed_off"
+    assert risk.store._load_runner_exposure(POLICY_IDS[1]).reserved_notional == D("0")
+
+
+def test_other_probe_reservation_uses_same_live_total_not_a_second_budget(local):
+    from dataclasses import replace
+    from uuid import uuid4
+
+    from custos.core.runner_fact import RunnerStateAuthorityError
+    from tests.test_runner_policy_runtime import POLICY_IDS
+
+    worker, venue = local
+    risk = worker.host.risk
+    venue.fail = "lost"
+    with pytest.raises(BinanceTimeout):
+        worker.advance()
+    e = replace(
+        EXPECTED,
+        approval_id=str(uuid4()),
+        execution_id=str(uuid4()),
+        credential_scope_id=str(uuid4()),
+        binance_uid="222",
+    )
+    with worker.host.fence.claim(e) as lease:
+        with pytest.raises(RunnerStateAuthorityError, match="exceeds"):
+            risk.reserve(lease, "1", "19")
+    assert risk.store._load_runner_exposure(POLICY_IDS[1]).reserved_notional == D("11.4")
+
+
+def test_later_policy_cannot_forget_a_probe_or_prevent_its_cancellation(local):
+    from datetime import UTC, datetime
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from tests.test_runner_policy_runtime import _prior, _verified_policy
+
+    worker, venue = local
+    risk = worker.host.risk
+    venue.fail = "lost"
+    with pytest.raises(BinanceTimeout):
+        worker.advance()
+    previous = risk.store._load_recorded_runner_safety_policy("live").policy
+    now = datetime.now(UTC)
+    replacement = _verified_policy(
+        Ed25519PrivateKey.generate(),
+        revision=2,
+        previous=_prior(SimpleNamespace(policy=previous)),
+        trading_mode="live",
+        tenant_id=previous.tenant_id,
+        runner_id=previous.runner_id,
+        max_order="10",
+        max_total="10",
+        effective_at=(now - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        expires_at=(now + timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    )
+    risk.store._record_verified_runner_safety_policy(replacement)
+    assert not risk.ready()
+    assert risk.store._load_runner_exposure(replacement.policy.policy_id).total_exposure == D(
+        "11.4"
+    )
+    assert worker.advance(allow_new=False) == "handed_off"
+    assert len(venue.cancelled) == 1
+    assert risk.ready()

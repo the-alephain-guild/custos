@@ -10507,14 +10507,19 @@ class RunnerStateStore:
             """
             SELECT reservation.reserved_notional FROM order_reservation AS reservation
             JOIN runner_cap_policy AS policy ON policy.policy_id = reservation.policy_id
-            WHERE policy.tenant_scope = ? AND policy.trading_mode = ? AND policy.runner_id = ?
+            WHERE policy.tenant_scope = :team AND policy.trading_mode = :mode AND policy.runner_id = :runner
               AND reservation.state IN ('reserved', 'partially_filled', 'filled')
+            UNION ALL
+            SELECT probe.reserved_notional FROM runner_probe_reservation AS probe
+            JOIN runner_cap_policy AS policy ON policy.policy_id = probe.policy_id
+            WHERE policy.tenant_scope = :team AND policy.trading_mode = :mode AND policy.runner_id = :runner
+              AND probe.released = 0
             """,
-            (
-                policy_row["tenant_scope"],
-                policy_row["trading_mode"],
-                policy_row["runner_id"],
-            ),
+            {
+                "team": policy_row["tenant_scope"],
+                "mode": policy_row["trading_mode"],
+                "runner": policy_row["runner_id"],
+            },
         ).fetchall()
         reserved = sum(
             (Decimal(str(row["reserved_notional"])) for row in rows),

@@ -7,7 +7,7 @@ import json
 import os
 import sqlite3
 import stat
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -181,7 +181,7 @@ class ProbeLease:
                 ),
             )
 
-    def finish(self) -> None:
+    def finish(self, release_reservation: Callable[[ProbeLease], None] | None = None) -> None:
         """Only after the authenticated closure and verifier handoff were both committed."""
         registry = self.fence.registry
         with registry._mutex, registry._transaction() as db:
@@ -210,6 +210,8 @@ class ProbeLease:
                 or closed["case"]["approval"]["approval_id"] != self.expected.approval_id
             ):
                 raise PlatformFenceError("platform_owner_stale")
+            if release_reservation is not None:
+                release_reservation(self)
             db.execute(
                 "UPDATE platform_probe_holds SET closed=1 WHERE approval_id=? AND closed=0",
                 (self.expected.approval_id,),
