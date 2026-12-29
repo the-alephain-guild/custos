@@ -108,8 +108,8 @@ become stricter for every strategy. Read these before upgrading:
   file on main that only grows, and a looser version waits for a cooling period.
 - **Signed list of revoked runtime admissions.**
   `docs/authority/runtime-admission/revocations.json` holds the entries, and none is
-  revoked today. A script writes the list with a validity of 72 hours, checks a signed
-  one and publishes it. See `docs/authority/runtime-revocation-list.md`.
+  revoked today. A workflow signs and publishes the list every day and whenever it is
+  started by hand. A list is valid for 72 hours. See `docs/authority/runtime-revocation-list.md`.
 - **The runner says what it decided about live.** `start` writes one line to standard
   error before it reads any key, with the outcome, the reason code and the expiry dates.
   The readiness file has three new fields, `live_admission`, `promotion_expires_at` and
