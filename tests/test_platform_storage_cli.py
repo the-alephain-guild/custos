@@ -45,7 +45,7 @@ def create_transport_store(state: Path):
     return RunnerFactOutbox(state / "state" / "runner-fact-outbox.db")
 
 
-def test_check_never_creates_and_registration_is_idempotent(installation):
+def test_check_never_creates_and_registration_is_idempotent(installation, capsys):
     state, registry, _ = installation
     marker = (registry / "registry.identity").read_bytes()
     assert run("initialize") == 1
@@ -56,6 +56,7 @@ def test_check_never_creates_and_registration_is_idempotent(installation):
     assert run("check") == 1
     assert run("register") == 0
     assert run("check") == 0
+    assert capsys.readouterr().out.strip() == '{"registered":true}'
     assert run("register") == 0
     assert (registry / "registry.identity").read_bytes() == marker
     assert original == outbox.platform_storage_snapshot()

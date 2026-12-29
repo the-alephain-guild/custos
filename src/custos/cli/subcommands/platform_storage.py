@@ -72,6 +72,8 @@ def bind_existing_store(root: Path, *, install: bool = False) -> None:
     if registry is None:
         raise PlatformFenceError("platform_registry_unavailable")
     try:
+        if registry.binding.authority_root != REGISTRY:
+            raise PlatformFenceError("platform_registry_binding_invalid")
         verification = root / "state" / "account-verification"
         if install:
             # Never re-create an already registered node's missing recovery directory.
@@ -96,6 +98,8 @@ def run(args: argparse.Namespace) -> int:
             sys.stdout.write(_initialize())
         else:
             bind_existing_store(STATE, install=args.action == "register")
+            if args.action == "check":
+                print('{"registered":true}')
         return 0
     except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
         reason = (
