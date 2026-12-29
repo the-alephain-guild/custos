@@ -263,10 +263,13 @@ class BinanceOpeningInventoryCollector:
         self._sleep = sleep
         # The exchange times of the last two consecutive openable captures.
         self._openable: tuple[int | None, int | None] = (None, None)
+        self._started_ns: int | None = None
         self.repeat_wanted = False
 
     async def collect(self) -> BinanceOpeningAccountInventory:
         self.repeat_wanted = False
+        self._started_ns = None
+        started = self._monotonic_ns()
         try:
             result = await asyncio.to_thread(self._collect)
         except BaseException:
@@ -279,17 +282,24 @@ class BinanceOpeningInventoryCollector:
             if result.inventory["inventory_complete"]
             else (None, None)
         )
+        self._started_ns = started
         return result
 
     @property
     def release_ready(self) -> bool:
         """Two consecutive captures were openable, far enough apart to outlast a lagging replica."""
 
+        from custos.core.runtime_handoff_flat import OPENING_OBSERVATION_MAX_AGE_SECONDS
+
         earlier, later = self._openable
+        limit = OPENING_OBSERVATION_MAX_AGE_SECONDS * 10**9
         return (
             earlier is not None
             and later is not None
             and later - earlier >= RELEASE_CAPTURE_SPACING_MS
+            and self._started_ns is not None
+            and 0 <= self._monotonic_ns() - self._started_ns <= limit
+            and -MAX_CLOCK_SKEW_MS * 10**6 <= self._clock_ns() - later * 10**6 <= limit
         )
 
     def _collect(self) -> BinanceOpeningAccountInventory:

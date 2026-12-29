@@ -6507,9 +6507,7 @@ class RunnerStateStore:
             ]:
                 reason = "account_mismatch"
             else:
-                with localcontext(Context(prec=64)):
-                    difference = abs(Decimal(amount) - Decimal(command.basis_amount))
-                if difference <= Decimal("0.00000001"):
+                if command.matches_opening_equity(Decimal(amount)):
                     raise RunnerOpeningReleaseAwaitingAcknowledgement(
                         "opening release observation is not a refusal"
                     )

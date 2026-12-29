@@ -947,3 +947,42 @@ async def test_a_capture_after_the_emission_time_is_never_signed(released_accoun
         await commit_start(store, verified, equity_now)
     assert await subject.runtime.outbox.pending() == []
     await host.stop(instance)
+
+
+@pytest.mark.parametrize(
+    ("basis", "balance"), [("0", "0"), ("0.00000001", "0"), ("0", "0.00000001")]
+)
+async def test_an_empty_wallet_or_zero_allocation_never_opens_the_gate(
+    released_account, basis, balance
+):
+    subject = released_account
+    subject.event["payload"]["basis_amount"] = basis
+    subject.venue.states = [{"account": account(usdt=balance)}]
+    await subject.command_release()
+    first = await subject.host()
+    try:
+        assert await subject.cycle(first) == "awaiting_release"
+        assert await subject.cycle(first) != "released"
+        import json
+
+        with subject.runtime.store._outbox._connect() as db:
+            state, signed_batch = db.execute(
+                "SELECT state,signed_fact_batch FROM runner_opening_release_inbox"
+            ).fetchone()
+        assert state == "refused"
+        assert json.loads(signed_batch)["facts"][0]["reason"] == "balance_mismatch"
+    finally:
+        await first.stop(subject.spec["deployment_instance_id"])
+
+
+async def test_a_missing_release_check_does_not_waive_the_second_capture(
+    released_account, monkeypatch
+):
+    subject = released_account
+    await subject.command_release()
+    first = await subject.host()
+    try:
+        monkeypatch.setattr(first, "runner_fact_opening_release_ready", None)
+        assert await subject.cycle(first) == "awaiting_release"
+    finally:
+        await first.stop(subject.spec["deployment_instance_id"])

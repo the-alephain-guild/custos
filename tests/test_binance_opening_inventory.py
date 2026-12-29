@@ -339,3 +339,14 @@ async def test_release_needs_two_openable_captures_in_a_row_five_seconds_apart()
     venue.now_ns += 5_000 * 10**6
     await source.collect()
     assert source.release_ready is False
+
+
+async def test_a_pause_invalidates_even_a_pair_of_otherwise_coherent_captures():
+    venue = Venue()
+    provider = collector(venue)
+    await provider.collect()
+    venue.sleep(7)
+    await provider.collect()
+    assert provider.release_ready
+    venue.sleep(16)
+    assert not provider.release_ready

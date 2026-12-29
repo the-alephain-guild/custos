@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import json
 import time
-from decimal import Context, Decimal, localcontext
 from uuid import UUID
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -454,11 +453,10 @@ def commit_acknowledged(store, authenticator, release_id, lease, manifest, obser
         lease.require_observed_account(inventory)
         if utc_timestamp_key(sample.observed_at) < utc_timestamp_key(command.issued_at):
             raise RunnerStateAuthorityError("opening observation predates release")
-        with localcontext(Context(prec=64)):
-            if abs(sample.equity - Decimal(command.basis_amount)) > Decimal("0.00000001"):
-                raise RunnerStateAuthorityError(
-                    "opening observation does not match the frozen basis"
-                )
+        if not command.matches_opening_equity(sample.equity):
+            raise RunnerStateAuthorityError(
+                "opening observation does not match the frozen basis"
+            )
         if connection.execute(
             "SELECT 1 FROM runner_opening_trade_events WHERE stream_key=?", (authority.stream_key,)
         ).fetchone():

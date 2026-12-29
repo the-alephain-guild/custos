@@ -1081,7 +1081,7 @@ class RunnerFactEventBridge:
 
 def _opening_release_ready(host: RunnerFactHost, instance: str) -> bool:
     ready = getattr(host, "runner_fact_opening_release_ready", None)
-    return not callable(ready) or bool(ready(instance))
+    return callable(ready) and ready(instance) is True
 
 
 async def observe_pending_opening_release(

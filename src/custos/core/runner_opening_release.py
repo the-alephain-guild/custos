@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from decimal import Context, Decimal, localcontext
 from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -83,6 +84,14 @@ class RunnerOpeningReleaseCommandV1(BaseModel):
         ):
             raise ValueError("Binance opening release requires its own network and USDT settlement")
         return self
+
+    def matches_opening_equity(self, equity: Decimal) -> bool:
+        basis = Decimal(self.basis_amount)
+        # Rounding tolerance cannot supply funds or an allocation to a Binance account.
+        if isinstance(self.account_identity, BinanceIdentity) and (basis <= 0 or equity <= 0):
+            return False
+        with localcontext(Context(prec=64)):
+            return abs(equity - basis) <= Decimal("0.00000001")
 
     @classmethod
     def from_verified_event(cls, subject: str, event_bytes: bytes) -> Self:
