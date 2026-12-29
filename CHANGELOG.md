@@ -13,6 +13,9 @@ protocol — is published at
 
 ## [Unreleased]
 
+- A single-mode production node can select transport only or signed command
+  consumption with `--deployment-subscription`. Existing invocations keep their behavior.
+
 The RunnerFact batch contract moves to revision 6 and the strategy signal fact
 gets its own contract, `alephain.custos.strategy_signal.v1`, at revision 3. The
 contract changes leave the runner as it was: it does not sign the new facts or

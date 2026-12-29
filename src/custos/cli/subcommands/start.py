@@ -102,7 +102,17 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         default=os.environ.get("CRUCIBLE_NATS_LIVE_ISSUER_PUBLIC_KEY", ""),
     )
     parser.add_argument("--vault-dir", type=Path, default=DEFAULT_VAULT_DIR)
-    parser.add_argument("--reconcile", action="store_true")
+    subscription = parser.add_mutually_exclusive_group()
+    subscription.add_argument("--reconcile", action="store_true")
+    subscription.add_argument(
+        "--deployment-subscription",
+        action="append",
+        choices=("transport", "signed"),
+        help=(
+            "For a single-mode production state root: transport connects without consuming "
+            "deployment commands; signed uses the same verified command path as --reconcile."
+        ),
+    )
     parser.add_argument(
         "--reconcile-strategy-id",
         default=None,
@@ -416,8 +426,30 @@ def _admit_runtime(
     return admission
 
 
+def _select_subscription(args: argparse.Namespace) -> None:
+    selection = getattr(args, "deployment_subscription", None)
+    if selection is None:
+        return
+    if (
+        selection not in (["transport"], ["signed"])
+        or args.production_state_root is None
+        or len(args.enabled_mode or ()) != 1
+        or args.engine != "nautilus"
+        or args.development_local_nats_url
+        or args.reconcile_strategy_id
+        or args.reconcile
+    ):
+        raise ValueError(
+            "select one production subscription and one mode on an attested Nautilus node"
+        )
+    # This is a request, not readiness. The daemon still authenticates commands,
+    # synchronizes the effective safety policy and reports the actual subscription.
+    args.reconcile = selection == ["signed"]
+
+
 def run(args: argparse.Namespace) -> int:
     try:
+        _select_subscription(args)
         if args.reconcile_strategy_id and getattr(args, "native_runtime_bundle", None) is not None:
             raise ValueError("native runtime bundle applies only to the signed lane")
         admission_inputs = _runtime_admission_inputs(args)

@@ -26,7 +26,9 @@ sidebar_position: 1
 
 ## 启动 runner
 
-签名部署消费要求 `--reconcile`、已注册身份、能力与信任输入，以及至少一个 `--enabled-mode`。重复该参数可增加签名传输会话。Nautilus 宿主仍在同一 event loop 上只允许一个活动 node。
+使用 `--reconcile` 接收签名部署命令，需要已注册身份、能力与信任输入，以及至少一个 `--enabled-mode`。重复该参数可增加签名传输会话。Nautilus 宿主在同一事件循环上只允许一个活动节点。
+
+指定 `--production-state-root` 且只启用一种模式时，Nautilus 宿主还允许用显式选项替代 `--reconcile`。首次接入用 `--deployment-subscription=transport`，只建立通信。安全策略生效后，改用 `--deployment-subscription=signed` 重启，沿用 `--reconcile` 的签名命令验证。用 `health --json` 核实实际订阅。这两个选项都不授予交易权限。
 
 离线操作要求 `--reconcile-strategy-id`、已有本地身份和 `--nats-url`。它从 spec 读取模式，用 `--offline-state` 保存独立数据库，并以 `--runner-label` 报告状态，默认 label 为 runner UUID。离线通道拒绝 live。`--production-state-root` 用于签名通道，不能选择离线组合。
 
@@ -626,6 +628,7 @@ Custos 目前还不能自行导出这份材料。请向部署管理员索取每�
 | `--nats-live-issuer-public-key` | 可选 | — | — |
 | `--vault-dir` | 可选 | `~/.arx/vault` | — |
 | `--reconcile` | 可选 | `False` | — |
+| `--deployment-subscription` | 可选 | — | `transport`, `signed`; 可重复 |
 | `--reconcile-strategy-id` | 可选 | — | — |
 | `--runner-label` | 可选 | — | — |
 | `--nats-url` | 可选 | `nats://localhost:4222` | — |
