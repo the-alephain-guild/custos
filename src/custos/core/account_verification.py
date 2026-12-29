@@ -21,6 +21,7 @@ from uuid import UUID, uuid4
 
 import structlog
 
+from custos.core import account_violations as incidents
 from custos.core.credential_availability import (
     SCHEMA,
     RegisteredCapability,
@@ -34,6 +35,7 @@ from custos.core.utc_time import render_utc
 from custos.core.venue_proxy import venue_proxy_from_environment
 from custos.engines.nautilus.binance_account_reader import BinanceAccountReader
 from custos.engines.nautilus.binance_key_restrictions import (
+    BinanceKeyRestrictionsError,
     BinanceKeyRestrictionsReader,
     judge_key_restrictions,
 )
@@ -56,6 +58,7 @@ def _db(path: Path) -> sqlite3.Connection:
         id INTEGER PRIMARY KEY CHECK(id=1), pair TEXT NOT NULL, signed_at TEXT NOT NULL,
         verification TEXT, delivered INTEGER NOT NULL DEFAULT 0
     )""")
+    incidents.setup(db)
     return db
 
 
@@ -140,6 +143,8 @@ class AccountVerifier:
             and identity.public_key_bytes == self.registered.key.public_key
         )
         self.client.verify_active(require_live=True)
+        with closing(_db(self.database)) as db, db:
+            incidents.drain(db, self.client, self.scope_id, now)
         return self._read_account(None, now)
 
     def _read_account(self, expected: ConfirmedProbe | None, now: datetime) -> tuple[str, str]:
@@ -164,21 +169,29 @@ class AccountVerifier:
         _require(
             abs(clock.server_ms - int(now.timestamp()) * 1000 - now.microsecond // 1000) <= 30000
         )
-        permissions = BinanceKeyRestrictionsReader(credential, proxy=proxy).read()
-        _require(judge_key_restrictions(permissions).accepted)
+        try:
+            permissions = BinanceKeyRestrictionsReader(credential, proxy=proxy).read()
+        except BinanceKeyRestrictionsError as exc:
+            if exc.violation:
+                raise incidents.AccountViolation(exc.code.value) from None
+            raise
+        judgement = judge_key_restrictions(permissions)
+        if not judgement.accepted:
+            raise incidents.AccountViolation(judgement.violations[0].code.value)
         uid = reader.account_uid().value
         _require(type(uid) is int and 0 < uid < 2**53)
-        _require(expected is None or str(uid) == expected.binance_uid)
+        if expected is not None and str(uid) != expected.binance_uid:
+            raise incidents.AccountViolation("binance_uid_mismatch")
         minimum = reader.perpetual_minimum_notional(self.symbol).value
         snapshot = reader.account([self.symbol]).value
+        if snapshot.multi_assets_margin is True or snapshot.dual_side_position is True:
+            raise incidents.AccountViolation("binance_account_mode_changed")
         _require(snapshot.multi_assets_margin is False and snapshot.dual_side_position is False)
         _require(len(snapshot.settings) == 1)
         settings = snapshot.settings[0]
-        _require(
-            settings.symbol == self.symbol
-            and settings.margin_type == "ISOLATED"
-            and settings.leverage == 3
-        )
+        _require(settings.symbol == self.symbol)
+        if settings.margin_type != "ISOLATED" or settings.leverage != 3:
+            raise incidents.AccountViolation("binance_symbol_settings_changed")
         usdt = [balance for code, balance in snapshot.assets if code == "USDT"]
         _require(
             len(usdt) == 1
@@ -222,6 +235,7 @@ class AccountVerifier:
 
     def refresh(self, *, now: datetime) -> str:
         with closing(_db(self.database)) as db, db:
+            blocked_at = incidents.drain(db, self.client, self.scope_id, now)
             row = db.execute("SELECT pair,verification,delivered FROM current_probe").fetchone()
             if not row:
                 return "awaiting_probe"
@@ -232,7 +246,11 @@ class AccountVerifier:
             )
             if not _still_latest(db, probe.expected):
                 return "awaiting_probe"
-            deadline = self._verify(probe, now) + timedelta(days=7)
+            signed_at = self._verify(probe, now)
+            if blocked_at is not None and signed_at <= blocked_at:
+                return "awaiting_probe"
+            deadline = signed_at + timedelta(days=7)
+            current = False
             signed = json.loads(raw) if raw else None
             if signed and _time(signed["document"]["expires_at"]) > now:
                 verify_availability_bundle(
@@ -249,10 +267,21 @@ class AccountVerifier:
                     or _time(signed["document"]["expires_at"])
                     >= min(deadline, self.client.credential.credential_valid_until)
                 ):
-                    return "current"
+                    current = True
+                    last = db.execute(
+                        "SELECT checked_at FROM account_last_check WHERE approval=?",
+                        (probe.expected.approval_id,),
+                    ).fetchone()
+                    if last and now - timedelta(hours=1) < _time(last[0]) <= now:
+                        return "current"
             # Do not even open the venue vault for an inactive or paper-only machine.
             self.client.verify_active(require_live=True)
-            self._read_account(probe.expected, now)
+            try:
+                self._read_account(probe.expected, now)
+            except incidents.AccountViolation as exc:
+                incidents.enqueue(db, probe.expected, now, str(exc))
+                incidents.drain(db, self.client, self.scope_id, now)
+                return "awaiting_probe"
             db.execute("BEGIN IMMEDIATE")
             _require(
                 db.execute("SELECT pair,verification,delivered FROM current_probe").fetchone()
@@ -260,6 +289,12 @@ class AccountVerifier:
             )
             if not _still_latest(db, probe.expected):
                 return "awaiting_probe"
+            db.execute(
+                "INSERT OR REPLACE INTO account_last_check VALUES(1,?,?)",
+                (probe.expected.approval_id, render_utc(now)),
+            )
+            if current:
+                return "current"
             if not signed or delivered or _time(signed["document"]["expires_at"]) <= now:
                 signed = self._issue(probe.expected, now, deadline)
                 verify_availability_bundle(

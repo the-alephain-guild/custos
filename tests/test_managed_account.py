@@ -21,6 +21,10 @@ from custos.engines.nautilus.binance_account_reader import (
     BinanceAccountReader,
     VenueClock,
 )
+from custos.engines.nautilus.binance_key_restrictions import (
+    BinanceKeyRestrictionsError,
+    KeyRestrictionsCode,
+)
 from custos.engines.nautilus.binance_rest import BinanceUnavailable
 from custos.engines.nautilus.binance_takeover import SymbolSettings, VenueAccount
 from tests.engines.nautilus.test_binance_account_reader import Venue, reader
@@ -155,6 +159,15 @@ def test_unsafe_account_never_reaches_publication(job, problem):
         account.account.return_value.value = replace(current, assets=(("USDT", Decimal("0")),))
     if problem == "scope":
         worker.vault.decrypt.return_value["scope_digest"] = "a" * 64
+    if problem in {"uid", "withdrawal", "mode", "leverage"}:
+        worker.client.post.side_effect = acknowledge
+        worker.record_completed_probe(PROBE, now=NOW)
+        assert worker.refresh(now=NOW) == "awaiting_probe"
+        worker.client.post.assert_called_once()
+        assert worker.client.post.call_args.args[1]["reason_code"].startswith(
+            "venue_credential_rejected:"
+        )
+        return
     with pytest.raises(ValueError):
         probe = (
             replace(PROBE, receipt=PASSED | {"signature": "broken"})
@@ -326,3 +339,77 @@ def test_new_disputed_probe_prevents_old_approval_renewal(job, when):
         account.account.side_effect = on_read
     assert worker.refresh(now=later) == "awaiting_probe"
     assert worker.client.post.call_count == 1
+
+
+def acknowledge(path, body, *, correlation_id):
+    assert path == "/api/v1/runner/credential-scope-violations"
+    assert "private" not in json.dumps(body)
+    assert body["credential_scope_id"] == EXPECTED.credential_scope_id
+    assert body["credential_scope_digest"] == EXPECTED.credential_scope_digest
+    assert body["detail"] is None and body["availability_receipt_ids"] == []
+    return {
+        "schema_version": 1,
+        "violation_id": str(uuid4()),
+        "seal_id": str(uuid4()),
+        "credential_scope_id": EXPECTED.credential_scope_id,
+        "scope_sealed": True,
+        "revoked_availability_receipt_ids": [],
+        "replayed": False,
+        "recorded_at": body["observed_at"],
+    }
+
+
+def test_active_verification_uses_hourly_read_and_replays_one_violation_after_restart(job):
+    worker, account, restrictions = job
+    worker.record_completed_probe(PROBE, now=NOW)
+    assert worker.refresh(now=NOW) == "published"
+    later = NOW + timedelta(hours=1)
+    account.clock.return_value.value = VenueClock(int(later.timestamp()) * 1000, 0, 0)
+    restrictions.read.return_value["enableWithdrawals"] = True
+    worker.client.post.side_effect = TimeoutError("private")
+    with pytest.raises(TimeoutError):
+        worker.refresh(now=later)
+    worker.client.post.side_effect = acknowledge
+    restrictions.read.return_value = _accepted()
+    assert replace(worker).refresh(now=later + timedelta(seconds=10)) == "awaiting_probe"
+    first, retry = worker.client.post.call_args_list[-2:]
+    assert first.args == retry.args and first.kwargs != retry.kwargs
+    assert (
+        retry.args[1]["reason_code"] == "venue_credential_rejected:binance_key_withdrawals_enabled"
+    )
+    assert worker.refresh(now=later + timedelta(hours=24)) == "awaiting_probe"
+    assert worker.client.post.call_count == 3
+    assert worker.vault.decrypt.call_count == 2
+    assert b"private" not in worker.database.read_bytes()
+
+
+def test_pending_violation_precedes_expired_probe_and_wrong_ack_cannot_clear_it(job):
+    worker, _, restrictions = job
+    worker.record_completed_probe(PROBE, now=NOW)
+    restrictions.read.side_effect = BinanceKeyRestrictionsError(
+        KeyRestrictionsCode.KEY_REJECTED, violation=True
+    )
+    worker.client.post.side_effect = lambda *args, **kwargs: (
+        acknowledge(*args, **kwargs) | {"credential_scope_id": str(uuid4())}
+    )
+    with pytest.raises(ValueError, match="unconfirmed"):
+        worker.refresh(now=NOW)
+    worker.client.post.side_effect = acknowledge
+    with pytest.raises(ValueError):
+        replace(worker).refresh(now=NOW + timedelta(days=8))
+    assert worker.client.post.call_count == 2
+    assert worker.client.post.call_args_list[0].args == worker.client.post.call_args_list[1].args
+    assert worker.vault.decrypt.call_count == 1
+
+
+def test_failed_read_does_not_revoke_or_publish_and_retries_on_next_tick(job):
+    worker, _, restrictions = job
+    worker.record_completed_probe(PROBE, now=NOW)
+    restrictions.read.side_effect = BinanceKeyRestrictionsError(
+        KeyRestrictionsCode.RATE_LIMITED, violation=False
+    )
+    with pytest.raises(BinanceKeyRestrictionsError):
+        worker.refresh(now=NOW)
+    worker.client.post.assert_not_called()
+    restrictions.read.side_effect = None
+    assert worker.refresh(now=NOW) == "published"

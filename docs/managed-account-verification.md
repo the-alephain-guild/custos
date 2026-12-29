@@ -49,6 +49,22 @@ machine binding and runner book across restarts. A replaced journal cannot
 take over a pending attempt. An older binary may reject this registry schema.
 Do not discard these stores to clear a hold.
 
+## Automatic protection
+
+While the last confirmed probe is still eligible, the verification worker
+rereads the account hourly, as well as before publication and renewal. A
+confirmed key restriction violation, account UID mismatch, or change in
+position mode, margin mode or leverage blocks renewal. The worker persists
+a machine report in the private SQLite directory before sending it. A retry
+keeps the original observation time and uses a fresh machine request. It
+never includes venue response text, secrets or operator attachments.
+
+Transport failures, rate limits and clock errors prevent a new publication
+and retry on the next tick. They do not report a confirmed violation. When
+CONTROL acknowledges a seal, a restart or a healthy reading cannot restore
+the previous probe. Recovery needs independent disposal review in CONTROL
+and a new approved probe. This does not stop a running strategy.
+
 ## Automatic handoff and renewal
 
 The local coordinator in `custos.core.order_probe_execution` uses the same

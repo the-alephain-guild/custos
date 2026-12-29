@@ -3,8 +3,10 @@
 import asyncio
 import json
 import re
+import sqlite3
 import sys
 import time
+from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
@@ -131,7 +133,7 @@ def exercise(data, root, patch):
         Ed25519PrivateKey.from_private_bytes(bytes([81]) * 32).public_key().public_bytes_raw(),
     )
     # The account reader, permission reader, secret vault and venue are simulated.
-    verifier, account, _ = job.__wrapped__(root, patch)
+    verifier, account, restrictions = job.__wrapped__(root, patch)
     verifier = replace(
         verifier,
         control=control,
@@ -155,12 +157,12 @@ def exercise(data, root, patch):
     )
     registry = PlatformProcessRegistry.initialize(root / "registry", host_scope_id=uuid4())
     try:
-        asyncio.run(run_probe(verifier, account, registry, venue, data))
+        asyncio.run(run_probe(verifier, account, registry, venue, data, restrictions))
     finally:
         registry.close()
 
 
-async def run_probe(verifier, account, registry, venue, data):
+async def run_probe(verifier, account, registry, venue, data, restrictions):
     assert verifier.refresh(now=now()) == "awaiting_probe"
     account.clock.return_value.value = clock()
     store = probe_risk(verifier).store
@@ -198,6 +200,19 @@ async def run_probe(verifier, account, registry, venue, data):
     account.clock.return_value.value = clock()
     assert verifier.refresh(now=now()) == "published"
     assert verifier.refresh(now=now() + timedelta(seconds=1)) == "current"
+    if data.get("simulate_violation"):
+        # Force only the read schedule to become due. Keep signed clocks real.
+        with closing(sqlite3.connect(verifier.database)) as db, db:
+            db.execute(
+                "UPDATE account_last_check SET checked_at=?",
+                ((now() - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ"),),
+            )
+        restrictions.read.return_value["enableWithdrawals"] = True
+        account.clock.return_value.value = clock()
+        assert verifier.refresh(now=now()) == "awaiting_probe"
+        restrictions.read.return_value = _accepted()
+        assert replace(verifier).refresh(now=now()) == "awaiting_probe"
+        assert len(venue.sent) == len(venue.cancelled) == 1
 
 
 if __name__ == "__main__":
