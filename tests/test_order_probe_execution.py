@@ -502,7 +502,7 @@ def test_machine_control_signs_a_new_nonce_for_identical_durable_notifications(
     )
     http = MachineCredentialHttpClient("https://local.invalid", identity)
     execution = replace(execution, authority=replace(execution.authority, client=http))
-    control = MachineProbeControl(execution, env.close)
+    control = MachineProbeControl(execution)
     seen = []
 
     def respond(request, *, timeout):
@@ -523,6 +523,8 @@ def test_machine_control_signs_a_new_nonce_for_identical_durable_notifications(
             seen.append((headers["x-crucible-request-id"], headers["x-crucible-machine-signature"]))
             if path == "/api/v1/runner-order-probes/started":
                 reply = env.started(body)
+            elif path == "/api/v1/runner-order-probes/receipts":
+                reply = env.close(body)
             else:
                 assert path == "/api/v1/runner-order-probes/stopped"
                 reply = env.stopped(body)
@@ -545,11 +547,17 @@ def test_machine_control_signs_a_new_nonce_for_identical_durable_notifications(
     assert execution.deliver(control) == "awaiting_signature"
     with pytest.raises(ProbeRefused):
         control.close(b"{}")
-    assert execution.deliver(control, PASSED) == "handed_off"
-    assert len(env.sends) == len(env.cancels) == len(env.closes) == 1
+    env.lost = "close"
+    with pytest.raises(TimeoutError):
+        execution.deliver(control, PASSED)
+    env.lost = None
+    restarted = replace(execution)
+    assert restarted.deliver(MachineProbeControl(restarted)) == "handed_off"
+    assert len(env.sends) == len(env.cancels) == 1
+    assert len(env.closes) == 2 and env.closes[0] == env.closes[1]
     assert env.starts[0] == env.starts[1] and env.stops[0] == env.stops[1]
-    assert len({nonce for nonce, _ in seen}) == 4
-    assert len({signature for _, signature in seen}) == 4
+    assert len({nonce for nonce, _ in seen}) == 7
+    assert len({signature for _, signature in seen}) == 7
 
 
 def test_machine_control_refusal_stops_without_contacting_the_venue(context):
@@ -557,7 +565,7 @@ def test_machine_control_refusal_stops_without_contacting_the_venue(context):
     from custos.core.order_probe_control import MachineProbeControl
 
     execution, env = context
-    control = MachineProbeControl(execution, env.close)
+    control = MachineProbeControl(execution)
     execution.authority.client.post.side_effect = MachineCredentialRejectedError("conflict")
     with pytest.raises(ProbeRefused):
         execution.dispatch_once(APPROVAL, control, env)

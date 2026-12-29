@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
@@ -16,9 +15,6 @@ from custos.core.order_probe_execution import Execution, ProbeRefused
 @dataclass(frozen=True, repr=False)
 class MachineProbeControl:
     execution: Execution
-    # A member-authorized backend handles the signed receipt, never the
-    # machine credential or a file transfer by the human operator.
-    submit_receipt: Callable[[bytes], dict[str, Any]]
 
     def _notice(self, kind: str, raw: bytes) -> dict[str, Any]:
         job = self.execution
@@ -57,6 +53,7 @@ class MachineProbeControl:
 
     def close(self, body: bytes) -> dict[str, Any]:
         job = self.execution
+        job.authority.require_identity(job.expected, job._now())
         with job._write() as db:
             row = job._record(db)
             if (
@@ -66,4 +63,6 @@ class MachineProbeControl:
                 or body != _canonical({"signed_receipt": json.loads(row["evidence"])})
             ):
                 raise ProbeRefused("receipt differs from recorded evidence")
-        return self.submit_receipt(body)
+        return job.authority.client.post(
+            "/api/v1/runner-order-probes/receipts", json.loads(body), correlation_id=uuid4()
+        )
