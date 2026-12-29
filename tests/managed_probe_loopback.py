@@ -1,5 +1,6 @@
 """Invoked by CR's managed_probe_custos_loopback with an ephemeral test enrollment."""
 
+import asyncio
 import json
 import re
 import sys
@@ -10,6 +11,7 @@ from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import parse_qsl, urlsplit
 from uuid import UUID, uuid4
 
@@ -20,8 +22,7 @@ from custos.core.credential_availability import RegisteredCapability
 from custos.core.machine_credential_vault import MachineCredential, MachineCredentialHttpClient
 from custos.core.order_probe_evidence import ProbeKey
 from custos.core.platform_process_fence import PlatformProcessRegistry
-from custos.core.probe_fence import ProbeFence
-from custos.core.probe_worker import ProbeWorker
+from custos.core.probe_supervisor import Poll, configured_supervisor, recover_before_connect
 from custos.engines.nautilus import binance_order_probe as adapter
 from custos.engines.nautilus.binance_account_reader import VenueClock
 from custos.engines.nautilus.binance_rest import BinanceRefused, BinanceRestClient
@@ -154,24 +155,45 @@ def exercise(data, root, patch):
     )
     registry = PlatformProcessRegistry.initialize(root / "registry", host_scope_id=uuid4())
     try:
-        fence = ProbeFence(registry, verifier.database, identity.machine_key_id)
-        host = adapter.BinanceProbeHost(
-            fence, str(verifier.scope_id), lambda: True, probe_risk(verifier)
-        )
-        run_probe(verifier, account, host, venue, data)
+        asyncio.run(run_probe(verifier, account, registry, venue, data))
     finally:
         registry.close()
 
 
-def run_probe(verifier, account, host, venue, data):
+async def run_probe(verifier, account, registry, venue, data):
     assert verifier.refresh(now=now()) == "awaiting_probe"
     account.clock.return_value.value = clock()
+    store = probe_risk(verifier).store
+    admission = SimpleNamespace(probe_refusal=AsyncMock(return_value=None), alarms=Mock())
+
+    def configure(enabled):
+        service = configured_supervisor(
+            verifier,
+            enabled=enabled,
+            registry=registry,
+            store=store,
+            admission=admission,
+            stop=asyncio.Event(),
+        )
+        assert service is not None
+        return service
+
+    service = configure(True)
     if data.get("preflight_only"):
-        assert ProbeWorker(verifier, host, now).advance() == "awaiting_approval"
+        assert await asyncio.to_thread(service.poll) == Poll("awaiting_approval", False)
         assert len(venue.sent) == len(venue.cancelled) == 0
         return
-    assert ProbeWorker(verifier, host, now).advance() == "handed_off"
-    assert ProbeWorker(verifier, host, now).advance() == "awaiting_approval"
+    # Lose the POST reply, restart without permission to dispatch, and cancel
+    # before contacting the control plane. Only the recorded order is queried.
+    venue.fail = "lost"
+    assert await asyncio.to_thread(service.poll) == Poll("unavailable", True)
+    assert len(venue.sent) == 1 and not venue.cancelled
+    venue.fail = ""
+    assert await asyncio.to_thread(recover_before_connect, verifier, registry)
+    admission.probe_refusal.side_effect = AssertionError("recovery asked for new admission")
+    recovery = configure(False)
+    assert await asyncio.to_thread(recovery.poll) == Poll("handed_off", False)
+    assert await asyncio.to_thread(recovery.poll) == Poll("not_admitted", False)
     assert len(venue.sent) == len(venue.cancelled) == 1
     account.clock.return_value.value = clock()
     assert verifier.refresh(now=now()) == "published"

@@ -94,6 +94,10 @@ class LiveAdmission:
             self._report_refusal(entry, verified, code)
         return code
 
+    async def probe_refusal(self) -> str | None:
+        """A probe can add risk. Its cancellation must not require admission."""
+        return await self._refusal()
+
     async def restart_refusal(self) -> str | None:
         """Why a restart of this runner would not be admitted, or None. Writes nothing.
 

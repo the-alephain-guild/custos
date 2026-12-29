@@ -732,3 +732,13 @@ def test_nothing_given_is_nothing_to_watch(tmp_path: Path) -> None:
     live = LiveAdmission(evaluate(AdmissionInputs(), tmp_path))
     asyncio.run(live.check())
     assert live.health()["live_admission"] == "absent"
+
+
+def test_order_probe_checks_the_latest_verified_revocation_and_never_grants_on_absence(
+    runner: Running,
+) -> None:
+    assert asyncio.run(not_admitted().probe_refusal()) == "admission_not_accepted"
+    assert asyncio.run(runner.live_admission.probe_refusal()) is None
+    kind = VECTORS["revocation_order"][0]
+    runner.host.publish(11, kind)
+    assert asyncio.run(runner.live_admission.probe_refusal()) == f"revoked_{kind}"

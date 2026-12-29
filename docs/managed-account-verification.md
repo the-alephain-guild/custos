@@ -2,8 +2,9 @@
 
 The signed runner daemon starts this worker only when live mode is already
 enabled and an operator-independent verification directory is configured.
-The worker has no order submission, cancellation or withdrawal call. Enabling
-it does not enable live mode, enroll a runner or grant an account permission.
+The account verification worker is read-only at the exchange. A separate
+order probe supervisor is disabled by default. Enabling account verification
+alone never authorizes a new order.
 
 ## Deployment inputs
 
@@ -19,6 +20,35 @@ Set `CUSTOS_ACCOUNT_SCOPE_ID`, `CUSTOS_ACCOUNT_ENGINE_BINDING_ID` and
 and intended USDT perpetual. Machine and venue credentials remain in the
 existing vaults.
 
+## Controlled probe supervisor
+
+The deployment setting `CUSTOS_ORDER_PROBE_ENABLED` accepts only `0` (default)
+or `1`. Keep it off for deployments without separate authorization for real
+orders. It is a service setting. No operator uploads or edits evidence.
+The enabled lane requires live mode, Nautilus reconciliation, a registered
+platform process authority, the private account verification directory, an
+admitted runtime and an effective signed USDT runner policy. Machine and
+venue permissions are checked separately. No deployment is enabled by this
+document or by passing the isolated checks.
+
+A fresh probe requires a short-lived host preflight, independent approval,
+the requester's confirmation, an exact machine assignment and a verified
+control signature. The worker checks for a current probe or open attempt
+before using the venue vault for a new preflight. The Binance USDT perpetual
+adapter uses the signed REST client with a 5000 ms receive window. It uses a
+post-only limit, a venue price protection margin of one tick and the approved
+price and notional restrictions. It attempts cancellation immediately on
+observing its own resting order. An uncertain send is recovered by lookup,
+never by re-sending the order.
+
+The platform registry upgrades to schema 5 and retains probe holds by
+credential scope and Binance UID. The runner book adds
+`runner_probe_reservation`. Active reservations count toward the aggregate
+limit across policy renewals. Preserve the verification directory, registry,
+machine binding and runner book across restarts. A replaced journal cannot
+take over a pending attempt. An older binary may reject this registry schema.
+Do not discard these stores to clear a hold.
+
 ## Automatic handoff and renewal
 
 The local coordinator in `custos.core.order_probe_execution` uses the same
@@ -26,8 +56,8 @@ private state directory as the account worker. Before contacting the control
 service it records the independently bound approval, execution ID and exact
 start body. A retry after a lost start reply repeats that body. It checks the
 machine, start confirmation, deadline, account history, permissions, prices and
-quantity before committing the attempt. A committed attempt can be looked up
-and canceled by its original client order ID. It can never be sent again by
+quantity before committing the attempt. A committed attempt is looked up
+by its original client order ID and canceled using the verified exchange order ID. It can never be sent again by
 this journal, including after a crash before transmission.
 
 `reconcile` requests cancellation as soon as it sees the resting order. It
@@ -44,12 +74,28 @@ verifies both signatures and repeats its account checks. The operator never
 handles a signed file. Without a successful handoff the worker waits without
 opening the venue vault.
 
-The coordinator currently has only in-memory venue and control implementations
-in tests. Its interfaces require independently authenticated replies and a
-trusted runner signer. There is no order command or automatic dispatch from
-the daemon. The production adapters, durable cross-host execution claim,
-scheduled recovery and review procedure are outstanding. Never use the public
-test keys, simulated orders or fixtures as production evidence.
+The supervisor polls for new work every 30 seconds. An unresolved cancellation
+is retried with 1, 2, 4 and then 8 seconds between completed checks. An
+acknowledged stop is retained, so an identical stop needs no additional
+delivery. A later fill produces separate evidence. A cancellation that is
+confirmed after an earlier refusal never changes that refusal to a pass.
+
+On startup the daemon attempts local cancellation before remote admission,
+provided local machine identity, vault access and the registered state are
+intact. With new dispatch disabled, previously attempted orders still have
+a recovery path. The supervisor drains in-flight work on shutdown and makes
+a final recovery-only pass when needed. If it cannot observe a terminal
+order it retains ownership and capacity. An exception, a missing reply
+or an exit never means the venue canceled the order.
+
+Investigate `order_probe_attention_required` and
+`order_probe_cancellation_pending` promptly. Local alarms use the existing
+admission log channel, which can attach signed records to running deployments.
+External alert delivery and human review remain separate acceptance items.
+In particular, no running deployment means there may be no signed log stream.
+Only a verified successful closure and account handoff release an automatic
+hold. A disputed case requires review. Never use test keys or simulated
+orders for production admission.
 
 Every minute the worker checks whether publication is due. Before a new
 publication it checks the active non-paper machine identity, vault binding,

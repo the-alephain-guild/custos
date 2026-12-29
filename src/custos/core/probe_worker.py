@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
@@ -56,6 +57,41 @@ class ProbeWorker:
                     return None
             return ConfirmedProbe(**binding), json.loads(row[1])
 
+    def cancellation_pending(self) -> bool:
+        """A durable attempt with no trusted terminal read needs prompt recovery."""
+        path = self.verifier.database
+        if path.is_symlink():
+            raise ProbeRefused("unsafe probe state file")
+        if not path.exists():
+            return False
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            tables = {
+                row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+            if "order_probe_execution" not in tables:
+                return False
+            for approval, stopped in db.execute(
+                "SELECT approval_id,stopped FROM order_probe_execution WHERE attempt IS NOT NULL AND closed IS NULL"
+            ):
+                if stopped is None:
+                    return True
+                if json.loads(stopped)["result"] in (
+                    "passed",
+                    "not_booked",
+                    "local_rejected",
+                    "venue_rule_rejected",
+                ):
+                    continue
+                if (
+                    "order_probe_recovery" not in tables
+                    or not db.execute(
+                        "SELECT 1 FROM order_probe_recovery WHERE approval_id=? AND terminal=1",
+                        (approval,),
+                    ).fetchone()
+                ):
+                    return True
+        return False
+
     def advance(self, *, allow_new: bool = True) -> str:
         v = self.verifier
         identity = v.client.credential
@@ -73,6 +109,14 @@ class ProbeWorker:
             return self.host.process(Execution(expected, v, self.clock), approval)
         if not allow_new:
             return "idle"
+        # A running strategy is not a failed preflight. Never open the venue
+        # vault just to poll for another probe on a known occupied account.
+        with closing(_db(v.database)) as db:
+            current = db.execute("SELECT pair FROM current_probe WHERE id=1").fetchone()
+        if current:
+            binding = json.loads(current[0])["expected"]
+            if self.host.has_live_instance(binding["binance_uid"]) is not False:
+                return "in_use"
         uid, digest = v.probe_candidate(self.clock())
         if self.host.has_live_instance(uid) is not False:
             raise ProbeRefused("account may already be live")

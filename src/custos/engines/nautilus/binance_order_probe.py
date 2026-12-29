@@ -102,7 +102,7 @@ class BinanceProbeHost:
     fence: ProbeFence
     scope_id: str
     admission: Callable[[], bool]
-    risk: ProbeRisk
+    risk: ProbeRisk | None
 
     def has_live_instance(self, binance_uid: str) -> bool:
         return self.fence.busy(self.scope_id, binance_uid)
@@ -147,6 +147,11 @@ class BinanceProbeHost:
                 self.admission,
                 self.risk,
             )
+            if self.risk is None:
+                # Early boot can only reconcile an existing attempt. It has no
+                # risk writer and no path to issue either a start or an order.
+                job.reconcile(venue)
+                return "reconciled"
             result = ManagedProbe(job, venue).advance(approval)
             if result == "handed_off":
                 lease.finish(self.risk.release)
@@ -163,7 +168,7 @@ class BinanceProbeVenue:
         reader: BinanceAccountReader,
         restrictions: Callable[[], object],
         admission: Callable[[], bool],
-        risk: ProbeRisk,
+        risk: ProbeRisk | None,
     ):
         self.job = job
         self.approval = approval
@@ -285,6 +290,8 @@ class BinanceProbeVenue:
         return self.proposal
 
     def submit_post_only(self, order: Order) -> None:
+        if self.risk is None:
+            raise ProbeRefused("recovery cannot place orders")
         self._bound(order.instrument, order.client_order_id)
         p = self.proposal
         if p is None or self.quote_time is None:
@@ -327,7 +334,11 @@ class BinanceProbeVenue:
         self.proposal = None
         # Re-evaluate the clock after both durable commits. No retry of POST,
         # even when a failure looks like a request that did not leave the host.
+        if self.admission() is not True:
+            self.job._stop("local_rejected", "0", "approval_binding_mismatch")
+            raise ProbeRefused("admission withdrawn before submission")
         at = self.job._now()
+        self.job.authority.require_identity(self.job.expected, at)
         _require(
             self.quote_time <= at <= self.quote_time + timedelta(seconds=5)
             and now <= at < order.deadline

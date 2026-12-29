@@ -1625,8 +1625,8 @@ def _require_source_runner_lane(args: argparse.Namespace) -> None:
 async def run_daemon(args: argparse.Namespace) -> int:
     """Start signed-command reconciliation and signed RunnerFact publication.
 
-    Body is verbatim from the pre-Plan-11 flat CLI ``_run`` coroutine
-    aside from the vault selection (see ``_build_vault``).
+    Interrupted probes get a local reconciliation pass before remote
+    admission. New attempts require the separate supervised live lane.
     """
     _require_source_runner_lane(args)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -1637,6 +1637,52 @@ async def run_daemon(args: argparse.Namespace) -> int:
     machine_credential.assert_binding(metadata)
     machine_client = MachineCredentialHttpClient(metadata.backend_url, machine_credential)
     require_live = "live" in args.enabled_modes
+    verification_dir = os.environ.get("CUSTOS_ACCOUNT_VERIFICATION_DIR")
+    probe_setting = os.environ.get("CUSTOS_ORDER_PROBE_ENABLED", "0")
+    if probe_setting not in ("0", "1") or (
+        probe_setting == "1"
+        and (
+            not verification_dir
+            or not require_live
+            or not args.reconcile
+            or getattr(args, "engine", "nautilus") != "nautilus"
+        )
+    ):
+        raise ValueError(
+            "order probes require explicit live account verification and reconciliation"
+        )
+    verifier = None
+    probe_capability = None
+    if verification_dir and require_live:
+        from custos.core.account_verification import configured_verifier
+        from custos.core.probe_supervisor import has_probe_history, recover_before_connect
+
+        probe_capability = RunnerCapabilityReceipt.load(args.runner_capability)
+        verifier = configured_verifier(
+            directory=Path(verification_dir),
+            client=machine_client,
+            vault=_build_vault(args),
+            capability=probe_capability,
+        )
+        if has_probe_history(verifier.database):
+            # This is intentionally before remote credential and transport
+            # checks. A control outage must not leave a resting probe untouched.
+            early_registry = await asyncio.to_thread(PlatformProcessRegistry.open_machine_authority)
+            if early_registry is None:
+                raise RuntimeError("platform registry required to recover probe state")
+            try:
+                recovery = asyncio.create_task(
+                    asyncio.to_thread(recover_before_connect, verifier, early_registry)
+                )
+                try:
+                    if not await asyncio.shield(recovery):
+                        log.error("order_probe_cancellation_pending")
+                except asyncio.CancelledError:
+                    # A worker thread can still own these descriptors.
+                    await asyncio.shield(recovery)
+                    raise
+            finally:
+                early_registry.close()
     if require_live:
         machine_client.verify_active(require_live=True)
     else:
@@ -1685,7 +1731,7 @@ async def run_daemon(args: argparse.Namespace) -> int:
         machine_credential.private_key_bytes,
         machine_credential.machine_key_id,
     )
-    capability = RunnerCapabilityReceipt.load(args.runner_capability)
+    capability = probe_capability or RunnerCapabilityReceipt.load(args.runner_capability)
     runner_id = UUID(args.runner_id)
     if capability.tenant_id != args.tenant_id or capability.runner_id != runner_id:
         raise RuntimeError("Runner capability receipt identity does not match runner.toml")
@@ -1758,6 +1804,7 @@ async def run_daemon(args: argparse.Namespace) -> int:
     host: object | None = None
     command_runtime: RunnerCommandRuntimeCoordinator | None = None
     platform_registry: PlatformProcessRegistry | None = None
+    state_store: RunnerStateStore | None = None
     local_control: RunnerControlServer | None = None
     try:
         tasks.append(
@@ -2071,16 +2118,19 @@ async def run_daemon(args: argparse.Namespace) -> int:
             )
         )
 
-        verification_dir = os.environ.get("CUSTOS_ACCOUNT_VERIFICATION_DIR")
-        if verification_dir and "live" in args.enabled_modes:
-            from custos.core.account_verification import configured_verifier
+        if verifier is not None:
+            from custos.core.probe_supervisor import configured_supervisor
 
-            verifier = configured_verifier(
-                directory=Path(verification_dir),
-                client=machine_client,
-                vault=_build_vault(args),
-                capability=capability,
+            supervisor = configured_supervisor(
+                verifier,
+                enabled=probe_setting == "1",
+                registry=platform_registry,
+                store=state_store,
+                admission=live_admission,
+                stop=stop,
             )
+            if supervisor is not None:
+                tasks.append(asyncio.create_task(supervisor.run(), name="runner-order-probes"))
             tasks.append(
                 asyncio.create_task(verifier.run(stop), name="runner-account-verification")
             )
