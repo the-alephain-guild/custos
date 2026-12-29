@@ -1685,6 +1685,27 @@ async def run_daemon(args: argparse.Namespace) -> int:
                 early_registry.close()
     if require_live:
         machine_client.verify_active(require_live=True)
+        from custos.cli.subcommands.publish_capability import confirm_pending_live, pending_path
+
+        capability_path = Path(args.runner_capability)
+        if os.path.lexists(pending_path(capability_path)):
+            probe_capability = await asyncio.to_thread(
+                confirm_pending_live,
+                capability_path,
+                args.tenant_id,
+                UUID(args.runner_id),
+                machine_client,
+                RunnerFactIdentity.from_private_bytes(
+                    machine_credential.private_key_bytes, machine_credential.machine_key_id
+                ),
+            )
+            if verification_dir:
+                verifier = configured_verifier(
+                    directory=Path(verification_dir),
+                    client=machine_client,
+                    vault=_build_vault(args),
+                    capability=probe_capability,
+                )
     else:
         machine_client.verify_active()
     development_local_nats_url = str(getattr(args, "development_local_nats_url", "")).strip()

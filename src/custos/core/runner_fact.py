@@ -12740,6 +12740,10 @@ class RunnerCapabilityReceipt:
             document = json.loads(Path(path).read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise RunnerFactContractError("Runner capability receipt is unreadable") from exc
+        return cls.from_document(document)
+
+    @classmethod
+    def from_document(cls, document: object) -> RunnerCapabilityReceipt:
         if not isinstance(document, dict):
             raise RunnerFactContractError("Runner capability receipt must be a JSON object")
         required = {

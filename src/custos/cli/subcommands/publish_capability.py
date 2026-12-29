@@ -10,7 +10,7 @@ import os
 import sys
 from importlib.metadata import version
 from pathlib import Path
-from uuid import NAMESPACE_URL, UUID, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from custos.core.machine_credential_vault import (
     MachineCredentialError,
@@ -95,6 +95,8 @@ def run(args: argparse.Namespace) -> int:
         descriptor = os.open(root, os.O_DIRECTORY | os.O_RDONLY)
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if initial is None and os.path.lexists(pending_path(args.authority_path)):
+                raise ValueError("a live scope still awaits validation")
             return _publish(args, initial=initial)
         finally:
             os.close(descriptor)
@@ -285,7 +287,28 @@ def _publish(args: argparse.Namespace, *, initial: list[str] | None) -> int:
         "restart_required": response["restart_required"],
     }
     try:
-        _write_receipt(args.authority_path, receipt)
+        if (
+            binding_status == "pending_projection"
+            and scope_bindings
+            and all(b.trading_mode == "live" for b in scope_bindings)
+        ):
+            if (
+                observed_runtime["distribution"] != OCI_IMAGE
+                or response["proof_digest"]
+                != hashlib.sha256(
+                    base64.b64decode(request_body.body["proof_signature_base64"], validate=True)
+                ).hexdigest()
+                or binding_evidence_digest is not None
+                or not response["restart_required"]
+            ):
+                raise ValueError("invalid pending LIVE publication")
+            # Keep the previous authority for offline cancellation during restart.
+            _write_receipt(
+                pending_path(args.authority_path),
+                {**receipt, "publication_id": str(request_body.idempotency_key)},
+            )
+        else:
+            _write_receipt(args.authority_path, receipt)
     except OSError as exc:
         if initial is not None:
             raise
@@ -302,12 +325,143 @@ def _publish(args: argparse.Namespace, *, initial: list[str] | None) -> int:
     return 0
 
 
+def pending_path(path: Path) -> Path:
+    return path.with_name(path.name + ".pending-live")
+
+
+def confirm_pending_live(
+    path: Path,
+    tenant: str,
+    runner_id: UUID,
+    client: MachineCredentialHttpClient,
+    identity: RunnerFactIdentity,
+) -> RunnerCapabilityReceipt:
+    """Called only after local probe recovery and live credential verification."""
+    import fcntl
+
+    descriptor = os.open(path.resolve().parent, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return _confirm_locked(path, tenant, runner_id, client, identity)
+    finally:
+        os.close(descriptor)
+
+
+def _confirm_locked(
+    path: Path,
+    tenant: str,
+    runner_id: UUID,
+    client: MachineCredentialHttpClient,
+    identity: RunnerFactIdentity,
+) -> RunnerCapabilityReceipt:
+    pending = pending_path(path)
+    if path.is_symlink() or pending.is_symlink():
+        raise RunnerFactError("invalid live capability path")
+    original = pending.read_bytes()
+    document = json.loads(original)
+    if not isinstance(document, dict) or document.get("binding_status") != "pending_projection":
+        raise RunnerFactError("invalid pending capability")
+    manifest = document["capability_manifest"]
+    bindings = normalize_capability_scope_bindings(manifest)
+    observed = observe_runtime_identity(os.environ)
+    version = UUID(document["capability_version_id"])
+    if (
+        not bindings
+        or any(b.trading_mode != "live" for b in bindings)
+        or document["tenant_id"] != tenant
+        or document["runner_id"] != str(runner_id)
+        or document["key_id"] != identity.key_id
+        or document["public_key_digest"] != hashlib.sha256(identity.public_key_bytes).hexdigest()
+        or document["scope_bindings"] != capability_scope_binding_values(bindings)
+        or document.get("binding_evidence_digest") is not None
+        or observed["distribution"] != OCI_IMAGE
+        or manifest["runtime"] != observed
+    ):
+        raise RunnerFactError("pending deployment does not match this live node")
+
+    def signed(operation: UUID):
+        return identity.publication_request(
+            tenant_id=tenant,
+            runner_id=runner_id,
+            capability_manifest=manifest,
+            capability_version=document["capability_version"],
+            capability_version_id=version,
+            idempotency_key=operation,
+        )
+
+    def proof(body) -> str:
+        return hashlib.sha256(
+            base64.b64decode(body["proof_signature_base64"], validate=True)
+        ).hexdigest()
+
+    first = signed(UUID(document["publication_id"]))
+    if (
+        first.manifest_digest != document["manifest_digest"]
+        or proof(first.body) != document["proof_digest"]
+    ):
+        raise RunnerFactError("pending publication differs from the signed request")
+    request = signed(uuid5(version, "crucible.runner_capability.confirm_live.v1"))
+    # A retry signs a fresh machine envelope around the same inner operation.
+    response = client.post(
+        "/api/v1/runner/capability-confirmations", request.body, correlation_id=uuid4()
+    )
+    if (
+        any(
+            response.get(k) != document[k]
+            for k in (
+                "runner_id",
+                "capability_version_id",
+                "capability_version",
+                "manifest_digest",
+                "key_id",
+                "key_version",
+                "public_key_digest",
+                "valid_from",
+                "key_authority_digest",
+            )
+        )
+        or type(response.get("capability_version")) is not int
+        or type(response.get("key_version")) is not int
+        or response.get("binding_status") != "validated"
+        or response.get("restart_required") is not True
+        or response.get("proof_digest") != proof(request.body)
+        or response.get("binding_evidence_digest")
+        != capability_binding_evidence_digest(tenant, str(runner_id), bindings)
+    ):
+        raise RunnerFactError("live deployment binding confirmation mismatch")
+    confirmed = {
+        **document,
+        "binding_status": "validated",
+        "binding_evidence_digest": response["binding_evidence_digest"],
+        "proof_digest": response["proof_digest"],
+    }
+    confirmed.pop("publication_id")
+    result = RunnerCapabilityReceipt.from_document(confirmed)
+    if pending.read_bytes() != original:
+        raise RunnerFactError("live deployment changed during confirmation")
+    if path.exists():
+        previous = RunnerCapabilityReceipt.load(path)
+        if (
+            previous.tenant_id != tenant
+            or previous.runner_id != runner_id
+            or previous.capability_version > result.capability_version
+            or (previous.capability_version == result.capability_version and previous != result)
+        ):
+            raise RunnerFactError("live confirmation would replace another authority")
+    _write_receipt(path, confirmed)
+    pending.unlink(missing_ok=True)
+    return result
+
+
 def _write_receipt(path: Path, receipt: dict[str, object]) -> None:
-    path = path.expanduser().resolve()
+    path = path.expanduser()
+    if path.is_symlink():
+        raise OSError("invalid capability path")
+    path = path.resolve()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(path.parent, 0o700)
     temporary = path.parent / f".{path.name}.tmp"
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     try:
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode())
