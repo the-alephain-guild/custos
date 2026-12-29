@@ -860,6 +860,19 @@ class PlatformProcessRegistry:
             strategy_id,
         )
 
+    def require_registered_store(self, store) -> None:
+        """Check both identities before opening the writable command store."""
+        self._require_store(store)
+        snapshot = store.platform_storage_snapshot()
+        with self._mutex, self._transaction(write=False) as connection:
+            row = connection.execute(
+                "SELECT * FROM platform_store_bindings WHERE store_id=? OR path=?",
+                (str(snapshot.store_id), str(snapshot.path)),
+            ).fetchone()
+            if row is None:
+                raise PlatformFenceError("platform_storage_unregistered")
+            self._check_storage(row, snapshot)
+
     def register_store(self, store) -> None:
         self._require_store(store)
         snapshot = store.platform_storage_snapshot()

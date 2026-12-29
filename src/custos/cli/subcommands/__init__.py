@@ -27,6 +27,7 @@ from custos.cli.subcommands import (
     local,
     nats,
     nats_transport,
+    platform_storage,
     publish_capability,
     release_policy,
     restart,
@@ -68,7 +69,7 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="cmd",
         metavar=(
             "{breaker,control,credential,deployment,enroll,health,identity,local,nats,"
-            "nats-transport,publish-capability,release-policy,restart,revocation-list,start,"
+            "nats-transport,platform-storage,publish-capability,release-policy,restart,revocation-list,start,"
             "toolkit-identity,vault}"
         ),
     )
@@ -77,6 +78,7 @@ def _build_parser() -> argparse.ArgumentParser:
     credential.register(subparsers)
     deployment.register(subparsers)
     enroll.register(subparsers)
+    platform_storage.register(subparsers)
     publish_capability.register(subparsers)
     release_policy.register(subparsers)
     restart.register(subparsers)

@@ -94,6 +94,10 @@ class AccountVerifier:
     scope_id: UUID
     symbol: str
 
+    def require_control_key(self, key_id: str, public_key: bytes) -> None:
+        """An approval and the resulting deployment use the same platform signer."""
+        _require(self.control.key_id == key_id and self.control.public_key == public_key)
+
     def require_identity(self, expected: ConfirmedProbe, now: datetime) -> None:
         identity = self.client.credential
         identity.assert_active(now=now)

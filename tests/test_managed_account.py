@@ -487,3 +487,13 @@ def test_missing_binding_with_prior_activity_does_not_trust_a_replacement(job):
     with pytest.raises(ValueError, match="not bound"):
         bound_verifier(worker).probe_candidate(NOW)
     worker.client.post.assert_not_called()
+
+
+def test_managed_account_requires_the_deployment_signer(job):
+    verifier, _, _ = job
+    control = verifier.control
+    verifier.require_control_key(control.key_id, control.public_key)
+    with pytest.raises(ValueError, match="account verification unavailable"):
+        verifier.require_control_key(control.key_id, bytes(32))
+    with pytest.raises(ValueError, match="account verification unavailable"):
+        verifier.require_control_key("other", control.public_key)

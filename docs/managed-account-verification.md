@@ -167,3 +167,29 @@ stop a running position. Runtime enforcement and emergency revocation remain
 independent responsibilities. Monitoring must investigate persistent
 `account_verification_unavailable` events. This local implementation does
 not establish production connectivity or authority to trade.
+
+## First installation on a dedicated production host
+
+Before enrollment the host administrator initializes one host-wide registry.
+The offline `arx-runner platform-storage initialize` command requires an empty
+private mount at `/var/lib/custos/platform`. It emits the public TOML binding
+for the administrator to install at `/etc/custos/platform-authority.toml`.
+The service never creates or repairs this binding. All nodes on the same
+machine must use the same registry. Never create a fresh registry to clear
+an existing hold.
+
+After the first transport-only run, stop the node. The administrator runs
+`arx-runner platform-storage register` with the same mounts as the node.
+It opens the existing command store read-only, registers its file identity
+and prepares the private directory `/home/custos/.arx/state/account-verification`.
+Use this directory for `CUSTOS_ACCOUNT_VERIFICATION_DIR` on the managed
+production node. Use `arx-runner platform-storage check` to verify the binding.
+A copied database, missing directory or changed host identity requires
+investigation. Retain the original registry, account journal and command store.
+
+An approved first deployment waits for the node's signature before freezing
+the deployment. The unbound signed session retrieves the reviewed scope,
+checks its account and engine, and persists its draft before transmission.
+It retries lost responses with the same publication identity. After confirmation
+it shuts down the unbound session and checks admission again before loading
+the bound scope. An explicit stop takes precedence over that reload.

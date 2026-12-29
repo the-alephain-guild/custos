@@ -1704,6 +1704,13 @@ async def _run_session(
                     raise
             finally:
                 early_registry.close()
+    if verifier is not None and args.reconcile and getattr(args, "production_state_root", None):
+        from custos.cli.subcommands.platform_storage import bind_existing_store
+
+        root = Path(args.production_state_root)
+        if Path(verification_dir) != root / "state" / "account-verification":
+            raise RuntimeError("managed account verification must use the registered state root")
+        await asyncio.to_thread(bind_existing_store, root)
     if require_live:
         machine_client.verify_active(require_live=True)
         from custos.cli.subcommands.publish_capability import confirm_pending_live, pending_path
@@ -1893,6 +1900,8 @@ async def _run_session(
                 args.crucible_domain_public_key,
                 label="Crucible domain public key",
             )
+            if verifier is not None:
+                verifier.require_control_key(key_id, domain_public_key.public_bytes_raw())
             signature_keys = {key_id: domain_public_key}
             delivery_policy = CommandDeliveryPolicy()
             command_authenticator = CrucibleRunnerCommandAuthenticator(
@@ -1941,6 +1950,10 @@ async def _run_session(
                 platform_registry = await asyncio.to_thread(
                     PlatformProcessRegistry.open_machine_authority
                 )
+                if verifier is not None and getattr(args, "production_state_root", None):
+                    if platform_registry is None:
+                        raise PlatformFenceError("platform_registry_unavailable")
+                    await asyncio.to_thread(platform_registry.require_registered_store, state_store)
                 if platform_registry is not None:
                     from custos.engines.nautilus.platform_account_identity import (
                         PlatformExecutionProcessFence,
