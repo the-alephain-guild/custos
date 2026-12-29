@@ -1895,7 +1895,9 @@ async def run_daemon(args: argparse.Namespace) -> int:
                     platform_process_fence = PlatformExecutionProcessFence(
                         platform_registry, state_store
                     )
-            ledger_credential_resolver = VaultRunnerCredentialResolverV1(_build_vault(args))
+            ledger_credential_resolver = VaultRunnerCredentialResolverV1(
+                _build_vault(args), managed_live=verifier.vault if verifier is not None else None
+            )
             host, lifecycle = _compose_host_and_lifecycle(
                 args,
                 environ=os.environ,

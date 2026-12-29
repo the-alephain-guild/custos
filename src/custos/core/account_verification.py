@@ -30,6 +30,7 @@ from custos.core.credential_availability import (
 )
 from custos.core.credential_resolver import CredentialVaultV1
 from custos.core.machine_credential_vault import MachineCredentialHttpClient
+from custos.core.managed_venue_key import ManagedVenueKey
 from custos.core.order_probe_evidence import ConfirmedProbe, ProbeKey, _time, verify_probe_pair
 from custos.core.utc_time import render_utc
 from custos.core.venue_proxy import venue_proxy_from_environment
@@ -148,7 +149,12 @@ class AccountVerifier:
         return self._read_account(None, now)
 
     def _read_account(self, expected: ConfirmedProbe | None, now: datetime) -> tuple[str, str]:
-        credential = self.vault.decrypt(str(self.scope_id))
+        managed = self.vault if isinstance(self.vault, ManagedVenueKey) else None
+        credential = (
+            managed.candidate()
+            if expected is None and managed
+            else self.vault.decrypt(str(self.scope_id))
+        )
         digest = credential.get("scope_digest")
         _require(
             isinstance(digest, str)
@@ -202,6 +208,8 @@ class AccountVerifier:
 
         if expected is None:
             _require(not snapshot.positions and not snapshot.open_orders)
+            if managed:
+                managed.confirm(credential)
         return str(uid), digest
 
     def _issue(self, expected: ConfirmedProbe, now: datetime, deadline: datetime) -> dict[str, Any]:
@@ -374,12 +382,14 @@ def configured_verifier(
     )
     symbol = os.environ["CUSTOS_ACCOUNT_SYMBOL"]
     _require(symbol.isascii() and symbol.isalnum() and symbol.endswith("USDT") and symbol.isupper())
+    database = directory / "account-verification.sqlite3"
+    scope = UUID(os.environ["CUSTOS_ACCOUNT_SCOPE_ID"])
     return AccountVerifier(
-        directory / "account-verification.sqlite3",
+        database,
         control,
         registered,
         client,
-        vault,
-        UUID(os.environ["CUSTOS_ACCOUNT_SCOPE_ID"]),
+        ManagedVenueKey(vault, database, identity.tenant_id, str(identity.runner_id), str(scope)),
+        scope,
         symbol,
     )

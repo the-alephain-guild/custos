@@ -5,6 +5,7 @@ import json
 from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import UUID, uuid4
 
@@ -12,11 +13,14 @@ import pytest
 
 from custos.core import account_verification as checks
 from custos.core.credential_availability import verify_availability_bundle
+from custos.core.credential_resolver import VaultRunnerCredentialResolverV1
 from custos.core.machine_credential_vault import (
     MachineCredential,
     MachineCredentialError,
     MachineCredentialHttpClient,
 )
+from custos.core.managed_venue_key import ManagedVenueKey
+from custos.core.runner_command_runtime import RunnerCredentialResolutionUnavailable
 from custos.engines.nautilus.binance_account_reader import (
     BinanceAccountReader,
     VenueClock,
@@ -271,6 +275,8 @@ def test_configured_worker_uses_the_pinned_key_and_the_registered_machine(
             directory=tmp_path, client=worker.client, vault=worker.vault, capability=capability
         )
 
+    worker.vault.decrypt.return_value["api_secret"] = "test-secret"
+    assert load().probe_candidate(NOW) == (EXPECTED.binance_uid, EXPECTED.credential_scope_digest)
     load().record_completed_probe(PROBE, now=NOW)
     assert load().refresh(now=NOW) == "published"
     tmp_path.chmod(0o755)
@@ -413,3 +419,71 @@ def test_failed_read_does_not_revoke_or_publish_and_retries_on_next_tick(job):
     worker.client.post.assert_not_called()
     restrictions.read.side_effect = None
     assert worker.refresh(now=NOW) == "published"
+
+
+def bound_verifier(worker):
+    return replace(
+        worker,
+        vault=ManagedVenueKey(
+            worker.vault,
+            worker.database,
+            EXPECTED.tenant_id,
+            EXPECTED.runner_id,
+            str(worker.scope_id),
+        ),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["api_key", "api_secret"])
+async def test_live_resolver_does_not_accept_another_key_under_the_same_scope(job, field):
+    worker, account, restrictions = job
+    vault = worker.vault
+    original = vault.decrypt.return_value | {"api_secret": "sensitive-secret"}
+    vault.decrypt.return_value = original
+    worker = bound_verifier(worker)
+    ordinary = Mock()
+    ordinary.decrypt.return_value = original
+    resolver = VaultRunnerCredentialResolverV1(ordinary, managed_live=worker.vault)
+    scope = SimpleNamespace(scope_id=worker.scope_id, scope_digest=EXPECTED.credential_scope_digest)
+    verified = SimpleNamespace(command=SimpleNamespace(trading_mode="live"))
+    with pytest.raises(RunnerCredentialResolutionUnavailable):
+        await resolver.resolve(verified, scope)
+    restrictions.read.return_value["enableWithdrawals"] = True
+    with pytest.raises(ValueError):
+        worker.probe_candidate(NOW)
+    restrictions.read.return_value = _accepted()
+    changed = original | {field: "another-test-key"}
+    vault.decrypt.return_value = changed
+    assert worker.probe_candidate(NOW)[0] == EXPECTED.binance_uid
+    vault.decrypt.return_value = dict(changed)
+    assert await resolver.resolve(verified, scope) == changed
+    worker.record_completed_probe(PROBE, now=NOW)
+    assert worker.refresh(now=NOW) == "published"
+    vault.decrypt.return_value = original
+    with pytest.raises(RunnerCredentialResolutionUnavailable):
+        await resolver.resolve(verified, scope)
+    ordinary.decrypt.assert_not_called()
+    verified.command.trading_mode = "testnet"
+    assert await resolver.resolve(verified, scope) == original
+    restarted = replace(worker, vault=replace(worker.vault))
+    with pytest.raises(ValueError, match="binance_key_changed"):
+        restarted.probe_candidate(NOW)
+    read_count = account.clock.call_count
+    worker.client.post.side_effect = acknowledge
+    assert restarted.refresh(now=NOW + timedelta(hours=1)) == "awaiting_probe"
+    assert account.clock.call_count == read_count
+    report = worker.client.post.call_args.args[1]
+    assert report["reason_code"] == "venue_credential_rejected:binance_key_changed"
+    for private in ("sensitive-secret", "another-test-key", "private"):
+        assert private.encode() not in worker.database.read_bytes()
+        assert private not in json.dumps(report)
+
+
+def test_missing_binding_with_prior_activity_does_not_trust_a_replacement(job):
+    worker, _, _ = job
+    worker.record_completed_probe(PROBE, now=NOW)
+    worker.vault.decrypt.return_value["api_secret"] = "replacement"
+    with pytest.raises(ValueError, match="not bound"):
+        bound_verifier(worker).probe_candidate(NOW)
+    worker.client.post.assert_not_called()

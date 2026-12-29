@@ -20,6 +20,25 @@ Set `CUSTOS_ACCOUNT_SCOPE_ID`, `CUSTOS_ACCOUNT_ENGINE_BINDING_ID` and
 and intended USDT perpetual. Machine and venue credentials remain in the
 existing vaults.
 
+## Key continuity on the managed runner
+
+The first successful read-only preflight binds the account scope to the
+Binance credential in the private SQLite journal. This precedes check-in.
+The local binding covers the tenant, runner, scope, scope digest and key
+material. Re-encrypting the same key is supported. Probe execution, recovery,
+renewal and platform live command resolution compare the actual decrypted
+credential to the binding before venue access. The fingerprint stays local.
+A mismatched key fails closed. A missing binding with prior activity requires
+investigation. Never clear the journal to replace a key.
+
+For this candidate use a dedicated scope and private directory per key.
+Rotation requires a new scope and a fresh preflight and probe after resolving
+outstanding orders, the first-live freeze and any seal. Keep the original
+journal for reconciliation. Do not enable this candidate on an existing
+installation until outstanding attempts and pre-binding state have been
+accounted for. This check covers the configured platform runner only. It
+does not govern external vault administration or standalone execution.
+
 ## Controlled probe supervisor
 
 The deployment setting `CUSTOS_ORDER_PROBE_ENABLED` accepts only `0` (default)

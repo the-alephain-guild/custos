@@ -22,6 +22,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from custos.core.credential_availability import RegisteredCapability
 from custos.core.machine_credential_vault import MachineCredential, MachineCredentialHttpClient
+from custos.core.managed_venue_key import ManagedVenueKey
 from custos.core.order_probe_evidence import ProbeKey
 from custos.core.platform_process_fence import PlatformProcessRegistry
 from custos.core.probe_supervisor import Poll, configured_supervisor, recover_before_connect
@@ -143,6 +144,16 @@ def exercise(data, root, patch):
     )
     venue = Simulated(SimpleNamespace(current=SimpleNamespace(venue_order_id="77")))
     verifier.vault.decrypt.return_value["api_secret"] = "test-only"
+    verifier = replace(
+        verifier,
+        vault=ManagedVenueKey(
+            verifier.vault,
+            verifier.database,
+            identity.tenant_id,
+            str(identity.runner_id),
+            str(verifier.scope_id),
+        ),
+    )
 
     def transport(**options):
         return BinanceRestClient(
