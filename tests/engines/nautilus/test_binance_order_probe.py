@@ -322,3 +322,34 @@ def test_later_policy_cannot_forget_a_probe_or_prevent_its_cancellation(local):
     assert worker.advance(allow_new=False) == "handed_off"
     assert len(venue.cancelled) == 1
     assert risk.ready()
+
+
+def test_cancellation_retries_while_open_then_stops_without_duplicate_notifications(local):
+    worker, venue = local
+    venue.fail = "resting"
+    assert worker.advance() == "review_required"
+    assert worker.advance(allow_new=False) == "review_required"
+    assert len(venue.cancelled) == 2 and len(venue.env.stops) == 1
+    venue.fail = ""
+    assert worker.advance(allow_new=False) == "review_required"
+    assert len(venue.cancelled) == 3
+    reads = len(venue.asked)
+    assert worker.advance(allow_new=False) == "review_required"
+    assert len(venue.asked) == reads
+    assert len(venue.sent) == len(venue.env.stops) == 1
+    assert not venue.env.closes and worker.host.pending(EXPECTED.approval_id)
+
+
+def test_late_fill_after_unanswered_cancel_sends_distinct_evidence_and_keeps_the_hold(local):
+    import json
+
+    worker, venue = local
+    venue.fail = "resting"
+    assert worker.advance() == "review_required"
+    venue.answers[PATH].update(status="FILLED", executedQty="6")
+    venue.fail = ""
+    assert worker.advance(allow_new=False) == "review_required"
+    assert [json.loads(s)["result"] for s in venue.env.stops] == ["cancel_failed", "filled"]
+    assert worker.advance(allow_new=False) == "review_required"
+    assert len(venue.env.stops) == 2 and not venue.env.closes
+    assert worker.host.pending(EXPECTED.approval_id)

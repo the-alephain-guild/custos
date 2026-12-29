@@ -129,15 +129,15 @@ class ManagedProbe:
                     "SELECT * FROM order_probe_observations WHERE approval_id=?",
                     (job.expected.approval_id,),
                 ).fetchone()
+            if observation and observation["review_notice"] is not None:
+                if not observation["review_acknowledged"]:
+                    self._report_review(control, observation["review_notice"])
+                return "review_required"
             if row["evidence"] is not None or json.loads(row["stopped"])["result"] != "passed":
                 return job._deliver(control, None)
             # Send the stop before the independent final read. A crash here will
             # resend only the recorded stop and will never submit an order again.
             if observation is None:
-                return "review_required"
-            if observation["review_notice"] is not None:
-                if not observation["review_acknowledged"]:
-                    self._report_review(control, observation["review_notice"])
                 return "review_required"
             stop_reply = control.stopped(row["stopped"])
             if stop_reply.get("alerted") is not False or stop_reply.get("effect") not in (

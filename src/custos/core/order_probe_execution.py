@@ -139,6 +139,11 @@ class Execution:
                 review_notice BLOB,
                 review_acknowledged INTEGER NOT NULL DEFAULT 0 CHECK (review_acknowledged IN (0,1))
             )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS order_probe_recovery (
+                approval_id TEXT PRIMARY KEY REFERENCES order_probe_execution(approval_id),
+                terminal INTEGER NOT NULL DEFAULT 0 CHECK(terminal IN (0,1)),
+                stop_ack INTEGER NOT NULL DEFAULT 0 CHECK(stop_ack IN (0,1))
+            )""")
             yield db
 
     def _record(self, db: sqlite3.Connection) -> sqlite3.Row:
@@ -393,9 +398,49 @@ class Execution:
         with self._exclusive():
             return self._reconcile(venue)
 
+    def _terminal(self, read: OrderRead) -> None:
+        # A successful cancel call is not a terminal observation. Preserve any
+        # earlier refusal, even when a later retry observes a clean cancellation.
+        if read.status not in ("canceled", "expired", "rejected", "filled"):
+            return
+        with self._write() as db:
+            row = self._record(db)
+            if row["resting_id"] not in (None, read.venue_order_id):
+                return
+            db.execute(
+                """INSERT INTO order_probe_recovery(approval_id,terminal) VALUES(?,1)
+                   ON CONFLICT(approval_id) DO UPDATE SET terminal=1""",
+                (self.expected.approval_id,),
+            )
+            if row["stopped"] is None or read.filled_quantity == "0":
+                return
+            original = json.loads(row["stopped"])
+            if (
+                original["result"] == "filled"
+                and original["filled_quantity"] == read.filled_quantity
+            ):
+                return
+            original.update(
+                result="filled",
+                filled_quantity=read.filled_quantity,
+                local_reject_reason=None,
+                stopped_at=render_utc(self._now()),
+            )
+            db.execute(
+                """UPDATE order_probe_observations SET review_notice=?
+                   WHERE approval_id=? AND review_notice IS NULL""",
+                (_canonical(original), self.expected.approval_id),
+            )
+
     def _reconcile(self, venue: ProbeVenue) -> bytes:
         with self._write() as db:
             row = self._record(db)
+            settled = db.execute(
+                "SELECT terminal FROM order_probe_recovery WHERE approval_id=?",
+                (self.expected.approval_id,),
+            ).fetchone()
+            if row["stopped"] is not None and settled and settled[0]:
+                return row["stopped"]
         stopped = json.loads(row["stopped"]) if row["stopped"] else None
         if stopped and (
             row["attempt"] is None
@@ -445,6 +490,7 @@ class Execution:
         except (TimeoutError, OSError, ValueError):
             return self._stop("terminal_unknown", "0")
         if first.status != "open":
+            self._terminal(first)
             if first.filled_quantity != "0":
                 return self._stop("filled", first.filled_quantity)
             if first.status == "expired" and not first.trade_count and first.position_delta == "0":
@@ -472,6 +518,7 @@ class Execution:
             return self._stop("terminal_unknown", first.filled_quantity)
         if first.venue_order_id != terminal.venue_order_id:
             return self._stop("terminal_unknown", first.filled_quantity)
+        self._terminal(terminal)
         if terminal.status == "open":
             return self._stop("cancel_failed", terminal.filled_quantity)
         if first.filled_quantity != "0" or terminal.filled_quantity != "0":
@@ -515,9 +562,39 @@ class Execution:
         _require(row["stopped"] is not None)
         stopped = json.loads(row["stopped"])
         e = self.expected
-        if stopped["result"] != "passed" or (receipt is None and row["evidence"] is None):
+        if stopped["result"] != "passed":
+            with self._write() as db:
+                delivered = db.execute(
+                    "SELECT stop_ack FROM order_probe_recovery WHERE approval_id=?",
+                    (e.approval_id,),
+                ).fetchone()
+            if not delivered or not delivered[0]:
+                reply = control.stopped(row["stopped"])
+                if (
+                    isinstance(reply, dict)
+                    and reply.get("approval_id") == e.approval_id
+                    and reply.get("execution_id") == e.execution_id
+                    and reply.get("effect")
+                    in (
+                        "matched_confirmed_execution",
+                        "unconfirmed_local_reject_recorded",
+                        "unconfirmed_order_sent_moved_to_review",
+                        "different_execution_id_moved_to_review",
+                        "evidence_only_case_closed",
+                        "replayed",
+                    )
+                ):
+                    _uuid(reply["notice_id"])
+                    with self._write() as db:
+                        db.execute(
+                            """INSERT INTO order_probe_recovery(approval_id,stop_ack) VALUES(?,1)
+                                   ON CONFLICT(approval_id) DO UPDATE SET stop_ack=1""",
+                            (e.approval_id,),
+                        )
+            return "review_required"
+        if receipt is None and row["evidence"] is None:
             control.stopped(row["stopped"])
-            return "review_required" if stopped["result"] != "passed" else "awaiting_signature"
+            return "awaiting_signature"
         approval = json.loads(row["approval"])
         envelope = _canonical(receipt) if receipt is not None else row["evidence"]
         signed = json.loads(envelope)
