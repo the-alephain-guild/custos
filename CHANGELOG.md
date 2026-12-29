@@ -330,6 +330,10 @@ become stricter for every strategy. Read these before upgrading:
 - **Spot prices on testnet come from the JSON stream.** The adapter's default spot
   stream has a single host, the production one, and needs an Ed25519 key. Live keeps
   that default.
+- **Breaking for strategy repositories: a strategy release is published from the
+  default branch.** `publish-strategy-release.yml` stops before it builds anything
+  when the run was started from another branch or from a tag. Merge the strategy
+  first, then start the release workflow on the default branch.
 - **Breaking: the state root is checked before a strategy starts on testnet or
   live.** This holds for every strategy built on the new toolkit, whatever its stop
   mode. Each level of
