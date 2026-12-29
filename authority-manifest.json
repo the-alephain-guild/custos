@@ -176,6 +176,14 @@
       "promotion_receipt_published": false
     },
     {
+      "role": "runtime_self_acceptance_workflow",
+      "path": ".github/workflows/accept-runtime-candidate.yml"
+    },
+    {
+      "role": "runtime_self_acceptance_program",
+      "path": "acceptance/README.md"
+    },
+    {
       "role": "runtime_acceptance_approval_policy_v1",
       "path": "docs/authority/runtime-acceptance/approval-policy.json"
     },

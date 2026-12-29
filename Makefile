@@ -21,13 +21,13 @@ install-lts:  ## Install release-engineering LTS toolchain (sigstore + pytest-do
 	uv sync --extra dev --extra lts
 
 fmt:  ## Format source files (ruff format writes changes)
-	uv run --package custos-runner ruff format src/ tests/ scripts/ packages/
+	uv run --package custos-runner ruff format src/ tests/ scripts/ packages/ acceptance/
 
 fmt-check:  ## Check formatting (ruff format --check, no file changes)
-	uv run --package custos-runner ruff format --check src/ tests/ scripts/ packages/
+	uv run --package custos-runner ruff format --check src/ tests/ scripts/ packages/ acceptance/
 
 lint:  ## Lint check (ruff check)
-	uv run --package custos-runner ruff check src/ tests/ scripts/ packages/
+	uv run --package custos-runner ruff check src/ tests/ scripts/ packages/ acceptance/
 
 toolkit-typecheck:  ## Whole-package strict typing plus versioned T4 -> T4b evidence
 	uv run --package custos-runner --extra dev mypy --config-file packages/custos-strategy-toolkit/pyproject.toml packages/custos-strategy-toolkit/src/custos_toolkit
@@ -62,6 +62,11 @@ verify-runner-fact-publication:  ## Run opt-in real JetStream RunnerFact outbox/
 
 verify-runner-fact-publication-network:  ## Run RunnerFact PubAck gate inside an isolated Docker network
 	uv run --no-sync python scripts/verify_runner_fact_publication_docker_network.py
+
+.PHONY: verify-runtime-acceptance
+verify-runtime-acceptance:  ## Run the acceptance matrix against a local image (IMAGE=...), with throwaway fixtures
+	@test -n "$(IMAGE)" || { echo "IMAGE is required" >&2; exit 2; }
+	CUSTOS_ACCEPTANCE_IMAGE="$(IMAGE)" uv run --no-sync python -m pytest -v tests/integration/test_runtime_acceptance.py
 
 test-baseline:  ## Run the standalone green baseline
 	# Base gate does not hard-require NT: if nautilus is missing, NT host tests are skipped by pytest.importorskip.
