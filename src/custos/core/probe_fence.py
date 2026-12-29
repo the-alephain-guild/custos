@@ -181,6 +181,38 @@ class ProbeLease:
                 ),
             )
 
+    def finish_review(
+        self, result: dict, release_reservation: Callable[[ProbeLease], None]
+    ) -> None:
+        """Retire only the negative decision verified against our own signed reading."""
+        e = self.expected
+        registry = self.fence.registry
+        with registry._mutex, registry._transaction() as db:
+            if (
+                not self._check(db)
+                or result["approval_id"] != e.approval_id
+                or result["execution_id"] != e.execution_id
+                or result["approval_digest"] != e.approval_digest
+                or result["conclusion"] not in ("failed_reviewed", "not_booked")
+            ):
+                raise PlatformFenceError("platform_owner_stale")
+            with closing(
+                sqlite3.connect(self.fence.database.as_uri() + "?mode=ro", uri=True)
+            ) as journal:
+                row = journal.execute(
+                    """SELECT binding,stopped FROM order_probe_execution
+                       WHERE approval_id=? AND execution_id=? AND attempt IS NOT NULL
+                         AND reviewed IS NULL AND closed IS NULL""",
+                    (e.approval_id, e.execution_id),
+                ).fetchone()
+            if not row or row[0] != _canonical(asdict(e)) or row[1] is None:
+                raise PlatformFenceError("platform_owner_stale")
+            release_reservation(self)
+            db.execute(
+                "UPDATE platform_probe_holds SET closed=1 WHERE approval_id=? AND closed=0",
+                (e.approval_id,),
+            )
+
     def finish(self, release_reservation: Callable[[ProbeLease], None] | None = None) -> None:
         """Only after the authenticated closure and verifier handoff were both committed."""
         registry = self.fence.registry

@@ -131,8 +131,15 @@ class Execution:
                 CHECK ((attempt IS NULL) = (confirmation IS NULL)),
                 CHECK (closed IS NULL OR (stopped IS NOT NULL AND evidence IS NOT NULL))
             )""")
+            if not any(
+                r[1] == "reviewed" for r in db.execute("PRAGMA table_info(order_probe_execution)")
+            ):
+                db.execute(
+                    "ALTER TABLE order_probe_execution ADD COLUMN reviewed BLOB CHECK(reviewed IS NULL OR closed IS NULL)"
+                )
+                db.execute("DROP INDEX IF EXISTS one_pending_probe_per_account")
             db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS one_pending_probe_per_account
-                ON order_probe_execution(venue_uid) WHERE closed IS NULL""")
+                ON order_probe_execution(venue_uid) WHERE closed IS NULL AND reviewed IS NULL""")
             db.execute("""CREATE TABLE IF NOT EXISTS order_probe_observations (
                 approval_id TEXT PRIMARY KEY REFERENCES order_probe_execution(approval_id),
                 venue_time_check BLOB NOT NULL,
@@ -151,7 +158,11 @@ class Execution:
             "SELECT * FROM order_probe_execution WHERE approval_id=?",
             (self.expected.approval_id,),
         ).fetchone()
-        _require(row is not None and row["binding"] == _canonical(asdict(self.expected)))
+        _require(
+            row is not None
+            and row["binding"] == _canonical(asdict(self.expected))
+            and row["reviewed"] is None
+        )
         return row
 
     def _now(self) -> datetime:

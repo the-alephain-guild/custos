@@ -16,6 +16,7 @@ from custos.core.live_admission import LiveAdmission
 from custos.core.platform_process_fence import PlatformProcessRegistry
 from custos.core.probe_fence import ProbeFence
 from custos.core.probe_investigation import investigate
+from custos.core.probe_resolution import settle_review
 from custos.core.probe_risk import ProbeRisk
 from custos.core.probe_worker import ProbeWorker
 from custos.core.runner_fact import RunnerStateStore
@@ -37,12 +38,33 @@ class ProbeSupervisor:
     alarms: AdmissionAlarms
     closing: threading.Event = field(default_factory=threading.Event)
     recheck: Callable[[AccountVerifier, Callable[[], datetime]], bool] | None = None
+    settle: Callable[[AccountVerifier, Callable[[], datetime]], bool] | None = None
+
+    investigating: threading.Event = field(default_factory=threading.Event)
+
+    def _investigate_urgent(self) -> bool:
+        """Read-only work must not suspend the cancellation retry clock."""
+        try:
+            if self.recheck and not self.closing.is_set() and not self.stop.is_set():
+                self.recheck(self.worker.verifier, self.worker.clock)
+            if self.settle and not self.closing.is_set() and not self.stop.is_set():
+                self.settle(self.worker.verifier, self.worker.clock)
+            return True
+        except Exception:
+            return False
+        finally:
+            self.investigating.clear()
 
     def poll(self, *, recovery_only: bool = False) -> Poll:
         """Consult rollout and signed policy only for new work, never to cancel."""
         try:
             status = self.worker.advance(allow_new=False)
-            if status == "idle" and not recovery_only and not self.closing.is_set():
+            if (
+                status == "idle"
+                and not recovery_only
+                and not self.closing.is_set()
+                and not self.investigating.is_set()
+            ):
                 if self.admission() is True and not self.closing.is_set():
                     if self.recheck and self.recheck(self.worker.verifier, self.worker.clock):
                         status = "investigated"
@@ -60,6 +82,7 @@ class ProbeSupervisor:
         if (
             self.recheck
             and status == "review_required"
+            and not self.investigating.is_set()
             and not urgent
             and not recovery_only
             and not self.closing.is_set()
@@ -69,6 +92,19 @@ class ProbeSupervisor:
                 self.recheck(self.worker.verifier, self.worker.clock)
             except Exception:
                 return Poll("unavailable", False)
+        if (
+            self.settle
+            and not urgent
+            and not self.investigating.is_set()
+            and not recovery_only
+            and not self.closing.is_set()
+            and not self.stop.is_set()
+        ):
+            try:
+                if self.settle(self.worker.verifier, self.worker.clock):
+                    return Poll("reviewed", False)
+            except Exception:
+                return Poll("unavailable", urgent)
         return Poll(status, urgent)
 
     def report(self, poll: Poll) -> None:
@@ -90,13 +126,33 @@ class ProbeSupervisor:
         delay = 1
         inflight: asyncio.Task[Poll] | None = None
         last = Poll("idle", False)
+        enquiry: asyncio.Task[bool] | None = None
+        next_enquiry = 0.0
+        loop = asyncio.get_running_loop()
         try:
             while not self.stop.is_set():
                 inflight = asyncio.create_task(asyncio.to_thread(self.poll))
                 last = await asyncio.shield(inflight)
                 inflight = None
                 self.report(last)
+                if enquiry is not None and enquiry.done():
+                    ok = enquiry.result()
+                    self.alarms.lasting(
+                        "error",
+                        "order_probe_investigation_unavailable",
+                        None if ok else {"reason_code": "inquiry_failed"},
+                    )
+                    enquiry = None
                 if last.urgent:
+                    if (
+                        self.recheck
+                        and enquiry is None
+                        and loop.time() >= next_enquiry
+                        and not self.stop.is_set()
+                    ):
+                        self.investigating.set()
+                        enquiry = asyncio.create_task(asyncio.to_thread(self._investigate_urgent))
+                        next_enquiry = loop.time() + 60
                     wait = delay
                     delay = min(8, 2 * delay)
                 else:
@@ -116,6 +172,8 @@ class ProbeSupervisor:
             if last.urgent or last.outcome == "idle":
                 final = await asyncio.to_thread(self.poll, recovery_only=True)
                 self.report(final)
+            if enquiry is not None:
+                await asyncio.shield(enquiry)
 
 
 def has_probe_history(path: Path) -> bool:
@@ -181,4 +239,12 @@ def configured_supervisor(
 
     host = BinanceProbeHost(fence, str(verifier.scope_id), allowed, risk)
     worker = ProbeWorker(verifier, host, lambda: datetime.now(UTC))
-    return ProbeSupervisor(worker, stop, allowed, admission.alarms, closing_flag, investigate)
+    return ProbeSupervisor(
+        worker,
+        stop,
+        allowed,
+        admission.alarms,
+        closing_flag,
+        investigate,
+        lambda verifier, clock: settle_review(verifier, host, clock),
+    )

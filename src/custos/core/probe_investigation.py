@@ -283,6 +283,18 @@ def investigate(v: AccountVerifier, clock: Callable[[], datetime]) -> bool:
                 "replayed",
             )
         )
+        db.execute("""CREATE TABLE IF NOT EXISTS probe_answer_history(
+            answer TEXT PRIMARY KEY, approval TEXT NOT NULL,body BLOB NOT NULL)""")
+        db.execute(
+            "INSERT INTO probe_answer_history VALUES (?,?,?) ON CONFLICT(answer) DO NOTHING",
+            (answer, approval, body),
+        )
+        _require(
+            db.execute(
+                "SELECT body FROM probe_answer_history WHERE answer=?", (answer,)
+            ).fetchone()[0]
+            == body
+        )
         db.execute("DELETE FROM probe_answer_outbox WHERE answer=? AND body=?", (answer, body))
         db.commit()
         return True

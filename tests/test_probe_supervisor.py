@@ -267,3 +267,34 @@ async def test_daemon_boot_cancels_before_unavailable_remote_authentication(
         with pytest.raises(ValueError, match="require explicit live"):
             await _daemon.run_daemon(SimpleNamespace(**(vars(args) | settings)))
     assert client.verify_active.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_slow_investigation_never_blocks_a_cancel_retry_or_overlaps_another():
+    entered = threading.Event()
+    finish = threading.Event()
+    observed = []
+    worker = Mock()
+    worker.advance.return_value = "review_required"
+    worker.cancellation_pending.return_value = True
+
+    def recheck(*args):
+        observed.append("query")
+        entered.set()
+        assert finish.wait(5)
+
+    service = ProbeSupervisor(worker, asyncio.Event(), lambda: True, Mock(), recheck=recheck)
+    task = asyncio.create_task(service.run())
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        for _ in range(30):
+            if worker.advance.call_count >= 2:
+                break
+            await asyncio.sleep(0.1)
+        assert worker.advance.call_count >= 2
+        assert observed == ["query"]
+    finally:
+        service.stop.set()
+        finish.set()
+        await asyncio.wait_for(task, 5)
+    assert not service.investigating.is_set()

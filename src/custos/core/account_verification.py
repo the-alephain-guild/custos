@@ -59,6 +59,22 @@ def _db(path: Path) -> sqlite3.Connection:
     return db
 
 
+def _still_latest(db: sqlite3.Connection, expected: ConfirmedProbe) -> bool:
+    """A later attempt supersedes the last success, including while under review."""
+    if not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='order_probe_execution'"
+    ).fetchone():
+        return True
+    row = db.execute(
+        "SELECT binding,closed FROM order_probe_execution ORDER BY rowid DESC LIMIT 1"
+    ).fetchone()
+    return row is None or (
+        row[1] is not None
+        and json.loads(row[0]) == asdict(expected)
+        and json.loads(row[1]).get("disposition") == "closed_passed"
+    )
+
+
 def _require(ok: bool) -> None:
     if not ok:
         raise ValueError("account verification unavailable")
@@ -214,6 +230,8 @@ class AccountVerifier:
             probe = CompletedProbe(
                 ConfirmedProbe(**fields["expected"]), fields["approval"], fields["receipt"]
             )
+            if not _still_latest(db, probe.expected):
+                return "awaiting_probe"
             deadline = self._verify(probe, now) + timedelta(days=7)
             signed = json.loads(raw) if raw else None
             if signed and _time(signed["document"]["expires_at"]) > now:
@@ -240,6 +258,8 @@ class AccountVerifier:
                 db.execute("SELECT pair,verification,delivered FROM current_probe").fetchone()
                 == row
             )
+            if not _still_latest(db, probe.expected):
+                return "awaiting_probe"
             if not signed or delivered or _time(signed["document"]["expires_at"]) <= now:
                 signed = self._issue(probe.expected, now, deadline)
                 verify_availability_bundle(
@@ -261,6 +281,8 @@ class AccountVerifier:
             _require(
                 db.execute("SELECT pair,verification FROM current_probe").fetchone() == (pair, raw)
             )
+            if not _still_latest(db, probe.expected):
+                return "awaiting_probe"
             answer = self.client.post(_PATH, signed, correlation_id=uuid4())
             _require(
                 answer == {"account_verification_id": signed["document"]["availability_receipt_id"]}

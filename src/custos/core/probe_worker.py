@@ -39,10 +39,14 @@ class ProbeWorker:
                 return None
             # A crash can happen between recording closure and handing it to the
             # verifier. Recover the newest closure if the second write is missing.
+            reviewed = any(
+                r[1] == "reviewed" for r in db.execute("PRAGMA table_info(order_probe_execution)")
+            )
             row = db.execute(
-                """SELECT binding, approval, closed FROM order_probe_execution
-                   WHERE attempt IS NOT NULL OR stopped IS NOT NULL
-                   ORDER BY closed IS NULL DESC, rowid DESC LIMIT 1"""
+                "SELECT binding, approval, closed FROM order_probe_execution "
+                "WHERE (attempt IS NOT NULL OR stopped IS NOT NULL) "
+                + ("AND reviewed IS NULL " if reviewed else "")
+                + "ORDER BY closed IS NULL DESC, rowid DESC LIMIT 1"
             ).fetchone()
             if row is None:
                 return None
@@ -70,8 +74,12 @@ class ProbeWorker:
             }
             if "order_probe_execution" not in tables:
                 return False
+            reviewed = any(
+                r[1] == "reviewed" for r in db.execute("PRAGMA table_info(order_probe_execution)")
+            )
             for approval, stopped in db.execute(
                 "SELECT approval_id,stopped FROM order_probe_execution WHERE attempt IS NOT NULL AND closed IS NULL"
+                + (" AND reviewed IS NULL" if reviewed else "")
             ):
                 if stopped is None:
                     return True

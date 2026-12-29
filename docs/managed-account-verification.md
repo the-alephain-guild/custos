@@ -93,9 +93,29 @@ Investigate `order_probe_attention_required` and
 admission log channel, which can attach signed records to running deployments.
 External alert delivery and human review remain separate acceptance items.
 In particular, no running deployment means there may be no signed log stream.
-Only a verified successful closure and account handoff release an automatic
-hold. A disputed case requires review. Never use test keys or simulated
-orders for production admission.
+A successful closure releases the matching hold only after the account
+handoff. A disputed case needs the separate negative closure path below.
+Never use test keys or simulated orders for production admission.
+
+## Expiry and independent review
+
+The supervisor asks for work using the registered machine and configured
+scope. No venue key is decrypted just to ask whether an investigation exists.
+After the safety margin it checks the physical account, orders since approval,
+fills, remaining orders and position. A failed query is signed as a failure.
+A lost reply is retried with the original signed bytes. An outstanding
+cancellation has its own retry schedule so an investigation cannot stall it.
+
+When the control service reports a negative closure the worker verifies
+the separate control signature, approval, execution, physical account,
+scope, reviewer and hash of the locally archived observation. It checks the
+venue again before releasing the original reservation. A new position,
+an unavailable journal or an inconsistent identity leaves the hold in place.
+The negative closure is archived separately. It never populates the account
+verification record. An interrupted or failed later attempt also prevents
+renewal from an older approval.
+
+## Account publication
 
 Every minute the worker checks whether publication is due. Before a new
 publication it checks the active non-paper machine identity, vault binding,

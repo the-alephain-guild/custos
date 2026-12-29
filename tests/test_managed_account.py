@@ -279,3 +279,50 @@ def test_a_valid_probe_cannot_qualify_another_contract_after_a_restart(job):
         changed.refresh(now=NOW)
     worker.vault.decrypt.assert_not_called()
     worker.client.post.assert_not_called()
+
+
+@pytest.mark.parametrize("when", ["before_refresh", "during_account_read"])
+def test_new_disputed_probe_prevents_old_approval_renewal(job, when):
+    import sqlite3
+    from contextlib import closing
+
+    from custos.core.order_probe_execution import Execution
+
+    worker, account, _ = job
+    worker.record_completed_probe(PROBE, now=NOW)
+    assert worker.refresh(now=NOW) == "published"
+    task = Execution(EXPECTED, worker, lambda: NOW)
+    with task._write():
+        pass
+
+    def new_attempt():
+        with closing(sqlite3.connect(worker.database)) as db, db:
+            db.execute(
+                """INSERT INTO order_probe_execution(
+                approval_id,execution_id,venue_uid,binding,approval,started,reviewed)
+                VALUES(?,?,?,?,?,?,?)""",
+                (
+                    str(uuid4()),
+                    str(uuid4()),
+                    EXPECTED.binance_uid,
+                    b"{}",
+                    b"{}",
+                    b"{}",
+                    b'{"conclusion":"failed_reviewed"}',
+                ),
+            )
+
+    later = NOW + timedelta(hours=23)
+    account.clock.return_value.value = VenueClock(int(later.timestamp()) * 1000, 0, 0)
+    if when == "before_refresh":
+        new_attempt()
+        assert worker.refresh(now=NOW + timedelta(minutes=10)) == "awaiting_probe"
+    else:
+
+        def on_read(*args):
+            new_attempt()
+            return account.account.return_value
+
+        account.account.side_effect = on_read
+    assert worker.refresh(now=later) == "awaiting_probe"
+    assert worker.client.post.call_count == 1
