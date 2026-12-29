@@ -61,6 +61,11 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     parser.add_argument("--runner-id", required=True, type=_non_nil_uuid)
     parser.add_argument("--agent-version", default="")
     parser.add_argument(
+        "--trading-mode",
+        choices=("testnet", "live"),
+        help="Require the matching first-onboarding authority before storing the machine identity.",
+    )
+    parser.add_argument(
         "--runner-toml",
         type=Path,
         default=Path.home() / ".arx" / "runner.toml",
@@ -88,6 +93,9 @@ def run(args: argparse.Namespace) -> int:
         return 1
     try:
         _require_secure_backend(args.backend)
+        mode = getattr(args, "trading_mode", None)
+        if mode == "live" and not args.backend.startswith("https://"):
+            raise MachineCredentialError("live enrollment requires HTTPS")
         age_recipient = resolve_age_recipient(args.age_recipient)
     except (MachineCredentialError, ValueError) as exc:
         print(f"Runner enrollment failed: {exc}", file=sys.stderr)
@@ -119,6 +127,12 @@ def run(args: argparse.Namespace) -> int:
             "proof_signature_base64": base64.b64encode(private_key.sign(proof)).decode("ascii"),
         }
         response = _post_enrollment(args.backend, body)
+        if mode is not None and (
+            response.get("paper_only") is not (mode == "testnet")
+            or type(response.get("scope")) is not int
+            or response["scope"] != 3
+        ):
+            raise MachineCredentialError("enrollment authority differs from the requested mode")
         credential = _credential_from_response(
             response,
             tenant_id=args.tenant_id,

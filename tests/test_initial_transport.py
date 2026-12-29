@@ -300,3 +300,32 @@ def test_wrong_initial_context_is_not_resumed_or_replaced(transport, capsys, cas
     state.client.execute.assert_not_called()
     state.vault.persist.assert_not_called()
     state.connect.assert_not_awaited()
+
+
+@pytest.mark.parametrize("state_name", ["issued", "resumed", "existing"])
+def test_live_onboarding_checks_machine_before_issuing_or_resuming(
+    transport, monkeypatch, capsys, state_name
+):
+    state = transport
+    state.args.trading_mode = state.operation.trading_mode = state.active.trading_mode = "live"
+    state.profile.return_value.trading_mode = "live"
+    state.vault.path = state.args.transport_vault_dir / "live.enc"
+    if state_name != "issued":
+        state.vault.path.touch()
+    if state_name == "existing":
+        state.vault.load.return_value = state.bundle
+    authority = Mock()
+    monkeypatch.setattr(cli, "MachineCredentialHttpClient", Mock(return_value=authority))
+    authority.verify_active.side_effect = cli.MachineCredentialError("machine unavailable")
+    assert cli.run(state.args) == 1
+    assert not capsys.readouterr().out
+    authority.verify_active.assert_called_once_with(require_live=True)
+    state.client.prepare_initial.assert_not_called()
+    state.client.execute.assert_not_called()
+    state.vault.persist.assert_not_called()
+    authority.verify_active.side_effect = None
+    assert cli.run(state.args) == 0
+    answer = json.loads(capsys.readouterr().out)
+    assert answer["state"] == state_name and answer["enabled_mode"] == "live"
+    assert state.client.prepare_initial.call_count == (state_name == "issued")
+    assert state.client.execute.call_count == (state_name != "existing")

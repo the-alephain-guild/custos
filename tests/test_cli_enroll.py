@@ -283,3 +283,43 @@ def test_enroll_rejects_multiline_token_file(
 
     assert main(argv) == 1
     post.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("mode", "paper", "scope", "accepted"),
+    [
+        ("live", False, 3, True),
+        ("testnet", True, 3, True),
+        ("testnet", False, 3, False),
+        ("live", True, 3, False),
+        ("live", 0, 3, False),
+        ("live", False, 63, False),
+        ("live", False, True, False),
+    ],
+)
+def test_host_enrollment_requires_the_requested_authority(
+    tmp_path, monkeypatch, capsys, mode, paper, scope, accepted
+):
+    post = mock.MagicMock(
+        side_effect=lambda _, body: {
+            **_authority_response(body),
+            "paper_only": paper,
+            "scope": scope,
+        }
+    )
+    _, saved = _wire_enrollment(monkeypatch, post=post)
+    argv = _base_argv(tmp_path) + ["--trading-mode", mode]
+    argv[argv.index("--backend") + 1] = "https://control.invalid"
+    assert main(argv) == (0 if accepted else 1)
+    assert bool(saved) is accepted
+    assert (tmp_path / "arx" / "runner.toml").exists() is accepted
+    out = capsys.readouterr()
+    assert "one-shot-token" not in out.out + out.err
+    assert "rkc1." not in out.out + out.err
+
+
+def test_live_enrollment_rejects_loopback_http_before_exposing_token(tmp_path, monkeypatch):
+    post, saved = _wire_enrollment(monkeypatch)
+    assert main(_base_argv(tmp_path) + ["--trading-mode", "live"]) == 1
+    post.assert_not_called()
+    assert not saved

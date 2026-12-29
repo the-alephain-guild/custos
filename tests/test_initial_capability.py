@@ -233,3 +233,14 @@ def test_non_initial_publication_still_advances(onboarding):
     assert onboarding.run(onboarding.template()) == 0
     assert onboarding.run(onboarding.template()) == 0
     assert [row["capability_version"] for row in onboarding.posted] == [1, 2]
+
+
+def test_live_onboarding_never_publishes_with_simulation_only_authority(onboarding, monkeypatch):
+    args = initial(onboarding, "--trading-mode", "live")
+    client = Mock()
+    client.verify_active.side_effect = cli.MachineCredentialError("paper only")
+    monkeypatch.setattr(cli, "MachineCredentialHttpClient", Mock(return_value=client))
+    assert cli.run(args) == 1
+    client.verify_active.assert_called_once_with(require_live=True)
+    client.post.assert_not_called()
+    assert not onboarding.receipt_path.exists()

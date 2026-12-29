@@ -237,3 +237,20 @@ def test_inconsistent_local_state_has_no_readback(local_state, monkeypatch, caps
     output = capsys.readouterr()
     assert not output.out
     assert output.err == "Runner onboarding readback unavailable.\n"
+
+
+def test_live_readback_is_local_and_requires_the_same_live_profile(
+    local_state, monkeypatch, capsys
+):
+    state = local_state
+    state.args.trading_mode = state.active.trading_mode = (
+        state.profile.return_value.trading_mode
+    ) = "live"
+    monkeypatch.setattr(
+        cli, "MachineCredentialHttpClient", Mock(side_effect=AssertionError("unexpected contact"))
+    )
+    assert cli.run(state.args) == 0
+    assert json.loads(capsys.readouterr().out)["enabled_mode"] == "live"
+    state.active.trading_mode = "testnet"
+    assert cli.run(state.args) == 1
+    assert not capsys.readouterr().out

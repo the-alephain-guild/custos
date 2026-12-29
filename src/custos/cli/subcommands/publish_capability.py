@@ -37,6 +37,11 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         "publish-capability",
         help="Publish the next Runner capability revision with the enrolled machine key.",
     )
+    parser.add_argument(
+        "--trading-mode",
+        choices=("testnet", "live"),
+        help="Check the live machine authority before the first publication.",
+    )
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--manifest", type=Path)
     source.add_argument(
@@ -72,6 +77,8 @@ def run(args: argparse.Namespace) -> int:
         args.authority_path = args.authority_path.expanduser()
         root = args.authority_path.resolve().parent
         if initial is None:
+            if getattr(args, "trading_mode", None) is not None:
+                raise ValueError("only initial onboarding takes a trading mode")
             if getattr(args, "existing_only", False):
                 raise ValueError("existing-only is limited to initial publication")
             root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -220,7 +227,10 @@ def _publish(args: argparse.Namespace, *, initial: list[str] | None) -> int:
             raise ValueError("initial receipt is missing")
     try:
         client = MachineCredentialHttpClient(runner.backend_url, credential)
-        client.verify_active()
+        if getattr(args, "trading_mode", None) == "live":
+            client.verify_active(require_live=True)
+        else:
+            client.verify_active()
         response = client.post(
             _PUBLICATION_PATH, request_body.body, correlation_id=request_body.idempotency_key
         )

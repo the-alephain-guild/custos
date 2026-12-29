@@ -366,6 +366,7 @@ async def _watch_machine_authority(
     *,
     backend_url: str,
     machine_credential: object,
+    require_live: bool = False,
     local_check_secs: float = 1.0,
     remote_check_secs: float = 30.0,
 ) -> None:
@@ -386,7 +387,10 @@ async def _watch_machine_authority(
         if elapsed >= remote_check_secs:
             elapsed = 0.0
             try:
-                await asyncio.to_thread(authority.verify_active)
+                if require_live:
+                    await asyncio.to_thread(authority.verify_active, require_live=True)
+                else:
+                    await asyncio.to_thread(authority.verify_active)
             except MachineCredentialTransportError as exc:
                 log.warning(
                     "machine_authority_check_unavailable",
@@ -1631,7 +1635,12 @@ async def run_daemon(args: argparse.Namespace) -> int:
     metadata = RunnerToml.read(args.runner_toml_path)
     machine_credential = MachineCredentialVault(args.machine_vault).load()
     machine_credential.assert_binding(metadata)
-    MachineCredentialHttpClient(metadata.backend_url, machine_credential).verify_active()
+    machine_client = MachineCredentialHttpClient(metadata.backend_url, machine_credential)
+    require_live = "live" in args.enabled_modes
+    if require_live:
+        machine_client.verify_active(require_live=True)
+    else:
+        machine_client.verify_active()
     development_local_nats_url = str(getattr(args, "development_local_nats_url", "")).strip()
     if development_local_nats_url:
         if tuple(args.enabled_modes) != ("sandbox",):
@@ -1757,6 +1766,7 @@ async def run_daemon(args: argparse.Namespace) -> int:
                     stop,
                     backend_url=metadata.backend_url,
                     machine_credential=machine_credential,
+                    require_live=require_live,
                 ),
                 name="runner-machine-authority-watch",
             )
@@ -2067,7 +2077,7 @@ async def run_daemon(args: argparse.Namespace) -> int:
 
             verifier = configured_verifier(
                 directory=Path(verification_dir),
-                client=MachineCredentialHttpClient(metadata.backend_url, machine_credential),
+                client=machine_client,
                 vault=_build_vault(args),
                 capability=capability,
             )

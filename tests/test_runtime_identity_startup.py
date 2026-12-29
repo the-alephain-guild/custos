@@ -111,7 +111,9 @@ def startup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     monkeypatch.setattr(daemon, "_bind_live_admission", held)
 
-    def run(runtime: object, *, contract: str | None = None, admitted: bool = False) -> None:
+    def run(
+        runtime: object, *, contract: str | None = None, admitted: bool = False, modes=("sandbox",)
+    ) -> None:
         document = copy.deepcopy(golden)
         manifest = document["capability_manifest"]
         if runtime is None:
@@ -135,7 +137,7 @@ def startup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             runner_toml_path=tmp_path / "runner.toml",
             machine_vault=tmp_path / "vault",
             development_local_nats_url="nats://127.0.0.1:4222",
-            enabled_modes=("sandbox",),
+            enabled_modes=modes,
             tenant_id=document["tenant_id"],
             runner_id=document["runner_id"],
             runner_capability=receipt,
@@ -237,3 +239,38 @@ def test_an_admission_does_not_excuse_a_runtime_other_than_the_running_one(
     monkeypatch.setenv(RUNTIME_IMAGE_DIGEST_ENV, OTHER_IMAGE)
     with pytest.raises(RuntimeIdentityError, match="runtime_identity_mismatch"):
         startup(image_runtime(), admitted=True)
+
+
+@pytest.mark.parametrize("modes", [("live",), ("testnet", "live")])
+def test_live_daemon_refuses_a_paper_identity_before_opening_transport(startup, monkeypatch, modes):
+    from unittest.mock import Mock
+
+    client = Mock()
+    client.verify_active.side_effect = daemon.MachineCredentialError("paper machine")
+    monkeypatch.setattr(daemon, "MachineCredentialHttpClient", lambda *_: client)
+    with pytest.raises(daemon.MachineCredentialError, match="paper machine"):
+        startup(image_runtime(), modes=modes)
+    client.verify_active.assert_called_once_with(require_live=True)
+
+
+async def test_live_machine_watch_stops_on_explicit_permission_loss(monkeypatch):
+    import asyncio
+    from unittest.mock import Mock
+
+    client = Mock()
+    client.verify_active.side_effect = daemon.MachineCredentialError("no longer live")
+    monkeypatch.setattr(daemon, "MachineCredentialHttpClient", lambda *_: client)
+    stop = asyncio.Event()
+    await asyncio.wait_for(
+        daemon._watch_machine_authority(
+            stop,
+            backend_url="https://control.invalid",
+            machine_credential=SimpleNamespace(assert_active=Mock()),
+            require_live=True,
+            local_check_secs=0.01,
+            remote_check_secs=0.01,
+        ),
+        timeout=2,
+    )
+    assert stop.is_set()
+    client.verify_active.assert_called_once_with(require_live=True)

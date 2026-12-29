@@ -623,7 +623,7 @@ class MachineCredentialHttpClient:
         if require_live and (
             response.get("paper_only") is not False
             or type(response.get("scope")) is not int
-            or response["scope"] <= 0
+            or not 1 <= response["scope"] <= 63
         ):
             raise MachineCredentialError("machine authority is not enabled for live verification")
         valid_until = _timestamp(response.get("credential_valid_until"), "credential_valid_until")

@@ -18,6 +18,7 @@ from custos.cli.validators import validate_backend_url
 from custos.core.machine_credential_vault import (
     MachineCredential,
     MachineCredentialError,
+    MachineCredentialHttpClient,
     MachineCredentialTransportError,
     MachineCredentialVault,
     resolve_age_recipient,
@@ -62,7 +63,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
                 "--initial-onboarding",
                 nargs=2,
                 metavar=("TENANT", "RUNNER"),
-                help="Issue or resume the first testnet transport for this enrolled image.",
+                help="Issue or resume the first testnet or live transport for this enrolled image.",
             )
         child.set_defaults(handler=run)
     resume = actions.add_parser("resume")
@@ -73,7 +74,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     verify.add_argument(
         "--onboarding-readback",
         action="store_true",
-        help="Check the testnet image and capability receipt and print only public onboarding metadata.",
+        help="Check the image and capability receipt and print only public onboarding metadata.",
     )
     verify.set_defaults(handler=run)
 
@@ -181,7 +182,8 @@ def _onboarding_readback(
 
     active = profile.credential
     if (
-        args.trading_mode != "testnet"
+        args.trading_mode not in {"testnet", "live"}
+        or profile.trading_mode != args.trading_mode
         or active.trading_mode != args.trading_mode
         or active.tenant_id != metadata.tenant_id
         or str(active.runner_id) != metadata.runner_id
@@ -246,7 +248,7 @@ def _run(args: argparse.Namespace, *, initial: bool) -> int:
                 raise RunnerNatsTransportError("unexpected onboarding state path")
         if initial and (
             args.transport_action != "enroll"
-            or args.trading_mode != "testnet"
+            or args.trading_mode not in {"testnet", "live"}
             or args.initial_onboarding != [metadata.tenant_id, metadata.runner_id]
             or args.authorization_intent_id.int == 0
             or urlsplit(args.crucible_url).scheme != "https"
@@ -307,9 +309,7 @@ def _run(args: argparse.Namespace, *, initial: bool) -> int:
                     raise RunnerNatsTransportError("unexpected transport state path")
                 resume = vault.load()
                 pending = resume.pending_operation
-                if pending is None:
-                    return _initial_result(args, metadata, machine_credential, resume, "existing")
-                if (
+                if pending is not None and (
                     resume.active is not None
                     or pending.operation_kind != "issue"
                     or pending.expected_active_generation is not None
@@ -321,7 +321,14 @@ def _run(args: argparse.Namespace, *, initial: bool) -> int:
                     raise RunnerNatsTransportError(
                         "pending issuance differs from the approved intent"
                     )
-                _bound_issuer(args.issuer_public_key, resume)
+                if pending is not None:
+                    _bound_issuer(args.issuer_public_key, resume)
+            if args.trading_mode == "live":
+                MachineCredentialHttpClient(metadata.backend_url, machine_credential).verify_active(
+                    require_live=True
+                )
+            if resume is not None and resume.pending_operation is None:
+                return _initial_result(args, metadata, machine_credential, resume, "existing")
         age_recipient = resolve_age_recipient(args.age_recipient)
         authority = RunnerNatsTransportAuthorityClient(
             args.crucible_url,

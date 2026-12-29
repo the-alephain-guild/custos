@@ -207,7 +207,8 @@ def test_machine_refusal_is_checked_before_any_venue_access(job):
 
 
 @pytest.mark.parametrize(
-    "paper,scope", [(True, 1), (None, 1), (0, 1), (False, 0), (False, True), (False, None)]
+    "paper,scope",
+    [(True, 1), (None, 1), (0, 1), (False, 0), (False, True), (False, None), (False, 64)],
 )
 def test_only_a_positive_non_paper_authority_is_eligible(job, monkeypatch, paper, scope):
     worker, _, _ = job
