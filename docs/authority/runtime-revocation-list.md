@@ -65,6 +65,9 @@ The tags are only a way to find a list. A consumer decides from the signed bytes
 
 A list that is missing or unreadable is a refusal, not an empty list.
 
+The runner image does steps 2 to 5 for a host that has fetched a list:
+`arx-runner revocation-list check`. `cosign` cannot check the kind of machine in step 2.
+
 ## Keep the workflow file where it is
 
 `sequence` is the run number that GitHub gives the workflow. A renamed or newly created

@@ -91,7 +91,7 @@ A deployment refused this way is quarantined with the reason `live_admission_ref
 
 So a runner restarted without valid files leaves its live deployments down, with whatever positions they hold. Keep the files current, and look at them before every planned restart.
 
-- **Every day:** replace the revocation list. It lasts 72 hours.
+- **Every day:** replace the revocation list. It lasts 72 hours. Judge the new one first with [`arx-runner revocation-list check`](/reference/cli#checking-a-revocation-list-before-mounting-it), in the runner's image.
 - **Before the approval expires:** replace the approval and its bundle in the mounted directory. No restart is needed for it to count at the next start.
 - **To see where you stand:** `arx-runner health --json` shows when the approval expires and whether a restart now would be refused, see [readiness](/operator-guide/readiness-health#runtime-approval).
 

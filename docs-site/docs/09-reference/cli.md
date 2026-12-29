@@ -20,6 +20,7 @@ sidebar_position: 1
 | `publish-capability` | Publish a signed capability revision using an enrolled identity |
 | `release-policy generate-development-authority/issue` | Create local trust-policy material; development authorities are not production approval |
 | `restart check` | Ask whether a restart of this runner would be admitted for live, before restarting it |
+| `revocation-list check` | Before a new revocation list is mounted, judge it as a start would |
 | `start` | Start the selected lane |
 | `toolkit-identity check` | Before a live runner upgrade, check live release material against the target image |
 | `health` | Read the local readiness document |
@@ -106,6 +107,44 @@ The other inputs default to the environment variables that `start` takes.
 | any other | none | The call itself failed. Treat it as `4` |
 
 Output is one JSON line with the outcome, the reason, the image and source revision, the number of the revocation list and both expiry times. Diagnostics go to standard error. The check covers the approval only: it does not say whether the venue, the credentials or the account would let the deployment continue.
+## Checking a revocation list before mounting it
+
+`revocation-list check` answers whether a newly fetched [revocation list](/operator-guide/production-preparation#runtime-approval) may replace the mounted one. Run it in the runner's own image, as the container user, with everything mounted read-only. It judges the list with the code a start uses: the signature, the workflow and the kind of machine that signed it, its number, its age, and whether it names this image. It writes nothing, reads no credential and does not reach the network.
+
+```bash
+arx-runner revocation-list check \
+  --list <new list> --bundle <its bundle> \
+  --trusted-root <Sigstore trusted root> \
+  --image-digest sha256:<approved digest> \
+  --promotion-receipt <approval> --promotion-bundle <its bundle> \
+  --production-state-root <the runner's state root>
+```
+
+The trusted root, the image digest, the approval and its bundle default to the environment variables that `start` takes for live. The list and its bundle are always named, so that the mounted pair is not checked by mistake. Without the approval and its bundle, only the image digest and the source commit are compared with the list, not the receipts.
+
+The exit code says what to do:
+
+| Exit code | `outcome` | Meaning |
+|---|---|---|
+| `0` | `usable` | Put the list in place |
+| `3` | `revoked` | The list is genuine and names this image. Put it in place, so that the runner sees it, and call a person |
+| `4` | `unusable` | Keep the mounted list and report `reason_code` |
+| any other | none | The call itself failed. Treat it as `4` |
+
+Output is one JSON line. Diagnostics go to standard error.
+
+| Member | Content |
+|---|---|
+| `schema_version`, `check` | `1` and `revocation_list` |
+| `outcome`, `reason_code`, `reason_class` | The result and why; `reason_code` is `null` for a usable list |
+| `revocation_sequence`, `revocation_issued_at`, `revocation_expires_at` | The list, or `null` when it could not be verified |
+| `highest_seen_sequence` | The highest number this runner has accepted; `0` when it has accepted none |
+| `candidate_digest`, `source_revision` | The image the list was compared with |
+| `checked_against` | The kinds of entry that were compared |
+| `promotion_issue` | Why the receipts could not be compared, or `null`. The list is judged all the same, so report this one too |
+| `checked_at` | When, in UTC |
+
+A list with the number of the newest accepted one is usable; a lower number is refused. A state root that does not exist is refused, because it is a wrong mount rather than a runner that has seen no list.
 
 ## Checking live strategies before a runner upgrade
 
@@ -342,6 +381,19 @@ The following tables are generated from the actual parser. Defaults are shown wi
 | `--runtime-source-revision` | optional | — | — |
 | `--runtime-revocation-list` | optional | — | — |
 | `--runtime-revocation-bundle` | optional | — | — |
+### revocation-list
+
+### revocation-list check
+
+| Option | Requirement | Default | Choices / repetition |
+|---|---|---|---|
+| `--list` | required | — | — |
+| `--bundle` | required | — | — |
+| `--production-state-root` | required | — | — |
+| `--trusted-root` | optional | — | — |
+| `--image-digest` | optional | — | — |
+| `--promotion-receipt` | optional | — | — |
+| `--promotion-bundle` | optional | — | — |
 
 ### health
 
