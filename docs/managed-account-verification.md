@@ -21,14 +21,35 @@ existing vaults.
 
 ## Automatic handoff and renewal
 
-After the controlled probe executor has confirmed a terminal outcome, its
-local integration calls `AccountVerifier.record_completed_probe` with the
-independent confirmation and both signed envelopes. The worker verifies the
-signatures, exact order and account identity, time window, cancellation,
-zero fills and zero exposure before accepting a probe. The executor must
-supply the confirmation from its trusted operation context. A simulated
-outcome cannot satisfy this input. The production executor is still pending.
-Without a successful handoff the worker waits without opening the venue vault.
+The local coordinator in `custos.core.order_probe_execution` uses the same
+private state directory as the account worker. Before contacting the control
+service it records the independently bound approval, execution ID and exact
+start body. A retry after a lost start reply repeats that body. It checks the
+machine, start confirmation, deadline, account history, permissions, prices and
+quantity before committing the attempt. A committed attempt can be looked up
+and canceled by its original client order ID. It can never be sent again by
+this journal, including after a crash before transmission.
+
+`reconcile` requests cancellation as soon as it sees the resting order. It
+checks the final order, trades and exposure separately. A missing answer,
+a late observation, a partial fill or a different account keeps the hold.
+Retry reconciliation for an unresolved cancellation. A later cancellation
+does not turn an earlier uncertain outcome into success.
+
+`deliver` retries the stored notices and signed bytes. It requires the control
+case to close successfully for the same approval, execution, instrument,
+account and signed terminal result before calling
+`AccountVerifier.record_completed_probe`. The account worker independently
+verifies both signatures and repeats its account checks. The operator never
+handles a signed file. Without a successful handoff the worker waits without
+opening the venue vault.
+
+The coordinator currently has only in-memory venue and control implementations
+in tests. Its interfaces require independently authenticated replies and a
+trusted runner signer. There is no order command or automatic dispatch from
+the daemon. The production adapters, durable cross-host execution claim,
+scheduled recovery and review procedure are outstanding. Never use the public
+test keys, simulated orders or fixtures as production evidence.
 
 Every minute the worker checks whether publication is due. Before a new
 publication it checks the active non-paper machine identity, vault binding,

@@ -74,9 +74,8 @@ class AccountVerifier:
     scope_id: UUID
     symbol: str
 
-    def _verify(self, probe: CompletedProbe, now: datetime) -> datetime:
+    def require_identity(self, expected: ConfirmedProbe, now: datetime) -> None:
         identity = self.client.credential
-        expected = probe.expected
         identity.assert_active(now=now)
         _require(
             identity.tenant_id == expected.tenant_id
@@ -85,10 +84,13 @@ class AccountVerifier:
             and identity.machine_key_id == self.registered.key.key_id
             and identity.public_key_bytes == self.registered.key.public_key
         )
+
+    def _verify(self, probe: CompletedProbe, now: datetime) -> datetime:
+        self.require_identity(probe.expected, now)
         signed_at = verify_probe_pair(
             probe.approval,
             probe.receipt,
-            expected=expected,
+            expected=probe.expected,
             control=self.control,
             runner=self.registered.key,
             now=now,

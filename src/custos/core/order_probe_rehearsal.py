@@ -86,7 +86,7 @@ def _reconcile(client_id: str, observations: tuple[Observation, ...]) -> Outcome
     return Outcome.REVIEW
 
 
-def rehearse_probe(
+def allows_probe_order(
     *,
     approval: dict[str, Any],
     control: ProbeKey,
@@ -96,9 +96,8 @@ def rehearse_probe(
     price: str,
     quantity: str,
     at: datetime,
-    observations: tuple[Observation, ...],
-) -> Outcome:
-    """Validate one historical proposal and reconcile its simulated events."""
+) -> bool:
+    """Check an exact proposal against the signed limits and the current venue rules."""
     try:
         a = _confirmed_approval(approval, control, expected)
         if (
@@ -111,7 +110,7 @@ def rehearse_probe(
             or at + timedelta(seconds=30) > _time(a["expires_at"])
             or not judge_key_restrictions(restrictions).accepted
         ):
-            return Outcome.REFUSED
+            return False
         with localcontext() as ctx:
             ctx.prec = 90
             bid, ask = _positive(venue.best_bid), _positive(venue.best_ask)
@@ -135,7 +134,34 @@ def rehearse_probe(
                 or not reference * _positive("0.01") <= distance <= reference * offset
                 or reference * offset - distance >= tick
             ):
-                return Outcome.REFUSED
+                return False
     except (ValueError, TypeError, KeyError, ArithmeticError, OverflowError):
+        return False
+    return True
+
+
+def rehearse_probe(
+    *,
+    approval: dict[str, Any],
+    control: ProbeKey,
+    expected: ConfirmedProbe,
+    restrictions: object,
+    venue: VenueSnapshot,
+    price: str,
+    quantity: str,
+    at: datetime,
+    observations: tuple[Observation, ...],
+) -> Outcome:
+    """Validate one historical proposal and reconcile its simulated events."""
+    if not allows_probe_order(
+        approval=approval,
+        control=control,
+        expected=expected,
+        restrictions=restrictions,
+        venue=venue,
+        price=price,
+        quantity=quantity,
+        at=at,
+    ):
         return Outcome.REFUSED
-    return _reconcile(a["client_order_id"], observations)
+    return _reconcile("op1-" + expected.approval_id.replace("-", ""), observations)
