@@ -143,6 +143,7 @@ def test_the_exchange_stop_modes_deploy_and_say_where_nothing_was_measured(
     key = strategy._close_capability_key(strategy.run_declaration, margin_account=True)
     assert f"venue={key.describe()}" in lines[0]
     assert f"sl_tp_mode={mode}" in lines[0]
+    assert "distinct reduce-only closes" in lines[0]
 
 
 def test_tick_mode_is_neither_refused_nor_warned_about(tmp_path) -> None:

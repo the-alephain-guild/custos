@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from decimal import Decimal
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 from custos_toolkit.risk.exchange_errors import (
     classify_rejection_reason,
@@ -243,9 +243,7 @@ class OrderReconciler:
             )
             if order.strategy_id == s.strategy_id
             and order.client_order_id not in slot_stops
-            and not order_only_reduces(
-                order, cash_account=cash_account, strategy_id=s.strategy_id
-            )
+            and not order_only_reduces(order, cash_account=cash_account, strategy_id=s.strategy_id)
             and not (order.side == closing_side and Decimal(str(order.leaves_qty)) <= held)
         ]
 
@@ -280,9 +278,7 @@ class OrderReconciler:
         reference = Decimal("0") if price is None else Decimal(str(price))
         ctx.position_tracker.set_pending_signal(
             Signal(
-                direction=(
-                    SignalDirection.ENTER_LONG if is_long else SignalDirection.ENTER_SHORT
-                ),
+                direction=(SignalDirection.ENTER_LONG if is_long else SignalDirection.ENTER_SHORT),
                 price=reference,
             ),
             protection_atr(ctx),
@@ -604,10 +600,7 @@ class OrderReconciler:
 
         if not in_shutdown:
             now_ns = s.clock.timestamp_ns()
-            if (
-                ctx.unprotected is not None
-                or now_ns < ctx.native_trailing_rebuild_deadline_ns
-            ):
+            if ctx.unprotected is not None or now_ns < ctx.native_trailing_rebuild_deadline_ns:
                 return  # rate guard: still cooling down from a recent rebuild attempt
             ctx.native_trailing_rebuild_deadline_ns = now_ns + _NATIVE_TRAILING_REBUILD_COOLDOWN_NS
         if self._holds_dust(ctx, position):
@@ -842,11 +835,15 @@ class OrderReconciler:
                 # the venue refuses reduce-only itself again may they be what takes up the
                 # room, or something the cache does not show: then all of it goes, and a
                 # missing stop is placed again.
-                again = ctx.order_tracker.close_reject_count > 0
+                # The breaker counts even unknown reasons. Only fresh, attributable
+                # refusals of distinct reduce-only closes can justify losing cover.
+                again = is_reduce_only_refusal(reason) and self._record_reduce_only_refusal(
+                    ctx, order, event
+                )
                 if s._mode.uses_strategy_stops:
                     self._cancel_all_but_own_stops(ctx)
                     clear_settled_orders(s, ctx)
-                elif again and is_reduce_only_refusal(reason):
+                elif again:
                     s.cancel_all_orders(ctx.instrument_id)
                     clear_settled_orders(s, ctx)
                     s._unprotected.withdrawn(
@@ -871,13 +868,6 @@ class OrderReconciler:
                 # clear() above and resets only on a confirmed close
                 # (TradeEventHandler.handle_position_closed).
                 ctx.order_tracker.record_close_reject()
-                # Arming the escape hatch needs the venue to have refused reduce-only
-                # itself. The count above also rises on rejections whose reason we could
-                # not read, and this tier is the classifier's default for those -- an
-                # unknown reason is not evidence, and acting on it would drop reduce_only
-                # for an order that may already have filled.
-                if is_reduce_only_refusal(reason):
-                    self._record_reduce_only_refusal(ctx, order, event)
                 if ctx.order_tracker.close_reject_count >= _CLOSE_REJECT_HALT_THRESHOLD:
                     s.pause(BlockReason.REJECTIONS, ctx.instrument_id)
                     s.log.error(
@@ -900,9 +890,8 @@ class OrderReconciler:
 
     def _record_reduce_only_refusal(
         self, ctx: PairContext, order: Order | None, event: OrderRejected
-    ) -> None:
-        """Record the venue's refusal of the reduce-only form, if it is the evidence of the
-        position held now.
+    ) -> bool:
+        """Whether another distinct reduce-only close was refused for this position.
 
         It is only when exactly one position is open and the refused order was built after
         that position's lifecycle began, on the same local clock. A close of the position
@@ -924,17 +913,26 @@ class OrderReconciler:
             why = f"open_positions={len(positions)}"
         elif order is None:
             why = "order_unreadable"
+        elif not order.is_reduce_only or order.order_type not in (
+            OrderType.MARKET,
+            OrderType.LIMIT,
+        ):
+            why = "not_reduce_only_close"
+        elif order.strategy_id != s.strategy_id or order.instrument_id != ctx.instrument_id:
+            why = "different_strategy_or_instrument"
+        elif order.side != (OrderSide.SELL if positions[0].is_long else OrderSide.BUY):
+            why = "not_closing_side"
         elif started is None or int(order.ts_init) <= started:
             why = f"order_ts_init={int(order.ts_init)} lifecycle_start={started}"
         else:
-            ctx.order_tracker.record_reduce_only_refusal()
-            return
+            return ctx.order_tracker.record_reduce_only_refusal(event.client_order_id)
         s.log.warning(
             f"[{ctx.pair}] reduce_only_refusal_not_attributed order={event.client_order_id} "
             f"{why}: the refusal is not taken as evidence about the position held now; the "
-            "next close keeps reduce_only",
+            "existing refusal evidence is unchanged",
             color=LogColor.YELLOW,
         )
+        return False
 
     def _cancel_all_but_own_stops(self, ctx: PairContext) -> None:
         """Cancel this strategy's open orders on the pair, except the stops it follows."""

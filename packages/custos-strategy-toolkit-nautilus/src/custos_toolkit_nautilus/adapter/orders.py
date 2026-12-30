@@ -91,9 +91,8 @@ class OrderTracker:
     # Set only on positive evidence that the venue refused reduce-only itself, and only
     # this may drop reduce_only from the next close. Cleared on a confirmed close.
     _reduce_only_refused: bool = field(default=False, repr=False)
-    # The lifecycle the refusal was recorded in (see ``observe_position``): a refusal is
-    # the evidence of the position it was recorded for and of no later one.
-    _reduce_only_refused_in: int | None = field(default=None, repr=False)
+    # Distinct orders refused in the current position, never the generic breaker count.
+    _refused_close_ids: set[ClientOrderId] = field(default_factory=set, repr=False)
     # The plain close is one attempt per position, so this records that it was spent.
     _plain_close_submitted: bool = field(default=False, repr=False)
     # When the position now held began, on the strategy's clock; None before one is seen.
@@ -330,7 +329,7 @@ class OrderTracker:
         """
         self._close_reject_count = 0
         self._reduce_only_refused = False
-        self._reduce_only_refused_in = None
+        self._refused_close_ids.clear()
         self._plain_close_submitted = False
 
     # The position's lifecycle: from no position (or the other side) to one, until it is
@@ -341,8 +340,8 @@ class OrderTracker:
 
         A position seen for the first time, or with another ``ts_opened`` than the last
         one seen (a flip, or a netting position closed and opened again), begins a new
-        lifecycle at ``now_ns``. An add changes nothing. Nothing else is reset here: the
-        one plain close attempt stays spent until the position is confirmed closed.
+        lifecycle at ``now_ns`` without inheriting refusal evidence. An add changes nothing.
+        The one plain close attempt stays spent until the position is confirmed closed.
         """
         if ts_opened is None:
             self._lifecycle_opened_ns = None
@@ -350,6 +349,8 @@ class OrderTracker:
         if ts_opened != self._lifecycle_opened_ns:
             self._lifecycle_opened_ns = ts_opened
             self._lifecycle_start_ns = now_ns
+            self._reduce_only_refused = False
+            self._refused_close_ids.clear()
 
     @property
     def lifecycle_start_ns(self) -> int | None:
@@ -360,19 +361,23 @@ class OrderTracker:
     # there. Kept separate from the reject count above, because that count also rises on
     # rejections whose reason is unknown, and an unknown reason is not evidence.
 
-    def record_reduce_only_refusal(self) -> None:
-        """Record that the venue specifically refused the reduce-only form, for the
-        position whose lifecycle is current."""
+    def record_reduce_only_refusal(self, order_id: ClientOrderId | None = None) -> bool:
+        """Return true only for a new refusal after another distinct order was refused.
+
+        Evidence without an order id can inform the close form but cannot justify
+        withdrawing protection. A replay cannot justify a withdrawal either.
+        """
         self._reduce_only_refused = True
-        self._reduce_only_refused_in = self._lifecycle_start_ns
+        if order_id is None or order_id in self._refused_close_ids:
+            return False
+        self._refused_close_ids.add(order_id)
+        return len(self._refused_close_ids) > 1
 
     @property
     def reduce_only_refused(self) -> bool:
         """Whether reduce-only was refused for the position currently open: a refusal
         recorded in an earlier lifecycle is not evidence about this one."""
-        return self._reduce_only_refused and (
-            self._reduce_only_refused_in == self._lifecycle_start_ns
-        )
+        return self._reduce_only_refused
 
     def mark_plain_close_submitted(self) -> None:
         """Record that the one permitted plain close order has gone out."""

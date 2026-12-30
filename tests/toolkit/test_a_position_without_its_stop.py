@@ -605,6 +605,57 @@ def test_refused_for_lack_of_room_again_everything_goes_and_the_stop_comes_back(
     assert [o.order_type for o in h.sent] == [OrderType.STOP_MARKET]
 
 
+@pytest.mark.parametrize("mode", _MODES)
+@pytest.mark.parametrize("case", ["other_reason", "duplicate", "plain", "late", "reopened"])
+def test_two_distinct_reduce_only_closes_of_this_position_must_be_refused(mode, case) -> None:
+    h = _held(mode)
+    stop = _resting(h)
+    tracker = h.ctx.order_tracker
+    first = _refused_close(h, _PLAIN if case == "other_reason" else _NO_ROOM)
+    if case == "duplicate":
+        _refuse(h, first, _NO_ROOM)
+    elif case == "plain":
+        close = h.order(OrderType.MARKET, order_side=OrderSide.SELL, quantity=D("1"))
+        tracker.add_close_order(close.client_order_id)
+        _refuse(h, close, _NO_ROOM)
+    elif case in ("late", "reopened"):
+        h.position.ts_opened = h.now_ns
+        tracker.observe_position(h.position.ts_opened, h.now_ns)
+        close = h.order(
+            OrderType.MARKET, order_side=OrderSide.SELL, quantity=D("1"), reduce_only=True
+        )
+        tracker.add_close_order(close.client_order_id)
+        close.ts_init = h.now_ns + 1
+        _refuse(h, close, _NO_ROOM)
+        if case == "late":
+            _refuse(h, first, _NO_ROOM)
+    else:
+        _refused_close(h, _NO_ROOM)
+    assert stop.client_order_id not in h.cancelled
+    assert list(h._unprotected._stop_ids(h.ctx)) == [stop.client_order_id]
+    assert _report(h) == []
+    assert tracker.close_reject_count == (3 if case == "late" else 2)
+
+
+@pytest.mark.parametrize("case", ["plain", "wrong_side", "foreign", "stop"])
+def test_only_a_reduce_only_close_counts_as_refused(case) -> None:
+    h = _held()
+    stop = _resting(h)
+    close = h.order(
+        OrderType.STOP_MARKET if case == "stop" else OrderType.MARKET,
+        order_side=OrderSide.BUY if case == "wrong_side" else OrderSide.SELL,
+        quantity=D("1"),
+        reduce_only=case != "plain",
+    )
+    if case == "foreign":
+        close.strategy_id = "other"
+    h.ctx.order_tracker.add_close_order(close.client_order_id)
+    _refuse(h, close, _NO_ROOM)
+    assert not h.ctx.order_tracker.reduce_only_refused
+    _refused_close(h, _NO_ROOM)
+    assert stop.client_order_id not in h.cancelled
+
+
 def test_refused_again_for_another_reason_the_stop_stays() -> None:
     h = _held()
     stop = _resting(h)
