@@ -10,17 +10,12 @@ from __future__ import annotations
 
 import asyncio
 import gc
-import http.client
 from types import SimpleNamespace
 
 import pytest
 
 pytest.importorskip("nautilus_trader")
 
-from nautilus_trader.adapters.binance import (  # noqa: E402
-    BinanceDataClientConfig,
-    BinanceExecutionClientConfig,
-)
 from nautilus_trader.model import (  # noqa: E402
     InstrumentId,
     OrderSide,
@@ -35,7 +30,7 @@ from custos.core.engine_protocol import (  # noqa: E402
     EngineLifecycleAuthority,
 )
 from custos.engines.nautilus import binance_leverage_check as subject  # noqa: E402
-from custos.engines.nautilus import binance_rest, venue_binance  # noqa: E402
+from custos.engines.nautilus import binance_rest  # noqa: E402
 from custos.engines.nautilus import host as nautilus_host  # noqa: E402
 from custos.engines.nautilus.binance_account_reader import Reading  # noqa: E402
 from custos.engines.nautilus.binance_leverage_check import (  # noqa: E402
@@ -239,49 +234,7 @@ def at(monkeypatch: pytest.MonkeyPatch):
     """Points the host's Binance clients, and the check's own, at a loopback exchange."""
 
     def point(exchange: BinanceFuturesLoopback) -> None:
-        http_url = f"http://127.0.0.1:{exchange.port}"
-        ws_url = f"ws://127.0.0.1:{exchange.port}/ws"
-        keys = {"api_key": "test-key", "api_secret": "test-secret"}
-        build_data = venue_binance.build_data_client_config_for_mode
-        build_exec = venue_binance.build_exec_client_config_testnet
-
-        def data(spec, credential, mode, *, proxy=None):
-            made = build_data(spec, credential, mode, proxy=proxy)
-            return BinanceDataClientConfig(
-                product_type=made.product_type,
-                environment=made.environment,
-                base_url_http=http_url,
-                base_url_ws=ws_url,
-                instrument_provider=made.instrument_provider,
-                **keys,
-            )
-
-        def execution(spec, credential, *, proxy=None):
-            made = build_exec(spec, credential, proxy=proxy)
-            return BinanceExecutionClientConfig(
-                account_id=made.account_id,
-                product_type=made.product_type,
-                environment=made.environment,
-                base_url_http=http_url,
-                base_url_ws=ws_url,
-                oms_type=made.oms_type,
-                futures_leverages=made.futures_leverages,
-                use_ws_trading=made.use_ws_trading,
-                instrument_provider=made.instrument_provider,
-                **keys,
-            )
-
-        monkeypatch.setattr(venue_binance, "build_data_client_config_for_mode", data)
-        monkeypatch.setattr(venue_binance, "build_exec_client_config_testnet", execution)
-        monkeypatch.setattr(
-            binance_rest,
-            "_connect_to",
-            lambda _proxy: (
-                lambda _host, timeout: http.client.HTTPConnection(
-                    "127.0.0.1", exchange.port, timeout=timeout
-                )
-            ),
-        )
+        exchange.bind(monkeypatch, mode="testnet")
 
     yield point
     gc.collect()  # a real node or strategy may only be dropped on this thread

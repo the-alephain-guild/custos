@@ -1,4 +1,4 @@
-"""Local signed opening exercise with a simulated node and in-memory venue."""
+"""Signed opening on either a node double or LiveNode with a loopback exchange."""
 
 import asyncio
 import json
@@ -30,7 +30,9 @@ BALANCE = "1000"
 
 
 @asynccontextmanager
-async def opening_host(home, store, verified, capability, artifact, toolkit, *, registry=None):
+async def opening_host(
+    home, store, verified, capability, artifact, toolkit, *, registry=None, exchange=None
+):
     """Use a real process lease, clock, order gate and signed SQLite outbox."""
     spec = verified.command.to_runtime_spec().model_dump(mode="python")
     assert spec["connector"] == "binance_perpetual" and spec["trading_mode"] == "live"
@@ -45,7 +47,10 @@ async def opening_host(home, store, verified, capability, artifact, toolkit, *, 
     try:
         registry.register_store(store)
         with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(host_module, "LiveNode", FakeLiveNodeType)
+            if exchange is None:
+                patch.setattr(host_module, "LiveNode", FakeLiveNodeType)
+            else:
+                exchange.bind(patch, mode="live")
             for name in (
                 "opening_account",
                 "opening_account_config",
@@ -75,16 +80,31 @@ async def opening_host(home, store, verified, capability, artifact, toolkit, *, 
                 state_store=store,
                 state_root=home,
             )
-            patch.setattr(
-                host, "runner_fact_risk_snapshot", AsyncMock(return_value=(Decimal(BALANCE), ()))
-            )
-            patch.setattr(host, "get_engine_status", AsyncMock(return_value=None))
-            patch.setattr(host, "deployment_ready", AsyncMock(return_value=True))
+            if exchange is None:
+                patch.setattr(
+                    host,
+                    "runner_fact_risk_snapshot",
+                    AsyncMock(return_value=(Decimal(BALANCE), ())),
+                )
+                patch.setattr(host, "get_engine_status", AsyncMock(return_value=None))
+                patch.setattr(host, "deployment_ready", AsyncMock(return_value=True))
             await host.deploy(spec, credential, artifact)
             try:
+                if exchange is not None:
+                    receipt = await host.wait_ready(
+                        EngineLifecycleAuthority.from_verified_command(verified), timeout_secs=25
+                    )
+                    assert receipt.checks.ready and exchange.asked("GET", "/fapi/v1/symbolConfig")
+                    print(
+                        "Native node verified the configured leverage and reached readiness",
+                        flush=True,
+                    )
                 yield host
             finally:
-                await host.stop(instance)
+                if host.attached(instance):
+                    await host.stop(instance)
+                if exchange is not None:
+                    assert not exchange.asked("POST", "/fapi/v1/order")
     finally:
         if owns_registry:
             registry.close()

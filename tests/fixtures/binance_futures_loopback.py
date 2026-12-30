@@ -125,6 +125,63 @@ class BinanceFuturesLoopback:
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._serve, daemon=True)
 
+    def bind(self, monkeypatch, *, mode: str):
+        """Keep account, market, execution and leverage requests on this listener."""
+        import http.client
+
+        from nautilus_trader.adapters.binance import (
+            BinanceDataClientConfig,
+            BinanceExecutionClientConfig,
+        )
+
+        from custos.engines.nautilus import binance_rest, venue_binance
+
+        http_url = f"http://127.0.0.1:{self.port}"
+        ws_url = f"ws://127.0.0.1:{self.port}/ws"
+        keys = {"api_key": "test-key", "api_secret": "test-secret"}
+        build_data = venue_binance.build_data_client_config_for_mode
+        assert mode in ("live", "testnet")
+        entry = "build_exec_client_config_" + mode
+        build_exec = getattr(venue_binance, entry)
+
+        def data(spec, credential, mode, *, proxy=None):
+            made = build_data(spec, credential, mode, proxy=proxy)
+            return BinanceDataClientConfig(
+                product_type=made.product_type,
+                environment=made.environment,
+                base_url_http=http_url,
+                base_url_ws=ws_url,
+                instrument_provider=made.instrument_provider,
+                **keys,
+            )
+
+        def execution(spec, credential, *, proxy=None):
+            made = build_exec(spec, credential, proxy=proxy)
+            return BinanceExecutionClientConfig(
+                account_id=made.account_id,
+                product_type=made.product_type,
+                environment=made.environment,
+                base_url_http=http_url,
+                base_url_ws=ws_url,
+                oms_type=made.oms_type,
+                futures_leverages=made.futures_leverages,
+                use_ws_trading=made.use_ws_trading,
+                instrument_provider=made.instrument_provider,
+                **keys,
+            )
+
+        monkeypatch.setattr(venue_binance, "build_data_client_config_for_mode", data)
+        monkeypatch.setattr(venue_binance, entry, execution)
+        monkeypatch.setattr(
+            binance_rest,
+            "_connect_to",
+            lambda _proxy: (
+                lambda _host, timeout: http.client.HTTPConnection(
+                    "127.0.0.1", self.port, timeout=timeout
+                )
+            ),
+        )
+
     def __enter__(self) -> BinanceFuturesLoopback:
         self._thread.start()
         assert self._started.wait(5)
