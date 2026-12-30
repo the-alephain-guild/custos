@@ -30,6 +30,7 @@ from custos.core.runner_fact import (
     RunnerStateAuthorityError,
 )
 from custos.core.runner_fact_producer import order_fill_facts
+from custos.core.runtime_authority import RuntimeAuthorityError
 from custos.core.takeover_state import PlacedOrder, TakeoverBooks
 from custos.core.utc_time import render_utc_nanos
 from custos.engines.nautilus.binance_account_reader import (
@@ -76,6 +77,8 @@ class TakeoverStore(Protocol):
 
 
 class TakeoverEmitter(Protocol):
+    def check_replayed_facts_sync(self, authority: RunnerFactAuthority, facts: Any) -> None: ...
+
     def emit_sync(self, authority: RunnerFactAuthority, facts: Any) -> Any: ...
 
     def release_order(self, **fields: Any) -> None: ...
@@ -175,7 +178,7 @@ class BinancePositionTakeover:
             raise LiveTakeoverRefused(decision.code)
         try:
             await asyncio.to_thread(self._book, verified, books, instruments, outcomes)
-        except RunnerStateAuthorityError as error:
+        except (RunnerStateAuthorityError, RuntimeAuthorityError) as error:
             raise _books_unusable(verified, error) from error
         return account
 
@@ -388,13 +391,19 @@ class BinancePositionTakeover:
         if missing and position is None:
             # An execution cannot be booked without the position it belongs to.
             raise LiveTakeoverRefused("backfill_incomplete")
+        # A matching net position does not prove that earlier executions agree.
+        # Check the whole reading before a later stop can consume a disputed lot.
+        batches = [_facts(authority, instrument, row) for row in executions]
+        self._emitter.check_replayed_facts_sync(
+            authority, [fact for batch in batches for fact in batch]
+        )
         # Booked before it is signed: a fact that the control plane has and these books lack
         # would be the harder of the two to notice.
         for row in missing:
             self._book_execution(instance, instrument, position, row)
-        for row in executions:
+        for batch in batches:
             # The outbox takes a fact once: what was signed when its event came is left out.
-            self._emitter.emit_sync(authority, _facts(authority, instrument, row))
+            self._emitter.emit_sync(authority, batch)
         for order in books.orders:
             self._close_order(instance, order, outcomes[order.client_order_id])
         _log.info(

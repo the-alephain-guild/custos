@@ -4330,6 +4330,27 @@ class RunnerFactOutbox:
             owner.acknowledge_ledger_commit(capture, final.storage.mutation_seq)
             return ids
 
+    def check_replayed_facts_sync(
+        self, authority: RunnerFactAuthority, facts: Sequence[Mapping[str, Any]]
+    ) -> None:
+        """Check previously captured observations before takeover changes exposure.
+
+        Replay skips observations with no original. The normal enqueue still checks
+        again under its own transaction, including events received in the meantime.
+        """
+        if not facts:
+            return
+        with self.scoped_connection(
+            instance=authority.deployment_instance_id, write=True
+        ) as connection:
+            capture_platform_history(
+                connection,
+                authority,
+                facts,
+                process_generation=self._history_generation,
+                replay_only=True,
+            )
+
     def enqueue_sync(
         self,
         authority: RunnerFactAuthority,
@@ -12381,6 +12402,12 @@ class RunnerFactEmitter:
     ) -> tuple[UUID, ...]:
         self._authority_guard()
         return await self._outbox.enqueue_group(authority, self._identity, batches, record)
+
+    def check_replayed_facts_sync(
+        self, authority: RunnerFactAuthority, facts: Sequence[Mapping[str, Any]]
+    ) -> None:
+        self._authority_guard()
+        self._outbox.check_replayed_facts_sync(authority, facts)
 
     def emit_sync(
         self,

@@ -18,8 +18,10 @@ from decimal import Decimal
 from pathlib import Path
 from uuid import UUID
 
+import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
+from custos.core.engine_lifecycle import LiveTakeoverRefused
 from custos.core.execution_history import read_history
 from custos.core.order_reservation_boundary import fill_source_id
 from custos.core.runner_fact import (
@@ -109,7 +111,7 @@ async def seed(store, emitter):
         )
 
 
-async def settle(database: Path, phase: str):
+async def settle(database: Path, phase: str, *, exchange: Exchange | None = None):
     outbox, store = _runner_fact_store(database)
     emitter = RunnerFactEmitter(outbox, store._identity, lambda: None)
     if phase == "open":
@@ -117,7 +119,7 @@ async def settle(database: Path, phase: str):
     desired = await store.load_durable_desired_command(INSTANCE_ID)
     authority = replace(_runner_authority(desired), strategy_id=desired.command.strategy_id)
     assert authority.trading_mode == "live"
-    reader = BinanceAccountReader(Exchange(stopped=phase != "open"))
+    reader = BinanceAccountReader(exchange or Exchange(stopped=phase != "open"))
     emit = emitter.emit_sync
 
     def interrupt(owner, facts):
@@ -206,3 +208,26 @@ def test_stop_recovers_exactly_once_across_two_process_deaths(tmp_path):
     assert closed[:1] == initial
     restart(database, "resume")
     assert asyncio.run(inspect_state(database, flat=True, signed=2, released=True)) == closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("field", "value"), [("price", "99.51"), ("commission", "0.0005")])
+async def test_changed_signed_entry_blocks_the_stop_before_any_booking(tmp_path, field, value):
+    class ChangedReading(Exchange):
+        def _payload(self, path, parameters):
+            rows = super()._payload(path, parameters)
+            if path == "/fapi/v1/userTrades" and parameters["orderId"] == 77:
+                rows[0][field] = value
+            if field == "price" and path == "/fapi/v1/order" and rows["orderId"] == 77:
+                rows["avgPrice"] = value
+            return rows
+
+    database = tmp_path / "state.sqlite3"
+    await settle(database, "open")
+    initial = await inspect_state(database, flat=False, signed=1, released=False)
+    with pytest.raises(LiveTakeoverRefused, match="backfill_incomplete"):
+        await settle(database, "resume", exchange=ChangedReading(stopped=True))
+    assert await inspect_state(database, flat=False, signed=1, released=False) == initial
+    await settle(database, "resume")
+    closed = await inspect_state(database, flat=True, signed=2, released=True)
+    assert closed[:1] == initial
