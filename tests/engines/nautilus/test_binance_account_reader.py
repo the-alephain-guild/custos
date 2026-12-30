@@ -879,3 +879,134 @@ def test_a_permission_that_is_not_named_is_an_error(field) -> None:
 
     with pytest.raises(BinanceUnavailable):
         reader(venue).key_permissions()
+
+
+def _recovery_income() -> dict[str, Any]:
+    return {
+        "time": MADE + 10,
+        "incomeType": "REALIZED_PNL",
+        "tranId": 9001,
+        "symbol": "BTCUSDT",
+        "tradeId": "77",
+        "asset": "USDT",
+        "income": "-480.00",
+        "info": "private note not on the wire",
+    }
+
+
+def _recovery_venue() -> Venue:
+    venue = Venue()
+    venue.answers["/api/v3/account"] = {"uid": 123}
+    venue.answers["/fapi/v1/time"] = {"serverTime": MADE + 10 * DAY}
+    venue.answers["/fapi/v1/income"] = [_recovery_income()]
+    return venue
+
+
+def _statement(venue: Venue) -> str:
+    return (
+        reader(venue)
+        .recovery_statement(
+            trading_mode="live", account_uid=123, from_ms=MADE, through_ms=MADE + DAY
+        )
+        .value.statement
+    )
+
+
+def test_recovery_reads_again_for_each_decision_and_checks_the_account_twice() -> None:
+    venue = _recovery_venue()
+    first = _statement(venue)
+    assert first == (
+        "time,incomeType,income,asset,symbol,tranId,tradeId\n"
+        "1700000000010,REALIZED_PNL,-480.00,USDT,BTCUSDT,9001,77\n"
+    )
+    venue.answers["/fapi/v1/income"][0]["tradeId"] = "78"
+    assert _statement(venue).endswith(",9001,78\n")
+    assert [path for path, _ in venue.asked] == [
+        "/api/v3/account",
+        "/fapi/v1/time",
+        "/fapi/v1/income",
+        "/api/v3/account",
+    ] * 2
+    assert venue.unsigned == ["/fapi/v1/time"] * 2
+
+
+def test_recovery_rejects_a_changed_uid_and_never_reads_another_mode() -> None:
+    class Changed(Venue):
+        def _payload(self, path: str, parameters: Any) -> Any:
+            if path == "/api/v3/account" and len(self.asked) > 1:
+                return {"uid": 200}
+            return super()._payload(path, parameters)
+
+    venue = Changed()
+    venue.answers.update(_recovery_venue().answers)
+    with pytest.raises(BinanceUnavailable, match="account changed"):
+        _statement(venue)
+    venue = _recovery_venue()
+    venue.answers["/api/v3/account"] = {"uid": 200}
+    with pytest.raises(BinanceUnavailable, match="account mismatch"):
+        _statement(venue)
+    assert len(venue.asked) == 1
+    demo = Venue("testnet")
+    with pytest.raises(BinanceUnavailable):
+        _statement(demo)
+    assert not demo.asked
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"tradeId": True},
+        {"incomeType": "UNKNOWN"},
+        {"tranId": -1},
+        {"time": MADE - 1},
+        {"time": MADE + DAY + 1},
+        {"income": "NaN"},
+    ],
+)
+def test_recovery_rejects_unaccounted_income(change: dict[str, Any]) -> None:
+    venue = _recovery_venue()
+    venue.answers["/fapi/v1/income"][0].update(change)
+    with pytest.raises(BinanceUnavailable):
+        _statement(venue)
+
+
+def test_recovery_empty_future_and_expired_windows_do_not_prove_coverage() -> None:
+    venue = _recovery_venue()
+    venue.answers["/fapi/v1/income"] = []
+    with pytest.raises(AccountReadingUnsettled):
+        _statement(venue)
+    for now in (MADE + DAY, MADE + 100 * DAY):
+        venue.answers["/fapi/v1/time"] = {"serverTime": now}
+        with pytest.raises(AccountReadingUnsettled):
+            _statement(venue)
+
+
+def test_recovery_splits_income_windows_and_rejects_duplicate_identifiers_across_them() -> None:
+    class Split(Venue):
+        repeated: bool = False
+
+        def _payload(self, path: str, parameters: Any) -> Any:
+            if path == "/fapi/v1/income":
+                assert parameters["endTime"] - parameters["startTime"] < 7 * DAY
+                row = _recovery_income()
+                if parameters["startTime"] > MADE:
+                    row.update(time=MADE + 7 * DAY, tranId=9001 if self.repeated else 9002)
+                return [row]
+            return super()._payload(path, parameters)
+
+    venue = Split()
+    venue.answers.update(_recovery_venue().answers)
+
+    def load_statement() -> str:
+        return (
+            reader(venue)
+            .recovery_statement(
+                trading_mode="live", account_uid=123, from_ms=MADE, through_ms=MADE + 9 * DAY
+            )
+            .value.statement
+        )
+
+    assert load_statement().count("REALIZED_PNL") == 2
+    venue.repeated = True
+    with pytest.raises(BinanceUnavailable):
+        load_statement()

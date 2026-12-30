@@ -16,6 +16,8 @@ real answers from Demo or live.
 
 from __future__ import annotations
 
+import csv
+import io
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -23,6 +25,14 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Generic, Protocol, TypeVar
 
 from custos.core.opening_inventory_contract import BINANCE_ACCOUNT_UID_MAX
+from custos.engines.nautilus.binance_income_window import (
+    ECONOMIC_KINDS,
+    LATE_POST_MS,
+    SUPPORTED_INCOME_AGE,
+    TRANSFER,
+    income_row,
+    read_income,
+)
 from custos.engines.nautilus.binance_key_restrictions import (
     API_RESTRICTIONS_PATH,
     judge_key_restrictions,
@@ -44,6 +54,7 @@ from custos.engines.nautilus.binance_takeover import (
     VenuePosition,
     VenueTrade,
 )
+from custos.engines.nautilus.ledger_http import VenueLedgerError
 
 _NO_SUCH_ORDER = -2013
 _PAGE = 1000
@@ -503,6 +514,15 @@ def _outcome(requests: _Requests, order: VenueOrder) -> OrderOutcome:
     )
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class RecoveryStatement:
+    trading_mode: str
+    account_uid: int
+    from_ms: int
+    through_ms: int
+    statement: str
+
+
 class BinanceAccountReader:
     """The account behind one key, on Demo or live alike.
 
@@ -622,19 +642,107 @@ class BinanceAccountReader:
 
     # ---- the account ----------------------------------------------------------------
 
+    def _account_uid(self, requests: _Requests) -> int:
+        row = _row(requests.ask("/api/v3/account", {"omitZeroBalances": "true"}), "account")
+        uid = row.get("uid")
+        if uid is None and self._reads.trading_mode == "testnet":
+            raise BinanceNotOffered("Demo does not name the account's UID")
+        if type(uid) is not int or not 1 <= uid <= BINANCE_ACCOUNT_UID_MAX:
+            raise _unusable("Binance answered no usable account UID")
+        return uid
+
     def account_uid(self) -> Reading[int]:
-        """The account's UID, which only the spot account answer carries, for the same key."""
+        """The spot identity of the same key used for every futures read."""
+        return self._read(self._account_uid)
 
-        def compose(requests: _Requests) -> int:
-            row = _row(requests.ask("/api/v3/account", {"omitZeroBalances": "true"}), "account")
-            uid = row.get("uid")
-            if uid is None and self._reads.trading_mode == "testnet":
-                raise BinanceNotOffered("Demo does not name the account's UID")
-            if type(uid) is not int or not 1 <= uid <= BINANCE_ACCOUNT_UID_MAX:
-                raise _unusable("Binance answered no usable account UID")
-            return uid
+    def recovery_statement(
+        self, *, trading_mode: str, account_uid: int, from_ms: int, through_ms: int
+    ) -> Reading[RecoveryStatement]:
+        """Read one complete income window for one review. Never reuse a previous reading."""
+        if (
+            trading_mode not in {"testnet", "live"}
+            or self._reads.trading_mode != trading_mode
+            or type(account_uid) is not int
+            or not 1 <= account_uid <= BINANCE_ACCOUNT_UID_MAX
+            or type(from_ms) is not int
+            or type(through_ms) is not int
+            or not 0 <= from_ms < through_ms
+        ):
+            raise _unusable("Invalid capital recovery scope")
 
-        return self._read(compose)
+        def collect(requests: _Requests) -> RecoveryStatement:
+            if self._account_uid(requests) != account_uid:
+                raise _unusable("Capital recovery account mismatch")
+            server = _integer(
+                _row(requests.ask("/fapi/v1/time", {}, signed=False), "time"), "serverTime"
+            )
+            if (
+                server - from_ms > int(SUPPORTED_INCOME_AGE.total_seconds()) * 1000
+                or through_ms > server - LATE_POST_MS
+            ):
+                raise AccountReadingUnsettled("Capital recovery window is not covered")
+
+            def page(query: Mapping[str, int]) -> list[Row]:
+                return _rows(requests.ask("/fapi/v1/income", query), "income")
+
+            # This is the internal settlement wire. No files or account identifiers
+            # from the operator, and no venue comments or credentials in the payload.
+            stream = io.StringIO(newline="")
+            writer = csv.writer(stream, lineterminator="\n")
+            writer.writerow(
+                ("time", "incomeType", "income", "asset", "symbol", "tranId", "tradeId")
+            )
+            cursor = from_ms
+            seen: set[tuple[str, int]] = set()
+            size = len(stream.getvalue().encode())
+            try:
+                while cursor <= through_ms:
+                    end = min(cursor + _WINDOW_MS, through_ms)
+                    for raw in read_income(page, cursor, end):
+                        row = income_row(raw)
+                        if row.key in seen or row.kind not in ECONOMIC_KINDS | {TRANSFER}:
+                            raise _unusable("Ambiguous or unsupported capital recovery booking")
+                        seen.add(row.key)
+                        trade = raw.get("tradeId")
+                        if trade is None:
+                            trade = ""
+                        if (
+                            type(trade) not in (str, int)
+                            or len(str(trade)) > 20
+                            or (
+                                trade != ""
+                                and not (str(trade).isascii() and str(trade).isdecimal())
+                            )
+                        ):
+                            raise _unusable("Invalid capital recovery trade reference")
+                        start = stream.tell()
+                        writer.writerow(
+                            (
+                                row.occurred_ms,
+                                row.kind,
+                                format(row.amount, "f"),
+                                row.currency,
+                                row.symbol,
+                                row.tran_id,
+                                trade,
+                            )
+                        )
+                        stream.seek(start)
+                        size += len(stream.read().encode())
+                        if size > 8 * 1024 * 1024:
+                            raise _unusable("Capital recovery statement is too large")
+                    cursor = end + 1
+            except VenueLedgerError as exc:
+                raise _unusable("Capital recovery income is incomplete") from exc
+            if not seen:
+                raise AccountReadingUnsettled("Empty income is not proof of coverage")
+            if self._account_uid(requests) != account_uid:
+                raise _unusable("Capital recovery account changed during the read")
+            return RecoveryStatement(
+                trading_mode, account_uid, from_ms, through_ms, stream.getvalue()
+            )
+
+        return self._read(collect)
 
     def key_permissions(self) -> Reading[KeyPermissions]:
         """What the key may do. Live only: Demo does not serve it."""
