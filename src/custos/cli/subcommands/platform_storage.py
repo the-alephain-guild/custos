@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sqlite3
 import stat
@@ -23,7 +24,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     parser = subparsers.add_parser(
         "platform-storage", help="Install or check the local process registry offline."
     )
-    parser.add_argument("action", choices=("initialize", "register", "check"))
+    parser.add_argument("action", choices=("initialize", "register", "check", "publications"))
     parser.set_defaults(handler=run)
 
 
@@ -96,16 +97,35 @@ def bind_existing_store(
         registry.close()
 
 
+def _publications() -> dict[str, object]:
+    from custos.core.offline_sqlite import stopped_databases
+    from custos.core.publication_summary import summarize
+
+    path = STATE / "state" / "runner-fact-outbox.db"
+    with stopped_databases(path, REGISTRY / "registry.sqlite3"):
+        bind_existing_store(STATE)
+        meta = RunnerToml.read(STATE / "runner.toml")
+        store = RunnerFactOutbox(path, read_only=True)
+        with store.scoped_connection() as db:
+            db.execute("BEGIN")
+            if db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                raise ValueError("unreadable ledger")
+            blocks = summarize(db, meta.tenant_id, meta.runner_id)
+    return {"tenant": meta.tenant_id, "runner": meta.runner_id, "blocks": blocks}
+
+
 def run(args: argparse.Namespace) -> int:
     try:
         if args.action == "initialize":
             sys.stdout.write(_initialize())
+        elif args.action == "publications":
+            print(json.dumps(_publications(), separators=(",", ":")))
         else:
             bind_existing_store(STATE, install=args.action == "register")
             if args.action == "check":
                 print('{"registered":true}')
         return 0
-    except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+    except (OSError, TypeError, ValueError, RuntimeError, sqlite3.Error) as error:
         reason = (
             error.reason_code if isinstance(error, PlatformFenceError) else type(error).__name__
         )

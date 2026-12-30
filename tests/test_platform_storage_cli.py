@@ -92,3 +92,54 @@ def test_registration_cannot_adopt_a_replacement_or_repair_missing_storage(insta
         assert not journal.exists()
     if damage == "missing":
         assert not path.exists()
+
+
+def test_publications_require_a_clean_read_only_mount(installation, monkeypatch, capsys):
+    import fcntl
+    import json
+    from types import SimpleNamespace
+
+    from custos.core import offline_sqlite
+
+    state, registry, _ = installation
+    original = create_transport_store(state)
+    assert run("register") == 0
+    assert run("publications") == 1
+    real = os.statvfs
+
+    def readonly(path):
+        return SimpleNamespace(f_flag=real(path).f_flag | os.ST_RDONLY)
+
+    monkeypatch.setattr(offline_sqlite.os, "statvfs", readonly)
+    assert run("publications") == 0
+    assert json.loads(capsys.readouterr().out)["blocks"] == []
+    for path in (original.path, registry / "registry.sqlite3"):
+        assert offline_sqlite.store_uri(path, read_only=True).endswith("?mode=ro")
+        # A clean writer close checkpoints the temporary test file and
+        # removes the empty WAL left by the earlier read-only registration.
+        import sqlite3
+
+        db = sqlite3.connect(path)
+        db.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        db.close()
+        for suffix in ("-wal", "-journal", "-shm"):
+            sidecar = path.with_name(path.name + suffix)
+            assert not sidecar.exists()
+            sidecar.write_bytes(b"unresolved")
+            assert run("publications") == 1
+            assert sidecar.read_bytes() == b"unresolved"
+            sidecar.unlink()
+    fd = os.open(state / "state", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert run("publications") == 1
+    finally:
+        os.close(fd)
+    with pytest.raises(ValueError, match="changed"):
+        with offline_sqlite.stopped_databases(original.path, registry / "registry.sqlite3"):
+            assert offline_sqlite.store_uri(original.path, read_only=True).endswith("immutable=1")
+            assert offline_sqlite.store_uri(original.path, read_only=False).endswith("mode=rw")
+            assert "immutable" not in offline_sqlite.store_uri(state / "other", read_only=True)
+            (state / "state" / "unexpected").touch()
+    assert "immutable" not in offline_sqlite.store_uri(original.path, read_only=True)
+    assert not capsys.readouterr().out

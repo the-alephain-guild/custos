@@ -589,9 +589,10 @@ class PlatformProcessRegistry:
         self._require_current()
         if write and self._read_only:
             raise PlatformFenceError("platform_registry_unavailable")
-        mode = "ro" if self._read_only else "rw"
+        from custos.core.offline_sqlite import store_uri
+
         connection = sqlite3.connect(
-            (self.binding.authority_root / "registry.sqlite3").as_uri() + f"?mode={mode}",
+            store_uri(self.binding.authority_root / "registry.sqlite3", read_only=self._read_only),
             uri=True,
             timeout=5,
         )

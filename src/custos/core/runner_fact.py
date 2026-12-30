@@ -3340,7 +3340,9 @@ class RunnerFactOutbox:
 
     def _connect(self) -> sqlite3.Connection:
         if self.read_only:
-            connection = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=10)
+            from custos.core.offline_sqlite import store_uri
+
+            connection = sqlite3.connect(store_uri(self.path, read_only=True), uri=True, timeout=10)
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA query_only=ON")
             return connection
@@ -4031,8 +4033,9 @@ class RunnerFactOutbox:
             before = self.path.lstat()
             if not stat.S_ISREG(before.st_mode):
                 raise PlatformFenceError("platform_storage_identity_invalid")
-            mode = "ro" if self.read_only else "rw"
-            connection = sqlite3.connect(self.path.as_uri() + f"?mode={mode}", uri=True)
+            from custos.core.offline_sqlite import store_uri
+
+            connection = sqlite3.connect(store_uri(self.path, read_only=self.read_only), uri=True)
             connection.row_factory = sqlite3.Row
             try:
                 connection.execute("PRAGMA foreign_keys=ON")
