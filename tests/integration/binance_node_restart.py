@@ -136,7 +136,7 @@ def artifact(root, home, command):
     return release_artifact(fresh, bom=bom)
 
 
-async def start(home, registry, venue, recover, root):
+async def start(home, registry, venue, recover, root, *, after_recovery=None):
     cap = _FactCapabilityReceipt()
     cap.capability_manifest = manifest()
     cap.manifest_digest = MANIFEST_DIGEST
@@ -211,6 +211,8 @@ async def start(home, registry, venue, recover, root):
             print("Abrupt exit after the original stop", flush=True)
             os._exit(CRASH)
         await verify_recovery(host, store, v, venue)
+        if after_recovery is not None:
+            await after_recovery(host, store, v, venue)
         assert (
             sum(
                 f["kind"] == "execution_fill"
@@ -291,7 +293,7 @@ def worker(home, binding, port, pipe, recover, run, context):
         registry.close()
 
 
-def stage(home, binding, market, recover, run, payload):
+def stage(home, binding, market, recover, run, payload, *, expected_orders=2):
     context = multiprocessing.get_context("spawn")
     reader, child = context.Pipe()
     process = context.Process(
@@ -310,6 +312,8 @@ def stage(home, binding, market, recover, run, payload):
                 break
             if name in ("feed", "mark"):
                 value = asyncio.run(getattr(market, name)(*args))
+            elif name == "lose_stop":
+                value = market.lose_stop()
             elif name == "asked":
                 value = market.asked(*args)
             else:
@@ -334,7 +338,7 @@ def stage(home, binding, market, recover, run, payload):
         flush=True,
     )
     assert process.exitcode == (0 if recover else CRASH)
-    assert len(market.orders) == 2
+    assert len(market.orders) == expected_orders
 
 
 def run_pair(home, run, payload):

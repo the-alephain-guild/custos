@@ -381,7 +381,7 @@ class TradingLoopback(BinanceFuturesLoopback):
             }
             self._send(self.private, dict(e="ACCOUNT_UPDATE", T=when, E=when, a=account))
 
-    def _stop(self, order, now):
+    def _stop(self, order, now, *, algo_id=552, ack_delay=0.02):
         if (
             order["side"] != "SELL"
             or order["type"] != "STOP_MARKET"
@@ -394,7 +394,7 @@ class TradingLoopback(BinanceFuturesLoopback):
         working = order.get("workingType", "CONTRACT_PRICE")
         event = dict(
             caid=client,
-            aid=552,
+            aid=algo_id,
             at="CONDITIONAL",
             o="STOP_MARKET",
             s=SYMBOL,
@@ -419,11 +419,12 @@ class TradingLoopback(BinanceFuturesLoopback):
             gtd=0,
             rm="",
         )
+        self.stop_event = event
         self._loop.call_later(
-            0.02, self._send, self.private, dict(e="ALGO_UPDATE", T=now, E=now, o=event)
+            ack_delay, self._send, self.private, dict(e="ALGO_UPDATE", T=now, E=now, o=event)
         )
         self.protection = dict(
-            algoId=552,
+            algoId=algo_id,
             clientAlgoId=client,
             algoType="CONDITIONAL",
             orderType="STOP_MARKET",
