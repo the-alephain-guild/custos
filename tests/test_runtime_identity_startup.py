@@ -274,3 +274,37 @@ async def test_live_machine_watch_stops_on_explicit_permission_loss(monkeypatch)
     )
     assert stop.is_set()
     client.verify_active.assert_called_once_with(require_live=True)
+
+
+@pytest.mark.parametrize("local_expiry", [False, True])
+async def test_outage_does_not_mask_revocation_or_local_expiry(monkeypatch, local_expiry):
+    import asyncio
+    from unittest.mock import Mock, call
+
+    client = Mock()
+    client.verify_active.side_effect = [
+        daemon.MachineCredentialTransportError("offline"),
+        None,
+        daemon.MachineCredentialRejectedError("revoked"),
+    ]
+    credential = SimpleNamespace(assert_active=Mock())
+    if local_expiry:
+        credential.assert_active.side_effect = [None, daemon.MachineCredentialError("expired")]
+    monkeypatch.setattr(daemon, "MachineCredentialHttpClient", lambda *_: client)
+    stop = asyncio.Event()
+    await asyncio.wait_for(
+        daemon._watch_machine_authority(
+            stop,
+            backend_url="https://control.invalid",
+            machine_credential=credential,
+            require_live=True,
+            local_check_secs=0.01,
+            remote_check_secs=0.01,
+        ),
+        timeout=2,
+    )
+    assert stop.is_set()
+    assert credential.assert_active.call_count == (2 if local_expiry else 3)
+    assert client.verify_active.call_args_list == [call(require_live=True)] * (
+        1 if local_expiry else 3
+    )
