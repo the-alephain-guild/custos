@@ -80,12 +80,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            version="${GITHUB_REF_NAME#v}"
-          else
-            version="$(awk -F ' *= *' '/^version = / {gsub(/"/, "", $2); print $2; exit}' pyproject.toml)"
-          fi
-          test -n "$version"
+          version="$(python3 scripts/check_release_version.py --ref "$GITHUB_REF" --image-tag "$IMAGE_TAG")"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Verify the complete production runtime contract
@@ -134,6 +129,7 @@ jobs:
           # A runner ships only while its toolkit is the authorized rc's source.
           python3 scripts/check-toolkit-release-pin.py --release
           make dist-release
+          python3 scripts/check_release_version.py --ref "$GITHUB_REF" --image-tag "$IMAGE_TAG" --dist dist
           for file in dist/*.whl dist/*.tar.gz; do
             sha256sum "$file"
           done | tee dist/SHA256SUMS
