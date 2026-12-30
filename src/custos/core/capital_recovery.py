@@ -20,6 +20,7 @@ from uuid import UUID, uuid4
 import structlog
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+from custos.core import account_disposal
 from custos.core.account_verification import AccountVerifier
 from custos.core.opening_inventory_contract import BINANCE_ACCOUNT_UID_MAX
 from custos.core.order_probe_evidence import _canonical
@@ -86,8 +87,14 @@ class RecoveryWorker:
             and response["key_id"] == control.key_id
         )
         body = response["body"]
+        _require(isinstance(body, dict))
+        supplied = body.get("job")
+        disposal = (
+            isinstance(supplied, dict) and supplied.get("purpose") == account_disposal.PURPOSE
+        )
+        domain = account_disposal.DOMAIN if disposal else DOMAIN
         Ed25519PublicKey.from_public_bytes(control.public_key).verify(
-            base64.b64decode(response["signature"], validate=True), DOMAIN + _canonical(body)
+            base64.b64decode(response["signature"], validate=True), domain + _canonical(body)
         )
         _require(
             set(body) == {"schema_version", "poll_id", "job"}
@@ -98,27 +105,52 @@ class RecoveryWorker:
         job = body["job"]
         if job is None:
             return None
-        _require(
-            isinstance(job, dict)
-            and set(job)
-            == {
-                "read_id",
-                "target",
-                "recovery_id",
-                "statement_id",
-                "expected_version",
-                "actor_id",
-                "opening_event_id",
-                "from_ms",
-                "through_ms",
-                "issued_at",
-                "expires_at",
-            }
-        )
-        for field in ("read_id", "recovery_id", "statement_id", "actor_id", "opening_event_id"):
-            _id(job[field])
-        version = job["expected_version"]
-        _require(version is None or (type(version) is int and version > 0))
+        if disposal:
+            _require(
+                set(job)
+                == {
+                    "purpose",
+                    "read_id",
+                    "target",
+                    "actor_id",
+                    "issued_at",
+                    "expires_at",
+                    "request_id",
+                    "reviewed_evidence_digest",
+                }
+            )
+            _id(job["read_id"])
+            _id(job["actor_id"])
+            if job["request_id"] is not None:
+                _id(job["request_id"])
+                digest = job["reviewed_evidence_digest"]
+                _require(
+                    isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) is not None
+                )
+            else:
+                _require(job["reviewed_evidence_digest"] is None)
+        else:
+            _require(
+                isinstance(job, dict)
+                and set(job)
+                == {
+                    "read_id",
+                    "target",
+                    "recovery_id",
+                    "statement_id",
+                    "expected_version",
+                    "actor_id",
+                    "opening_event_id",
+                    "from_ms",
+                    "through_ms",
+                    "issued_at",
+                    "expires_at",
+                }
+            )
+            for field in ("read_id", "recovery_id", "statement_id", "actor_id", "opening_event_id"):
+                _id(job[field])
+            version = job["expected_version"]
+            _require(version is None or (type(version) is int and version > 0))
         target = job["target"]
         key = self.verifier.client.credential
         _require(
@@ -177,6 +209,14 @@ class RecoveryWorker:
             and matches[0].deployment_spec_digest == target["deployment_spec_digest"]
         )
         now = int(self.clock().timestamp())
+        if disposal:
+            _require(
+                type(job["issued_at"]) is int
+                and type(job["expires_at"]) is int
+                and job["issued_at"] < job["expires_at"]
+                and job["issued_at"] - 30 <= now < job["expires_at"] <= job["issued_at"] + 120
+            )
+            return job
         _require(
             all(
                 type(job[field]) is int
@@ -215,6 +255,8 @@ class RecoveryWorker:
         job = self._verify(response, nonce)
         if job is None or stop.is_set():
             return False
+        if job.get("purpose") == account_disposal.PURPOSE:
+            return account_disposal.answer(v, job, stop, self.clock)
         target = job["target"]
         statement = None
         try:
