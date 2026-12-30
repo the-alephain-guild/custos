@@ -255,8 +255,16 @@ async def _watch(args, data, market, observed, recover):
         os._exit(CRASH)
     print("Daemon automatically recovered the signed deployment", flush=True)
     await verify_recovery(host, store, verified, market)
+    # Keep the simulated price stream alive throughout human review. A silent
+    # exchange must still lead to an unconfirmed valuation after the freshness limit.
+    marks = 0
     while True:
         latest = await store.load_durable_desired_command(identity)
+        if data.get("browser_stop") and latest.command.lifecycle_state == "running":
+            await market.mark()
+            marks += 1
+            await asyncio.sleep(1)
+            continue
         if latest.command.lifecycle_state == "stopped":
             state = await store.load_engine_lifecycle_state(latest)
             if state.desired_status == "applied" and await store._outbox.pending_counts() == (0, 0):
@@ -264,6 +272,9 @@ async def _watch(args, data, market, observed, recover):
                 assert latest.command.generation == 2
                 break
         await asyncio.sleep(0.1)
+    if data.get("browser_stop"):
+        assert marks > 0
+        print("Loopback mark updates during operator review", marks, flush=True)
     print("Daemon applied signed stop and drained the outbox", flush=True)
     os.kill(os.getpid(), signal.SIGTERM)
 
@@ -294,7 +305,9 @@ async def exercise_daemon(data, home, machine, profile, registry, market, recove
             recover,
             flush=True,
         )
-        async with asyncio.timeout(110), asyncio.TaskGroup() as group:
+        # The optional browser peer compiles its local pages on the first visit.
+        timeout = 300 if recover and data.get("browser_stop") else 110
+        async with asyncio.timeout(timeout), asyncio.TaskGroup() as group:
             worker = group.create_task(daemon.run_daemon(args))
             group.create_task(_watch(args, data, market, observed, recover))
         assert worker.result() == 0 and not args.ready_file.exists()

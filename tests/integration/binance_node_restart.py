@@ -293,7 +293,7 @@ def worker(home, binding, port, pipe, recover, run, context):
         registry.close()
 
 
-def stage(home, binding, market, recover, run, payload, *, expected_orders=2):
+def stage(home, binding, market, recover, run, payload, *, expected_orders=2, timeout=120):
     context = multiprocessing.get_context("spawn")
     reader, child = context.Pipe()
     process = context.Process(
@@ -301,7 +301,7 @@ def stage(home, binding, market, recover, run, payload, *, expected_orders=2):
     )
     process.start()
     child.close()
-    deadline = time.monotonic() + 120
+    deadline = time.monotonic() + timeout
     try:
         while process.is_alive() and time.monotonic() < deadline:
             if not reader.poll(0.25):
@@ -341,7 +341,7 @@ def stage(home, binding, market, recover, run, payload, *, expected_orders=2):
     assert len(market.orders) == expected_orders
 
 
-def run_pair(home, run, payload):
+def run_pair(home, run, payload, *, recovery_timeout=120):
     registry = PlatformProcessRegistry.initialize(home / "authority", host_scope_id=uuid4())
     binding = registry.binding
     registry.close()
@@ -349,7 +349,7 @@ def run_pair(home, run, payload):
         stage(home, binding, market, False, run, payload)
         original = market.protection.copy()
         submitted = list(market.orders)
-        stage(home, binding, market, True, run, payload)
+        stage(home, binding, market, True, run, payload, timeout=recovery_timeout)
         assert market.protection == original and market.orders == submitted
         assert not any(
             method == "DELETE" and "order" in path.lower() for method, path in market.requests
