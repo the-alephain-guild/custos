@@ -19,6 +19,7 @@ from custos.core.machine_credential_vault import (
     MachineCredentialError,
     MachineCredentialVault,
 )
+from custos.core.machine_rotation import identity_lock, journal_for, rotate
 from custos.core.nats_transport import RunnerNatsTransportError
 from custos.core.runner_toml import (
     RunnerToml,
@@ -369,7 +370,8 @@ def _source_runner_options(args: argparse.Namespace) -> SourceRunnerOptions | No
     )
     if not any(value is not None for value in selected):
         return None
-    if not all(value is not None for value in selected):
+    instance_id, authorization, credentials = selected
+    if instance_id is None or authorization is None or credentials is None:
         raise ValueError("external source subscription requires all three explicit flags")
     if (
         getattr(args, "reconcile_strategy_id", None)
@@ -388,17 +390,16 @@ def _source_runner_options(args: argparse.Namespace) -> SourceRunnerOptions | No
         raise ValueError("external source requires the signed SIM NATS TLS endpoint")
     root = getattr(args, "production_state_root", None)
     if root is not None:
-        for value in selected[1:]:
+        for value in (authorization, credentials):
             candidate = Path(value).expanduser().resolve()
             if candidate != root and root not in candidate.parents:
                 raise ValueError("external source files must be under production state root")
     from custos.engines.nautilus.external_source_runner_runtime import SourceRunnerOptions
 
-    instance_id = selected[0]
     return SourceRunnerOptions(
         instance_id=instance_id,
-        authorization_path=selected[1],
-        credentials_path=selected[2],
+        authorization_path=authorization,
+        credentials_path=credentials,
         inbox_path=args.runner_fact_outbox.parent / f"external-source-{instance_id}.db",
         nats_url=args.nats_sim_url,
         nats_ca=args.nats_sim_ca,
@@ -517,12 +518,53 @@ def _run(args: argparse.Namespace, review_fence) -> int:
             raise MachineCredentialError(
                 "--machine-vault differs from runner.toml authority binding"
             )
-        credential = MachineCredentialVault(bound_vault_path).load()
-        credential.assert_binding(metadata)
+        if journal_for(metadata).path.exists():
+            try:
+                rotate(args.runner_toml_path)
+                if journal_for(metadata).path.exists():
+                    raise MachineCredentialError("rotation pending, retry the maintenance command")
+            except (OSError, ValueError, MachineCredentialError):
+                print(
+                    '{"event":"machine_credential_rotation_unfinished","level":"error"}',
+                    file=sys.stderr,
+                )
+                raise
+            metadata = RunnerToml.read(args.runner_toml_path)
+            if Path(metadata.machine_vault_path).expanduser().resolve() != bound_vault_path:
+                raise MachineCredentialError("machine vault changed during recovery")
+        with identity_lock(args.runner_toml_path, exclusive=False):
+            if (
+                journal_for(metadata).path.exists()
+                or RunnerToml.read(args.runner_toml_path) != metadata
+            ):
+                raise MachineCredentialError("machine rotation unfinished")
+            credential = MachineCredentialVault(bound_vault_path).load()
+            credential.assert_binding(metadata)
+            return _run_bound(
+                args,
+                review_fence,
+                metadata,
+                credential,
+                bound_vault_path,
+                runtime_admission,
+                source_runner_options,
+                production_state_root,
+            )
     except (OSError, ValueError, MachineCredentialError) as exc:
         print(f"Runner startup authority check failed: {exc}", file=sys.stderr)
         return 1
 
+
+def _run_bound(
+    args,
+    review_fence,
+    metadata,
+    credential,
+    bound_vault_path,
+    runtime_admission,
+    source_runner_options,
+    production_state_root,
+) -> int:
     if args.reconcile_strategy_id:
         return _run_offline_lane(args, metadata, credential)
 
