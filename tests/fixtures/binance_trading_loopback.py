@@ -426,7 +426,6 @@ class TradingLoopback(BinanceFuturesLoopback):
             algoId=552,
             clientAlgoId=client,
             algoType="CONDITIONAL",
-            type="STOP_MARKET",
             orderType="STOP_MARKET",
             symbol=SYMBOL,
             side="SELL",

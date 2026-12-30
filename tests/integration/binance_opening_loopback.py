@@ -42,6 +42,7 @@ async def opening_host(
     exchange=None,
     policy_resolver=None,
     expect_flat=True,
+    recover=False,
 ):
     """Use a real process lease, clock, order gate and signed SQLite outbox."""
     spec = verified.command.to_runtime_spec().model_dump(mode="python")
@@ -61,20 +62,29 @@ async def opening_host(
                 patch.setattr(host_module, "LiveNode", FakeLiveNodeType)
             else:
                 exchange.bind(patch, mode="live")
-            for name in (
-                "opening_account",
-                "opening_account_config",
-                "opening_orders",
-                "opening_algo_orders",
-            ):
+            if hasattr(exchange, "read_ledger"):
                 patch.setattr(
                     BinanceVenueLedgerSource,
-                    name,
-                    lambda _self, _name=name: getattr(venue, _name)(),
+                    "_request_json",
+                    lambda _self, url, *, headers: exchange.read_ledger(url),
                 )
-            patch.setattr(
-                BinanceVenueLedgerSource, "server_time_ms", lambda _: time.time_ns() // 1_000_000
-            )
+            else:
+                for name in (
+                    "opening_account",
+                    "opening_account_config",
+                    "opening_orders",
+                    "opening_algo_orders",
+                ):
+                    patch.setattr(
+                        BinanceVenueLedgerSource,
+                        name,
+                        lambda _self, _name=name: getattr(venue, _name)(),
+                    )
+                patch.setattr(
+                    BinanceVenueLedgerSource,
+                    "server_time_ms",
+                    lambda _: time.time_ns() // 1_000_000,
+                )
 
             host = host_module.NtTradingNodeHost(
                 tenant_id=verified.command.tenant_id,
@@ -98,8 +108,13 @@ async def opening_host(
                 )
                 patch.setattr(host, "get_engine_status", AsyncMock(return_value=None))
                 patch.setattr(host, "deployment_ready", AsyncMock(return_value=True))
-            await host.deploy(spec, credential, artifact)
             try:
+                if recover:
+                    await recover_native(
+                        host, store, verified, capability, spec, credential, artifact, uids, patch
+                    )
+                else:
+                    await host.deploy(spec, credential, artifact)
                 if exchange is not None:
                     receipt = await host.wait_ready(
                         EngineLifecycleAuthority.from_verified_command(verified), timeout_secs=25
@@ -118,6 +133,44 @@ async def opening_host(
     finally:
         if owns_registry:
             registry.close()
+
+
+async def recover_native(
+    host, store, verified, capability, spec, credential, artifact, uids, patch
+):
+    from custos.cli._daemon import _build_engine_lifecycle, _position_takeover
+    from custos.engines.nautilus import binance_key_restrictions
+    from tests.engines.nautilus.test_binance_key_restrictions import _accepted, _json_opener
+    from tests.live_admission_fixture import Admitting
+
+    patch.setattr(
+        binance_key_restrictions, "venue_opener", lambda _proxy: _json_opener(_accepted())
+    )
+    takeover = _position_takeover(
+        "nautilus",
+        state_store=store,
+        capability=capability,
+        fact_emitter=host._runner_fact_emitter,
+        venue_proxy=None,
+        host=host,
+    )
+    supervisor = _build_engine_lifecycle(
+        engine="nautilus",
+        host=host,
+        state_store=store,
+        live_admission=Admitting(),
+        venue_proxy=None,
+        venue_account_uids=uids,
+        position_takeover=takeover,
+    )
+    return await supervisor.apply(
+        delivery_id="restart",
+        verified=verified,
+        runtime_spec=spec,
+        credential=credential,
+        artifact=artifact,
+        entry="startup_recovery",
+    )
 
 
 def gate(host, store, verified):
