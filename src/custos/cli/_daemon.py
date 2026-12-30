@@ -2207,6 +2207,22 @@ async def _run_session(
                 args.reconcile
                 and tuple(args.enabled_modes) == ("live",)
                 and args.engine == "nautilus"
+                and capability.scope_bindings
+                and getattr(args, "production_state_root", None) is not None
+                and live_admission.decision.accepted
+            ):
+                from custos.core.capital_recovery import configured_worker
+
+                tasks.append(
+                    asyncio.create_task(
+                        configured_worker(verifier, capability).run(stop),
+                        name="runner-capital-recovery",
+                    )
+                )
+            if (
+                args.reconcile
+                and tuple(args.enabled_modes) == ("live",)
+                and args.engine == "nautilus"
                 and not capability.scope_bindings
                 and getattr(args, "production_state_root", None) is not None
                 and live_admission.decision.accepted
