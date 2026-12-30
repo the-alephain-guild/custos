@@ -60,8 +60,9 @@ class MemoryConnection:
 
     sock = None
 
-    def __init__(self, venue):
+    def __init__(self, venue, api_key):
         self.venue = venue
+        self.api_key = api_key
 
     def connect(self):
         pass
@@ -74,7 +75,7 @@ class MemoryConnection:
         fields = dict(parse_qsl(url.query))
         assert not url.netloc
         if "X-MBX-APIKEY" in headers:
-            assert headers["X-MBX-APIKEY"] == "private"
+            assert headers["X-MBX-APIKEY"] == self.api_key
             assert fields.pop("recvWindow") == "5000"
             assert fields.pop("timestamp").isdigit()
             assert fields.pop("signature")
@@ -111,6 +112,7 @@ def exercise(data, root, patch):
     assert type(port) is int and 1024 < port <= 65535
     case = data["case"]
     # Test-only seeds match the synthetic signing identities in CR's fixture.
+    first_launch = data.get("first_launch") is True
     identity = MachineCredential(
         case["tenant_id"],
         UUID(case["runner_id"]),
@@ -119,14 +121,14 @@ def exercise(data, root, patch):
         datetime.fromisoformat(data["expires"]),
         data["key_id"],
         data["credential"],
-        bytes([7]) * 32,
+        bytes([41 if first_launch else 7]) * 32,
     )
     client = MachineCredentialHttpClient(f"http://127.0.0.1:{port}", identity)
     registered = RegisteredCapability(
         data["capability_id"],
         data["capability_version"],
         data["manifest_digest"],
-        str(uuid4()),
+        str(UUID(data["engine_id"])) if first_launch else str(uuid4()),
         ProbeKey(identity.machine_key_id, identity.public_key_bytes),
     )
     control = ProbeKey(
@@ -143,7 +145,17 @@ def exercise(data, root, patch):
         scope_id=UUID(case["credential_scope_id"]),
     )
     venue = Simulated(SimpleNamespace(current=SimpleNamespace(venue_order_id="77")))
-    verifier.vault.decrypt.return_value["api_secret"] = "test-only"
+    if first_launch:
+        # Match the isolated daemon's vault and UID. No real venue credentials
+        # or transport are accepted by this peer.
+        from tests.test_nt_trading_node_host import _credential
+
+        account.account_uid.return_value.value = 700000001
+        venue.answers["/api/v3/account"] = {"uid": 700000001}
+        verifier.vault.decrypt.return_value = dict(_credential(), scope_digest="f" * 64)
+    else:
+        verifier.vault.decrypt.return_value["api_secret"] = "test-only"
+    api_key = verifier.vault.decrypt.return_value["api_key"]
     verifier = replace(
         verifier,
         vault=ManagedVenueKey(
@@ -157,7 +169,7 @@ def exercise(data, root, patch):
 
     def transport(**options):
         return BinanceRestClient(
-            **options, connection=lambda _host, _timeout: MemoryConnection(venue)
+            **options, connection=lambda _host, _timeout: MemoryConnection(venue, api_key)
         )
 
     patch.setattr(adapter, "BinanceRestClient", transport)
@@ -199,7 +211,19 @@ async def run_probe(verifier, account, registry, venue, data, restrictions):
     # Lose the POST reply, restart without permission to dispatch, and cancel
     # before contacting the control plane. Only the recorded order is queried.
     venue.fail = "lost"
-    assert await asyncio.to_thread(service.poll) == Poll("unavailable", True)
+    if data.get("first_launch"):
+        deadline = time.monotonic() + 300
+        while True:
+            account.clock.return_value.value = clock()
+            state = await asyncio.to_thread(service.poll)
+            if state != Poll("awaiting_approval", False):
+                assert state == Poll("unavailable", True), state
+                break
+            assert time.monotonic() < deadline
+            assert not venue.sent and not venue.cancelled
+            await asyncio.sleep(1)
+    else:
+        assert await asyncio.to_thread(service.poll) == Poll("unavailable", True)
     assert len(venue.sent) == 1 and not venue.cancelled
     venue.fail = ""
     assert await asyncio.to_thread(recover_before_connect, verifier, registry)
