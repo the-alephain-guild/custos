@@ -19,6 +19,9 @@ class TradingLoopback(BinanceFuturesLoopback):
         self.private = None
         self.price = Decimal("0")
         self.orders = []
+        self.entry = None
+        self.trade = None
+        self.protection = None
         self.wallet = Decimal("1000")
         self.first_ms = (time.time_ns() // 60_000_000_000 - 14) * 60_000
 
@@ -30,8 +33,11 @@ class TradingLoopback(BinanceFuturesLoopback):
         for topic in request.get("params", []):
             if request["method"] == "SUBSCRIBE":
                 self.subscriptions[topic] = writer
+                if self.trade and "@markPrice" in topic:
+                    self._loop.create_task(self._mark())
             elif request["method"] == "UNSUBSCRIBE":
-                self.subscriptions.pop(topic, None)
+                if self.subscriptions.get(topic) is writer:
+                    self.subscriptions.pop(topic, None)
 
     @staticmethod
     def _send(writer, message):
@@ -139,7 +145,96 @@ class TradingLoopback(BinanceFuturesLoopback):
         for writer in set(self.subscriptions.values()):
             await writer.drain()
 
+    def _read(self, path, params):
+        """Serve the account which actually filled the order, also after disconnect."""
+        from tests.fixtures.binance_futures_loopback import _account
+
+        symbol = "BTCUSDT"
+        if path.endswith("/accountConfig"):
+            return 200, {"multiAssetsMargin": False, "dualSidePosition": False}
+        if path.endswith("/symbolConfig"):
+            return 200, [
+                dict(
+                    symbol=symbol,
+                    marginType="ISOLATED",
+                    isAutoAddMargin=False,
+                    leverage=self.leverage,
+                    maxNotionalValue="1000000",
+                )
+            ]
+        if path.endswith("/account"):
+            row = _account()
+            for values in (row, row["assets"][0]):
+                for key, amount in values.items():
+                    if amount == "1000":
+                        values[key] = str(self.wallet)
+            if self.trade:
+                row["positions"] = [
+                    dict(
+                        symbol=symbol,
+                        positionSide="BOTH",
+                        positionAmt=self.trade["qty"],
+                        entryPrice=self.trade["price"],
+                        unrealizedProfit="0",
+                        leverage=str(self.leverage),
+                        notional=self.trade["quoteQty"],
+                        isolated=True,
+                        isolatedWallet="0",
+                        initialMargin="0",
+                        maintMargin="0",
+                        positionInitialMargin="0",
+                        openOrderInitialMargin="0",
+                        updateTime=self.trade["time"],
+                    )
+                ]
+            return 200, row
+        if path.endswith("/positionRisk") and self.trade:
+            return 200, [
+                dict(
+                    symbol=symbol,
+                    positionSide="BOTH",
+                    positionAmt=self.trade["qty"],
+                    entryPrice=self.trade["price"],
+                    markPrice=str(self.price),
+                    unRealizedProfit="0",
+                    leverage=str(self.leverage),
+                    maxNotionalValue="1000000",
+                    marginType="isolated",
+                    isolatedMargin="0",
+                    isolatedWallet="0",
+                    liquidationPrice="0",
+                    isAutoAddMargin="false",
+                    notional=self.trade["quoteQty"],
+                    updateTime=self.trade["time"],
+                    breakEvenPrice=self.trade["price"],
+                )
+            ]
+        if path.endswith("/openAlgoOrders"):
+            return 200, [self.protection] if self.protection else []
+        if (
+            path.endswith("/algoOrder")
+            and self.protection
+            and params.get("clientAlgoId") == self.protection["clientAlgoId"]
+        ):
+            return 200, self.protection
+        if (
+            path.endswith("/order")
+            and self.entry
+            and params.get("origClientOrderId") == self.entry["clientOrderId"]
+        ):
+            return 200, self.entry
+        if path.endswith("/userTrades"):
+            if not self.trade or params.get("orderId", "551") != "551":
+                return 200, []
+            at = self.trade["time"]
+            return 200, [self.trade] if int(params.get("startTime", 0)) <= at <= int(
+                params.get("endTime", at)
+            ) else []
+        return super()._answer("GET", path, params)
+
     def _answer(self, method, path, asked):
+        if method == "GET":
+            return self._read(path, asked)
         if method != "POST" or path not in {"/fapi/v1/order", "/fapi/v1/algoOrder"}:
             return super()._answer(method, path, asked)
         order = {
@@ -172,7 +267,7 @@ class TradingLoopback(BinanceFuturesLoopback):
         qty = order["quantity"]
         self._loop.call_later(0.03, self._entry_update, client, qty, False)
         self._loop.call_later(0.09, self._entry_update, client, qty, True)
-        return 200, dict(
+        self.entry = dict(
             orderId=551,
             symbol=SYMBOL,
             status="NEW",
@@ -198,6 +293,8 @@ class TradingLoopback(BinanceFuturesLoopback):
             time=now,
             updateTime=now,
         )
+
+        return 200, self.entry
 
     def _entry_update(self, client, qty, filled):
         when = time.time_ns() // 1_000_000
@@ -243,6 +340,27 @@ class TradingLoopback(BinanceFuturesLoopback):
         self._send(self.private, dict(e="ORDER_TRADE_UPDATE", T=when, E=when, o=event))
         if filled:
             self.wallet -= Decimal(fee)
+            quote = str(Decimal(amount) * Decimal(price))
+            self.entry.update(
+                status="FILLED", avgPrice=price, executedQty=amount, cumQuote=quote, updateTime=when
+            )
+            self.trade = dict(
+                symbol=SYMBOL,
+                id=901,
+                orderId=551,
+                price=price,
+                qty=amount,
+                quoteQty=quote,
+                realizedPnl="0",
+                side="BUY",
+                positionSide="BOTH",
+                time=when,
+                buyer=True,
+                maker=False,
+                commission=fee,
+                commissionAsset="USDT",
+                marginAsset="USDT",
+            )
             cash = str(self.wallet)
             account = {
                 "m": "ORDER",
@@ -304,10 +422,11 @@ class TradingLoopback(BinanceFuturesLoopback):
         self._loop.call_later(
             0.02, self._send, self.private, dict(e="ALGO_UPDATE", T=now, E=now, o=event)
         )
-        return 200, dict(
+        self.protection = dict(
             algoId=552,
             clientAlgoId=client,
             algoType="CONDITIONAL",
+            type="STOP_MARKET",
             orderType="STOP_MARKET",
             symbol=SYMBOL,
             side="SELL",
@@ -330,6 +449,8 @@ class TradingLoopback(BinanceFuturesLoopback):
             triggerTime=0,
             goodTillDate=0,
         )
+
+        return 200, self.protection
 
 
 async def exercise_protected_entry(exchange, host, store, verified):
