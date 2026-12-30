@@ -6,7 +6,7 @@ import json
 import os
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -14,6 +14,20 @@ from typing import Any
 HEALTH_GRACE_SECS = 180.0
 _FILE_MODE = 0o600
 _DIR_MODE = 0o700
+
+
+class _LivePublication:
+    """Keep the lock on the published inode until the next atomic replacement."""
+
+    descriptor: int | None = None
+
+    def replace(self, descriptor: int | None) -> None:
+        previous, self.descriptor = self.descriptor, descriptor
+        if previous is not None:
+            os.close(previous)
+
+    def __del__(self) -> None:
+        self.replace(None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,6 +39,9 @@ class ReadinessFile:
     credential_version: int
     credential_valid_until: str
     machine_key_id: str
+    _publication: _LivePublication = field(
+        default_factory=_LivePublication, init=False, repr=False, compare=False
+    )
 
     def mark_ready(
         self,
@@ -75,25 +92,40 @@ class ReadinessFile:
             state["commands"] = dict(commands)
             if commands_overdue(state):
                 state["ready"] = False
-        self._atomic_write(json.dumps(state, separators=(",", ":")).encode("utf-8"))
+        self._atomic_write(
+            json.dumps(state, separators=(",", ":")).encode("utf-8"), live="live" in mode_state
+        )
 
     def clear(self) -> None:
-        self.path.unlink(missing_ok=True)
+        try:
+            self.path.unlink(missing_ok=True)
+        finally:
+            self._publication.replace(None)
 
-    def _atomic_write(self, payload: bytes) -> None:
+    def _atomic_write(self, payload: bytes, *, live: bool) -> None:
         self.path.parent.mkdir(mode=_DIR_MODE, parents=True, exist_ok=True)
         os.chmod(self.path.parent, _DIR_MODE)
         temporary = self.path.with_name(f".{self.path.name}.{uuid.uuid4().hex}.tmp")
+        descriptor: int | None = None
         try:
             descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, _FILE_MODE)
-            try:
-                os.write(descriptor, payload)
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
+            if live:
+                import fcntl
+
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if os.write(descriptor, payload) != len(payload):
+                raise OSError("incomplete readiness write")
+            os.fchmod(descriptor, _FILE_MODE)
+            os.fsync(descriptor)
             os.replace(temporary, self.path)
-            os.chmod(self.path, _FILE_MODE)
+            if live:
+                published, descriptor = descriptor, None
+                self._publication.replace(published)
+            else:
+                self._publication.replace(None)
         finally:
+            if descriptor is not None:
+                os.close(descriptor)
             temporary.unlink(missing_ok=True)
 
 
@@ -102,10 +134,34 @@ def is_ready_file(path: Path) -> bool:
     return state is not None and is_ready_state(state)
 
 
+def _read_publication(path: Path) -> dict[str, Any] | None:
+    # A crash leaves the last JSON on persistent storage. Only its writer
+    # holds an exclusive lock. Concurrent readers can never block each other.
+    for _ in range(2):
+        with path.open(encoding="utf-8") as stream:
+            state = json.load(stream)
+            if not isinstance(state, dict):
+                return None
+            modes = state.get("transport_modes")
+            if not isinstance(modes, dict) or "live" not in modes:
+                return state
+            import fcntl
+
+            published = False
+            try:
+                fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                published = True
+            if os.path.samestat(os.fstat(stream.fileno()), path.stat()):
+                return state if published else None
+            # The publisher replaced the marker between open and probe.
+    return None
+
+
 def read_health_file(path: Path) -> dict[str, Any] | None:
     try:
-        state = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        state = _read_publication(path)
+    except (OSError, UnicodeError, json.JSONDecodeError):
         return None
     if not isinstance(state, dict) or set(state) - {"commands"} != set(_FIELDS):
         return None
@@ -121,8 +177,8 @@ def read_health_file(path: Path) -> dict[str, Any] | None:
         return None
     if not isinstance(state.get("credential_version"), int) or state["credential_version"] < 1:
         return None
-    for field in ("tenant_id", "runner_id", "credential_id", "machine_key_id"):
-        if not isinstance(state.get(field), str) or not state[field]:
+    for name in ("tenant_id", "runner_id", "credential_id", "machine_key_id"):
+        if not isinstance(state.get(name), str) or not state[name]:
             return None
     if not isinstance(state.get("credential_valid_until"), str):
         return None

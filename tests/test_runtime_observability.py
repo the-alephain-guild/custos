@@ -450,3 +450,67 @@ async def test_command_loss_and_live_admission_are_independent_readiness_gates(t
         assert is_ready_file(ready) is expected
     ready.write_text(json.dumps({**record, "commands": {**heard, "reason": "unknown"}}))
     assert read_health_file(ready) is None
+
+
+def _publish_until_killed(ready_path: Path, metrics: dict, pipe) -> None:
+    publisher = ReadinessFile(
+        ready_path,
+        "tenant-a",
+        "runner-a",
+        "00000000-0000-4000-8000-000000000001",
+        1,
+        "2099-01-01T00:00:00Z",
+        "machine-key-a",
+    )
+    for _ in range(2):
+        publisher.mark_ready(
+            strategy_id=None,
+            nats_connected=True,
+            deployment_subscription=True,
+            transport_modes={"live": True},
+            runtime_metrics=metrics,
+            live_admission="accepted",
+        )
+        pipe.send("ready")
+        pipe.recv()
+
+
+@pytest.mark.asyncio
+async def test_live_health_does_not_survive_a_crashed_publisher(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import multiprocessing
+
+    path = tmp_path / "runner-ready.json"
+    metrics = await RunnerFactOutbox(tmp_path / "runner.sqlite3").runtime_metrics()
+    context = multiprocessing.get_context("spawn")
+    reader, child = context.Pipe()
+    daemon = context.Process(target=_publish_until_killed, args=(path, metrics.to_dict(), child))
+    daemon.start()
+    child.close()
+    try:
+        for attempt in range(2):
+            if attempt:
+                reader.send("refresh")
+            assert reader.poll(20) and reader.recv() == "ready"
+            assert is_ready_file(path)
+            if not attempt:
+                # A byte-for-byte copy is not the live publisher's file.
+                copy = tmp_path / "copied-ready.json"
+                copy.write_bytes(path.read_bytes())
+                assert not is_ready_file(copy)
+                assert is_ready_file(path)
+                first = path.stat()
+            else:
+                assert first.st_ino != path.stat().st_ino
+        original = path.read_bytes()
+    finally:
+        daemon.kill()
+        daemon.join(10)
+        reader.close()
+    assert daemon.exitcode is not None and daemon.exitcode < 0
+    assert path.read_bytes() == original
+    assert _health(argparse.Namespace(ready_file=path, json=True)) == 1
+    assert json.loads(capsys.readouterr().out)["ready"] is False
+    assert not is_ready_file(path)
+    assert path.read_bytes() == original
