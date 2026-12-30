@@ -64,10 +64,25 @@ async def activate(store, client, verified, home):
     strategy = activated.create_strategy()
     assert type(strategy).__name__ == "SuperTrendStrategy"
     print("Activated verified local SuperTrend wheel", flush=True)
-    exercise_strategy(strategy)
+    assert strategy.config.warmup.mode == "snapshot"
+    compare_restart(activated.create_strategy, strategy)
 
 
-def exercise_strategy(strategy):
+def compare_restart(create, strategy):
+    # Recreate the strategy from the same verified wheel. This comparison
+    # concerns indicator state only, not recovery of venue accounts or fills.
+    continuous, _ = exercise_strategy(strategy)
+    before, saved = exercise_strategy(create(), end=90)
+    assert saved and all(isinstance(v, bytes) for v in saved.values())
+    after, _ = exercise_strategy(create(), start=90, snapshot=saved)
+    assert len(after) == 90, len(after)
+    assert len(continuous) == 167
+    assert {point["direction"] for point in continuous} == {-1, 1}
+    assert before + after == continuous
+    print("SuperTrend resumed with identical indicator history", len(after), flush=True)
+
+
+def exercise_strategy(strategy, start=0, end=180, snapshot=None):
     """A finite, in-memory venue receives generated prices only. Never emit
     a live started event for this separate engine exercise."""
     from nautilus_trader.backtest import BacktestEngine
@@ -108,8 +123,10 @@ def exercise_strategy(strategy):
         )
         engine.add_instrument(instrument)
         engine.add_strategy(strategy)
+        if snapshot is not None:
+            strategy.on_load(snapshot)
         data = []
-        for i in range(180):
+        for i in range(start, end):
             ts = 1735689600000000000 + (i + 1) * 60_000_000_000
             middle = Decimal(60000 + min(i, 180 - i) * 10)
             o, h, low, c = (instrument.make_price(middle + n) for n in (0, 8, -8, 2))
@@ -129,10 +146,35 @@ def exercise_strategy(strategy):
                 )
             data.append(Bar(bar_type, o, h, low, c, size, ts, ts))
         engine.add_data(data)
-        engine.run()
-        observations = strategy.get_indicator_history()["supertrend"]["points"]
-        assert strategy.supertrend.initialized and len(observations) > 90, len(observations)
+        engine.run(streaming=True)
+        assert strategy.is_running() and strategy.supertrend.initialized
+        observations = list(strategy.get_indicator_history()["supertrend"]["points"])
+        # The whole strategy starts reporting on bar 14, after the shared
+        # indicators have warmed up. A restored instance must not warm up again.
+        expected = [1735689600 + n * 60 for n in range(max(start + 1, 14), end + 1)]
+        times = [point["time"] for point in observations]
+        assert times == expected, (start, end, len(times), times[:1], times[-1:])
+        saved = strategy.on_save()
+        print(
+            "Processed controlled bars",
+            start,
+            end,
+            len(observations),
+            "orders",
+            len(engine.cache.orders()),
+            "positions",
+            len(engine.cache.positions_open()),
+            flush=True,
+        )
+        engine.end()
         assert not strategy.is_running()
-        print("SuperTrend completed controlled price replay", len(observations), flush=True)
+        print(
+            "Replay ended with simulated open positions",
+            len(engine.cache.positions_open()),
+            "open orders",
+            len(engine.cache.orders_open()),
+            flush=True,
+        )
+        return observations, saved
     finally:
         engine.dispose()
