@@ -287,6 +287,15 @@ async def _watch(args, data, market, observed, recover):
         await asyncio.sleep(0.05)
     if data.get("linux_start"):
         await _check_linux_control(args, instance, recover)
+        wallet = await asyncio.to_thread(store.load_wallet_trail_sync, identity, str(ACCOUNT_UID))
+        assert wallet is not None
+        reading = wallet.trail.readings["USDT"]
+        assert reading.balance == market.wallet
+        if recover:
+            assert reading.counted == {("COMMISSION", 901)}
+            print("Recovered wallet reconciled the single commission", flush=True)
+        else:
+            assert not reading.counted
     if not recover:
         print("Automatic opening release applied by daemon", flush=True)
         await exercise_protected_entry(market, host, store, verified, observed["batches"])

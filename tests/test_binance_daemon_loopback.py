@@ -70,3 +70,25 @@ async def test_fact_observer_tolerates_a_fast_puback_without_hiding_conflicting_
     queue.return_value = [first]
     with pytest.raises(AssertionError):
         await signed_payloads(store, {first.batch_id: b"different"})
+
+
+def test_loopback_income_matches_the_execution_only_in_its_window():
+    from decimal import Decimal
+
+    from custos.engines.nautilus.binance_income_window import income_row
+    from tests.fixtures.binance_trading_loopback import TradingLoopback
+
+    market = TradingLoopback()
+    try:
+        path = "/fapi/v1/income"
+        assert market._read(path, {}) == (200, [])
+        market.trade = dict(id=901, time=11, commission="0.0240528", commissionAsset="USDT")
+        assert market._read(path, {"endTime": "10"}) == (200, [])
+        assert market._read(path, {"startTime": "12"}) == (200, [])
+        status, (raw,) = market._read(path, {"startTime": "11", "endTime": "11"})
+        assert status == 200
+        fee = income_row(raw)
+        assert fee.key == ("COMMISSION", 901) and fee.occurred_ms == 11
+        assert fee.currency == "USDT" and fee.amount == Decimal("-0.0240528")
+    finally:
+        market._loop.close()

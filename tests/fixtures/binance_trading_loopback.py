@@ -223,6 +223,24 @@ class TradingLoopback(BinanceFuturesLoopback):
             and params.get("origClientOrderId") == self.entry["clientOrderId"]
         ):
             return 200, self.entry
+        if path == "/fapi/v1/income":
+            if not self.trade:
+                return 200, []
+            at = self.trade["time"]
+            if not int(params.get("startTime", 0)) <= at <= int(params.get("endTime", at)):
+                return 200, []
+            # The account endpoint has already debited this execution's fee.
+            return 200, [
+                dict(
+                    symbol=SYMBOL,
+                    incomeType="COMMISSION",
+                    asset=self.trade["commissionAsset"],
+                    income=format(-Decimal(self.trade["commission"]), "f"),
+                    time=at,
+                    tranId=self.trade["id"],
+                    tradeId=str(self.trade["id"]),
+                )
+            ]
         if path.endswith("/userTrades"):
             if not self.trade or params.get("orderId", "551") != "551":
                 return 200, []

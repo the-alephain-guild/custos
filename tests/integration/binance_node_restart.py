@@ -60,11 +60,18 @@ class VenueClient:
 
     def read_ledger(self, url):
         from http.client import HTTPConnection
-        from urllib.parse import urlsplit
+        from urllib.parse import parse_qs, urlencode, urlsplit
 
+        parsed = urlsplit(url)
+        path = parsed.path
+        if path == "/fapi/v1/income":
+            # Pass the time window, never credentials or the signed query.
+            params = parse_qs(parsed.query)
+            span = {key: int(params[key][0]) for key in ("startTime", "endTime")}
+            path += "?" + urlencode(span)
         client = HTTPConnection("127.0.0.1", self.port, timeout=5)
         try:
-            client.request("GET", urlsplit(url).path)
+            client.request("GET", path)
             response = client.getresponse()
             assert response.status == 200
             return json.loads(response.read())
