@@ -25,7 +25,7 @@ WORKFLOW = (
 )
 
 
-async def activate(store, client, verified, home):
+async def load_artifact(store, client, verified, home):
     import custos_toolkit
     import custos_toolkit_nautilus
 
@@ -62,6 +62,11 @@ async def activate(store, client, verified, home):
     consistency = judge(build_identity_of_prepared(prepared), identity)
     assert consistency.consistent, consistency.summary()
     activated = await runtime.activate(prepared, loader=NautilusRuntimeEntryPointLoaderV1())
+    return activated, identity
+
+
+async def activate(store, client, verified, home):
+    activated, _ = await load_artifact(store, client, verified, home)
     strategy = activated.create_strategy()
     assert type(strategy).__name__ == "SuperTrendStrategy"
     print("Activated verified local SuperTrend wheel", flush=True)
