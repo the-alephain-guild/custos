@@ -1447,6 +1447,7 @@ async def _publish_runtime_readiness(
     artifact_activation_dir: Path,
     artifact_quarantine_dir: Path,
     interval_seconds: float = 10.0,
+    fact_production: RunnerFactProductionLoop | None = None,
 ) -> None:
     """Refresh one fail-closed operational projection from owner state."""
 
@@ -1468,6 +1469,7 @@ async def _publish_runtime_readiness(
             nats_connected=bool(transport_modes) and all(transport_modes.values()),
             deployment_subscription=control is not None and control.bound,
             commands=control.commands() if control is not None else None,
+            wallet_readings=fact_production.wallet_readings() if fact_production else None,
             transport_modes=transport_modes,
             runtime_metrics=metrics.to_dict(),
             **live_admission.health(),
@@ -1939,6 +1941,7 @@ async def _run_session(
             )
         )
         control_consumer = None
+        fact_production = None
         if args.reconcile:
             key_id = str(args.crucible_domain_key_id).strip()
             if not key_id:
@@ -2226,6 +2229,7 @@ async def _run_session(
                     transport_profiles=transport_profiles,
                     fact_publisher=fact_publisher,
                     control=control_consumer,
+                    fact_production=fact_production,
                     artifact_cache_dir=args.artifact_cache_dir.expanduser().resolve(),
                     artifact_activation_dir=args.artifact_activation_dir.expanduser().resolve(),
                     artifact_quarantine_dir=args.artifact_quarantine_dir.expanduser().resolve(),

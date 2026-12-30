@@ -56,6 +56,7 @@ async def test_a_binance_deployment_is_followed_from_its_own_kept_balance(monkey
 
     monkeypatch.setattr("custos.engines.nautilus.binance_ledger.observe_wallet", observe)
     assert isinstance(context[1], BinanceVenueLedgerSource)
+    assert context[0].wallet_account_missing is (uid is None)
     seen = await host.runner_fact_wallet(instance)
     if uid is None:
         assert (seen, asked) == (None, [])
@@ -118,8 +119,13 @@ def test_an_older_generation_does_not_take_the_period_back(tmp_path) -> None:
 
 
 def test_the_daemon_keeps_the_progress_and_runs_the_watch() -> None:
-    """``run_daemon`` starts a whole runner; this holds the two lines that wire this one in."""
-    tree = ast.parse(textwrap.dedent(inspect.getsource(_daemon.run_daemon)))
+    """Each session must publish the running wallet task's own observations."""
+    wrapper = ast.parse(textwrap.dedent(inspect.getsource(_daemon.run_daemon)))
+    assert any(
+        isinstance(node, ast.Call) and ast.unparse(node.func) == "_run_session"
+        for node in ast.walk(wrapper)
+    )
+    tree = ast.parse(textwrap.dedent(inspect.getsource(_daemon._run_session)))
     calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
     (loop,) = [call for call in calls if ast.unparse(call.func) == "RunnerFactProductionLoop"]
     assert {word.arg: ast.unparse(word.value) for word in loop.keywords}["progress"] == (
@@ -131,3 +137,51 @@ def test_the_daemon_keeps_the_progress_and_runs_the_watch() -> None:
         if ast.unparse(call.func).endswith("create_task")
     ]
     assert "fact_production.run_wallet_watch(stop)" in started
+    (health,) = [call for call in calls if ast.unparse(call.func) == "_publish_runtime_readiness"]
+    assert {word.arg: ast.unparse(word.value) for word in health.keywords}["fact_production"] == (
+        "fact_production"
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "reason"),
+    [
+        (401, -2015, "credential_refused"),
+        (400, -2014, "credential_refused"),
+        (400, -1022, "credential_refused"),
+        (451, None, "venue_refused"),
+        (418, None, "venue_refused"),
+        (429, -2015, None),
+        (500, None, None),
+    ],
+)
+async def test_wallet_http_classification_keeps_the_response_private(status, code, reason):
+    import json
+    from io import BytesIO
+    from urllib.error import HTTPError
+
+    from custos.core.wallet_watch import WalletReadRefused
+    from custos.engines.nautilus.binance_ledger import BinanceVenueLedgerError
+
+    def refused(request, **kwargs):
+        body = json.dumps({"code": code, "msg": "secret details"}).encode()
+        raise HTTPError(request.full_url, status, "refused", {}, BytesIO(body))
+
+    source = BinanceVenueLedgerSource(
+        spec={
+            "trading_mode": "live",
+            "connector": "binance_perpetual",
+            "pairs": ["BTC-USDT"],
+            "nautilus_config": {"venue": {"binance_uid": "12345"}},
+        },
+        credential={"api_key": "fake", "api_secret": "fake"},
+    )
+    source._opener = SimpleNamespace(open=refused)
+    assert source.follow_wallet(lambda _account: None)
+    if reason is None:
+        with pytest.raises(BinanceVenueLedgerError):
+            await source.observe_wallet()
+    else:
+        with pytest.raises(WalletReadRefused) as error:
+            await source.observe_wallet()
+        assert str(error.value) == reason

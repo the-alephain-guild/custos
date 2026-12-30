@@ -514,3 +514,41 @@ async def test_live_health_does_not_survive_a_crashed_publisher(
     assert json.loads(capsys.readouterr().out)["ready"] is False
     assert not is_ready_file(path)
     assert path.read_bytes() == original
+
+
+@pytest.mark.asyncio
+async def test_wallet_diagnostics_are_optional_and_never_open_or_close_live(tmp_path, capsys):
+    path = tmp_path / "ready.json"
+    metrics = await RunnerFactOutbox(tmp_path / "state.sqlite3").runtime_metrics()
+    marker = ReadinessFile(path, "tenant", "runner", "cred", 1, "2099-01-01T00:00:00Z", "key")
+    instance = "20000000-0000-4000-8000-000000000001"
+    diagnostics = {
+        instance: {"last_read_at": "2026-12-01T00:00:00Z", "reason": "credential_refused"}
+    }
+
+    def publish(admission, readings):
+        marker.mark_ready(
+            strategy_id=None,
+            nats_connected=True,
+            deployment_subscription=True,
+            transport_modes={"live": True},
+            runtime_metrics=metrics.to_dict(),
+            live_admission=admission,
+            wallet_readings=readings,
+        )
+
+    publish("accepted", diagnostics)
+    assert _health(argparse.Namespace(ready_file=path, json=True)) == 0
+    assert json.loads(capsys.readouterr().out)["wallet_readings"] == diagnostics
+    publish("absent", diagnostics)
+    assert not is_ready_file(path)
+    raw = path.read_bytes()
+    for row in ({"reason": "secret"}, {"uid": "123"}, {"last_read_at": "invalid"}, {"balance": 12}):
+        invalid = {instance: diagnostics[instance] | row}
+        with pytest.raises(ValueError):
+            publish("accepted", invalid)
+        assert path.read_bytes() == raw
+        path.write_text(json.dumps(json.loads(raw) | {"wallet_readings": invalid}))
+        assert read_health_file(path) is None
+        path.write_bytes(raw)
+    marker.clear()

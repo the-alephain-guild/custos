@@ -25,7 +25,7 @@ from custos.core.platform_process_identity import specified_binance_uid
 from custos.core.runner_fact import SUPPORTED_CURRENCIES
 from custos.core.runner_fact_producer import VenueLedgerEvidence, VenueWalletLedgerWindow
 from custos.core.venue_proxy import VenueProxy
-from custos.core.wallet_watch import WalletObservation
+from custos.core.wallet_watch import WalletObservation, WalletReadRefused
 from custos.engines.nautilus.binance_cash_ledger import collect_cash_movements, observe_wallet
 from custos.engines.nautilus.binance_income_window import read_income
 from custos.engines.nautilus.cash_inventory import book_mid, cash_inventory, scoped_balances
@@ -196,7 +196,15 @@ class BinanceVenueLedgerSource:
             kept = load(account)
             return observe_wallet(self, None if kept is None else kept.trail)
 
-        return await asyncio.to_thread(observe)
+        try:
+            return await asyncio.to_thread(observe)
+        except BinanceVenueLedgerError as exc:
+            status = exc.__cause__.code if isinstance(exc.__cause__, HTTPError) else None
+            if status in (418, 451):
+                raise WalletReadRefused("venue_refused") from exc
+            if status != 429 and exc.code in (-2014, -2015, -1022):
+                raise WalletReadRefused("credential_refused") from exc
+            raise
 
     @property
     def wallet_account(self) -> str | None:

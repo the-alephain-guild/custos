@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from custos.core.ledger_progress import WalletTrail
@@ -41,6 +41,14 @@ class LateRow:
     transfer: bool
 
 
+class WalletReadRefused(RuntimeError):
+    """A known refusal that operators should see before the next retry."""
+
+    def __init__(self, reason: Literal["credential_refused", "venue_refused"]) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
 @dataclass(frozen=True, slots=True)
 class WalletObservation:
     # Where the balance stands now; unchanged while it is not matched.
@@ -53,6 +61,8 @@ class WalletObservation:
     late: tuple[LateRow, ...] = ()
     # Money moved into or out of the wallet, and the balance explains it.
     transferred: bool = False
+    # A mismatch retains the last matched trail, even though a new read succeeded.
+    read_at_ms: int | None = None
 
     @property
     def matched(self) -> bool:

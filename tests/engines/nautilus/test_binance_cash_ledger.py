@@ -588,6 +588,7 @@ def test_a_balance_that_differs_stays_where_it_was_matched(venue) -> None:
     assert seen.differences == {"USDT": Decimal("50")}
     assert not seen.transferred
     assert (seen.wallet, venue.kept) == (before, before)
+    assert seen.read_at_ms == FIRST + 5003
     venue.hidden = set()
     assert venue.watch(FIRST + 65_000).transferred
 

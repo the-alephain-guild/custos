@@ -195,7 +195,12 @@ def _bind_fixtures(home, registry, market, patch, observed, recover):
 
     # Host-only tests supply a temporary authority. A provisioned container
     # must open the administrator's binding itself, including after a crash.
-    if registry is not None:
+    if registry is None:
+        # Observe two or more real polls in the short container rehearsal.
+        from custos.core import runner_fact_producer
+
+        patch.setattr(runner_fact_producer, "_WALLET_WATCH_SECS", 2)
+    else:
         patch.setattr(
             PlatformProcessRegistry,
             "open_machine_authority",
@@ -488,4 +493,16 @@ async def _check_linux_control(args, instance, recover):
         )
         assert duplicate.returncode == 1 and b"BlockingIOError" in duplicate.stderr
     assert args.ready_file.is_file() and (await read())["deployment_instance_id"] == instance
+    async with asyncio.timeout(25):
+        while True:
+            sample = await cli("health", "--json")
+            assert sample.returncode == 0
+            reading = json.loads(sample.stdout)["wallet_readings"].get(instance)
+            if reading and reading["reason"] != "not_read_yet":
+                break
+            await asyncio.sleep(1)
+    assert set(reading) == {"last_read_at", "reason"} and reading["reason"] is None, reading
+    age = datetime.now(UTC) - datetime.fromisoformat(reading["last_read_at"])
+    assert 0 <= age.total_seconds() < 30
+    print("CLI verified a fresh wallet reading for the running deployment", recover, flush=True)
     print("Linux health and control verified, both conflicting starts refused", recover, flush=True)

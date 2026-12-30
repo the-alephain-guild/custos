@@ -11,6 +11,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from custos.core.utc_time import normalize_utc_timestamp
+
 HEALTH_GRACE_SECS = 180.0
 _FILE_MODE = 0o600
 _DIR_MODE = 0o700
@@ -52,6 +54,7 @@ class ReadinessFile:
         transport_modes: Mapping[str, bool],
         runtime_metrics: Mapping[str, object],
         commands: Mapping[str, str | None] | None = None,
+        wallet_readings: Mapping[str, Mapping[str, str | None]] | None = None,
         live_admission: str = "absent",
         promotion_expires_at: str | None = None,
         runtime_admission: Mapping[str, object] | None = None,
@@ -88,6 +91,10 @@ class ReadinessFile:
             "promotion_expires_at": promotion_expires_at,
             "runtime_admission": None if runtime_admission is None else dict(runtime_admission),
         }
+        if wallet_readings is not None:
+            state["wallet_readings"] = {key: dict(row) for key, row in wallet_readings.items()}
+            if not _are_wallet_readings(state["wallet_readings"]):
+                raise ValueError("invalid wallet health projection")
         if commands is not None:
             state["commands"] = dict(commands)
             if commands_overdue(state):
@@ -163,7 +170,9 @@ def read_health_file(path: Path) -> dict[str, Any] | None:
         state = _read_publication(path)
     except (OSError, UnicodeError, json.JSONDecodeError):
         return None
-    if not isinstance(state, dict) or set(state) - {"commands"} != set(_FIELDS):
+    if not isinstance(state, dict) or set(state) - {"commands", "wallet_readings"} != set(_FIELDS):
+        return None
+    if "wallet_readings" in state and not _are_wallet_readings(state["wallet_readings"]):
         return None
     if "commands" in state and not _are_commands(state["commands"]):
         return None
@@ -233,6 +242,43 @@ def is_ready_state(state: Mapping[str, Any]) -> bool:
         and metrics["invalid_transport_authorities"] == 0
         and _live_can_run(transport_modes, str(state["live_admission"]))
     )
+
+
+def _are_wallet_readings(value: object) -> bool:
+    """The local monitor needs neither balances nor account or credential identifiers."""
+    if not isinstance(value, dict):
+        return False
+    for instance, row in value.items():
+        if not isinstance(instance, str) or not isinstance(row, dict):
+            return False
+        if set(row) != {"last_read_at", "reason"}:
+            return False
+        reason, at = row["reason"], row["last_read_at"]
+        if reason not in (
+            None,
+            "not_followed",
+            "account_not_named",
+            "not_read_yet",
+            "read_failed",
+            "venue_refused",
+            "credential_refused",
+        ):
+            return False
+        if at is None and reason is None:
+            return False
+        try:
+            if str(uuid.UUID(instance)) != instance:
+                return False
+            if at is not None:
+                if (
+                    not isinstance(at, str)
+                    or not at.endswith("Z")
+                    or normalize_utc_timestamp(at) != at
+                ):
+                    return False
+        except (ValueError, OverflowError):
+            return False
+    return True
 
 
 def _are_commands(value: object) -> bool:

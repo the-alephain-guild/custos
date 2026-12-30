@@ -31,7 +31,13 @@ from custos.core.runner_fact import (
     RunnerStateStore,
 )
 from custos.core.runner_fact_producer import RunnerFactProductionLoop, VenueLedgerEvidence
-from custos.core.wallet_watch import LateRow, UnexplainedRow, WalletObservation, WalletReports
+from custos.core.wallet_watch import (
+    LateRow,
+    UnexplainedRow,
+    WalletObservation,
+    WalletReadRefused,
+    WalletReports,
+)
 from tests.test_strategy_signal_bridge import _deployment
 
 DAY = timedelta(days=1)
@@ -446,6 +452,43 @@ def seen(asked: int, *, off: str | None = None, **more) -> WalletObservation:
     return WalletObservation(
         trail("1", asked), {} if off is None else {"USDT": Decimal(off)}, **more
     )
+
+
+def test_wallet_health_preserves_read_time_and_refusal_until_a_new_observation(runner) -> None:
+    loop = runner.process()
+    instance = str(runner.instance)
+
+    def step(answer, reason, when):
+        runner.wallet = [answer]
+        runner.run(MIDNIGHT, watch=True, loop=loop)
+        assert loop.wallet_readings() == {instance: {"last_read_at": when, "reason": reason}}
+
+    assert loop.wallet_readings()[instance] == {"last_read_at": None, "reason": "not_read_yet"}
+    first = "2026-10-12T00:00:00.123Z"
+    ms = int(MIDNIGHT.timestamp()) * 1000 + 123
+    step(seen(500, read_at_ms=ms), None, first)
+    step(RuntimeError("secret details"), "read_failed", first)
+    step(seen(500, read_at_ms=10**60), "read_failed", first)
+    step(WalletReadRefused("credential_refused"), "credential_refused", first)
+    step(None, "credential_refused", first)
+    step(TimeoutError(), "credential_refused", first)
+    step(WalletReadRefused("venue_refused"), "venue_refused", first)
+    step(seen(600, off="1", read_at_ms=ms + 1000), None, "2026-10-12T00:00:01.123Z")
+    assert runner.kept("42") == trail("1", 500)
+
+    original = runner.deployment
+    runner.deployment = replace(original, authority=replace(original.authority, generation=44))
+    assert loop.wallet_readings()[instance] == {"last_read_at": None, "reason": "not_read_yet"}
+    runner.deployment = replace(original, wallet_account_missing=True)
+    assert loop.wallet_readings()[instance] == {"last_read_at": None, "reason": "account_not_named"}
+    runner.deployment = replace(original, connector="binance")
+    assert loop.wallet_readings()[instance] == {"last_read_at": None, "reason": "not_followed"}
+    runner.deployment = replace(
+        original, authority=replace(original.authority, trading_mode="sandbox")
+    )
+    assert loop.wallet_readings()[instance] == {"last_read_at": None, "reason": "not_followed"}
+    runner.runner_fact_deployments = lambda: ()
+    assert loop.wallet_readings() == {}
 
 
 def test_the_watch_keeps_what_matched_and_nothing_else(runner) -> None:

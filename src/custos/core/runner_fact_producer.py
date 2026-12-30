@@ -50,7 +50,12 @@ from custos.core.runner_fact import (
     venue_ledger_snapshot_facts,
 )
 from custos.core.utc_time import render_utc, render_utc_nanos
-from custos.core.wallet_watch import UnexplainedRow, WalletObservation, WalletReports
+from custos.core.wallet_watch import (
+    UnexplainedRow,
+    WalletObservation,
+    WalletReadRefused,
+    WalletReports,
+)
 
 if TYPE_CHECKING:
     from custos.core.okx_ledger_binding import OkxLedgerAccountBinding, OkxLedgerObservationOwner
@@ -85,6 +90,7 @@ class RunnerFactDeployment:
     timeframe: str
     reconciliation_coverage_started_at: datetime | None = None
     valuation_checkpoint_available: bool = False
+    wallet_account_missing: bool = False
 
     def __post_init__(self) -> None:
         if (
@@ -1419,6 +1425,7 @@ class RunnerFactProductionLoop:
         self._early_closes: dict[str, datetime] = {}
         # What was said of each followed wallet, by the watch and by the period close.
         self._wallet_reports: dict[str, WalletReports] = {}
+        self._wallet_reads: dict[RunnerFactAuthority, tuple[str | None, str | None]] = {}
 
     async def run_observability(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
@@ -1691,6 +1698,21 @@ class RunnerFactProductionLoop:
                 await self._close_pending_month(deployment)
             await self._wait(stop, self._period_retry_secs)
 
+    def wallet_readings(self) -> dict[str, dict[str, str | None]]:
+        """Report current deployments only. A replacement never inherits an earlier reading."""
+        result = {}
+        reason: str | None
+        for deployment in self._host.runner_fact_deployments():
+            authority = deployment.authority
+            if deployment.connector != "binance_perpetual" or authority.trading_mode == "sandbox":
+                last, reason = None, "not_followed"
+            elif deployment.wallet_account_missing:
+                last, reason = None, "account_not_named"
+            else:
+                last, reason = self._wallet_reads.get(authority, (None, "not_read_yet"))
+            result[deployment.deployment_instance_id] = {"last_read_at": last, "reason": reason}
+        return result
+
     async def run_wallet_watch(self, stop: asyncio.Event) -> None:
         """Follow every wallet that can be followed, and report what does not add up.
 
@@ -1700,6 +1722,9 @@ class RunnerFactProductionLoop:
         while not stop.is_set():
             active = tuple(self._host.runner_fact_deployments())
             names = {deployment.deployment_instance_id for deployment in active}
+            current = {deployment.authority for deployment in active}
+            for retired in self._wallet_reads.keys() - current:
+                del self._wallet_reads[retired]
             for name in self._wallet_reports.keys() - names:
                 del self._wallet_reports[name]
             for deployment in active:
@@ -1711,7 +1736,7 @@ class RunnerFactProductionLoop:
                     _log.error(
                         "runner_wallet_watch_failed",
                         deployment_instance_id=deployment.deployment_instance_id,
-                        error=str(exc),
+                        error_type=type(exc).__name__,
                     )
             await self._wait(stop, _WALLET_WATCH_SECS)
 
@@ -1725,12 +1750,37 @@ class RunnerFactProductionLoop:
             )
         return self._wallet_reports[deployment_instance_id]
 
+    def _record_unavailable(
+        self, authority: RunnerFactAuthority, last: str | None, reason: str | None
+    ) -> None:
+        # A temporary failure cannot resolve a previous explicit refusal.
+        if reason not in ("venue_refused", "credential_refused"):
+            self._wallet_reads[authority] = last, "read_failed"
+
     async def _watch_wallet(self, deployment: RunnerFactDeployment) -> None:
         host = cast("WalletWatchHost", self._host)
         instance = deployment.deployment_instance_id
-        seen = await host.runner_fact_wallet(instance)
+        authority = deployment.authority
+        last, reason = self._wallet_reads.get(authority, (None, None))
+        try:
+            seen = await host.runner_fact_wallet(instance)
+        except WalletReadRefused as exc:
+            self._wallet_reads[authority] = last, exc.reason
+            raise
+        except Exception:
+            self._record_unavailable(authority, last, reason)
+            raise
         if seen is None:
+            self._record_unavailable(authority, last, reason)
             return
+        if seen.read_at_ms is not None:
+            # Invalid venue time must not interrupt the accounting path below.
+            try:
+                at = render_utc_nanos(seen.read_at_ms * 1_000_000)
+            except (ValueError, OSError, OverflowError):
+                self._record_unavailable(authority, last, reason)
+            else:
+                self._wallet_reads[authority] = at, None
         start = self._period_starts.get(deployment.authority.stream_key)
         missed = tuple(
             late

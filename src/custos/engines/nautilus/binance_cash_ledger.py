@@ -199,7 +199,9 @@ def observe_wallet(reads: WalletReads, kept: BalanceTrail | None) -> WalletObser
     later = _read_balance(reads, asked_ms, trail)
     answered_ms = max(reading.answered_ms for reading in later.values())
     if trail is None:
-        return WalletObservation(WalletTrail(account, BalanceTrail.starting_at(later)), {})
+        return WalletObservation(
+            WalletTrail(account, BalanceTrail.starting_at(later)), {}, read_at_ms=answered_ms
+        )
     income = income_rows(reads.read_income(trail.read_from_ms(LATE_POST_MS), answered_ms))
     before = trail.readings
     asked_before = min(reading.asked_ms for reading in before.values())
@@ -239,6 +241,7 @@ def observe_wallet(reads: WalletReads, kept: BalanceTrail | None) -> WalletObser
             if matched and row.key in late
         ),
         matched and any(row.key in counted for row in partition.transfers),
+        read_at_ms=answered_ms,
     )
 
 

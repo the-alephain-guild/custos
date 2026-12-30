@@ -2666,6 +2666,10 @@ class NtTradingNodeHost:
             connector=identity.connector,
             currency=currency,
             reconciliation_available=provider is not None,
+            wallet_account_missing=(
+                identity.connector == "binance_perpetual"
+                and getattr(provider, "wallet_account", False) is None
+            ),
             strategy_version=strategy_version,
             timeframe=timeframe,
             reconciliation_coverage_started_at=coverage_started_at,
