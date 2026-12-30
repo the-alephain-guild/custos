@@ -222,6 +222,7 @@ def _build_acceptance_strategy_release_runtime(
     cache_root: Path,
     quarantine_root: Path,
     activation_root: Path,
+    workflow_identity: str = ARTIFACT_WORKFLOW_IDENTITY,
 ) -> tuple[object, StrategyArtifactRuntimeV1]:
     now = datetime.now(UTC)
     policy_key = Ed25519PrivateKey.from_private_bytes(ARTIFACT_POLICY_KEY_BYTES)
@@ -234,7 +235,7 @@ def _build_acceptance_strategy_release_runtime(
         accepted_identities=(
             SigstoreIdentityV1(
                 issuer="https://token.actions.githubusercontent.com",
-                workflow_identity=ARTIFACT_WORKFLOW_IDENTITY,
+                workflow_identity=workflow_identity,
                 source_repository=ARTIFACT_SOURCE_REPOSITORY,
             ),
         ),
