@@ -1,6 +1,7 @@
 """The loopback daemon must reopen the same admission on recovery."""
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -31,3 +32,41 @@ def test_restart_reads_existing_admission_and_rejects_a_changed_list(tmp_path: P
         pytest.raises(AssertionError, match="revocation_signature_invalid"),
     ):
         _image(tmp_path, manifest, patch, True)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="checks the running Linux platform")
+def test_acceptance_names_the_running_architecture(tmp_path: Path):
+    manifest = json.loads(
+        (
+            Path(__file__).resolve().parents[1]
+            / "docs/authority/runner-fact-opening-release-golden-v1.json"
+        ).read_bytes()
+    )["capability_manifest"]
+    manifest["runtime"]["engine_version"] = installed_engine_version()
+    for recovering in (False, True):
+        with pytest.MonkeyPatch.context() as patch:
+            assert _image(tmp_path, manifest, patch, recovering, linux_cli=True).decision.accepted
+
+
+@pytest.mark.asyncio
+async def test_fact_observer_tolerates_a_fast_puback_without_hiding_conflicting_batches():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from tests.fixtures.binance_trading_loopback import signed_payloads
+
+    first = SimpleNamespace(batch_id=uuid4(), payload=b"signed first")
+    second = SimpleNamespace(batch_id=uuid4(), payload=b"signed second")
+    queue = AsyncMock(return_value=[first, second])
+    store = SimpleNamespace(_outbox=SimpleNamespace(pending=queue))
+    observed = {first.batch_id: first.payload}
+    assert await signed_payloads(store, None) == [first.payload, second.payload]
+    assert await signed_payloads(store, observed) == [first.payload, second.payload]
+    queue.return_value = [second]
+    assert await signed_payloads(store, observed) == [first.payload, second.payload]
+    queue.return_value = []
+    assert await signed_payloads(store, observed) == [first.payload]
+    queue.return_value = [first]
+    with pytest.raises(AssertionError):
+        await signed_payloads(store, {first.batch_id: b"different"})

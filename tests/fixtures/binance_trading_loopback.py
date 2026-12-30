@@ -453,7 +453,15 @@ class TradingLoopback(BinanceFuturesLoopback):
         return 200, self.protection
 
 
-async def exercise_protected_entry(exchange, host, store, verified):
+async def signed_payloads(store, observed):
+    rows = await store._outbox.pending()
+    payloads = dict(observed or {})
+    for row in rows:
+        assert payloads.setdefault(row.batch_id, row.payload) == row.payload
+    return list(payloads.values())
+
+
+async def exercise_protected_entry(exchange, host, store, verified, observed=None):
     """Drive only market data. No direct order calls or cache injection."""
     from custos.engines.nautilus.binance_ledger import venue_client_order_id
 
@@ -498,7 +506,7 @@ async def exercise_protected_entry(exchange, host, store, verified):
         and working.side == "sell"
         and working.client_order_id == str(stop.client_order_id)
     )
-    batches = [json.loads(row.payload) for row in await store._outbox.pending()]
+    batches = [json.loads(raw) for raw in await signed_payloads(store, observed)]
     fills = [b["facts"] for b in batches if any(f["kind"] == "execution_fill" for f in b["facts"])]
     ((execution, fill, fee),) = fills
     assert execution["venue_trade_id"] == "901" and execution["side"] == "buy"

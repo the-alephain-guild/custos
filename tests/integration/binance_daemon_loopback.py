@@ -13,10 +13,11 @@ import json
 import os
 import signal
 import subprocess
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -47,7 +48,7 @@ from tests.signed_file_fixture import Authority
 from tests.test_nt_trading_node_host import _credential
 
 
-def _image(home, manifest, patch, recover):
+def _image(home, manifest, patch, recover, *, linux_cli=False):
     """Issue local acceptance documents once and reopen them after process death."""
     identity = manifest["runtime"]
     assert identity["engine_version"] == installed_engine_version()
@@ -56,7 +57,8 @@ def _image(home, manifest, patch, recover):
     patch.setenv(RUNTIME_IMAGE_DIGEST_ENV, identity["image_digest"])
     revision = home / "source-revision"
     patch.setattr(runtime_admission, "RUNTIME_SOURCE_REVISION_FILE", revision)
-    patch.setattr(runtime_admission, "_platform", lambda: "linux/amd64")
+    if not linux_cli:
+        patch.setattr(runtime_admission, "_platform", lambda: "linux/amd64")
     record = home / "mount.json"
     if not recover:
         revision.write_text(identity["source_revision"] + "\n")
@@ -67,9 +69,17 @@ def _image(home, manifest, patch, recover):
         patch.setitem(mounted.cases.CANDIDATE, "digest", identity["image_digest"])
         patch.setitem(mounted.cases.CANDIDATE, "source_revision", identity["source_revision"])
         signed = mounted.Host(home, Authority())
+        if linux_cli:
+            platform = runtime_admission._platform()
+            assert platform in {"linux/amd64", "linux/arm64"}
+            for receipt in (signed.a, signed.b):
+                receipt["observed"]["platforms"][0]["platform"] = platform
+                receipt["target_runtime"]["platforms"] = [platform]
+            signed.promote()
+            print("Testing signed fixture for", platform, flush=True)
         record.write_text(json.dumps(signed.environment()))
     inputs = runtime_admission.AdmissionInputs.from_environment(json.loads(record.read_text()))
-    approval = runtime_admission.admit(inputs, home / "state")
+    approval = runtime_admission.admit(inputs, home if linux_cli else home / "state")
     assert approval.decision.accepted, approval.decision.reason_code
     require_declared_runtime(
         manifest, observe_runtime_identity(os.environ), admission=approval.decision
@@ -147,7 +157,7 @@ def _install_vaults(data, home, args, machine, profile):
         timeout=20,
     ).stdout
     assert b"test-secret" not in encrypted
-    args.vault_dir.mkdir(mode=0o700)
+    args.vault_dir.mkdir(mode=0o700, exist_ok=True)
     (args.vault_dir / f"{scope}.enc").write_bytes(encrypted)
 
 
@@ -194,6 +204,22 @@ def _bind_fixtures(home, registry, market, patch, observed, recover):
         return read(root / "toolkit-identity.json")
 
     patch.setattr(toolkit_identity, "_read_identity_file", mounted_identity)
+    # The real publisher may receive its PubAck before the strategy
+    # observer runs. Remember signed bytes without delaying or replacing
+    # delivery. The owner still verifies uniqueness and the signature.
+    from custos.core.runner_fact import RunnerFactOutbox
+
+    batches = {}
+    original = RunnerFactOutbox.pending
+
+    async def observe_batches(outbox, *args, **kwargs):
+        rows = await original(outbox, *args, **kwargs)
+        for row in rows:
+            assert batches.setdefault(row.batch_id, row.payload) == row.payload
+        return rows
+
+    patch.setattr(RunnerFactOutbox, "pending", observe_batches)
+    observed["batches"] = batches
     real_build = daemon._build_host
 
     def build(*args, **options):
@@ -249,13 +275,15 @@ async def _watch(args, data, market, observed, recover):
                 ):
                     break
         await asyncio.sleep(0.05)
+    if data.get("linux_start"):
+        await _check_linux_control(args, instance, recover)
     if not recover:
         print("Automatic opening release applied by daemon", flush=True)
-        await exercise_protected_entry(market, host, store, verified)
+        await exercise_protected_entry(market, host, store, verified, observed["batches"])
         print("First daemon exiting with original position and stop", flush=True)
         os._exit(CRASH)
     print("Daemon automatically recovered the signed deployment", flush=True)
-    await verify_recovery(host, store, verified, market)
+    await verify_recovery(host, store, verified, market, observed["batches"])
     # Keep the simulated price stream alive throughout human review. A silent
     # exchange must still lead to an unconfirmed valuation after the freshness limit.
     marks = 0
@@ -312,3 +340,129 @@ async def exercise_daemon(data, home, machine, profile, registry, market, recove
             worker = group.create_task(daemon.run_daemon(args))
             group.create_task(_watch(args, data, market, observed, recover))
         assert worker.result() == 0 and not args.ready_file.exists()
+
+
+def exercise_start(data, home, machine, profile, registry, market, recover) -> int:
+    """Enter through the production CLI. Only the test peers and observer are supplied."""
+    from custos.cli.subcommands import main
+
+    assert sys.platform == "linux" and os.geteuid() != 0
+    assert profile.nats_url.startswith(("tls://127.0.0.1:", "tls://localhost:"))
+    args = _args(data, home, machine, profile)
+    args.nats_transport_vault_dir = home / "vault" / "runner-nats-transport"
+    args.vault_dir = home / "vault"
+    observed = {}
+    with pytest.MonkeyPatch.context() as patch:
+        patch.delenv("NO_PROXY", raising=False)
+        patch.setenv("SOPS_AGE_KEY_FILE", str(home / "test-identity"))
+        if not recover:
+            _install_vaults(data, home, args, machine, profile)
+        _image(
+            home,
+            RunnerCapabilityReceipt.load(args.runner_capability).capability_manifest,
+            patch,
+            recover,
+            linux_cli=True,
+        )
+        for name, value in json.loads((home / "mount.json").read_text()).items():
+            patch.setenv(name, value)
+        _bind_fixtures(home, registry, market, patch, observed, recover)
+        run = daemon.run_daemon
+
+        async def watch(actual):
+            assert actual.runtime_admission.decision.accepted
+            assert actual.production_state_root == home
+            assert actual.reconcile and actual.enabled_modes == ("live",)
+            assert actual.runner_fact_outbox == home / "state" / "runner-fact-outbox.db"
+            async with asyncio.timeout(300 if recover else 110), asyncio.TaskGroup() as group:
+                worker = group.create_task(run(actual))
+                group.create_task(_watch(actual, data, market, observed, recover))
+            assert not actual.ready_file.exists()
+            return worker.result()
+
+        patch.setattr(daemon, "run_daemon", watch)
+        return main(
+            [
+                "start",
+                "--production-state-root",
+                str(home),
+                "--enabled-mode",
+                "live",
+                "--deployment-subscription",
+                "signed",
+                "--engine",
+                "nautilus",
+                "--nats-live-url",
+                profile.nats_url,
+                "--nats-live-ca",
+                str(profile.ca_path),
+                "--nats-live-server-name",
+                "localhost",
+                "--nats-live-issuer-public-key",
+                profile.pinned_issuer_public_key,
+                "--crucible-domain-key-id",
+                "local-deployment",
+                "--crucible-domain-public-key",
+                str(args.crucible_domain_public_key),
+                "--runner-fact-snapshot-interval-secs",
+                "1",
+            ]
+        )
+
+
+async def _check_linux_control(args, instance, recover):
+    """A separate process reaches this exact daemon through its Linux socket."""
+
+    async def cli(*argv):
+        return await asyncio.to_thread(
+            subprocess.run, ["arx-runner", *argv], capture_output=True, timeout=15
+        )
+
+    health = await cli("health", "--json")
+    assert health.returncode == 0 and json.loads(health.stdout)["runner_id"] == args.runner_id
+    state = str(args.runner_fact_outbox)
+
+    async def read():
+        answer = await cli("control", "show")
+        assert answer.returncode == 0, "running CLI cannot read its own daemon"
+        (row,) = json.loads(answer.stdout)["deployments"]
+        assert row["deployment_instance_id"] == instance and row["generation"] == 1
+        return row
+
+    current = await read()
+    if recover:
+        assert current["reduce_only"]["cause"] == "takeover"
+        assert "reduce_only" in current["new_exposure_refused_by"]
+        # An old incident must not clear the recovered position's restriction.
+        denied = await cli(
+            "control",
+            "release-reduce-only",
+            "--runner-fact-outbox",
+            state,
+            "--deployment-instance-id",
+            instance,
+            "--generation",
+            "1",
+            "--takeover-id",
+            str(uuid4()),
+            "--operator",
+            "fixture",
+            "--reason",
+            "reject another takeover",
+        )
+        assert denied.returncode == 1 and b"refused" in denied.stderr
+        assert (await read())["reduce_only"] == current["reduce_only"]
+    else:
+        assert current["reduce_only"] is None
+    for mode in ([], ["--account-review-only"]):
+        duplicate = await cli(
+            "start",
+            "--production-state-root",
+            str(args.production_state_root),
+            "--enabled-mode",
+            "live",
+            *mode,
+        )
+        assert duplicate.returncode == 1 and b"BlockingIOError" in duplicate.stderr
+    assert args.ready_file.is_file() and (await read())["deployment_instance_id"] == instance
+    print("Linux health and control verified, both conflicting starts refused", recover, flush=True)

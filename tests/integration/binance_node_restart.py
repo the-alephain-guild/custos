@@ -223,13 +223,14 @@ async def start(home, registry, venue, recover, root, *, after_recovery=None):
         )
 
 
-async def verify_recovery(host, store, verified, venue):
+async def verify_recovery(host, store, verified, venue, observed=None):
     from decimal import Decimal
 
     from nautilus_trader.model import InstrumentId, OrderSide, Price, Quantity
 
     from custos.core.reduce_only import REDUCE_ONLY_REFUSAL
     from custos.engines.nautilus.binance_ledger import venue_client_order_id
+    from tests.fixtures.binance_trading_loopback import signed_payloads
 
     identity = verified.command.deployment_instance_id
     instance = str(identity)
@@ -269,8 +270,8 @@ async def verify_recovery(host, store, verified, venue):
     strategy.submit_order(attempted)
     refusals = [
         f["structured_fields"]["reason_code"]
-        for row in await store._outbox.pending()
-        for f in json.loads(row.payload)["facts"]
+        for payload in await signed_payloads(store, observed)
+        for f in json.loads(payload)["facts"]
         if f.get("message") == "order_refused"
         and f.get("structured_fields", {}).get("client_order_id") == str(attempted.client_order_id)
     ]
@@ -288,7 +289,11 @@ async def verify_recovery(host, store, verified, venue):
 def worker(home, binding, port, pipe, recover, run, context):
     registry = PlatformProcessRegistry.open_registered(binding)
     try:
-        asyncio.run(run(home, registry, VenueClient(port, pipe), recover, context))
+        work = run(home, registry, VenueClient(port, pipe), recover, context)
+        if asyncio.iscoroutine(work):
+            asyncio.run(work)
+        else:
+            assert work == 0
     finally:
         registry.close()
 
