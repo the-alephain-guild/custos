@@ -42,7 +42,7 @@ from tests.integration.runner_daemon_lifecycle_process import (
     _runtime_args,
     _timestamp_text,
 )
-from tests.integration.strategy_activation_loopback import WORKFLOW
+from tests.integration.strategy_activation_loopback import local_build
 from tests.signed_file_fixture import Authority
 from tests.test_nt_trading_node_host import _credential
 
@@ -160,6 +160,7 @@ def _bind_fixtures(home, registry, market, patch, observed, recover):
     from tests.test_binance_account_uid import Opener
 
     root = Path(os.environ["CUSTOS_LOCAL_CANDIDATE"]).resolve(strict=True)
+    workflow, _ = local_build(root)
     for name in (
         "strategy-release-statement-v1.json",
         "strategy_supertrend-2.1.1-py3-none-any.whl",
@@ -177,7 +178,7 @@ def _bind_fixtures(home, registry, market, patch, observed, recover):
             cache_root=args.artifact_cache_dir,
             quarantine_root=args.artifact_quarantine_dir,
             activation_root=args.artifact_activation_dir,
-            workflow_identity=WORKFLOW,
+            workflow_identity=workflow,
         )
 
     # The process registry and toolkit identity normally live at fixed image paths.

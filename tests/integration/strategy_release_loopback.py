@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[2]
 STRATEGY = "strategies/trend/supertrend"
 
 
-def _candidate(cache: Path):
+def _candidate(cache: Path, expected: str):
     """Local build descriptors only. No registered RC or publication claim."""
     from custos_strategy_publisher.toolkit_authority import (
         CustosToolkitAuthorityV1,
@@ -41,7 +41,7 @@ def _candidate(cache: Path):
         or report["ready_receipt_created"] is not False
         or report["registry_accessed"] is not False
         or report["reproducible"] is not True
-        or report["candidate_version"] != "0.1.0rc999999"
+        or report["candidate_version"] != expected
         or report["builds"]["build-1"] != report["builds"]["build-2"]
     ):
         raise ValueError("not a reproducible, local-only test candidate")
@@ -168,8 +168,19 @@ def build(output: Path) -> None:
         raise ValueError("use a clean strategy checkout and a new output directory")
     lock = tomllib.loads((source / "toolchain.lock.toml").read_text(encoding="utf-8"))
     pinned = lock["toolkit"]
-    if (cache / "toolkit-rc-build-manifest-input.json").is_file():
-        authority, snapshot = _candidate(cache)
+    readiness = os.environ.get("CUSTOS_TEST_PENDING_TOOLKIT")
+    ref = lock["publisher"]["ref"]
+    if readiness:
+        from scripts.check_release_version import source_version
+        from tests.integration.unsigned_runtime_build import install_runner, pending_version
+
+        expected = pending_version(cache, Path(readiness).resolve(strict=True))
+        authority, snapshot = _candidate(cache, expected)
+        # Exercise the future issuer in a local unsigned tree. Never change
+        # the producer's pinned workflow or the registry in this drill.
+        ref = "v" + source_version(ROOT, "refs/heads/main", "local-rehearsal")
+    elif (cache / "toolkit-rc-build-manifest-input.json").is_file():
+        authority, snapshot = _candidate(cache, "0.1.0rc999999")
     else:
         authority, snapshot = _pinned(cache, pinned)
     producer = ProducerIdentity(
@@ -178,7 +189,7 @@ def build(output: Path) -> None:
         workflow_identity="https://github.com/"
         + lock["publisher"]["workflow"]
         + "@refs/tags/"
-        + lock["publisher"]["ref"],
+        + ref,
     )
     spec = template_strategy_spec(source, STRATEGY, producer)
     built = build_strategy_artifact_tree(
@@ -229,6 +240,8 @@ def build(output: Path) -> None:
         ),
         encoding="utf-8",
     )
+    if readiness:
+        install_runner(cache, output, authority.candidate_version, producer.workflow_identity)
     if git("rev-parse", "HEAD") != revision or git("status", "--porcelain"):
         raise RuntimeError("strategy source changed during build")
     print(

@@ -4,9 +4,11 @@ normal loader verify and activate them. No real exchange or publication."""
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from contextvars import copy_context
 from decimal import Decimal
+from importlib.metadata import version
 from pathlib import Path
 
 from custos.core.toolkit_identity import (
@@ -19,10 +21,42 @@ from tests.integration.runner_daemon_lifecycle_process import (
     _build_acceptance_strategy_release_runtime,
 )
 
-WORKFLOW = (
+SOURCE_WORKFLOW = (
     "https://github.com/the-alephain-guild/custos/.github/workflows/"
     "publish-strategy-release.yml@refs/tags/v0.8.0"
 )
+
+
+def local_build(root: Path) -> tuple[str, str]:
+    """Refuse a source-tree fallback in the packaged deployment drill."""
+    descriptor = root / "local-runner.json"
+    if not descriptor.exists():
+        return SOURCE_WORKFLOW, "0.1.0rc999999"
+    import custos_toolkit
+    import custos_toolkit_nautilus
+
+    import custos
+
+    data = json.loads(descriptor.read_bytes())
+    assert data["signed"] is False and data["published"] is False
+    assert data["runner_version"] == version("custos-runner") == "0.9.0"
+    assert Path(custos.__file__).resolve().is_relative_to(root / "runner")
+    for module, name in [
+        (custos_toolkit, "custos-strategy-toolkit"),
+        (custos_toolkit_nautilus, "custos-strategy-toolkit-nautilus"),
+    ]:
+        assert Path(module.__file__).resolve().is_relative_to(root / "toolkit")
+        assert version(name) == data["toolkit_version"]
+    workflow = "https://github.com/the-alephain-guild/custos/.github/workflows/publish-strategy-release.yml@refs/tags/v0.9.0"
+    assert data["target_workflow"] == workflow
+    print(
+        "Loaded isolated runner wheel",
+        data["runner_version"],
+        "and both toolkit wheels",
+        data["toolkit_version"],
+        flush=True,
+    )
+    return workflow, data["toolkit_version"]
 
 
 async def load_artifact(store, client, verified, home):
@@ -33,7 +67,8 @@ async def load_artifact(store, client, verified, home):
     for module in (custos_toolkit, custos_toolkit_nautilus):
         assert Path(module.__file__).resolve().is_relative_to(root / "toolkit")
     identity = observe_runtime_toolkit_identity(root / "toolkit-identity.json")
-    assert identity.trusted and identity.candidate_version == "0.1.0rc999999"
+    workflow, toolkit = local_build(root)
+    assert identity.trusted and identity.candidate_version == toolkit
     blobs = home / "blobs" / "sha256"
     for name in (
         "strategy-release-statement-v1.json",
@@ -48,7 +83,7 @@ async def load_artifact(store, client, verified, home):
         cache_root=home / "cache",
         quarantine_root=home / "quarantine",
         activation_root=home / "activation",
-        workflow_identity=WORKFLOW,
+        workflow_identity=workflow,
     )
     material = await resolver.resolve(verified)
     prepared = await runtime.prepare(
