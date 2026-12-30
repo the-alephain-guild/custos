@@ -55,6 +55,7 @@ from custos_toolkit_nautilus.adapter.orders import (
     STALE_SWEEP_RETRY_COOLDOWN_NS,
     is_stale_order,
 )
+from custos_toolkit_nautilus.adapter.protective_replacement import RunEnvironment
 from custos_toolkit_nautilus.adapter.runtime_types import Order, Position
 from custos_toolkit_nautilus.adapter.sltp_mode import SLTPMode
 from custos_toolkit_nautilus.adapter.spot_inventory import read_dust
@@ -829,12 +830,9 @@ class OrderReconciler:
                 # Logical reject (-2022 etc.): clear venue orphans (leftover SL/TP that
                 # reconciliation missed and the cache can't see fill the reduce capacity,
                 # or on a cash account hold the base the close sells) + short backoff.
-                # Strategy-priced slot stops are this position's protection, not orphans:
-                # they stay while the close is retried.
-                # So do the stops this strategy follows: the position is still there. Only if
-                # the venue refuses reduce-only itself again may they be what takes up the
-                # room, or something the cache does not show: then all of it goes, and a
-                # missing stop is placed again.
+                # A refusal is not a commitment to retry. In live trading the next
+                # tick may never come, so never trade away the position's stop
+                # for room a later close might use. Explicit flatten is separate.
                 # The breaker counts even unknown reasons. Only fresh, attributable
                 # refusals of distinct reduce-only closes can justify losing cover.
                 again = is_reduce_only_refusal(reason) and self._record_reduce_only_refusal(
@@ -843,7 +841,7 @@ class OrderReconciler:
                 if s._mode.uses_strategy_stops:
                     self._cancel_all_but_own_stops(ctx)
                     clear_settled_orders(s, ctx)
-                elif again:
+                elif again and not self._keeps_live_stops():
                     s.cancel_all_orders(ctx.instrument_id)
                     clear_settled_orders(s, ctx)
                     s._unprotected.withdrawn(
@@ -934,6 +932,15 @@ class OrderReconciler:
         )
         return False
 
+    def _keeps_live_stops(self) -> bool:
+        s = self._strategy
+        declaration = s.run_declaration
+        return (
+            declaration is not None
+            and declaration.environment is RunEnvironment.LIVE
+            and s.rests_exchange_protection()
+        )
+
     def _cancel_all_but_own_stops(self, ctx: PairContext) -> None:
         """Cancel this strategy's open orders on the pair, except the stops it follows."""
         s = self._strategy
@@ -943,9 +950,25 @@ class OrderReconciler:
             *tracker.sl_order_ids,
             *tracker.exchange_sl_order_ids,
         }
+        preserve = self._keeps_live_stops()
         for order in s.cache.orders_open(instrument_id=ctx.instrument_id):
-            if order.strategy_id == s.strategy_id and order.client_order_id not in keep:
-                s.cancel_order(order)
+            if order.strategy_id != s.strategy_id or order.client_order_id in keep:
+                continue
+            # During recovery the engine may see an accepted stop before the
+            # tracker does. A failed close must not sweep that stop as an orphan.
+            if (
+                preserve
+                and order.is_reduce_only
+                and order.order_type
+                in (
+                    OrderType.STOP_MARKET,
+                    OrderType.STOP_LIMIT,
+                    OrderType.TRAILING_STOP_MARKET,
+                    OrderType.TRAILING_STOP_LIMIT,
+                )
+            ):
+                continue
+            s.cancel_order(order)
 
     def handle_order_denied(self, event: OrderDenied) -> None:
         """Settle an order that was refused before it ever left the process.

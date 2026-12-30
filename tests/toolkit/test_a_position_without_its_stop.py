@@ -24,6 +24,7 @@ from custos_toolkit_nautilus.adapter.coordinators.unprotected import (  # noqa: 
     timer_name,
 )
 from custos_toolkit_nautilus.adapter.pair_context import Unprotected  # noqa: E402
+from custos_toolkit_nautilus.adapter.protective_replacement import RunDeclaration  # noqa: E402
 from custos_toolkit_nautilus.adapter.sltp_mode import SLTPMode  # noqa: E402
 from custos_toolkit_nautilus.adapter.trading_strategy import NautilusTradingStrategy  # noqa: E402
 from nautilus_trader.model import OrderSide, OrderType  # noqa: E402
@@ -654,6 +655,35 @@ def test_only_a_reduce_only_close_counts_as_refused(case) -> None:
     assert not h.ctx.order_tracker.reduce_only_refused
     _refused_close(h, _NO_ROOM)
     assert stop.client_order_id not in h.cancelled
+
+
+@pytest.mark.parametrize("mode", [*_MODES, SLTPMode.NATIVE_TRAILING])
+@pytest.mark.parametrize("tracked", [True, False])
+def test_refused_live_closes_never_withdraw_an_existing_stop(mode, tracked) -> None:
+    h = _held(mode)
+    h.run_declaration = RunDeclaration.of("live")
+    stop = h.order(
+        OrderType.TRAILING_STOP_MARKET
+        if mode is SLTPMode.NATIVE_TRAILING
+        else OrderType.STOP_MARKET,
+        order_side=OrderSide.SELL,
+        quantity=D("1"),
+        trigger_price=D("95"),
+        reduce_only=True,
+    )
+    if tracked:
+        _follow(h, stop)
+    target = h.order(OrderType.LIMIT, order_side=OrderSide.SELL, quantity=D("1"), reduce_only=True)
+    h.ctx.order_tracker.add_tp_order(target.client_order_id)
+    for _ in range(5):
+        _refused_close(h, _NO_ROOM)
+        assert stop.client_order_id not in h.cancelled
+    assert target.client_order_id in h.cancelled
+    h.pause.assert_called_once()
+    assert h.ctx.order_tracker.close_reject_count == 5
+    if tracked:
+        assert list(h._unprotected._stop_ids(h.ctx)) == [stop.client_order_id]
+        assert _report(h) == []
 
 
 def test_refused_again_for_another_reason_the_stop_stays() -> None:

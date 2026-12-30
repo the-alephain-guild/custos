@@ -133,6 +133,7 @@ class Harness:
         )
         self.strategy_id = StrategyId("Harness-000")
         self._mode = mode
+        self.run_declaration = None
         # What the runner's prepare_shutdown declared, if anything.
         self._shutdown_position_policy: str | None = None
         self.new_exposure_held = False

@@ -233,12 +233,16 @@ Live is not registered.
 - `exchange`, `hybrid` and `native_trailing` start wherever they started before. At the
   start-up validation, on a testnet or live margin account (a futures connector) not
   listed, the strategy logs `venue_close_with_stops_unmeasured` at WARNING, with the key
-  and the mode. The first refusal of a reduce-only close leaves tracked stops in place.
-  A further refusal of a distinct reduce-only close for the same position can cancel all
-  orders of the instrument to make room for a retry. The repair timer restores protection
-  if the position remains open. Other logical rejections count towards the breaker but
-  cannot serve as evidence for withdrawing stops. Neither a replay of the same refusal
-  nor a late response from an earlier position qualifies.
+  and the mode. When a live strategy declares exchange protection, a rejected close
+  leaves tracked stops and working reduce-only stop orders in place, even on repeated
+  refusals. The next exit might never arrive. Non-protective orders can still be cancelled
+  to make room. Backoff and the rejection breaker remain active. A refused close does
+  not prove the position is flat. An explicit shutdown with `flatten` follows the
+  host's separate withdrawal and repair procedure.
+- Outside live trading, a second refusal of a distinct reduce-only close for the same
+  position can cancel all orders of the instrument to make room for a retry. The repair
+  timer restores missing protection. A generic rejection, a replay or a late response
+  from an earlier position cannot authorize that withdrawal.
 - A backtest, the sandbox, a cash account and a run nothing declared are not looked up.
 
 ### What is kept over a restart
