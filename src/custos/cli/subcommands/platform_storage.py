@@ -53,7 +53,9 @@ def _private(directory: Path) -> None:
         raise PlatformFenceError("platform_registry_storage_unsafe")
 
 
-def bind_existing_store(root: Path, *, install: bool = False) -> None:
+def bind_existing_store(
+    root: Path, *, install: bool = False, require_retired: bool = False
+) -> None:
     """Bind an existing transport outbox once. A daemon may only check it."""
     _private(root)
     _private(root / "state")
@@ -87,6 +89,8 @@ def bind_existing_store(root: Path, *, install: bool = False) -> None:
                 _private(verification)
                 registry.register_store(store)
         registry.require_registered_store(store)
+        if require_retired:
+            registry.require_retired_store(store)
         _private(verification)
     finally:
         registry.close()

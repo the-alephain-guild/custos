@@ -22,6 +22,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from custos.core import account_disposal
 from custos.core.account_verification import AccountVerifier
+from custos.core.execution_fence import ExecutionFence
 from custos.core.opening_inventory_contract import BINANCE_ACCOUNT_UID_MAX
 from custos.core.order_probe_evidence import _canonical
 from custos.core.runner_fact import RunnerCapabilityReceipt
@@ -79,6 +80,7 @@ class RecoveryWorker:
     capability: RunnerCapabilityReceipt
     clock: Callable[[], datetime]
     reader: Callable[[AccountVerifier, str], BinanceAccountReader] = live_reader
+    execution_fence: ExecutionFence | None = None
 
     def _verify(self, response: dict[str, Any], nonce: UUID) -> dict[str, Any] | None:
         control = self.verifier.control
@@ -249,14 +251,20 @@ class RecoveryWorker:
         nonce = uuid4()
         response = v.client.post(
             POLL,
-            {"schema_version": 1, "trading_mode": "live", "credential_scope_id": str(v.scope_id)},
+            {
+                "schema_version": 1,
+                "trading_mode": "live",
+                "credential_scope_id": str(v.scope_id),
+                **({"account_review_only": True} if self.execution_fence is not None else {}),
+            },
             correlation_id=nonce,
         )
         job = self._verify(response, nonce)
         if job is None or stop.is_set():
             return False
         if job.get("purpose") == account_disposal.PURPOSE:
-            return account_disposal.answer(v, job, stop, self.clock)
+            return account_disposal.answer(v, job, stop, self.clock, self.execution_fence)
+        _require(self.execution_fence is None)
         target = job["target"]
         statement = None
         try:

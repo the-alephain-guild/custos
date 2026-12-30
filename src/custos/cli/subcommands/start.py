@@ -103,6 +103,11 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     )
     parser.add_argument("--vault-dir", type=Path, default=DEFAULT_VAULT_DIR)
     subscription = parser.add_mutually_exclusive_group()
+    subscription.add_argument(
+        "--account-review-only",
+        action="store_true",
+        help="Run only the offline account reader on an isolated live execution host.",
+    )
     subscription.add_argument("--reconcile", action="store_true")
     subscription.add_argument(
         "--deployment-subscription",
@@ -448,6 +453,37 @@ def _select_subscription(args: argparse.Namespace) -> None:
 
 
 def run(args: argparse.Namespace) -> int:
+    review = getattr(args, "account_review_only", False)
+    live = "live" in (args.enabled_mode or ())
+    if review and (
+        not args.production_state_root
+        or args.enabled_mode != ["live"]
+        or args.engine != "nautilus"
+        or args.reconcile_strategy_id
+        or args.development_local_nats_url
+        or args.native_runtime_bundle
+        or args.external_source_instance_id
+    ):
+        print("account review requires a dedicated production live state root", file=sys.stderr)
+        return 1
+    if live and args.production_state_root is None:
+        print("live execution requires --production-state-root", file=sys.stderr)
+        return 1
+    if not live:
+        return _run(args, None)
+    from custos.core.execution_fence import execution_fence
+
+    try:
+        root = _require_production_state_root(args)
+        assert root is not None
+        with execution_fence(root, review=review) as fence:
+            return _run(args, fence if review else None)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"Runner execution unavailable: {type(exc).__name__}", file=sys.stderr)
+        return 1
+
+
+def _run(args: argparse.Namespace, review_fence) -> int:
     try:
         _select_subscription(args)
         if args.reconcile_strategy_id and getattr(args, "native_runtime_bundle", None) is not None:
@@ -455,7 +491,11 @@ def run(args: argparse.Namespace) -> int:
         admission_inputs = _runtime_admission_inputs(args)
         if args.reconcile_strategy_id and admission_inputs.given:
             raise ValueError("runtime promotion evidence applies only to the signed lane")
-        production_state_root = _require_production_state_root(args)
+        production_state_root = (
+            args.production_state_root
+            if "live" in (args.enabled_mode or ())
+            else _require_production_state_root(args)
+        )
         source_runner_options = _source_runner_options(args)
         # Decided and said before any key or machine identity is read.
         runtime_admission = _admit_runtime(args, admission_inputs, production_state_root)
@@ -547,6 +587,10 @@ def run(args: argparse.Namespace) -> int:
     from custos.cli._daemon import run_daemon
 
     try:
+        if review_fence is not None:
+            from custos.cli._daemon import _review_accounts
+
+            return asyncio.run(_review_accounts(namespace, review_fence))
         return asyncio.run(run_daemon(namespace))
     except (
         OSError,

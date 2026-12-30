@@ -8,6 +8,7 @@ These observations never grant a claim or place, cancel or alter an order.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import sqlite3
 from collections.abc import Callable
@@ -15,12 +16,14 @@ from contextlib import closing
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import structlog
 
 from custos.core.account_verification import AccountVerifier
+from custos.core.execution_fence import ExecutionFence
 from custos.core.managed_venue_key import ManagedVenueKey
+from custos.core.order_probe_evidence import _canonical
 from custos.core.venue_proxy import venue_proxy_from_environment
 from custos.engines.nautilus.binance_account_reader import BinanceAccountReader, KeyPermissions
 from custos.engines.nautilus.binance_key_restrictions import KeyRestrictionsCode
@@ -144,22 +147,56 @@ def observe(
     return Vacancy(uid, disabled, final.read_at_ms)
 
 
+def _record(verifier: AccountVerifier, job: dict[str, Any], body: dict[str, Any]) -> None:
+    # Keep exactly the two canonical payloads, without vault material or balances.
+    # Only the platform's authenticated request receipt proves delivery.
+    with (
+        closing(
+            sqlite3.connect(verifier.database.as_uri() + "?mode=rw", uri=True, timeout=3)
+        ) as db,
+        db,
+    ):
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("""CREATE TABLE IF NOT EXISTS account_review_observation(
+            read_id TEXT PRIMARY KEY NOT NULL, job BLOB NOT NULL, answer BLOB NOT NULL)""")
+        db.execute(
+            "INSERT INTO account_review_observation VALUES(?,?,?)",
+            (job["read_id"], _canonical(job), _canonical(body)),
+        )
+
+
 def answer(
     verifier: AccountVerifier,
     job: dict[str, Any],
     stop: asyncio.Event,
     clock: Callable[[], datetime],
+    fence: ExecutionFence | None = None,
 ) -> bool:
     client = verifier.client
     result = None
+    offline = None
+    lease = None
+    checked = None
     try:
         client.verify_active(require_live=True)
         if stop.is_set():
             return False
+        if fence is not None:
+            _require(fence.directory / "account-verification" == verifier.database.parent)
+            fence.check_reader()
+            checked = int(clock().timestamp() * 1000)
         result = observe(verifier, job, stop, clock)
+        if fence is not None:
+            _require(checked is not None and checked <= result.disabled_at_ms)
+            # The process lock covers the reads. Only persist a restart hold
+            # after success, so a pending probe can still be recovered.
+            lease = fence.reserve(job["expires_at"], checked)
+            offline = {**lease, "job_digest": hashlib.sha256(_canonical(job)).hexdigest()}
     except Exception:
         # A venue error can contain private parameters. An empty answer is a
         # failed read and must never be interpreted as an empty account.
+        result = None
+        offline = None
         _LOG.warning("account_disposal_read_unavailable")
     now = clock()
     if (
@@ -173,15 +210,22 @@ def answer(
         field: job["target"][field]
         for field in ("deployment_instance_id", "deployment_spec_id", "deployment_spec_digest")
     }
+    body = {
+        "schema_version": 1,
+        "read_id": job["read_id"],
+        **binding,
+        "observation": asdict(result) if result is not None else None,
+        **({"execution_offline": offline} if offline is not None else {}),
+    }
+    if fence is not None and offline is not None and lease is not None:
+        _record(verifier, job, body)
+        fence.confirm(lease["held_until"])
+        if stop.is_set() or clock().timestamp() >= job["expires_at"]:
+            return False
     reply = client.post(
         ANSWER,
-        {
-            "schema_version": 1,
-            "read_id": job["read_id"],
-            **binding,
-            "observation": asdict(result) if result is not None else None,
-        },
-        correlation_id=uuid4(),
+        body,
+        correlation_id=UUID(job["read_id"]) if offline is not None else uuid4(),
         **binding,
     )
     _require(reply == {"schema_version": 1, "read_id": job["read_id"]})

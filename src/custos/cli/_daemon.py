@@ -1622,6 +1622,53 @@ def _require_source_runner_lane(args: argparse.Namespace) -> None:
         raise RuntimeError("external source requires the signed non-live Nautilus lane")
 
 
+async def _review_accounts(args: argparse.Namespace, fence) -> int:
+    """Only observe explicitly assigned accounts. Never start recovery or execution."""
+    from dataclasses import replace
+
+    from custos.cli.subcommands.platform_storage import bind_existing_store
+    from custos.core.account_verification import configured_verifier
+    from custos.core.capital_recovery import configured_worker
+
+    root = args.production_state_root
+    directory = root / "state" / "account-verification"
+    if (
+        not args.runtime_admission
+        or not args.runtime_admission.decision.accepted
+        or os.environ.get("CUSTOS_ACCOUNT_VERIFICATION_DIR") != str(directory)
+        or os.environ.get("CUSTOS_ORDER_PROBE_ENABLED", "0") != "0"
+    ):
+        raise RuntimeError("account review requires an admitted node with order probes off")
+    bind_existing_store(root, require_retired=True)
+    metadata = RunnerToml.read(args.runner_toml_path)
+    key = MachineCredentialVault(args.machine_vault).load()
+    key.assert_binding(metadata)
+    client = MachineCredentialHttpClient(metadata.backend_url, key)
+    client.verify_active(require_live=True)
+    capability = RunnerCapabilityReceipt.load(args.runner_capability)
+    if (
+        not capability.scope_bindings
+        or capability.public_key_digest != hashlib.sha256(key.public_key_bytes).hexdigest()
+    ):
+        raise RuntimeError("account review requires a bound capability")
+    observed = await asyncio.to_thread(observe_runtime_identity, os.environ)
+    admission = _bind_live_admission(args, args.runtime_admission, capability, observed)
+    if not admission.decision.accepted:
+        raise RuntimeError("runtime not admitted for account review")
+    verifier = configured_verifier(
+        directory=directory, client=client, vault=_build_vault(args), capability=capability
+    )
+    worker = replace(configured_worker(verifier, capability), execution_fence=fence)
+    stop = asyncio.Event()
+    while not stop.is_set():
+        if await admission.restart_refusal() is not None:
+            raise RuntimeError("account review admission no longer valid")
+        await asyncio.to_thread(bind_existing_store, root, require_retired=True)
+        await asyncio.to_thread(worker.poll, stop)
+        await asyncio.sleep(5)
+    return 0
+
+
 async def run_daemon(args: argparse.Namespace) -> int:
     """Start signed-command reconciliation and signed RunnerFact publication.
 

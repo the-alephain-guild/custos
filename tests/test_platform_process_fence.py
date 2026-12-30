@@ -253,6 +253,8 @@ async def test_closed_claim_is_mirrored_and_normal_retirement_allows_a_new_epoch
     first = registry.claim_closed(store, account)
     first.assert_current()
     assert first.phase == "claimed_closed"
+    with pytest.raises(PlatformFenceError, match="platform_account_occupied"):
+        registry.require_retired_store(store)
     owner, epoch = first.owner_id, first.process_epoch
     with pytest.raises(PlatformFenceError, match="platform_account_occupied"):
         registry.claim_closed(store, account)
@@ -260,6 +262,7 @@ async def test_closed_claim_is_mirrored_and_normal_retirement_allows_a_new_epoch
     first.close()
     with pytest.raises(PlatformFenceError):
         first.assert_current()
+    registry.require_retired_store(store)
     second = registry.claim_closed(store, account)
     assert second.owner_id != owner
     assert second.process_epoch > epoch

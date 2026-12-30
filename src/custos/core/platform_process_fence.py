@@ -873,6 +873,17 @@ class PlatformProcessRegistry:
                 raise PlatformFenceError("platform_storage_unregistered")
             self._check_storage(row, snapshot)
 
+    def require_retired_store(self, store) -> None:
+        """A crashed, unresolved or running execution must not be reported offline."""
+        self.require_registered_store(store)
+        snapshot = store.platform_storage_snapshot()
+        with self._mutex, self._transaction(write=False) as connection:
+            if connection.execute(
+                "SELECT 1 FROM platform_process_claims WHERE store_id=? AND phase<>'retired' LIMIT 1",
+                (str(snapshot.store_id),),
+            ).fetchone():
+                raise PlatformFenceError("platform_account_occupied")
+
     def register_store(self, store) -> None:
         self._require_store(store)
         snapshot = store.platform_storage_snapshot()

@@ -59,6 +59,7 @@ def test_check_never_creates_and_registration_is_idempotent(installation, capsys
     assert capsys.readouterr().out.strip() == '{"registered":true}'
     assert run("register") == 0
     assert (registry / "registry.identity").read_bytes() == marker
+    platform_storage.bind_existing_store(state, require_retired=True)
     assert original == outbox.platform_storage_snapshot()
     assert (state / "state" / "account-verification").stat().st_mode & 0o777 == 0o700
 

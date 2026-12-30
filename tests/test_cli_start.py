@@ -431,3 +431,31 @@ def test_start_rejects_split_production_state(
 
     assert exit_code == 1
     run_daemon.assert_not_called()
+
+
+def test_account_review_never_starts_a_trading_daemon(tmp_path, monkeypatch):
+    from custos.core.execution_fence import execution_fence
+
+    root = tmp_path / "runner"
+    _seed_runner_toml(root / "runner.toml")
+    (root / "state").mkdir()
+    daemon = mock.AsyncMock()
+    review = mock.AsyncMock(return_value=0)
+    monkeypatch.setattr("custos.cli._daemon.run_daemon", daemon)
+    monkeypatch.setattr("custos.cli._daemon._review_accounts", review)
+    monkeypatch.setattr(
+        start_command.MachineCredentialVault,
+        "load",
+        mock.MagicMock(return_value=mock.MagicMock(spec=["assert_binding"])),
+    )
+    base = ["start", "--enabled-mode", "live"]
+    assert main(base) == 1
+    args = [*base, *_production_state_arguments(root)]
+    with execution_fence(root, review=True):
+        assert main(args) == 1
+    with execution_fence(root, review=False):
+        assert main([*args, "--account-review-only"]) == 1
+    review.assert_not_awaited()
+    assert main([*args, "--account-review-only"]) == 0
+    review.assert_awaited_once()
+    daemon.assert_not_awaited()

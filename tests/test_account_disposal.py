@@ -1,6 +1,7 @@
 """A signed review request can observe a disabled key, never disable or release it."""
 
 import base64
+import hashlib
 import json
 import sqlite3
 from contextlib import closing
@@ -15,6 +16,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from custos.core import account_disposal, capital_recovery
+from custos.core.execution_fence import execution_fence
 from custos.core.order_probe_evidence import ProbeKey, _canonical
 from custos.engines.nautilus.binance_rest import RestAnswer
 from tests.engines.nautilus.test_binance_account_reader import GOOD_KEY
@@ -91,6 +93,7 @@ def check(scene, monkeypatch):
 
     def post(path, body, *, correlation_id, **deployment):
         if path == capital_recovery.POLL:
+            c.poll_body = body
             assert body["credential_scope_id"] == str(account.scope_id)
             doc = dict(
                 schema_version=1, poll_id=str(uuid4() if c.late else correlation_id), job=task
@@ -108,6 +111,7 @@ def check(scene, monkeypatch):
             "deployment_spec_digest",
         }
         assert all(body[k] == scene.target[k] == deployment[k] for k in deployment)
+        c.nonce = str(correlation_id)
         c.responses.append(body)
         return {"schema_version": 1, "read_id": task["read_id"]}
 
@@ -298,3 +302,86 @@ def test_stop_or_expired_job_does_not_return_a_reading(check):
     clock = Mock(side_effect=[NOW] * 3 + [NOW + timedelta(minutes=3)] * 8)
     assert not replace(c.worker, clock=clock).poll(c.stop)
     assert not c.responses
+
+
+@pytest.fixture
+def isolated(check, tmp_path):
+    v = check.worker.verifier
+    directory = tmp_path / "state" / "account-verification"
+    directory.mkdir(parents=True)
+    db = v.database.rename(directory / "account-verification.sqlite3")
+    check.worker = replace(
+        check.worker, verifier=replace(v, database=db, vault=replace(v.vault, database=db))
+    )
+    return check
+
+
+def test_machine_answer_matches_journal_and_holds_across_exit(isolated, tmp_path):
+    c = isolated
+    with execution_fence(tmp_path, review=True) as fence:
+        worker = replace(c.worker, execution_fence=fence)
+        for review in [False, True]:
+            if review:
+                c.task.update(
+                    request_id=c.task["read_id"],
+                    reviewed_evidence_digest="c" * 64,
+                    actor_id=str(uuid4()),
+                    read_id=str(uuid4()),
+                )
+            assert worker.poll(c.stop)
+            assert c.poll_body["account_review_only"] is True
+            body = c.responses[-1]
+            assert c.nonce == body["read_id"] == c.task["read_id"]
+            proof = body["execution_offline"]
+            assert proof["job_digest"] == hashlib.sha256(_canonical(c.task)).hexdigest()
+            assert proof["checked_at_ms"] == STAMP
+            assert proof["held_until"] == c.task["expires_at"] + 660
+            assert proof["session_id"] == c.responses[0]["execution_offline"]["session_id"]
+            with closing(sqlite3.connect(worker.verifier.database)) as db:
+                payloads = db.execute(
+                    "SELECT job,answer FROM account_review_observation WHERE read_id=?", (c.nonce,)
+                ).fetchone()
+            assert payloads == (_canonical(c.task), _canonical(body))
+            assert all(word not in b"".join(payloads) for word in (b"sensitive-secret", b"79.12"))
+        with pytest.raises(sqlite3.IntegrityError):
+            worker.poll(c.stop)
+        assert len(c.responses) == 2
+    with (
+        pytest.raises(RuntimeError, match="remains disabled"),
+        execution_fence(tmp_path, review=False, clock=lambda: proof["held_until"] - 1),
+    ):
+        pytest.fail()
+    with execution_fence(tmp_path, review=False, clock=lambda: proof["held_until"]):
+        pass
+    with pytest.raises(RuntimeError):
+        fence.check_reader()
+
+
+def test_pending_probe_cannot_begin_restart_hold(isolated, tmp_path):
+    c = isolated
+    with closing(sqlite3.connect(c.worker.verifier.database)) as db, db:
+        db.execute("CREATE TABLE order_probe_execution(closed TEXT)")
+        db.execute("INSERT INTO order_probe_execution VALUES(NULL)")
+    with execution_fence(tmp_path, review=True) as fence:
+        assert not replace(c.worker, execution_fence=fence).poll(c.stop)
+        assert "execution_offline" not in c.responses[-1]
+        c.transport.assert_not_called()
+    with execution_fence(tmp_path, review=False, clock=lambda: NOW.timestamp()):
+        pass
+
+
+@pytest.mark.parametrize("review", [True, False])
+def test_restart_exclusion(tmp_path, review):
+    (tmp_path / "state").mkdir()
+    with execution_fence(tmp_path, review=review):
+        with pytest.raises(BlockingIOError), execution_fence(tmp_path, review=not review):
+            pytest.fail()
+    marker = tmp_path / "state" / ".account-review-until"
+    marker.write_text("broken")
+    marker.chmod(0o600)
+    with pytest.raises(RuntimeError), execution_fence(tmp_path, review=False):
+        pytest.fail()
+    marker.rename(marker.with_suffix(".old"))
+    marker.symlink_to(marker.with_suffix(".old"))
+    with pytest.raises(OSError), execution_fence(tmp_path, review=False):
+        pytest.fail()
