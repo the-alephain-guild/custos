@@ -86,6 +86,11 @@ async def seed(store, emitter):
         command_fingerprint=verified.command_fingerprint,
         verification_receipt=verified.verification_receipt,
     )
+    await seed_orders(store, emitter, command)
+
+
+async def seed_orders(store, emitter, command):
+    instance = command.deployment_instance_id
     policy = _verified_policy(
         Ed25519PrivateKey.generate(),
         trading_mode="live",
@@ -94,17 +99,17 @@ async def seed(store, emitter):
         expires_at="2030-01-01T00:00:00Z",
     )
     await store.record_verified_runner_safety_policy(policy)
-    store.remember_engine_strategy_sync(INSTANCE_ID, "SuperTrendStrategy-000")
+    store.remember_engine_strategy_sync(instance, "SuperTrendStrategy-000")
     store.reserve_order_notional_sync(
         event_id="entry",
-        deployment_instance_id=INSTANCE_ID,
+        deployment_instance_id=instance,
         client_order_id=ENTRY,
         policy_id=policy.policy.policy_id,
         requested_notional=Decimal("1"),
     )
     for client, direction, role in [(ENTRY, "long", "entry"), (STOP, "sell", "protective_stop")]:
         emitter.remember_order(
-            deployment_instance_id=str(INSTANCE_ID),
+            deployment_instance_id=str(instance),
             client_order_id=client,
             direction=direction,
             order_role=role,
@@ -119,7 +124,15 @@ async def settle(database: Path, phase: str, *, exchange: Exchange | None = None
     desired = await store.load_durable_desired_command(INSTANCE_ID)
     authority = replace(_runner_authority(desired), strategy_id=desired.command.strategy_id)
     assert authority.trading_mode == "live"
-    reader = BinanceAccountReader(exchange or Exchange(stopped=phase != "open"))
+    await settle_orders(store, emitter, desired, authority, phase, exchange=exchange)
+
+
+async def settle_orders(store, emitter, desired, authority, phase, *, exchange=None):
+    spec = desired.command.to_runtime_spec().model_dump(mode="python")
+    venue = exchange or Exchange(stopped=phase != "open")
+    if exchange is None:
+        venue.answers["/fapi/v1/symbolConfig"][0]["leverage"] = spec["leverage"]
+    reader = BinanceAccountReader(venue)
     emit = emitter.emit_sync
 
     def interrupt(owner, facts):
@@ -143,7 +156,7 @@ async def settle(database: Path, phase: str, *, exchange: Exchange | None = None
     )
     await takeover.settle(
         verified=desired,
-        runtime_spec=desired.command.to_runtime_spec().model_dump(mode="python"),
+        runtime_spec=spec,
         credential={},
     )
 
