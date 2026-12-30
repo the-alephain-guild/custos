@@ -4658,17 +4658,32 @@ class NtTradingNodeHost:
             runtime, currency=self._declared_currency(str(authority.deployment_instance_id))
         )
 
+        if authority.trading_mode == "sandbox" and not reconciliation_enabled:
+            # LiveNode sets is_initialized() during venue reconciliation. A
+            # simulated account skips it, so require its actual venue account.
+            from nautilus_trader.model import Venue
+
+            initialized = (
+                node_running
+                and portfolio is not None
+                and valuation.reliable
+                and valuation.venue is not None
+                and portfolio.account(Venue(valuation.venue)) is not None
+            )
+        else:
+            initialized = portfolio is not None and portfolio.is_initialized() is True
+
         return EngineReadinessChecks(
             node_task_alive=not runtime.task.done(),
             data_connectivity_ready=connectivity.data_connected,
             execution_connectivity_ready=connectivity.exec_connected,
-            portfolio_initialized=bool(portfolio is not None and portfolio.is_initialized),
+            portfolio_initialized=initialized,
             portfolio_valuation_ready=valuation.reliable,
             reconciliation_initialized=(
                 node_running and (reconciliation_enabled or not reconciliation_required)
             ),
             strategy_accepting_lifecycle=bool(strategies)
-            and all(strategy.is_running for strategy in strategies)
+            and all(strategy.is_running() is True for strategy in strategies)
             and (
                 str(authority.deployment_instance_id) not in self._papertrade_runtimes
                 or all(strategy.is_ready() for strategy in strategies)
