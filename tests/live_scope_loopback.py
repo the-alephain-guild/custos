@@ -32,7 +32,9 @@ async def main() -> None:
         credential_valid_until=datetime.fromisoformat(data["until"]),
         machine_key_id=data["key"],
         machine_credential=data["credential"],
-        private_key_bytes=bytes([7]) * 32,
+        private_key_bytes=bytes.fromhex(data["fixture_private"])
+        if "fixture_private" in data
+        else bytes([7]) * 32,
     )
     port = data["port"]
     assert type(port) is int and 1 <= port <= 65535
@@ -64,7 +66,10 @@ async def main() -> None:
                 "scope_bindings": [],
             },
         )
-    local = live_preparation.LocalBinding(UUID(int=0x200), UUID(int=0x600))
+    local = live_preparation.LocalBinding(
+        UUID(data["fixture_scope"]) if "fixture_scope" in data else UUID(int=0x200),
+        UUID(data["fixture_engine"]) if "fixture_engine" in data else UUID(int=0x600),
+    )
     active = RunnerCapabilityReceipt.load(path)
     assert active.capability_version == 1 and not active.scope_bindings
     # The host observes a synthetic image. All HTTP and signed bodies go through the real client.
