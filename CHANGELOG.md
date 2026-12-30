@@ -13,6 +13,21 @@ protocol — is published at
 
 ## [Unreleased]
 
+## [0.9.0] - Unreleased
+
+The source targets `publish-strategy-release.yml@v0.9.0` and NautilusTrader
+`2.0.0rc5+sodex.3`. The local build uses toolkit `0.1.0rc12` for rehearsal.
+Before publishing, verify the registered toolkit against this source and
+use the image digest from that release. Do not reuse the 0.8.0 image.
+A local version string alone grants no deployment authority.
+
+- Live startup requires an explicit production state root. On an isolated
+  node, `--account-review-only` checks the stopped account without starting
+  execution. A successful check temporarily blocks trading restarts.
+- Confirm the exchange account UID and review the shutdown policy for each
+  existing deployment before the upgrade. Retained positions require
+  independent protection and reconciliation.
+
 - A Binance USD-M node with a tracked USDT wallet records the net transfer
   of a closed period in the same signed outbox transaction as the ledger.
   The platform uses the observed margin equity to adjust its drawdown peak.
