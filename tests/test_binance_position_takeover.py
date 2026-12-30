@@ -556,6 +556,10 @@ class Node:
         self.signed: list[dict[str, Any]] = []
         self.signing: Exception | None = None
 
+    def takeover_protection_confirmed(self, instance, confirmed):
+        # These engine doubles only report positions. Coverage has its own host tests.
+        return True
+
     def engine_positions(self, instance: str) -> tuple[tuple[str, str, Decimal], ...]:
         assert instance == str(INSTANCE_A)
         self.calls.append("positions")

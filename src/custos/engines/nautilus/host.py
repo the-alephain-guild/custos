@@ -4384,7 +4384,20 @@ class NtTradingNodeHost:
                     return True
         return False
 
-    def _positions_protected(self, deployment_instance_id: str) -> bool:
+    def takeover_protection_confirmed(
+        self, instance: str, confirmed: Callable[[Any], bool]
+    ) -> bool:
+        """For a declared venue stop, require cover on both the node and the fresh account."""
+        runtime = self._active_nodes.get(instance)
+        if runtime is None:
+            return False
+        if not self._declares_venue_protection(runtime.strategies):
+            return True
+        return self._positions_protected(instance, confirmed=confirmed)
+
+    def _positions_protected(
+        self, deployment_instance_id: str, *, confirmed: Callable[[Any], bool] | None = None
+    ) -> bool:
         """Whether stops for all of every position held rest at the venue now. False too where
         that cannot be told."""
         runtime = self._active_nodes.get(deployment_instance_id)
@@ -4400,7 +4413,9 @@ class NtTradingNodeHost:
             )
             return False
         held = self._without_dust(deployment_instance_id, runtime, positions)
-        return not self._unprotected_instruments(deployment_instance_id, runtime, held)
+        return not self._unprotected_instruments(
+            deployment_instance_id, runtime, held, confirmed=confirmed
+        )
 
     def _unprotected_instruments(
         self,
@@ -4409,6 +4424,7 @@ class NtTradingNodeHost:
         held: list,
         *,
         quiet: bool = False,
+        confirmed: Callable[[Any], bool] | None = None,
     ) -> frozenset[str]:
         """The instruments of ``held`` that stops resting at the venue do not cover.
 
@@ -4426,7 +4442,7 @@ class NtTradingNodeHost:
             try:
                 if len(positions) != 1:
                     raise RuntimeError("more than one open position on the instrument")
-                if semantics.position_is_protected(positions[0]):
+                if semantics.position_is_protected(positions[0], confirmed=confirmed):
                     continue
             except Exception as exc:  # noqa: BLE001 - not told is not protected
                 if not quiet:

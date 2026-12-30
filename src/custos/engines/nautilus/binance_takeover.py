@@ -59,12 +59,25 @@ class VenuePosition:
 
 
 @dataclass(frozen=True, slots=True)
+class VenueStop:
+    """Stop terms read with the working orders, independently of the engine cache."""
+
+    order_id: int
+    side: Side
+    order_type: str
+    reduce_only: bool
+    remaining: Decimal | None  # None only for an explicit close-position order.
+    trigger: Decimal | None
+
+
+@dataclass(frozen=True, slots=True)
 class VenueOpenOrder:
     """An order the venue is still working, by the id the venue knows it under."""
 
     venue_id: str | None
     symbol: str
     conditional: bool
+    stop: VenueStop | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -374,6 +387,7 @@ __all__ = [
     "VenueAccount",
     "VenueFill",
     "VenueOpenOrder",
+    "VenueStop",
     "VenuePosition",
     "VenueTrade",
     "check_after_start",

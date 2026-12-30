@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
@@ -85,6 +86,10 @@ class TakeoverEmitter(Protocol):
 
 
 class TakeoverHost(Protocol):
+    def takeover_protection_confirmed(
+        self, instance: str, confirmed: Callable[[Any], bool]
+    ) -> bool: ...
+
     def engine_positions(self, instance: str) -> tuple[tuple[str, str, Decimal], ...]: ...
 
     def enter_reduce_only(self, instance: str, identity: Any) -> None: ...
@@ -197,9 +202,14 @@ class BinancePositionTakeover:
                 account = await self.settle(
                     verified=verified, runtime_spec=runtime_spec, credential=credential
                 )
-                found = await self._compare_with_engine(
-                    verified.command.deployment_instance_id, runtime_spec, account
-                )
+                instance = verified.command.deployment_instance_id
+                found = await self._compare_with_engine(instance, runtime_spec, account)
+                # Recovery itself must remain available in reduce-only mode even
+                # if protection is lost. Check cover before lifting that hold.
+                if not found and not self._host.takeover_protection_confirmed(
+                    str(instance), _observed_stops(account)
+                ):
+                    found = ("position_protection_unconfirmed",)
             except (LiveTakeoverRefused, LiveTakeoverUnavailable) as error:
                 found = (str(error),)
             if not found:
@@ -491,6 +501,33 @@ def _after_start(
     if isinstance(error, LiveTakeoverRefused) and error.code.value == "position_mismatch":
         return LiveTakeoverRefused("post_start_mismatch")
     return error
+
+
+def _observed_stops(account: VenueAccount) -> Callable[[Any], bool]:
+    counts = Counter(order.venue_id for order in account.open_orders)
+    stops = {
+        order.venue_id: order
+        for order in account.open_orders
+        if order.stop is not None and counts[order.venue_id] == 1
+    }
+
+    def confirmed(order: Any) -> bool:
+        name = venue_client_order_id(str(order.client_order_id), futures=True)
+        observed = stops.get(name)
+        if observed is None or observed.stop is None:
+            return False
+        stop = observed.stop
+        return (
+            observed.symbol == _symbol(str(order.instrument_id))
+            and str(stop.order_id) == str(order.venue_order_id)
+            and stop.side == str(order.side).rpartition(".")[2].lower()
+            and stop.order_type == str(order.order_type).rpartition(".")[2]
+            and stop.reduce_only == order.is_reduce_only
+            and (stop.remaining is None or stop.remaining == Decimal(str(order.leaves_qty)))
+            and (stop.trigger is None or stop.trigger == Decimal(str(order.trigger_price)))
+        )
+
+    return confirmed
 
 
 def _net(symbols: tuple[str, ...], rows: Iterable[tuple[str, Decimal]]) -> dict[str, Decimal]:

@@ -227,6 +227,17 @@ async def test_only_what_is_in_force_now_can_be_released(desk: Desk) -> None:
     assert await refused(desk.release(earlier)) == "reduce_only_not_in_force"
 
 
+async def test_unconfirmed_protection_keeps_the_restriction_and_refuses_planned_restart(
+    desk: Desk,
+) -> None:
+    identity = desk.take_over()
+    desk.differ = ("position_protection_unconfirmed",)
+    assert await refused(desk.release(identity)) == "position_protection_unconfirmed"
+    assert await refused(desk.plan()) == "position_protection_unconfirmed"
+    assert desk.in_force() == desk.node.identity == identity
+    assert not desk.signed()
+
+
 async def test_positions_that_differ_now_keep_it_reduce_only(desk: Desk) -> None:
     identity = desk.take_over()
     desk.differ = ("post_start_mismatch:BTCUSDT",)
@@ -584,11 +595,17 @@ async def test_the_daemon_serves_the_commands(desk: Desk, monkeypatch) -> None:
 
     server = await start(SimpleNamespace(differences=desk.takeover_differences))
     try:
+        desk.differ = ("position_protection_unconfirmed",)
+        with pytest.raises(ControlRefused) as missing:
+            await ask("release_reduce_only", **named)
+        assert missing.value.code == "position_protection_unconfirmed"
+        assert desk.in_force() == desk.node.identity == UUID(named["takeover_id"])
+        desk.differ = ()
         assert (await ask("release_reduce_only", **named))["changed"] is True
-        assert desk.compared == 1
+        assert desk.compared == 2
         monkeypatch.setattr(_daemon, "takes_a_position_over", lambda _spec, _mode: False)
         again = await ask("release_reduce_only", **named)
-        assert (again["changed"], desk.compared) == (False, 1)
+        assert (again["changed"], desk.compared) == (False, 2)
     finally:
         await _daemon._close_local_control(server)
     with pytest.raises(ControlUnavailable):

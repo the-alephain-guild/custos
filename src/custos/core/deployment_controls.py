@@ -172,6 +172,7 @@ class DeploymentControls:
             if running.verified.command.generation != wanted["generation"]:
                 raise ControlRefused("generation_not_current", "another generation is running")
             differences = await self._differences(running)
+            _require_protection(differences)
             if differences:
                 raise ControlRefused(
                     "positions_differ",
@@ -294,6 +295,7 @@ class DeploymentControls:
                         "deployment_busy", "a deployment is being started, stopped or taken over"
                     )
                 differences = await self._differences(running)
+            _require_protection(differences)
             if differences:
                 raise ControlRefused(
                     "positions_differ",
@@ -356,6 +358,14 @@ class DeploymentControls:
                 "reason": reason,
             },
             correlation_id=authority.deployment_instance_id,
+        )
+
+
+def _require_protection(differences: tuple[str, ...]) -> None:
+    if "position_protection_unconfirmed" in differences:
+        raise ControlRefused(
+            "position_protection_unconfirmed",
+            "The runner could not confirm stop coverage for the whole position. Check the open stops at the venue before retrying.",
         )
 
 

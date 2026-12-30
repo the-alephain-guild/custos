@@ -21,7 +21,7 @@ import io
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, DecimalException, Inexact, InvalidOperation, localcontext
 from typing import Any, Generic, Protocol, TypeVar
 
 from custos.core.opening_inventory_contract import BINANCE_ACCOUNT_UID_MAX
@@ -52,6 +52,7 @@ from custos.engines.nautilus.binance_takeover import (
     VenueFill,
     VenueOpenOrder,
     VenuePosition,
+    VenueStop,
     VenueTrade,
 )
 from custos.engines.nautilus.ledger_http import VenueLedgerError
@@ -387,13 +388,70 @@ def _held(rows: Iterable[Row]) -> tuple[VenuePosition, ...]:
     )
 
 
+def _working_stop(row: Row, *, conditional: bool) -> VenueStop | None:
+    """Do not count a target, a triggered order or an unproven quantity as cover."""
+    try:
+        with localcontext() as context:
+            context.traps[Inexact] = True
+            return _stop_terms(row, conditional=conditional)
+    except (BinanceUnavailable, DecimalException):
+        # Keep the identity for reconciliation in reduce-only. Unclear stop
+        # terms cannot count towards the coverage needed to resume.
+        return None
+
+
+def _stop_terms(row: Row, *, conditional: bool) -> VenueStop | None:
+    kind = row.get("orderType" if conditional else "type")
+    if kind not in ("STOP", "STOP_MARKET", "TRAILING_STOP_MARKET"):
+        return None
+    if row.get("positionSide") != "BOTH":
+        return None
+    if conditional:
+        if row.get("algoStatus") != "NEW" or _placed(row) is not None:
+            return None
+    elif row.get("status") not in ("NEW", "PARTIALLY_FILLED"):
+        return None
+    close_all = row.get("closePosition") is True
+    remaining = None
+    if not close_all:
+        remaining = _positive(row, "quantity" if conditional else "origQty")
+        if not conditional:
+            filled = _amount(row, "executedQty")
+            if filled < 0 or filled >= remaining:
+                return None
+            remaining -= filled
+    trigger = (
+        None
+        if kind == "TRAILING_STOP_MARKET"
+        else _positive(row, "triggerPrice" if conditional else "stopPrice")
+    )
+    return VenueStop(
+        order_id=_integer(row, "algoId" if conditional else "orderId"),
+        side=_side(row),
+        order_type="STOP_LIMIT" if kind == "STOP" else str(kind),
+        reduce_only=close_all or _flag(row, "reduceOnly"),
+        remaining=remaining,
+        trigger=trigger,
+    )
+
+
 def _working_ids(requests: _Requests) -> tuple[VenueOpenOrder, ...]:
     # Asked without a symbol, both answer for the whole account and have no pages.
     found = [
-        VenueOpenOrder(_text(row, "clientOrderId"), _text(row, "symbol"), False)
+        VenueOpenOrder(
+            _text(row, "clientOrderId"),
+            _text(row, "symbol"),
+            False,
+            _working_stop(row, conditional=False),
+        )
         for row in _rows(requests.ask("/fapi/v1/openOrders", {}), "open orders")
     ] + [
-        VenueOpenOrder(_text(row, "clientAlgoId"), _text(row, "symbol"), True)
+        VenueOpenOrder(
+            _text(row, "clientAlgoId"),
+            _text(row, "symbol"),
+            True,
+            _working_stop(row, conditional=True),
+        )
         for row in _rows(requests.ask("/fapi/v1/openAlgoOrders", {}), "open conditional orders")
     ]
     return tuple(sorted(found, key=lambda row: (row.symbol, row.venue_id, row.conditional)))

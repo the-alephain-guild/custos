@@ -163,13 +163,22 @@ async def recover_native(
         venue_account_uids=uids,
         position_takeover=takeover,
     )
-    return await supervisor.apply(
+    await supervisor.apply(
         delivery_id="restart",
         verified=verified,
         runtime_spec=spec,
         credential=credential,
         artifact=artifact,
         entry="startup_recovery",
+    )
+    assert takeover is not None
+    differences = await takeover.differences(
+        verified=verified, runtime_spec=spec, credential=credential
+    )
+    assert not differences, differences
+    print(
+        "The venue and the recovered node agree on protection before any request to resume",
+        flush=True,
     )
 
 

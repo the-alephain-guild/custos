@@ -38,7 +38,7 @@ from asyncio import get_running_loop
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, Inexact, InvalidOperation, localcontext
 from functools import partial, wraps
 from typing import Any
 from uuid import uuid4
@@ -636,7 +636,9 @@ class NautilusCachedOrderSemantics:
             and (bool(order.is_reduce_only) or str(order.strategy_id) == str(position.strategy_id))
         )
 
-    def position_is_protected(self, position: Any) -> bool:
+    def position_is_protected(
+        self, position: Any, *, confirmed: Callable[[Any], bool] | None = None
+    ) -> bool:
         """Whether stops that rest at the venue would close all of ``position``.
 
         One the venue has not answered yet is not known to rest there, one whose cancel is
@@ -644,8 +646,12 @@ class NautilusCachedOrderSemantics:
         may rest for less than it says. A stop filled in part counts by what is left of it."""
         covered = Decimal(0)
         for order in self._cache.orders_open(instrument_id=position.instrument_id):
-            if self._protects(order, position) and not self.order_is_pending_update(order):
-                covered += self.resting_quantity(order)
+            if not self._protects(order, position) or self.order_is_pending_update(order):
+                continue
+            if confirmed is None or confirmed(order):
+                with localcontext() as context:
+                    context.traps[Inexact] = True
+                    covered += self.resting_quantity(order)
         return covered >= _decimal(position.quantity, field="open position quantity")
 
     def _reduces_exposure(
