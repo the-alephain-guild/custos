@@ -231,3 +231,24 @@ async def test_changed_signed_entry_blocks_the_stop_before_any_booking(tmp_path,
     await settle(database, "resume")
     closed = await inspect_state(database, flat=True, signed=2, released=True)
     assert closed[:1] == initial
+
+
+@pytest.mark.asyncio
+async def test_one_trade_number_on_both_sides_cannot_be_recovered_as_two_fills(tmp_path):
+    class SharedNumber(Exchange):
+        def _payload(self, path, parameters):
+            rows = super()._payload(path, parameters)
+            if path == "/fapi/v1/userTrades" and parameters["orderId"] == 78:
+                rows[0]["id"] = 1
+            return rows
+
+    database = tmp_path / "state.sqlite3"
+    # Both orders filled before the first reading. The two legs net to zero,
+    # even when the ledger cannot distinguish their trade identities.
+    with pytest.raises(LiveTakeoverRefused, match="backfill_incomplete"):
+        await settle(database, "open", exchange=SharedNumber(stopped=True))
+    outbox, store = _runner_fact_store(database)
+    books = await store.load_takeover_books(INSTANCE_ID)
+    assert not books.booked and not books.lots and not await outbox.pending()
+    assert len(books.orders) == 2 and not any(o.released for o in books.orders)
+    assert store.load_order_reservation_sync(INSTANCE_ID, ENTRY).reserved_notional == 1

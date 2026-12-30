@@ -142,6 +142,18 @@ def test_an_entry_that_filled_after_the_crash_opens_the_position_it_explains():
     assert [item.trade.trade_id for item in decision.missed] == ["1"]
 
 
+@pytest.mark.parametrize("booked", [(), ("7",)])
+def test_two_orders_cannot_claim_the_same_trade_even_when_flat(booked):
+    known = replace(record(orders=(ENTRY, STOP)), lots=())
+    outcomes = {
+        "entry-1": filled("0.010", VenueTrade("7", "buy", D("0.010"))),
+        "stop-1": filled("0.010", VenueTrade("7", "sell", D("0.010"))),
+    }
+    decision = decide(known, account("0", orders=()), outcomes, booked=booked)
+    assert codes(decision) == [("backfill_incomplete", "stop-1")]
+    assert decision.missed == ()
+
+
 def test_a_partly_filled_order_that_still_rests_reports_its_fills():
     known = replace(record(orders=(ENTRY,)), lots=())
     outcome = OrderOutcome("resting", D("0.004"), (VenueTrade("1", "buy", D("0.004")),))

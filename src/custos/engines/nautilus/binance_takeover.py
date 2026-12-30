@@ -262,6 +262,7 @@ def decide_takeover(
         else:
             working[row.venue_id] = row
 
+    trade_ids: set[str] = set()
     missed: list[MissedTrade] = []
     for order in record.orders:
         outcome = outcomes.get(order.venue_id)
@@ -273,6 +274,14 @@ def decide_takeover(
         if (outcome.standing == "resting") != (order.venue_id in working):
             # The venue's own two answers disagree; a later pair will not.
             return TakeoverDecision((), True)
+        # A self-match can give two orders the same trade number. Both the
+        # exposure ledger and the signed fill stream key by trade, so the two
+        # legs cannot be recovered separately, even if the net position agrees.
+        ids = {trade.trade_id for trade in outcome.trades}
+        if not trade_ids.isdisjoint(ids):
+            found.append(Finding("backfill_incomplete", order.venue_id))
+            continue
+        trade_ids.update(ids)
         new = _missed(order, outcome, is_recorded)
         if new is None:
             found.append(Finding("backfill_incomplete", order.venue_id))
