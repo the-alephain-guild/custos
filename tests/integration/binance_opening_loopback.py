@@ -31,7 +31,17 @@ BALANCE = "1000"
 
 @asynccontextmanager
 async def opening_host(
-    home, store, verified, capability, artifact, toolkit, *, registry=None, exchange=None
+    home,
+    store,
+    verified,
+    capability,
+    artifact,
+    toolkit,
+    *,
+    registry=None,
+    exchange=None,
+    policy_resolver=None,
+    expect_flat=True,
 ):
     """Use a real process lease, clock, order gate and signed SQLite outbox."""
     spec = verified.command.to_runtime_spec().model_dump(mode="python")
@@ -73,7 +83,7 @@ async def opening_host(
                 capability_receipt=capability,
                 runtime_toolkit_identity=toolkit,
                 runner_safety_boundary_factory=_build_runner_safety_boundary_factory(
-                    state_store=store, safety_policy_resolver=_Resolver()
+                    state_store=store, safety_policy_resolver=policy_resolver or _Resolver()
                 ),
                 venue_account_uids=uids,
                 platform_process_fence=PlatformExecutionProcessFence(registry, store),
@@ -103,7 +113,7 @@ async def opening_host(
             finally:
                 if host.attached(instance):
                     await host.stop(instance)
-                if exchange is not None:
+                if exchange is not None and expect_flat:
                     assert not exchange.asked("POST", "/fapi/v1/order")
     finally:
         if owns_registry:

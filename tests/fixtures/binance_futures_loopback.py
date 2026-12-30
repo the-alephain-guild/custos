@@ -221,6 +221,7 @@ class BinanceFuturesLoopback:
                 body = await reader.readexactly(int(headers.get("content-length", "0")))
                 url = urlsplit(target)
                 if headers.get("upgrade", "").lower() == "websocket":
+                    self._connected("listenKey" in parse_qs(url.query), writer)
                     await self._stream(reader, writer, headers["sec-websocket-key"])
                     return
                 self.requests.append((method, url.path))
@@ -237,6 +238,12 @@ class BinanceFuturesLoopback:
             pass
         finally:
             writer.close()
+
+    def _connected(self, private: bool, writer: asyncio.StreamWriter) -> None:
+        pass
+
+    def _subscription(self, request: dict[str, Any], writer: asyncio.StreamWriter) -> None:
+        pass
 
     async def _stream(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, key: str
@@ -262,7 +269,9 @@ class BinanceFuturesLoopback:
             if first & 0x0F == 9:
                 writer.write(bytes([0x8A, len(data)]) + data)
             elif first & 0x0F == 1:
-                reply = json.dumps({"result": None, "id": json.loads(data).get("id")}).encode()
+                request = json.loads(data)
+                self._subscription(request, writer)
+                reply = json.dumps({"result": None, "id": request.get("id")}).encode()
                 writer.write(bytes([0x81, len(reply)]) + reply)
             await writer.drain()
 
