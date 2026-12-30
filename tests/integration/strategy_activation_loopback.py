@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+from contextvars import copy_context
 from decimal import Decimal
 from pathlib import Path
 
@@ -71,18 +72,24 @@ async def activate(store, client, verified, home):
 def compare_restart(create, strategy):
     # Recreate the strategy from the same verified wheel. This comparison
     # concerns indicator state only, not recovery of venue accounts or fills.
-    continuous, _ = exercise_strategy(strategy)
-    before, saved = exercise_strategy(create(), end=90)
+    continuous, _, account = exercise_strategy(strategy)
+    before, saved, _ = exercise_strategy(create(), end=90)
     assert saved and all(isinstance(v, bytes) for v in saved.values())
-    after, _ = exercise_strategy(create(), start=90, snapshot=saved)
+    after, _, _ = exercise_strategy(create(), start=90, snapshot=saved)
     assert len(after) == 90, len(after)
     assert len(continuous) == 167
     assert {point["direction"] for point in continuous} == {-1, 1}
     assert before + after == continuous
     print("SuperTrend resumed with identical indicator history", len(after), flush=True)
 
+    resumed, _, recovered = copy_context().run(exercise_strategy, create(), replace=create)
+    assert resumed == continuous
+    assert recovered == account
+    print("Same-account replay matched all orders and balances", recovered[:4], flush=True)
+    copy_context().run(exercise_strategy, create(), end=91, replace=create, gap=True)
 
-def exercise_strategy(strategy, start=0, end=180, snapshot=None):
+
+def exercise_strategy(strategy, start=0, end=180, snapshot=None, *, replace=None, gap=False):
     """A finite, in-memory venue receives generated prices only. Never emit
     a live started event for this separate engine exercise."""
     from nautilus_trader.backtest import BacktestEngine
@@ -101,6 +108,13 @@ def exercise_strategy(strategy, start=0, end=180, snapshot=None):
     )
     from nautilus_trader.testkit.providers import TestInstrumentProvider
 
+    from tests.integration.strategy_account_restart import (
+        assert_flat,
+        controller_config,
+        final_account,
+        replace_strategy,
+    )
+
     strategy.declare_run_environment("backtest", use_reduce_only=True)
     pair = "BTC-USDT"
     assert list(strategy.config.trading.pairs) == [pair]
@@ -111,7 +125,11 @@ def exercise_strategy(strategy, start=0, end=180, snapshot=None):
     size = instrument.make_qty(1_000)
     usdt = Currency.from_str("USDT")
     engine = BacktestEngine(
-        BacktestEngineConfig(logging=LoggerConfig(bypass_logging=True), run_analysis=False)
+        BacktestEngineConfig(
+            controller=controller_config() if replace else None,
+            logging=LoggerConfig(bypass_logging=True),
+            run_analysis=False,
+        )
     )
     try:
         engine.add_venue(
@@ -126,10 +144,15 @@ def exercise_strategy(strategy, start=0, end=180, snapshot=None):
         if snapshot is not None:
             strategy.on_load(snapshot)
         data = []
+        boundary = None
         for i in range(start, end):
+            if i == 90:
+                boundary = len(data)
             ts = 1735689600000000000 + (i + 1) * 60_000_000_000
             middle = Decimal(60000 + min(i, 180 - i) * 10)
             o, h, low, c = (instrument.make_price(middle + n) for n in (0, 8, -8, 2))
+            if gap and i == 90:
+                o = low = instrument.make_price(58900)
             for j, price in enumerate((o, h, low, c)):
                 when = ts - (4 - j) * 1000
                 data.append(QuoteTick(instrument.id, price, price, size, size, when, when))
@@ -145,10 +168,20 @@ def exercise_strategy(strategy, start=0, end=180, snapshot=None):
                     )
                 )
             data.append(Bar(bar_type, o, h, low, c, size, ts, ts))
+        prefix = []
+        if replace:
+            # Split after 90 complete bars, before the reversal.
+            assert boundary is not None
+            engine.add_data(data[:boundary])
+            engine.run(streaming=True)
+            assert strategy.is_running()
+            prefix = list(strategy.get_indicator_history()["supertrend"]["points"])
+            strategy = replace_strategy(engine, strategy, replace, data[boundary], gap=gap)
+            data = data[boundary + 1 :]
         engine.add_data(data)
         engine.run(streaming=True)
         assert strategy.is_running() and strategy.supertrend.initialized
-        observations = list(strategy.get_indicator_history()["supertrend"]["points"])
+        observations = prefix + list(strategy.get_indicator_history()["supertrend"]["points"])
         # The whole strategy starts reporting on bar 14, after the shared
         # indicators have warmed up. A restored instance must not warm up again.
         expected = [1735689600 + n * 60 for n in range(max(start + 1, 14), end + 1)]
@@ -166,7 +199,14 @@ def exercise_strategy(strategy, start=0, end=180, snapshot=None):
             len(engine.cache.positions_open()),
             flush=True,
         )
+        if gap:
+            assert_flat(engine, strategy)
+        account = final_account(engine) if start == 0 and end == 180 else None
+        if account:
+            strategy.prepare_shutdown("preserve")
         engine.end()
+        if account:
+            assert final_account(engine) == account
         assert not strategy.is_running()
         print(
             "Replay ended with simulated open positions",
@@ -175,6 +215,6 @@ def exercise_strategy(strategy, start=0, end=180, snapshot=None):
             len(engine.cache.orders_open()),
             flush=True,
         )
-        return observations, saved
+        return observations, saved, account
     finally:
         engine.dispose()
