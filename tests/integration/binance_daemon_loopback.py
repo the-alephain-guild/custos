@@ -177,7 +177,9 @@ def _bind_fixtures(home, registry, market, patch, observed, recover):
     ):
         content = (root / "layers" / name).read_bytes()
         dest = home / "blobs" / "sha256" / hashlib.sha256(content).hexdigest()
-        if not dest.exists():
+        if recover:
+            assert dest.read_bytes() == content
+        elif not dest.exists():
             dest.write_bytes(content)
 
     def release(*, args, state_store, material_authority):
@@ -191,12 +193,14 @@ def _bind_fixtures(home, registry, market, patch, observed, recover):
             workflow_identity=workflow,
         )
 
-    # The process registry and toolkit identity normally live at fixed image paths.
-    patch.setattr(
-        PlatformProcessRegistry,
-        "open_machine_authority",
-        staticmethod(lambda: PlatformProcessRegistry.open_registered(registry.binding)),
-    )
+    # Host-only tests supply a temporary authority. A provisioned container
+    # must open the administrator's binding itself, including after a crash.
+    if registry is not None:
+        patch.setattr(
+            PlatformProcessRegistry,
+            "open_machine_authority",
+            staticmethod(lambda: PlatformProcessRegistry.open_registered(registry.binding)),
+        )
     read = toolkit_identity._read_identity_file
 
     def mounted_identity(path):
@@ -224,10 +228,11 @@ def _bind_fixtures(home, registry, market, patch, observed, recover):
 
     def build(*args, **options):
         store = options["state_store"]
-        if recover:
-            registry.require_registered_store(store)
-        else:
-            registry.register_store(store)
+        if registry is not None:
+            if recover:
+                registry.require_registered_store(store)
+            else:
+                registry.register_store(store)
         host = real_build(*args, **options)
         observed.update(store=store, host=host)
         return host
@@ -342,6 +347,22 @@ async def exercise_daemon(data, home, machine, profile, registry, market, recove
         assert worker.result() == 0 and not args.ready_file.exists()
 
 
+def _check_installed_store(home: Path, recover: bool) -> None:
+    from custos.core.runner_fact import RunnerFactOutbox
+
+    assert home == Path("/home/custos/.arx")
+    database = home / "state" / "runner-fact-outbox.db"
+    if not recover:
+        # Prepare the empty transport database that precedes signed subscription.
+        assert not database.exists()
+        RunnerFactOutbox(database)
+        subprocess.run(["arx-runner", "platform-storage", "register"], check=True, timeout=20)
+    assert database.is_file()
+    check = subprocess.check_output(["arx-runner", "platform-storage", "check"], timeout=20)
+    assert json.loads(check) == {"registered": True}
+    print("Platform CLI verified registered storage", recover, flush=True)
+
+
 def exercise_start(data, home, machine, profile, registry, market, recover) -> int:
     """Enter through the production CLI. Only the test peers and observer are supplied."""
     from custos.cli.subcommands import main
@@ -364,6 +385,8 @@ def exercise_start(data, home, machine, profile, registry, market, recover) -> i
             recover,
             linux_cli=True,
         )
+        if registry is None:
+            _check_installed_store(home, recover)
         for name, value in json.loads((home / "mount.json").read_text()).items():
             patch.setenv(name, value)
         _bind_fixtures(home, registry, market, patch, observed, recover)
