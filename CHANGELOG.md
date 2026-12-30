@@ -13,6 +13,12 @@ protocol — is published at
 
 ## [Unreleased]
 
+- A Binance USD-M node with a tracked USDT wallet records the net transfer
+  of a closed period in the same signed outbox transaction as the ledger.
+  The platform uses the observed margin equity to adjust its drawdown peak.
+  When the transfer has no verified basis the node reports it without a ratio.
+  This does not reset a tripped breaker or alter the strategy's own risk limits.
+
 - A single-mode production node can select transport only or signed command
   consumption with `--deployment-subscription`. Existing invocations keep their behavior.
 

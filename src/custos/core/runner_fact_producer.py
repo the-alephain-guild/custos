@@ -27,6 +27,7 @@ from custos.core.opening_observation import (
     OpeningObservationBundle,
     RiskSampleUnavailable,
 )
+from custos.core.period_transfer import period_transfer
 from custos.core.runner_command_intake import CrucibleRunnerCommandAuthenticator
 from custos.core.runner_fact import (
     RunnerFactAuthority,
@@ -675,6 +676,7 @@ class RunnerFactEventBridge:
             protective = reducing and any(
                 marker in order_type for marker in ("STOP", "TAKE_PROFIT", "TRAILING")
             )
+            direction: Literal["flat", "long", "short"]
             if reducing:
                 direction = "flat"
             elif side == "buy":
@@ -1627,6 +1629,8 @@ class RunnerFactProductionLoop:
             if observation_token is None or current_token != observation_token:
                 return False
             if observation_token.source_kind == "platform":
+                if observation_token.command_fingerprint is None:
+                    raise RunnerFactObservationRetired("platform observation lost its command")
                 if bundle is not None and bundle.trading_gate == "released":
                     owner = await self._host.runner_fact_opening_observation_owner(
                         authority, observation_token
@@ -1779,7 +1783,7 @@ class RunnerFactProductionLoop:
     async def _close_due_period(self, deployment: RunnerFactDeployment, now: datetime) -> None:
         key = deployment.authority.stream_key
         instance = deployment.deployment_instance_id
-        generation = getattr(deployment.authority, "generation", None)
+        generation = deployment.authority.generation
         if key not in self._period_starts:
             reported = None
             if self._progress is not None:
@@ -1935,8 +1939,9 @@ class RunnerFactProductionLoop:
                 coverage_from or started_at,
                 closed_at,
             )
-            owned = evidence if isinstance(evidence, OwnedOkxLedgerEvidence) else None
-            if owned is not None:
+            owned = None
+            if isinstance(evidence, OwnedOkxLedgerEvidence):
+                owned = evidence
                 owned.owner.assert_current()
                 evidence = owned.evidence
             waits = evidence.cash_flows_may_settle and wait_for_late_rows
@@ -1990,6 +1995,7 @@ class RunnerFactProductionLoop:
                         "required valuation checkpoint evidence is missing"
                     )
                 checkpoint_inventory = None
+                checkpoint_positions: list[dict[str, Any]] = []
                 if evidence.cash_inventory is not None:
                     internal_equity, inventory = await self._host.runner_fact_cash_snapshot(
                         deployment.deployment_instance_id, deployment.currency
@@ -2021,7 +2027,6 @@ class RunnerFactProductionLoop:
                                 "common_mark_price": venue_asset["mark_price"],
                             }
                         )
-                    checkpoint_positions = []
                 else:
                     (
                         internal_equity,
@@ -2041,7 +2046,6 @@ class RunnerFactProductionLoop:
                         raise RunnerFactContractError(
                             "valuation checkpoint positions must have unique instruments"
                         )
-                    checkpoint_positions: list[dict[str, Any]] = []
                     for instrument in sorted(
                         set(internal_by_instrument) | set(venue_by_instrument)
                     ):
@@ -2097,6 +2101,11 @@ class RunnerFactProductionLoop:
                         ),
                     ),
                 )
+            # One write commits the transfer report, ledger, and restart cursor.
+            if self._progress is not None:
+                transfer = period_transfer(deployment, evidence, started_at, closed_at, snapshot_id)
+                if transfer is not None:
+                    batches.append((transfer,))
             batches.append(
                 (
                     reconciliation_period_closed(
