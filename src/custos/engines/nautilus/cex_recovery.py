@@ -7,7 +7,7 @@ import json
 import os
 import re
 import sqlite3
-from collections.abc import Awaitable, Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
@@ -40,6 +40,8 @@ _DECIMAL = re.compile(r"-?[0-9]{1,80}(?:\.[0-9]{1,80})?(?:[Ee][+-]?[0-9]{1,3})?"
 _NAMESPACE = UUID("0a73b3a4-49b6-4bda-a701-16bcc61088a0")
 _COMPLETE_SECTIONS = ("balances_complete", "positions_complete", "fills_complete", "fees_complete")
 _MAX_RECOVERY_LOOKBACK = timedelta(days=89)
+# The venue can post a bill after the interval it belongs to was read.
+_FUNDING_REREAD = timedelta(days=1)
 
 
 class CexRecoveryError(RuntimeStorageUnavailable):
@@ -153,6 +155,30 @@ class CexRecoveryStatus:
     venue_reported_cash_flows_complete: bool
     pending_orders: int
     wallet_movement_count: int | None = None
+    funding_covered_through: datetime | None = None
+    funding_movement_count: int | None = None
+
+
+@dataclass(frozen=True)
+class CexFundingWindow:
+    """Raw funding-wallet changes; neither classified nor proof of complete cash flows."""
+
+    source_profile: str
+    custody_scope: str
+    content_digest: str
+    movements: tuple[Mapping[str, Any], ...]
+
+
+class CexFundingSource(CexRecoverySource, Protocol):
+    async def collect_recovery_funding(
+        self, start: datetime, end: datetime
+    ) -> CexFundingWindow: ...
+
+
+@dataclass(frozen=True)
+class CexFundingCoverage:
+    origin: datetime
+    covered_through: datetime | None
 
 
 @dataclass(frozen=True)
@@ -468,39 +494,73 @@ class CexRecoveryStore:
                 wallet_movement_count=None if wallet is None else wallet["movement_count"],
             )
 
+    def funding_coverage(self) -> CexFundingCoverage:
+        with self._transaction() as (connection, row):
+            return _funding_coverage(connection, row)
+
+    def _commit_funding(
+        self,
+        coverage: CexFundingCoverage,
+        reread_from: datetime,
+        through: datetime,
+        window: CexFundingWindow,
+    ) -> int:
+        if not _HEX_DIGEST.fullmatch(window.content_digest):
+            raise CexRecoveryError("CEX funding window has no content digest")
+        movements = _wallet_movements(window.movements, "funding", reread_from, through)
+        stamp = normalize_utc_timestamp(through)
+        with self._transaction(write=True) as (connection, row):
+            if _funding_coverage(connection, row) != coverage:
+                raise CexRecoveryError("CEX funding observations were superseded")
+            before = _count(connection, "cex_funding_movement")
+            for movement in movements:
+                _append(
+                    connection,
+                    row,
+                    "cex_funding_movement",
+                    movement["venue_id"],
+                    movement,
+                    movement["occurred_at"],
+                )
+            _append(
+                connection,
+                row,
+                "cex_funding_boundary",
+                stamp,
+                {
+                    "coverage_from": normalize_utc_timestamp(
+                        coverage.covered_through or coverage.origin
+                    ),
+                    "reread_from": normalize_utc_timestamp(reread_from),
+                    "covered_through": stamp,
+                    "source_profile": _identity_token(window.source_profile),
+                    "custody_scope": _identity_token(window.custody_scope),
+                    "content_digest": window.content_digest,
+                    "movement_count": len(movements),
+                },
+                stamp,
+            )
+            connection.execute("UPDATE cex_recovery SET revision=revision+1 WHERE singleton=1")
+            return _count(connection, "cex_funding_movement") - before
+
     def _append_wallet_window(self, connection, row, attempt, cutoff, evidence):
         window = evidence.wallet_ledger
         expected = "trading" if self.scope.connector == "okx_perpetual" else "usdm_futures"
         if window.wallet_type != expected:
             raise CexRecoveryError("CEX wallet ledger differs from the recovery scope")
-        start = utc_timestamp_key(normalize_utc_timestamp(attempt.start))
-        end = utc_timestamp_key(normalize_utc_timestamp(cutoff))
-        unique = {}
-        for value in window.movements:
-            at = normalize_utc_timestamp(value["occurred_at"])
-            if not start <= utc_timestamp_key(at) < end:
-                raise CexRecoveryError("CEX wallet movement escaped the recovery interval")
-            movement = {
-                key: _identity_token(value[key]) for key in ("venue_id", "venue_kind", "currency")
-            }
-            movement.update(
-                wallet_type=expected,
-                occurred_at=at,
-                amount_delta=_decimal_text(value["amount_delta"]),
-            )
-            identity = movement["venue_id"]
-            if identity in unique and unique[identity] != movement:
-                raise CexRecoveryError("CEX wallet movement has conflicting facts")
-            unique[identity] = movement
-        for identity, movement in sorted(
-            unique.items(), key=lambda item: (item[1]["occurred_at"], item[0])
-        ):
+        movements = _wallet_movements(window.movements, expected, attempt.start, cutoff)
+        for movement in movements:
             _append(
-                connection, row, "cex_wallet_movement", identity, movement, movement["occurred_at"]
+                connection,
+                row,
+                "cex_wallet_movement",
+                movement["venue_id"],
+                movement,
+                movement["occurred_at"],
             )
         return {
             "wallet_type": expected,
-            "movement_count": len(unique),
+            "movement_count": len(movements),
             "watermark": _identity_token(window.watermark),
         }
 
@@ -517,6 +577,53 @@ def _status(
         bool(row["cash_complete"]) and pending == 0,
         pending,
         wallet_movement_count,
+    )
+
+
+def _wallet_movements(
+    values: Iterable[Mapping[str, Any]], wallet_type: str, start: datetime, end: datetime
+) -> list[dict[str, str]]:
+    first = utc_timestamp_key(normalize_utc_timestamp(start))
+    last = utc_timestamp_key(normalize_utc_timestamp(end))
+    unique: dict[str, dict[str, str]] = {}
+    for value in values:
+        at = normalize_utc_timestamp(value["occurred_at"])
+        if not first <= utc_timestamp_key(at) < last:
+            raise CexRecoveryError("CEX wallet movement escaped the recovery interval")
+        movement = {
+            key: _identity_token(value[key]) for key in ("venue_id", "venue_kind", "currency")
+        }
+        movement.update(
+            wallet_type=wallet_type,
+            occurred_at=at,
+            amount_delta=_decimal_text(value["amount_delta"]),
+        )
+        if unique.setdefault(movement["venue_id"], movement) != movement:
+            raise CexRecoveryError("CEX wallet movement has conflicting facts")
+    return sorted(unique.values(), key=lambda item: (item["occurred_at"], item["venue_id"]))
+
+
+def _count(connection: sqlite3.Connection, kind: str) -> int:
+    return connection.execute(
+        "SELECT COUNT(*) FROM execution_event WHERE kind=?", (kind,)
+    ).fetchone()[0]
+
+
+def _funding_coverage(connection: sqlite3.Connection, row: sqlite3.Row) -> CexFundingCoverage:
+    first = connection.execute(
+        "SELECT payload FROM execution_event WHERE kind='cex_recovery_boundary' "
+        "ORDER BY sequence LIMIT 1"
+    ).fetchone()
+    latest = connection.execute(
+        "SELECT payload FROM execution_event WHERE kind='cex_funding_boundary' "
+        "ORDER BY sequence DESC LIMIT 1"
+    ).fetchone()
+    origin = row["covered_through"] if first is None else json.loads(first[0])["coverage_from"]
+    return CexFundingCoverage(
+        datetime.fromisoformat(origin),
+        None
+        if latest is None
+        else datetime.fromisoformat(json.loads(latest[0])["covered_through"]),
     )
 
 
@@ -704,3 +811,26 @@ async def reconcile_cex(
     if last.observed_at < evidence.observed_through:
         raise CexRecoveryError("final CEX observation does not cover the ledger read")
     return store._commit(attempt, cutoff, last.observed_at, orders, evidence, fills)
+
+
+async def reconcile_funding(
+    store: CexRecoveryStore, source: CexFundingSource, *, through: datetime
+) -> int:
+    """Extend the funding wallet's own coverage and return the newly recorded changes.
+
+    A read failure leaves the earlier coverage in place, so the next read starts there.
+    """
+    scope = store.scope
+    if (source.recovery_connector, source.recovery_mode, source.recovery_credential) != (
+        scope.connector,
+        scope.mode,
+        scope.credential_digest,
+    ):
+        raise CexRecoveryError("CEX funding reader differs from the registered scope")
+    coverage = store.funding_coverage()
+    covered = coverage.covered_through or coverage.origin
+    if through <= covered:
+        return 0
+    reread_from = max(coverage.origin, covered - _FUNDING_REREAD)
+    window = await source.collect_recovery_funding(reread_from, through)
+    return store._commit_funding(coverage, reread_from, through, window)

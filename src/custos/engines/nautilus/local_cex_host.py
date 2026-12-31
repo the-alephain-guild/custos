@@ -10,7 +10,7 @@ import os
 import stat
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -19,16 +19,22 @@ from uuid import UUID, uuid4
 
 from custos.core.execution_history import ExecutionHistoryRun
 from custos.core.local_runtime_state import RuntimeStoreIdentity
+from custos.core.log import get_logger
 from custos.core.runner_fact_producer import VenueLedgerEvidence
 from custos.engines.nautilus.cex_recovery import (
+    CexFundingSource,
     CexRecoveryError,
     CexRecoveryScope,
     CexRecoverySource,
     CexRecoveryStatus,
     CexRecoveryStore,
     reconcile_cex,
+    reconcile_funding,
 )
+from custos.engines.nautilus.ledger_http import VenueLedgerError
 from custos.local.cex_vault import validate_cex_alias
+
+_log = get_logger("custos.nautilus_host.local_cex")
 
 
 class DemoRecoverySource(CexRecoverySource, Protocol):
@@ -140,6 +146,21 @@ def _write_pin(
             temporary.unlink(missing_ok=True)
 
 
+async def _with_funding_wallet(
+    store: CexRecoveryStore, source: CexFundingSource, status: CexRecoveryStatus
+) -> CexRecoveryStatus:
+    recorded = None
+    try:
+        recorded = await reconcile_funding(store, source, through=status.covered_through)
+    except (OSError, VenueLedgerError) as error:
+        _log.warning("cex_funding_wallet_unread", reason=type(error).__name__)
+    return replace(
+        status,
+        funding_covered_through=store.funding_coverage().covered_through,
+        funding_movement_count=recorded,
+    )
+
+
 async def run_local_cex_observer(
     root: Path,
     credential_alias: str,
@@ -203,6 +224,9 @@ async def run_local_cex_observer(
                     wallet_reader=source.collect_recovery,
                 )
                 _write_pin(pin, store.identity(), lock)
+                if scope.connector == "okx_perpetual":
+                    status = await _with_funding_wallet(store, source, status)
+                    _write_pin(pin, store.identity(), lock)
             except (OSError, ValueError, RuntimeError):
                 if stop is None:
                     raise
