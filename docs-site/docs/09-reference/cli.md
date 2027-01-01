@@ -100,9 +100,11 @@ order can fill before cancellation. Keep protective stops in place.
 
 If `control show` lists `reduce_only` in `new_exposure_refused_by` but the
 `reduce_only` record is null, the process is blocking new exposure without a
-confirmed durable record. Check storage and signing. Once they work, request
-reduce-only again and verify the record before restarting. A new hold during
-an account check interrupts the pending release. Review the current state again.
+confirmed durable record. Check storage and signing. While the original command
+is current, the daemon retries the record every five seconds. This does not
+repeat venue requests. Check the record again before restarting. If another
+command replaced the original, review the new state and request a hold again
+if needed. A new hold during an account check interrupts a pending release.
 
 Before `release-reduce-only`, look at the venue: the position's stop has to be there. Once released, the strategy may add to the position.
 

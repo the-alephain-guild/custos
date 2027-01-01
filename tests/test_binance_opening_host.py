@@ -575,6 +575,130 @@ async def test_a_hold_arriving_while_the_engine_is_being_rebuilt_closes_its_gate
         await host.stop(instance)
 
 
+async def _persist_in_first_process(database, instance):
+    """Use the test runner's desired state and signing fixture in an isolated process."""
+    from contextlib import asynccontextmanager
+    from unittest.mock import patch
+
+    from custos.core.deployment_controls import DeploymentControls
+    from custos.core.runner_fact import RunnerFactOutbox, RunnerStateStore
+    from custos.core.runtime_log_fact import RunnerRuntimeLogEmitter, RuntimeLogRedactor
+    from tests.test_runner_fact_store import RUNNER_ID, _identity
+
+    store = RunnerStateStore(
+        outbox=RunnerFactOutbox(database),
+        identity=_identity(),
+        tenant_id="tenant-a",
+        runner_id=RUNNER_ID,
+        authority_resolver=_runner_authority,
+    )
+    verified = await store.load_durable_desired_command(instance)
+    running = SimpleNamespace(verified=verified)
+    capability = _FactCapabilityReceipt()
+
+    @asynccontextmanager
+    async def holding(key):
+        yield key == instance
+
+    def authority(command):
+        return replace(
+            _runner_authority(command),
+            capability_version_id=capability.capability_version_id,
+            capability_version=capability.capability_version,
+            capability_manifest_digest=MANIFEST_DIGEST,
+            strategy_id=command.command.strategy_id,
+        )
+
+    runtime = SimpleNamespace(
+        holding=holding, running_deployment=lambda key: running if key == instance else None
+    )
+    node = Mock()
+    node.takeover_in_progress.return_value = False
+    node.withdraw_added_exposure.return_value = 0
+    controls = DeploymentControls(
+        runtime=runtime,
+        host=node,
+        store=store,
+        authority_for=authority,
+        compose=RunnerRuntimeLogEmitter(
+            emitter=None,
+            capability=SimpleNamespace(binding_status="validated"),
+            redactor=RuntimeLogRedactor(),
+        ).compose,
+        differences=AsyncMock(return_value=()),
+        restart_refusal=AsyncMock(return_value=None),
+    )
+    with patch.object(
+        store._outbox, "_enqueue_in_transaction", side_effect=sqlite3.OperationalError("disk full")
+    ):
+        with pytest.raises(sqlite3.OperationalError):
+            await controls.enter_reduce_only(
+                {
+                    "deployment_instance_id": str(instance),
+                    "operator": "ops",
+                    "reason": "inspect open orders",
+                }
+            )
+    assert store.load_reduce_only_sync(instance) is None
+    await controls.retry_unrecorded()
+    recorded = store.load_reduce_only_sync(instance)
+    assert recorded is not None and recorded.cause == "operator"
+    node.withdraw_added_exposure.assert_called_once()
+    print(recorded.takeover_id)
+
+
+async def test_retried_hold_blocks_new_exposure_after_the_writer_process_exits(
+    released_account, monkeypatch
+):
+    import sys
+
+    subject = released_account
+    instance = subject.spec["deployment_instance_id"]
+    writer = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-B",
+        "-c",
+        "import asyncio,sys; from pathlib import Path; from uuid import UUID; "
+        "from tests.test_binance_opening_host import _persist_in_first_process; "
+        "asyncio.run(_persist_in_first_process(Path(sys.argv[1]),UUID(sys.argv[2])))",
+        str(subject.path / "runner.sqlite3"),
+        instance,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        output, error = await asyncio.wait_for(writer.communicate(), 30)
+    finally:
+        if writer.returncode is None:
+            writer.kill()
+            await writer.wait()
+    assert writer.returncode == 0, error.decode()[-1500:]
+    identity = UUID(output.decode().strip().splitlines()[-1])
+    assert not subject.runtime.boundaries
+    assert subject.reduce_only().takeover_id == identity
+    await subject.command_release()
+    host = await subject.host()
+    try:
+        assert await subject.cycle(host) == "awaiting_release"
+        assert await subject.cycle(host) == "released"
+        assert host._runner_safety_boundaries[instance].reduce_only == identity
+        assert "reduce_only" in host.new_exposure_refusals(instance)
+        (strategy,) = host._active_nodes[instance].strategies
+        refused = []
+        monkeypatch.setattr(
+            RunnerFactEventBridge,
+            "record_local_refusal",
+            lambda self, **fields: refused.append(fields["reason_code"]),
+        )
+        strategy.submit_order(venue_order("blocked", side="BUY", quantity="0.001"))
+        assert refused == ["custos_runner_reduce_only"]
+        assert strategy.submitted == []
+        strategy.submit_order(venue_order("exit", reduce_only=True, quantity="0.001"))
+        assert len(strategy.submitted) == 1
+    finally:
+        await host.stop(instance)
+
+
 async def test_unrecorded_hold_survives_engine_replacement_before_first_release(
     released_account, monkeypatch
 ):
