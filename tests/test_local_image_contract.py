@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 MAKEFILE = Path(__file__).resolve().parents[1] / "Makefile"
 
@@ -43,3 +46,35 @@ def test_only_the_release_input_build_requires_the_toolkit_identity() -> None:
 
     assert "--build-arg CUSTOS_RELEASE_BUILD=1" in release
     assert "CUSTOS_RELEASE_BUILD" not in source
+
+
+@pytest.mark.parametrize("revision", [None, "", "a" * 40, "b" * 40])
+def test_explicit_release_revision_requires_an_inspectable_matching_image(
+    monkeypatch: pytest.MonkeyPatch, revision: str | None
+) -> None:
+    from tests import test_docker_runtime_contract as contract
+
+    expected = "a" * 40
+    monkeypatch.setattr(contract, "EXPECTED_REVISION", expected)
+    monkeypatch.setattr(contract.shutil, "which", lambda _: "docker")
+    monkeypatch.setattr(
+        contract.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(
+            returncode=int(revision is None), stdout=revision or ""
+        ),
+    )
+    if revision == expected:
+        contract._require_image()
+    else:
+        with pytest.raises(pytest.fail.Exception):
+            contract._require_image()
+
+
+def test_a_required_image_cannot_be_skipped_without_docker(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests import test_docker_runtime_contract as contract
+
+    monkeypatch.setattr(contract, "EXPECTED_REVISION", "a" * 40)
+    monkeypatch.setattr(contract.shutil, "which", lambda _: None)
+    with pytest.raises(pytest.fail.Exception, match="Docker is required"):
+        contract._require_image()

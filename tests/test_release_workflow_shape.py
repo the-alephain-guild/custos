@@ -288,9 +288,27 @@ def test_sigstore_verification_binds_workflow_identity() -> None:
 
 
 def test_published_runtime_probes_every_real_cli_command() -> None:
-    text = _read()
-    for command in _top_level_subcommands():
-        assert re.search(rf"for command in .*\b{re.escape(command)}\b", text)
+    jobs = yaml.load(_read(), Loader=yaml.BaseLoader)["jobs"]
+    for job, name in (
+        ("build-docker", "Gate the exact candidate digest"),
+        ("verify-release", "Verify exact image identity and runtime surface"),
+    ):
+        (step,) = (step for step in jobs[job]["steps"] if step["name"] == name)
+        run = step["run"]
+        (commands,) = re.findall(r"(?m)^ *for command in ([a-z0-9 -]+); do$", run)
+        assert sorted(commands.split()) == _top_level_subcommands(), name
+        assert '"$command" --help' in run
+        assert "platform-storage check --help" in run
+        assert "platform-storage publications --help" in run
+        subprocess.run(["bash", "-n"], input=run, text=True, check=True)
+        (revision_check,) = (
+            line.strip() for line in run.splitlines() if "org.opencontainers.image.revision" in line
+        )
+        assert revision_check.startswith('test "$(docker image inspect ')
+        assert revision_check.endswith(')" = "$GITHUB_SHA"')
+        assert run.index(revision_check) < run.index("for command in")
+        if job == "build-docker":
+            assert step["env"]["CUSTOS_EXPECTED_REVISION"] == "${{ github.sha }}"
 
 
 def test_dockerfile_uses_locked_inputs_and_one_production_state_root() -> None:
