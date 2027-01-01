@@ -18,8 +18,15 @@ jobs:
     # The build command itself is offline and leaves all candidate bytes runner-local.
     runs-on: [self-hosted, linux, x64, custos-release]
     env:
+      CANDIDATE_VERSION: ${{ inputs.candidate_version }}
       SOURCE_DATE_EPOCH: '1704067200'
     steps:
+      - name: Validate the candidate version
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE_VERSION" =~ ^0\.1\.0rc[1-9][0-9]*$ ]]
+
       - name: Check out the exact workflow commit
         uses: actions/checkout@v4
         with:
@@ -37,5 +44,5 @@ jobs:
             --repository-root "$GITHUB_WORKSPACE" \
             --source-commit "${{ github.sha }}" \
             --source-date-epoch "$SOURCE_DATE_EPOCH" \
-            --candidate-version "${{ inputs.candidate_version }}" \
-            --output-root "$RUNNER_TEMP/toolkit-rc-${{ inputs.candidate_version }}"
+            --candidate-version "$CANDIDATE_VERSION" \
+            --output-root "$RUNNER_TEMP/toolkit-rc-$CANDIDATE_VERSION"

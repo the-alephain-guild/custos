@@ -29,16 +29,45 @@ jobs:
     if: github.repository == 'the-alephain-guild/custos' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     env:
+      CANDIDATE_VERSION: ${{ inputs.candidate_version }}
+      SOURCE_COMMIT: ${{ inputs.source_commit }}
+      MANIFEST_DIGEST: ${{ inputs.manifest_digest }}
       CUSTOS_TOOLKIT_OCI_REGISTRY: ghcr.io
       CUSTOS_TOOLKIT_OCI_REPOSITORY: the-alephain-guild/custos-strategy-toolkit
       CUSTOS_TOOLKIT_OCI_USERNAME: ${{ github.actor }}
-      CUSTOS_TOOLKIT_OCI_TOKEN: ${{ github.token }}
     steps:
-      - name: Check out the exact published source commit
+      - name: Validate the candidate version
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE_VERSION" =~ ^0\.1\.0rc[1-9][0-9]*$ ]]
+          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$MANIFEST_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+
+      - name: Check out the protected verifier at dispatch
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source_commit }}
+          ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Bind the published source to protected history
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git cat-file -t "$SOURCE_COMMIT")" = commit
+          git merge-base --is-ancestor "$SOURCE_COMMIT" "$GITHUB_SHA"
+          # Only evidence comes from the release revision. The verifier
+          # and its locked environment always run from the protected checkout.
+          root="$RUNNER_TEMP/published-source"
+          mkdir -p "$root/docs/authority/receipts"
+          for file in strategy-toolkit-extraction-receipt-v1.json \
+                      strategy-toolkit-typing-closure-receipt-v1.json \
+                      custos-strategy-contract-v1-producer-receipt.json; do
+            path="docs/authority/receipts/$file"
+            git cat-file blob "$SOURCE_COMMIT:$path" > "$root/$path"
+          done
 
       - name: Install the pinned uv verification toolchain
         uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
@@ -47,28 +76,28 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
 
-      - name: Validate exact operator inputs and hydrate the locked environment
+      - name: Hydrate the locked verification environment
         shell: bash
         run: |
           set -euo pipefail
-          [[ "${{ inputs.candidate_version }}" =~ ^0\.1\.0rc[1-9][0-9]*$ ]]
-          [[ "${{ inputs.source_commit }}" =~ ^[0-9a-f]{40}$ ]]
-          [[ "${{ inputs.manifest_digest }}" =~ ^sha256:[0-9a-f]{64}$ ]]
-          test "$(git rev-parse HEAD)" = "${{ inputs.source_commit }}"
           uv sync --frozen --extra lts
           uv run --frozen --extra lts sigstore --version
 
       - name: Read by digest and emit a V1 READY candidate
+        env:
+          CUSTOS_TOOLKIT_OCI_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
+          test -n "$CUSTOS_TOOLKIT_OCI_TOKEN"
           output="$RUNNER_TEMP/custos-toolkit-rc-ready-candidate-v1.json"
           uv run --frozen --extra lts python -m scripts.toolkit_rc_promote \
+            --repository-root "$RUNNER_TEMP/published-source" \
             --registry "$CUSTOS_TOOLKIT_OCI_REGISTRY" \
             --repository "$CUSTOS_TOOLKIT_OCI_REPOSITORY" \
-            --manifest-digest "${{ inputs.manifest_digest }}" \
-            --expected-candidate-version "${{ inputs.candidate_version }}" \
-            --expected-source-commit "${{ inputs.source_commit }}" \
+            --manifest-digest "$MANIFEST_DIGEST" \
+            --expected-candidate-version "$CANDIDATE_VERSION" \
+            --expected-source-commit "$SOURCE_COMMIT" \
             --output "$output"
           output_dir="$(dirname "$output")"
           output_name="$(basename "$output")"
@@ -97,4 +126,4 @@ jobs:
           set -euo pipefail
           printf '%s\n' "artifact_id=${{ steps.upload.outputs.artifact-id }}"
           printf '%s\n' "artifact_digest=${{ steps.upload.outputs.artifact-digest }}"
-          printf '%s\n' "manifest_digest=${{ inputs.manifest_digest }}"
+          printf '%s\n' "manifest_digest=$MANIFEST_DIGEST"

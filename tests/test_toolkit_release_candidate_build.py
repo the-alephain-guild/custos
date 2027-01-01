@@ -177,7 +177,7 @@ def test_dedicated_workflow_has_no_publish_or_ready_authority() -> None:
     source = workflow.read_text(encoding="utf-8")
     assert "permissions:\n  contents: read" in source
     assert "python scripts/toolkit_rc_build.py" in source
-    assert "$RUNNER_TEMP/toolkit-rc-${{ inputs.candidate_version }}" in source
+    assert "$RUNNER_TEMP/toolkit-rc-$CANDIDATE_VERSION" in source
     assert "SOURCE_DATE_EPOCH: '1704067200'" in source
     assert "upload-artifact" not in source
     assert "release.yml" not in source
