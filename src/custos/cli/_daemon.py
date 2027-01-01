@@ -95,7 +95,7 @@ from custos.core.order_reservation_boundary import RunnerReservationBoundary
 from custos.core.per_key_vault import PerKeyVault
 from custos.core.platform_process_fence import PlatformProcessRegistry
 from custos.core.platform_process_identity import PlatformFenceError
-from custos.core.readiness import ReadinessFile
+from custos.core.readiness import ReadinessFile, commands_overdue
 from custos.core.runner_command_intake import (
     CommandDeliveryPolicy,
     CommandIntakeCoordinator,
@@ -1451,6 +1451,7 @@ async def _publish_runtime_readiness(
 ) -> None:
     """Refresh one fail-closed operational projection from owner state."""
 
+    unheard = False
     while not stop.is_set():
         environment = await asyncio.to_thread(
             _collect_runtime_environment_metrics,
@@ -1464,16 +1465,24 @@ async def _publish_runtime_readiness(
             mode: client.is_connected and fact_publisher.is_mode_connected(mode)
             for mode, client in clients.items()
         }
+        commands = control.commands() if control is not None else None
         readiness.mark_ready(
             strategy_id=None,
             nats_connected=bool(transport_modes) and all(transport_modes.values()),
             deployment_subscription=control is not None and control.bound,
-            commands=control.commands() if control is not None else None,
+            commands=commands,
             wallet_readings=fact_production.wallet_readings() if fact_production else None,
             transport_modes=transport_modes,
             runtime_metrics=metrics.to_dict(),
             **live_admission.health(),
         )
+        if commands is not None:
+            overdue = commands_overdue({"commands": commands})
+            if overdue and not unheard:
+                _slog.error("runner_commands_unheard", **commands)
+            elif unheard and not overdue:
+                _slog.info("runner_commands_heard_again")
+            unheard = overdue
         try:
             await asyncio.wait_for(stop.wait(), timeout=interval_seconds)
         except TimeoutError:

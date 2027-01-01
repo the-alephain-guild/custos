@@ -617,3 +617,53 @@ async def test_health_rechecks_the_deadline_after_the_last_publication(
         assert _health(args) == 0
         assert json.loads(capsys.readouterr().out)["ready"] is True
     marker.clear()
+
+
+async def test_command_health_reports_loss_and_recovery_once(tmp_path: Path) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from structlog.testing import capture_logs
+
+    from custos.cli._daemon import _publish_runtime_readiness
+    from custos.core.live_admission import not_admitted
+
+    stop = asyncio.Event()
+    overdue = {
+        "unheard_since": "2020-01-01T00:00:00Z",
+        "unhealthy_from": "2020-01-01T00:03:00Z",
+        "reason": "testnet: the broker does not have the consumer",
+    }
+    clear = dict.fromkeys(overdue)
+    grace = {**overdue, "unhealthy_from": "2099-01-01T00:00:00Z"}
+    readings = iter([clear, grace, overdue, overdue, clear, clear, overdue, clear])
+    published = []
+
+    def publish(**fields):
+        published.append(fields["commands"])
+        if len(published) == 8:
+            stop.set()
+
+    with capture_logs() as logs:
+        await _publish_runtime_readiness(
+            stop,
+            readiness=SimpleNamespace(mark_ready=publish),
+            live_admission=not_admitted(),
+            fact_outbox=RunnerFactOutbox(tmp_path / "outbox.sqlite3"),
+            clients={},
+            transport_profiles={},
+            fact_publisher=SimpleNamespace(),
+            control=SimpleNamespace(bound=True, commands=lambda: next(readings)),
+            artifact_cache_dir=tmp_path,
+            artifact_activation_dir=tmp_path,
+            artifact_quarantine_dir=tmp_path,
+            interval_seconds=0.001,
+        )
+    assert published == [clear, grace, overdue, overdue, clear, clear, overdue, clear]
+    changes = [row for row in logs if row["event"].startswith("runner_commands_")]
+    assert [row["event"] for row in changes] == [
+        "runner_commands_unheard",
+        "runner_commands_heard_again",
+    ] * 2
+    assert changes[0]["unheard_since"] == overdue["unheard_since"]
+    assert changes[0]["log_level"] == "error"
