@@ -251,9 +251,31 @@ def test_exact_digest_gate_requires_the_toolkit_identity_on_both_platforms() -> 
     assert step.index("make verify-runtime-existing") < amd64 < arm64_pull < arm64
 
 
+def test_uncertain_tag_lookup_cannot_reach_the_image_push() -> None:
+    steps = yaml.load(_read(), Loader=yaml.BaseLoader)["jobs"]["build-docker"]["steps"]
+    push = next(i for i, step in enumerate(steps) if step.get("id") == "push")
+    check = steps[push - 1]
+    assert check["name"] == "Reject an existing discovery tag"
+    # Both the old inspect command and the registry client can fail before
+    # establishing whether the tag exists. The shell must propagate that failure.
+    result = subprocess.run(
+        ["bash", "-c", "docker() { return 1; }\npython3() { return 2; }\n" + check["run"]],
+        env={"IMAGE_NAME": "ghcr.io/the-alephain-guild/custos", "IMAGE_TAG": "v0.9.0"},
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert set(check) == {"name", "shell", "run", "env"}
+    assert check["env"] == {"REGISTRY_TOKEN": "${{ secrets.GITHUB_TOKEN }}"}
+    assert check["run"].strip() == (
+        "set -euo pipefail\n"
+        'python3 scripts/runtime_candidate_observe.py unused-tag --image "$IMAGE_NAME" --tag "$IMAGE_TAG"'
+    )
+    assert steps[push]["with"]["tags"] == "${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}"
+
+
 def test_discovery_tags_are_immutable_but_never_runtime_authority() -> None:
     text = _read()
-    assert "release tag already exists and cannot be repointed" in text
+    assert "scripts/runtime_candidate_observe.py unused-tag" in text
     assert ":latest" not in text
     assert "imagetools create" not in text
     assert "IMAGE_REF: ${{ env.IMAGE_NAME }}@${{ needs.build-docker.outputs.digest }}" in text

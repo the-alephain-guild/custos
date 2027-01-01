@@ -8,8 +8,10 @@ import io
 import json
 import tarfile
 import urllib.request
+from email.message import Message
 from pathlib import Path
 from typing import IO, Any
+from urllib.error import HTTPError
 
 import pytest
 
@@ -205,3 +207,113 @@ def test_only_a_reference_by_digest_is_read(
     assert subject.main([*arguments, "--output", str(tmp_path / "out.json")]) == 2
     assert "expected a reference by digest" in capsys.readouterr().err
     assert not (tmp_path / "out.json").exists()
+
+
+IMAGE_NAME = "ghcr.io/the-alephain-guild/custos"
+TAG_CHECK = ["unused-tag", "--image", IMAGE_NAME, "--tag", "v0.9.0"]
+MISSING = b'{"errors":[{"code":"MANIFEST_UNKNOWN","message":"manifest unknown"}]}'
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "redirected", "expected"),
+    [
+        (404, MISSING, False, 0),
+        (200, b"{}", False, 2),
+        (401, MISSING, False, 2),
+        (403, MISSING, False, 2),
+        (429, MISSING, False, 2),
+        (503, MISSING, False, 2),
+        (404, MISSING, True, 2),
+        (404, b"", False, 2),
+        (404, b"<html>not found</html>", False, 2),
+        (404, b'{"errors":[{"code":"NAME_UNKNOWN"}]}', False, 2),
+        (404, b'{"errors":[{"code":"DENIED"},{"code":"MANIFEST_UNKNOWN"}]}', False, 2),
+        (404, b'{"errors":[{"code":"DENIED","code":"MANIFEST_UNKNOWN"}]}', False, 2),
+        (404, MISSING + b" " * 65536, False, 2),
+        (0, b"", False, 2),
+    ],
+)
+def test_release_tag_requires_an_explicit_missing_manifest(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    status: int,
+    body: bytes,
+    redirected: bool,
+    expected: int,
+) -> None:
+    calls = []
+
+    def answer(opener: object, req: urllib.request.Request, timeout: int) -> io.BytesIO:
+        calls.append(req.full_url)
+        assert req.get_method() == "GET"
+        if len(calls) == 1:
+            assert req.full_url.startswith("https://ghcr.io/token?")
+            assert (req.get_header("Authorization") or "").startswith("Basic ")
+            return io.BytesIO(b'{"token":"test-bearer"}')
+        assert req.full_url == "https://ghcr.io/v2/the-alephain-guild/custos/manifests/v0.9.0"
+        assert req.get_header("Authorization") == "Bearer test-bearer"
+        for media in [subject.MANIFEST, subject.INDEX, "manifest.list.v2+json", "manifest.v2+json"]:
+            assert media in (req.get_header("Accept") or "")
+        if not status:
+            raise TimeoutError("registry timeout")
+        if status == 200:
+            return io.BytesIO(body)
+        url = "https://example.invalid/other" if redirected else req.full_url
+        raise HTTPError(url, status, "lookup error", Message(), io.BytesIO(body))
+
+    monkeypatch.setenv("REGISTRY_TOKEN", "fixture-credential")
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", answer)
+    assert subject.main(TAG_CHECK) == expected
+    assert len(calls) == 2
+    output = capsys.readouterr()
+    assert "fixture-credential" not in str(output) and "test-bearer" not in str(output)
+    if status == 200:
+        assert "release tag already exists and cannot be repointed" in output.err
+
+
+@pytest.mark.parametrize(
+    ("image", "tag", "credential"),
+    [
+        ("ghcr.io/other/custos", "v0.9.0", "fixture"),
+        ("example.invalid/the-alephain-guild/custos", "v0.9.0", "fixture"),
+        (IMAGE_NAME, "v0.9.0/other", "fixture"),
+        (IMAGE_NAME, "v0.9.0", ""),
+    ],
+)
+def test_invalid_tag_inputs_never_contact_a_registry(
+    monkeypatch: pytest.MonkeyPatch, image: str, tag: str, credential: str
+) -> None:
+    monkeypatch.setenv("REGISTRY_TOKEN", credential)
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_: pytest.fail("unexpected HTTP"))
+    assert subject.main(["unused-tag", "--image", image, "--tag", tag]) == 2
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"token":null}',
+        b'{"token":" "}',
+        b'{"token":"first","token":"second"}',
+        b'{"token":"ok"}' + b" " * subject.MAX_DOCUMENT,
+    ],
+    ids=["null", "empty", "duplicate", "oversized"],
+)
+def test_invalid_token_response_stops_before_tag_lookup(
+    monkeypatch: pytest.MonkeyPatch, body: bytes
+) -> None:
+    def answer(opener: object, req: urllib.request.Request, timeout: int) -> io.BytesIO:
+        assert req.full_url.startswith("https://ghcr.io/token?")
+        return io.BytesIO(body)
+
+    monkeypatch.setenv("REGISTRY_TOKEN", "fixture-credential")
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", answer)
+    assert subject.main(TAG_CHECK) == 2
+
+
+def test_release_lookup_refuses_redirects_before_forwarding_credentials() -> None:
+    handler = subject._KeepTokenHome(allow_redirects=False)
+    request = urllib.request.Request(
+        "https://ghcr.invalid/token", headers={"Authorization": "Basic fixture"}
+    )
+    with pytest.raises(subject.ObservationRefused, match="redirect"):
+        handler.redirect_request(request, None, 307, "", {}, "https://ghcr.invalid:8080/other")

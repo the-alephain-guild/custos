@@ -4,7 +4,8 @@
 `image` downloads the index, every platform's manifest, config and layers, and hashes
 the bytes that arrived. Nothing reported here comes from an argument: a value either
 matches what was hashed or the command refuses. `fixtures` stores an OCI artifact in a
-layout directory the same way.
+layout directory the same way. `unused-tag` checks the release name before a push.
+It never resolves a runtime identity from a tag.
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ LAYER = "application/vnd.oci.image.layer.v1.tar+gzip"
 PLATFORMS = ("linux/amd64", "linux/arm64")
 REVISION_LABEL = "org.opencontainers.image.revision"
 REVISION_FILE = "usr/local/share/custos/source-revision"
+MAX_REGISTRY_ERROR = 64 * 1024
 MAX_DOCUMENT = 4 * 1024 * 1024
 MAX_LAYER = 4 * 1024 * 1024 * 1024
 CHUNK = 1024 * 1024
@@ -52,10 +54,21 @@ def _require(condition: object, message: str) -> None:
         raise ObservationRefused(message)
 
 
+def _unique_fields(fields: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(fields)
+    _require(len(result) == len(fields), "ambiguous registry answer")
+    return result
+
+
 class _KeepTokenHome(urllib.request.HTTPRedirectHandler):
     """Blob storage is another host. It gets the request without the registry's token."""
 
+    def __init__(self, *, allow_redirects: bool = True) -> None:
+        super().__init__()
+        self.allow_redirects = allow_redirects
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        _require(self.allow_redirects, "redirect during release tag check")
         target = super().redirect_request(req, fp, code, msg, headers, newurl)
         if target is not None:
             _require(newurl.startswith("https://"), "the registry redirected away from https")
@@ -68,18 +81,25 @@ class _KeepTokenHome(urllib.request.HTTPRedirectHandler):
 
 
 class Registry:
-    """Read-only access to one repository, by digest."""
+    """Read-only access to one repository."""
 
-    def __init__(self, host: str, name: str, credential: str | None = None) -> None:
+    def __init__(
+        self, host: str, name: str, credential: str | None = None, *, allow_redirects: bool = True
+    ) -> None:
         self._base = f"https://{host}/v2/{name}"
-        self._opener = urllib.request.build_opener(_KeepTokenHome())
+        self._opener = urllib.request.build_opener(_KeepTokenHome(allow_redirects=allow_redirects))
         headers = {}
         if credential:
             basic = base64.b64encode(f"token:{credential}".encode()).decode()
             headers["Authorization"] = f"Basic {basic}"
         query = urllib.parse.urlencode({"service": host, "scope": f"repository:{name}:pull"})
         with self._open(f"https://{host}/token?{query}", headers) as response:
-            self._token = str(json.loads(response.read(MAX_DOCUMENT))["token"])
+            raw = response.read(MAX_DOCUMENT + 1)
+            _require(len(raw) <= MAX_DOCUMENT, "oversized registry token response")
+            auth = json.loads(raw, object_pairs_hook=_unique_fields)
+            token = auth.get("token") if isinstance(auth, dict) else None
+            _require(isinstance(token, str) and token.strip(), "registry did not issue a token")
+            self._token = token
 
     def _open(self, url: str, headers: Mapping[str, str]) -> Any:
         try:
@@ -88,6 +108,41 @@ class Registry:
             raise ObservationRefused(f"the registry answered HTTP {error.code}") from error
         except URLError as error:
             raise ObservationRefused("the registry is unavailable") from error
+
+    def require_unused_tag(self, tag: str) -> None:
+        """Only an explicit unknown manifest permits the subsequent publish."""
+        url = f"{self._base}/manifests/{tag}"
+        request = urllib.request.Request(
+            url,
+            headers={
+                "Authorization": f"Bearer {self._token}",
+                "Accept": ", ".join(
+                    (
+                        INDEX,
+                        MANIFEST,
+                        "application/vnd.docker.distribution.manifest.list.v2+json",
+                        "application/vnd.docker.distribution.manifest.v2+json",
+                    )
+                ),
+            },
+        )
+        try:
+            with self._opener.open(request, timeout=60):
+                raise ObservationRefused("release tag already exists and cannot be repointed")
+        except HTTPError as error:
+            with error:
+                _require(error.code == 404 and error.url == url, "registry did not confirm absence")
+                raw = error.read(MAX_REGISTRY_ERROR + 1)
+            _require(len(raw) <= MAX_REGISTRY_ERROR, "oversized registry error")
+            document = json.loads(raw, object_pairs_hook=_unique_fields)
+            errors = document.get("errors") if isinstance(document, dict) else None
+            _require(
+                isinstance(errors, list)
+                and len(errors) == 1
+                and isinstance(errors[0], dict)
+                and errors[0].get("code") == "MANIFEST_UNKNOWN",
+                "registry did not report an unknown manifest",
+            )
 
     def fetch(
         self, kind: str, digest: str, sink: IO[bytes], limit: int, accept: str = "*/*"
@@ -216,6 +271,9 @@ def store(fetch: Fetch, digest: str, layout: Path) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    unused = commands.add_parser("unused-tag")
+    unused.add_argument("--image", required=True)
+    unused.add_argument("--tag", required=True)
     image = commands.add_parser("image")
     image.add_argument("--source-revision", required=True)
     image.add_argument("--output", type=Path, required=True)
@@ -228,6 +286,15 @@ def main(argv: list[str] | None = None) -> int:
         )
     args = parser.parse_args(argv)
     try:
+        if args.command == "unused-tag":
+            _require(args.image == "ghcr.io/the-alephain-guild/custos", "unexpected release image")
+            _require(re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", args.tag), "invalid release tag")
+            release_token = os.environ.get("REGISTRY_TOKEN", "")
+            _require(release_token.strip(), "missing registry credential")
+            host, name = args.image.split("/", 1)
+            registry = Registry(host, name, release_token, allow_redirects=False)
+            registry.require_unused_tag(args.tag)
+            return 0
         found = REFERENCE.fullmatch(args.reference)
         _require(found, "expected a reference by digest")
         assert found is not None

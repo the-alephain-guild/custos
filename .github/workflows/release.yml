@@ -169,12 +169,11 @@ jobs:
 
       - name: Reject an existing discovery tag
         shell: bash
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          if docker buildx imagetools inspect "${IMAGE_NAME}:${IMAGE_TAG}" >/dev/null 2>&1; then
-            echo "release tag already exists and cannot be repointed" >&2
-            exit 1
-          fi
+          python3 scripts/runtime_candidate_observe.py unused-tag --image "$IMAGE_NAME" --tag "$IMAGE_TAG"
 
       - name: Build and push exact multi-platform image
         id: push
