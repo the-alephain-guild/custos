@@ -1461,6 +1461,11 @@ class NautilusTradingStrategy(NautilusStrategyCore):
                 "entries are blocked, while exits and position management are unaffected."
             )
             return False
+        # A priced portfolio does not prove the free balance is available.
+        # Check this even for fixed sizing and signals with an explicit amount.
+        if self._equity_provider.entry_balance() <= 0:
+            self.log.warning("[RISK] No confirmed positive free quote balance; blocking new entry")
+            return False
         return self._filter_coordinator.check_global(
             bar, direction
         ) and self._filter_coordinator.check_pair(ctx, bar, direction)
