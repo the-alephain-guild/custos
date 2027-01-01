@@ -217,6 +217,15 @@ async def rejected_closes(host, store, verified, venue):
         before = tracker.close_reject_count
         strategy._execution_coordinator._drain_exit_actions(ctx, Decimal("62000"))
         assert len(venue.orders) == 6 and scaled.reserved_exit_quantity() == 0
+        if not tracker.can_submit_close(strategy.clock.timestamp_ns()):
+            # Repair may finish before the previous rejection cooldown.
+            # This tick must not spend the level or submit through the cooldown.
+            strategy._execution_coordinator._drain_exit_actions(ctx, Decimal("64000"))
+            assert scaled.level_state(2) is TakeProfitLevelState.ARMED
+            assert len(venue.orders) == 6 and scaled.reserved_exit_quantity() == 0
+        async with asyncio.timeout(6):
+            while not tracker.can_submit_close(strategy.clock.timestamp_ns()):
+                await asyncio.sleep(0.05)
         strategy._execution_coordinator._drain_exit_actions(ctx, Decimal("64000"))
         async with asyncio.timeout(6):
             while len(venue.orders) < 7 or scaled.level_state(2) is TakeProfitLevelState.PENDING:
