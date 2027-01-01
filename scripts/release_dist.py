@@ -60,8 +60,11 @@ class ReleaseDistError(RuntimeError):
 
 
 def _load_pin_check() -> ModuleType:
-    path = ROOT / "scripts" / "check-toolkit-release-pin.py"
-    spec = importlib.util.spec_from_file_location("check_toolkit_release_pin", path)
+    return _load_module(ROOT / "scripts" / "check-toolkit-release-pin.py")
+
+
+def _load_module(path: Path) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(path.stem.replace("-", "_"), path)
     if spec is None or spec.loader is None:
         raise ReleaseDistError(f"cannot load {path}")
     module = importlib.util.module_from_spec(spec)
@@ -193,16 +196,15 @@ def _run(runner: Runner, args: Sequence[str], **kwargs: Any) -> subprocess.Compl
     return completed
 
 
-def authority_commit(root: Path, receipt_path: str, runner: Runner = subprocess.run) -> str:
-    """The commit that added the receipt; the registry client records it."""
-
-    added = _run(
-        runner,
-        ["git", "-C", str(root), "log", "--diff-filter=A", "--format=%H", "-1", "--", receipt_path],
-    ).stdout.strip()
-    if len(added) != 40:
-        raise ReleaseDistError(f"no commit adds {receipt_path}")
-    return added
+def authority_commit(root: Path, receipt_path: str) -> str:
+    """Use the publisher's resolver without installing its build dependencies."""
+    history = _load_module(
+        ROOT / "packages/custos-strategy-publisher/src/custos_strategy_publisher/toolkit_history.py"
+    )
+    try:
+        return history.registration_commit(root, receipt_path)
+    except ValueError as error:
+        raise ReleaseDistError(str(error)) from error
 
 
 def build_runner(
@@ -277,7 +279,7 @@ def build_release_dist(root: Path, out: Path, runner: Runner = subprocess.run) -
     out.mkdir(parents=True, exist_ok=True)
     if any(out.iterdir()):
         raise ReleaseDistError(f"{out} must be empty")
-    commit = authority_commit(root, rc["receipt_path"], runner)
+    commit = authority_commit(root, rc["receipt_path"])
     build_runner(root, out, rc["candidate_version"], runner)
     fetch_toolkit(root, out, rc["candidate_version"], commit, runner)
     verify_fetched(out, wheels)

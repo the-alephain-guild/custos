@@ -28,6 +28,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from .toolkit_authority import CustosToolkitAuthorityV1, load_toolkit_authority
+from .toolkit_history import registration_commit
 from .toolkit_registry import ToolkitRegistryV1
 
 _ACTOR_VARIABLES = ("TOOLKIT_REGISTRY_ACTOR", "GHCR_ACTOR")
@@ -88,6 +89,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.custos_root,
             candidate_version=args.toolkit_version,
             authority_commit=args.authority_commit,
+        )
+        registration_commit(
+            args.custos_root, authority.authority_receipt.path, args.authority_commit
         )
         version = fetch_pinned_wheels(authority, args.output)
     except (ToolkitFetchError, ValueError) as error:

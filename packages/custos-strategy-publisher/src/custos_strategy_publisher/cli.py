@@ -28,6 +28,7 @@ from pathlib import Path
 
 from .oci_primitives import PRODUCER_REPOSITORY_PATTERN
 from .toolkit_authority import AUTHORITY_RECEIPT_PATH
+from .toolkit_history import registration_commit
 
 RELEASE_REPOSITORY_SUFFIX = "strategy-releases"
 _TOOLKIT_ACTOR_VARIABLES = ("TOOLKIT_REGISTRY_ACTOR", "GITHUB_ACTOR")
@@ -106,16 +107,11 @@ def _toolkit_version(repo_root: Path, requested: str | None) -> str:
 
 
 def _authority_commit(custos_root: Path, version: str, requested: str | None) -> str:
-    if requested:
-        return requested
-    release = re.search(r"(rc[0-9]+)$", version)
+    release = re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(rc[1-9][0-9]*)", version)
     if release is None:
         raise ReleaseCommandError(f"toolkit {version} has no Custos authority receipt")
     receipt = AUTHORITY_RECEIPT_PATH.format(release=release.group(1))
-    commit = _git(custos_root, "log", "-1", "--format=%H", "--", receipt)
-    if not commit:
-        raise ReleaseCommandError(f"Custos has no receipt at {receipt}")
-    return commit
+    return registration_commit(custos_root, receipt, requested)
 
 
 def _print(value: Mapping[str, object]) -> None:
@@ -325,7 +321,9 @@ def build_parser() -> argparse.ArgumentParser:
     build.add_argument("--custos-root", type=Path, required=True)
     build.add_argument("--workflow-identity", required=True)
     build.add_argument("--toolkit-version", help="defaults to toolchain.lock.toml")
-    build.add_argument("--authority-commit", help="defaults to the receipt's last commit")
+    build.add_argument(
+        "--authority-commit", help="must match the commit that registered the toolkit"
+    )
     build.add_argument("--source-date-epoch", type=int, help="defaults to the commit time")
     build.add_argument("--discovery-tag", help="defaults to <category>-<name>-<version>")
     build.set_defaults(run=run_build)

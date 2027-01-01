@@ -126,6 +126,8 @@ jobs:
           repository: ${{ needs.identity.outputs.publisher-repository }}
           ref: ${{ needs.identity.outputs.publisher-sha }}
           path: publisher
+          # Resolve the original toolkit registration even on later tags.
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Install uv
