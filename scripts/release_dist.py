@@ -29,6 +29,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -207,15 +208,37 @@ def authority_commit(root: Path, receipt_path: str) -> str:
         raise ReleaseDistError(str(error)) from error
 
 
-def build_runner(
-    root: Path, out: Path, candidate_version: str, runner: Runner = subprocess.run
-) -> None:
-    """Build the runner sdist and wheel from HEAD with the toolkit pinned to the rc."""
+def _runner_source(root: Path, runner: Runner) -> tuple[str, str]:
+    # The release workflow uses the committer time. A local rehearsal can
+    # inherit the toolkit's fixed build epoch, which would change every wheel.
+    source = _run(
+        runner,
+        ["git", "-C", str(root), "log", "-1", "--no-show-signature", "--format=%H:%ct", "HEAD"],
+    ).stdout.strip()
+    revision, _, epoch = source.partition(":")
+    if not re.fullmatch(r"[0-9a-f]{40}", revision) or not re.fullmatch(r"[0-9]+", epoch):
+        raise ReleaseDistError("cannot resolve runner source commit and build time")
+    return revision, epoch
 
+
+def build_runner(
+    root: Path,
+    out: Path,
+    candidate_version: str,
+    runner: Runner = subprocess.run,
+    *,
+    expected_commit: str | None = None,
+) -> None:
+    """Use one immutable Git revision for both the source archive and its timestamp."""
+
+    revision, epoch = _runner_source(root, runner)
+    if expected_commit is not None and revision != expected_commit:
+        raise ReleaseDistError("runner source commit changed before the build")
     with tempfile.TemporaryDirectory(prefix="custos-release-") as scratch:
         archive = Path(scratch) / "head.tar"
         _run(
-            runner, ["git", "-C", str(root), "archive", "--format=tar", "-o", str(archive), "HEAD"]
+            runner,
+            ["git", "-C", str(root), "archive", "--format=tar", "-o", str(archive), revision],
         )
         stage = Path(scratch) / "source"
         stage.mkdir()
@@ -226,7 +249,12 @@ def build_runner(
             rewrite_toolkit_pins(pyproject.read_text(encoding="utf-8"), candidate_version),
             encoding="utf-8",
         )
-        _run(runner, ["uv", "build", "--no-sources", "--out-dir", str(out)], cwd=stage)
+        _run(
+            runner,
+            ["uv", "build", "--no-sources", "--out-dir", str(out)],
+            cwd=stage,
+            env={**os.environ, "SOURCE_DATE_EPOCH": epoch},
+        )
 
 
 def fetch_toolkit(
@@ -265,6 +293,7 @@ def fetch_toolkit(
 
 
 def build_release_dist(root: Path, out: Path, runner: Runner = subprocess.run) -> dict[str, Any]:
+    revision, _ = _runner_source(root, runner)
     pin = _load_pin_check()
     rc = pin.check(root)
     if not rc["toolkit_matches_rc"]:
@@ -280,7 +309,7 @@ def build_release_dist(root: Path, out: Path, runner: Runner = subprocess.run) -
     if any(out.iterdir()):
         raise ReleaseDistError(f"{out} must be empty")
     commit = authority_commit(root, rc["receipt_path"])
-    build_runner(root, out, rc["candidate_version"], runner)
+    build_runner(root, out, rc["candidate_version"], runner, expected_commit=revision)
     fetch_toolkit(root, out, rc["candidate_version"], commit, runner)
     verify_fetched(out, wheels)
     check_pins_agree(out, rc["candidate_version"])

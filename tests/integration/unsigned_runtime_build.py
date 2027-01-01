@@ -90,7 +90,7 @@ def install_runner(cache: Path, output: Path, toolkit_version: str, workflow: st
     report = json.loads((cache / "toolkit-rc-build-manifest-input.json").read_bytes())
     with TemporaryDirectory(dir=output) as tmp:
         dist = Path(tmp).resolve()
-        build_runner(ROOT, dist, toolkit_version)
+        build_runner(ROOT, dist, toolkit_version, expected_commit=report["source_commit"])
         check_dist(dist, runner_version)
         for name, record in report["builds"]["build-1"].items():
             expected = f"{name.replace('-', '_')}-{toolkit_version}-py3-none-any.whl"

@@ -133,6 +133,39 @@ def test_a_runner_still_pinned_to_the_source_version_is_refused(tmp_path: Path) 
         release.check_pins_agree(tmp_path, "0.1.0rc11")
 
 
+@pytest.mark.parametrize("inherited", [None, "1704067200"])
+def test_runner_uses_the_archived_commit_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inherited: str | None
+) -> None:
+    """A toolkit rehearsal may leave its own epoch in the caller's environment."""
+    if inherited is None:
+        monkeypatch.delenv("SOURCE_DATE_EPOCH", raising=False)
+    else:
+        monkeypatch.setenv("SOURCE_DATE_EPOCH", inherited)
+    expected = subprocess.check_output(
+        ["git", "-C", str(ROOT), "log", "-1", "--format=%ct"], text=True
+    ).strip()
+    head = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
+    seen = []
+
+    def run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if args[:2] == ["uv", "build"]:
+            seen.append(kwargs.get("env", {}).get("SOURCE_DATE_EPOCH"))
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if "archive" in args:
+            assert args[-1] == head
+        return subprocess.run(args, **kwargs)
+
+    release.build_runner(ROOT, tmp_path, "0.1.0rc12", run)
+    assert seen == [expected]
+
+
+def test_runner_rejects_a_different_revision_from_the_rehearsal(tmp_path: Path) -> None:
+    with pytest.raises(release.ReleaseDistError, match="source commit"):
+        release.build_runner(ROOT, tmp_path, "0.1.0rc12", expected_commit="0" * 40)
+    assert not list(tmp_path.iterdir())
+
+
 def test_the_release_build_pins_fetches_checks_and_records_the_authority(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
