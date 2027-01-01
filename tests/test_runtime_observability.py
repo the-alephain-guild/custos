@@ -552,3 +552,68 @@ async def test_wallet_diagnostics_are_optional_and_never_open_or_close_live(tmp_
         assert read_health_file(path) is None
         path.write_bytes(raw)
     marker.clear()
+
+
+@pytest.mark.parametrize("expires", ["commands", "credential"])
+async def test_health_rechecks_the_deadline_after_the_last_publication(
+    tmp_path: Path, monkeypatch, capsys, expires: str
+) -> None:
+    from custos.core import readiness
+
+    published = datetime(2026, 12, 1, tzinfo=UTC)
+    deadline = published + timedelta(minutes=3)
+    later = deadline + timedelta(minutes=5)
+
+    class Clock(datetime):
+        at = published
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.at.astimezone(tz)
+
+    monkeypatch.setattr(readiness, "datetime", Clock)
+    path = tmp_path / "ready.json"
+    metrics = await RunnerFactOutbox(tmp_path / "runner.sqlite3").runtime_metrics()
+    marker = ReadinessFile(
+        path,
+        "tenant-a",
+        "runner-a",
+        "00000000-0000-4000-8000-000000000001",
+        1,
+        (deadline if expires == "credential" else later).isoformat(),
+        "machine-key-a",
+    )
+    commands = {
+        "unheard_since": published.isoformat(),
+        "unhealthy_from": (deadline if expires == "commands" else later).isoformat(),
+        "reason": "live: the broker does not have the consumer",
+    }
+    args = argparse.Namespace(ready_file=path, json=True)
+    settings = dict(
+        strategy_id=None,
+        nats_connected=True,
+        deployment_subscription=True,
+        transport_modes={"live": True},
+        runtime_metrics=metrics.to_dict(),
+        live_admission="accepted",
+    )
+    marker.mark_ready(commands=commands, **settings)
+    snapshot = path.read_bytes()
+    assert _health(args) == 0
+    assert json.loads(capsys.readouterr().out)["ready"] is True
+
+    Clock.at = deadline
+    assert _health(args) == 1
+    actual = json.loads(capsys.readouterr().out)
+    assert actual == {**json.loads(snapshot), "ready": False}
+    assert path.read_bytes() == snapshot
+
+    assert _health(argparse.Namespace(ready_file=path, json=False)) == 1
+    message = capsys.readouterr().err
+    assert ("stop" in message) is (expires == "commands")
+    assert ("machine credential" in message) is (expires == "credential")
+    if expires == "commands":
+        marker.mark_ready(commands=dict.fromkeys(commands), **settings)
+        assert _health(args) == 0
+        assert json.loads(capsys.readouterr().out)["ready"] is True
+    marker.clear()

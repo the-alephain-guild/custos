@@ -236,7 +236,7 @@ def is_ready_state(state: Mapping[str, Any]) -> bool:
         and state["nats_connected"] is True
         and state["credential_state"] == "active"
         and state["credential_binding_valid"] is True
-        and not _expired(str(state["credential_valid_until"]))
+        and not credential_expired(state)
         and all(transport_modes.values())
         and metrics["sqlite_quick_check"] == "ok"
         and metrics["invalid_transport_authorities"] == 0
@@ -290,6 +290,10 @@ def _are_commands(value: object) -> bool:
             or all(isinstance(v, str) and v for v in value.values())
         )
     )
+
+
+def credential_expired(state: Mapping[str, Any]) -> bool:
+    return _expired(str(state["credential_valid_until"]))
 
 
 def commands_overdue(state: Mapping[str, Any]) -> bool:
