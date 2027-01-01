@@ -64,13 +64,17 @@ def live_command(*, mutate_event: Any = None) -> tuple[bytes, str, Any]:
     raw, subject = store_fixture._signed_command_fixture(mutate_event=live)
     subject = subject.removesuffix("sandbox") + "live"
     raw = _resigned(raw, subject)
-    verified = CrucibleRunnerCommandAuthenticator(
+    verified = _live_authenticator().verify(subject=subject, signed_envelope_bytes=raw)
+    return raw, subject, verified
+
+
+def _live_authenticator() -> CrucibleRunnerCommandAuthenticator:
+    return CrucibleRunnerCommandAuthenticator(
         expected_tenant_id="acme",
         expected_runner_id=store_fixture.RUNNER_ID,
         allowed_trading_modes=frozenset({"live"}),
         signature_keys={"crucible-command-key-a": store_fixture.COMMAND_SIGNING_KEY.public_key()},
-    ).verify(subject=subject, signed_envelope_bytes=raw)
-    return raw, subject, verified
+    )
 
 
 def _resigned(raw: bytes, subject: str) -> bytes:
@@ -724,6 +728,72 @@ async def test_a_newer_command_ends_the_restart_before_the_check(live: Live) -> 
     assert live.engine.events == ["stop"]
     assert live.row()["desired_status"] != "quarantined"
     await live.finish()
+
+
+@pytest.mark.integration
+@pytest.mark.docker
+@pytest.mark.asyncio
+async def test_a_lost_live_stop_can_still_be_applied_after_engine_crash(
+    live: Live, tmp_path: Path
+) -> None:
+    """A simulated control owner keeps its signed stop outside the disposable broker."""
+    import nats
+
+    from custos.core.runner_command_intake import CommandDeliveryPolicy, CommandIntakeCoordinator
+    from custos.core.runner_control_consumer import JetStreamCommandDelivery
+    from tests.integration.test_signed_commands_come_back import _broker
+
+    def stop(event: dict[str, Any]) -> None:
+        replacement._next_generation(event)
+        event["payload"]["lifecycle_state"] = "stopped"
+
+    with _broker(tmp_path) as url:
+        control = await nats.connect(url, user="control-plane", password="control-plane")
+        try:
+            await live.run_first()
+            payload, subject, current = live_command(mutate_event=stop)
+            js = control.jetstream()
+            name = "LIVE_COMMANDS"
+            await js.add_stream(name=name, subjects=[subject])
+            await js.publish(subject, payload)
+            assert (await js.stream_info(name)).state.messages == 1
+            await js.delete_stream(name)
+            await js.add_stream(name=name, subjects=[subject])
+            assert (await js.stream_info(name)).state.messages == 0
+
+            async def check(kept: Any) -> str | None:
+                assert kept.command.deployment_instance_id == current.command.deployment_instance_id
+                assert current.command.generation > kept.command.generation
+                return "runner_command_superseded"
+
+            live.supervisor._restart_refusal = check
+            await live.crash()
+            assert live.engine.events == ["stop"]
+            assert live.row()["quarantine_reason"] == "runner_command_superseded"
+            assert live.facts_for(2) == []
+
+            # Reissue the exact bytes. Only the signed stop may settle generation 2.
+            live.coordinator._intake = CommandIntakeCoordinator(
+                authenticator=_live_authenticator(),
+                durability=live.store,
+                policy=CommandDeliveryPolicy(),
+            )
+            subscription = await js.pull_subscribe(subject, durable="recover")
+            for expected in (
+                RunnerCommandRuntimeStatus.APPLIED_ACKED,
+                RunnerCommandRuntimeStatus.INTAKE_HANDLED,
+            ):
+                await js.publish(subject, payload)
+                [message] = await subscription.fetch(1, timeout=3)
+                delivery = JetStreamCommandDelivery(message)
+                result = await live.coordinator.process(delivery)
+                assert result.status == expected, result.reason_code
+                assert delivery.settled
+                assert live.facts_for(2) == [("applied", "stopped")]
+            assert "deploy" not in live.engine.events
+        finally:
+            await control.close()
+            await live.finish()
 
 
 # What is signed
