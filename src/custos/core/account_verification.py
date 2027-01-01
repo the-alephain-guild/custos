@@ -13,7 +13,7 @@ import json
 import os
 import sqlite3
 from contextlib import closing
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -245,6 +245,36 @@ class AccountVerifier:
             "signature_base64": self.client.credential.sign(availability_preimage(doc)),
         }
 
+    def _can_reuse_verification(
+        self, probe: CompletedProbe, signed: dict[str, Any], now: datetime
+    ) -> bool:
+        """Authenticate a saved document before deciding whether to retry it."""
+        doc = signed["document"]
+        registered = self.registered
+        previous = doc["capability_version_id"] != registered.version_id
+        if previous:
+            # A newly bound runner may still hold the unbound session's signed
+            # document. The old version fields are only for authenticating it
+            # with the same key and engine. They can never authorize a retry.
+            version = doc["capability_version"]
+            _require(type(version) is int and 0 < version < registered.version)
+            registered = replace(
+                registered,
+                version_id=doc["capability_version_id"],
+                version=version,
+                manifest_digest=doc["capability_manifest_digest"],
+            )
+        verify_availability_bundle(
+            approval=probe.approval,
+            receipt=probe.receipt,
+            availability=signed,
+            expected=probe.expected,
+            control=self.control,
+            registered=registered,
+            now=now,
+        )
+        return not previous
+
     def refresh(self, *, now: datetime) -> str:
         with closing(_db(self.database)) as db, db:
             blocked_at = incidents.drain(db, self.client, self.scope_id, now)
@@ -265,16 +295,9 @@ class AccountVerifier:
             current = False
             signed = json.loads(raw) if raw else None
             if signed and _time(signed["document"]["expires_at"]) > now:
-                verify_availability_bundle(
-                    approval=probe.approval,
-                    receipt=probe.receipt,
-                    availability=signed,
-                    expected=probe.expected,
-                    control=self.control,
-                    registered=self.registered,
-                    now=now,
-                )
-                if delivered and (
+                if not self._can_reuse_verification(probe, signed, now):
+                    signed = None
+                elif delivered and (
                     _time(signed["document"]["expires_at"]) > now + timedelta(hours=1)
                     or _time(signed["document"]["expires_at"])
                     >= min(deadline, self.client.credential.credential_valid_until)

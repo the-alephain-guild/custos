@@ -279,6 +279,14 @@ def test_configured_worker_uses_the_pinned_key_and_the_registered_machine(
     assert load().probe_candidate(NOW) == (EXPECTED.binance_uid, EXPECTED.credential_scope_digest)
     load().record_completed_probe(PROBE, now=NOW)
     assert load().refresh(now=NOW) == "published"
+    capability.capability_version_id = str(uuid4())
+    capability.capability_version = 2
+    capability.manifest_digest = "e" * 64
+    assert load().refresh(now=NOW + timedelta(seconds=5)) == "published"
+    assert (
+        worker.client.post.call_args.args[1]["document"]["capability_version_id"]
+        == capability.capability_version_id
+    )
     tmp_path.chmod(0o755)
     with pytest.raises(ValueError):
         load()
@@ -363,6 +371,138 @@ def acknowledge(path, body, *, correlation_id):
         "replayed": False,
         "recorded_at": body["observed_at"],
     }
+
+
+def next_capability(worker):
+    return replace(
+        worker,
+        registered=replace(
+            worker.registered,
+            version=2,
+            version_id=str(uuid4()),
+            manifest_digest="e" * 64,
+        ),
+    )
+
+
+@pytest.mark.parametrize("prior_delivered", [False, True])
+def test_capability_upgrade_rechecks_the_account_before_any_new_publication(job, prior_delivered):
+    worker, account, restrictions = job
+    worker.record_completed_probe(PROBE, now=NOW)
+    publish = worker.client.post.side_effect
+    if prior_delivered:
+        assert worker.refresh(now=NOW) == "published"
+    else:
+        worker.client.post.side_effect = TimeoutError()
+        with pytest.raises(TimeoutError):
+            worker.refresh(now=NOW)
+    old = worker.client.post.call_args.args[1]
+    updated = next_capability(worker)
+    worker.client.post.side_effect = publish
+    later = NOW + timedelta(minutes=4)
+    account.clock.return_value.value = VenueClock(int(later.timestamp()) * 1000, 0, 0)
+    assert updated.refresh(now=later) == "published"
+    fresh = worker.client.post.call_args.args[1]
+    assert worker.client.post.call_count == 2
+    assert worker.client.verify_active.call_count == restrictions.read.call_count == 2
+    assert (
+        old["document"]["availability_receipt_id"] != fresh["document"]["availability_receipt_id"]
+    )
+    verify_availability_bundle(
+        approval=APPROVAL,
+        receipt=PASSED,
+        availability=fresh,
+        expected=EXPECTED,
+        control=key("control"),
+        registered=updated.registered,
+        now=later,
+    )
+    assert replace(updated).refresh(now=later + timedelta(minutes=1)) == "current"
+    assert worker.client.post.call_count == 2
+    with pytest.raises(ValueError):
+        worker.refresh(now=later + timedelta(minutes=1))
+    assert restrictions.read.call_count == 2
+
+
+@pytest.mark.parametrize("limit", ["probe", "machine"])
+def test_capability_upgrade_cannot_extend_the_original_deadline(job, limit):
+    worker, account, restrictions = job
+    worker.record_completed_probe(PROBE, now=NOW)
+    deadline = worker._verify(PROBE, NOW) + timedelta(days=7)
+    if limit == "machine":
+        deadline -= timedelta(days=2)
+        worker.client.credential = replace(
+            worker.client.credential, credential_valid_until=deadline
+        )
+
+    first = deadline - timedelta(minutes=10)
+    account.clock.return_value.value = VenueClock(int(first.timestamp()) * 1000, 0, 0)
+    assert worker.refresh(now=first) == "published"
+    updated = next_capability(worker)
+    assert updated.refresh(now=first + timedelta(seconds=1)) == "published"
+    latest = worker.client.post.call_args.args[1]["document"]
+    assert checks._time(latest["expires_at"]) == deadline
+    with pytest.raises((ValueError, MachineCredentialError)):
+        updated.refresh(now=deadline)
+    assert worker.client.post.call_count == restrictions.read.call_count == 2
+
+
+def test_capability_upgrade_still_reports_a_venue_permission_violation(job):
+    worker, _, restrictions = job
+    worker.record_completed_probe(PROBE, now=NOW)
+    assert worker.refresh(now=NOW) == "published"
+    worker.client.post.side_effect = acknowledge
+    restrictions.read.return_value["enableWithdrawals"] = True
+    assert next_capability(worker).refresh(now=NOW + timedelta(seconds=4)) == "awaiting_probe"
+    assert worker.client.post.call_count == 2
+    assert worker.client.post.call_args.args[1]["reason_code"].endswith("withdrawals_enabled")
+
+
+def test_capability_upgrade_rechecks_after_a_transient_read_and_retries_only_the_new_identity(job):
+    worker, _, restrictions = job
+    worker.record_completed_probe(PROBE, now=NOW)
+    assert worker.refresh(now=NOW) == "published"
+    publish = worker.client.post.side_effect
+    updated = next_capability(worker)
+    restrictions.read.side_effect = BinanceKeyRestrictionsError(
+        KeyRestrictionsCode.RATE_LIMITED, violation=False
+    )
+    with pytest.raises(BinanceKeyRestrictionsError):
+        updated.refresh(now=NOW + timedelta(seconds=1))
+    assert worker.client.post.call_count == 1
+    restrictions.read.side_effect = None
+    worker.client.post.side_effect = TimeoutError()
+    with pytest.raises(TimeoutError):
+        updated.refresh(now=NOW + timedelta(seconds=2))
+    worker.client.post.side_effect = publish
+    assert replace(updated).refresh(now=NOW + timedelta(seconds=3)) == "published"
+    old, lost, retry = worker.client.post.call_args_list
+    assert old.args != lost.args == retry.args and lost.kwargs != retry.kwargs
+    assert retry.args[1]["document"]["capability_version"] == 2
+
+
+@pytest.mark.parametrize("problem", ["same_version", "same_id", "other_engine", "bad_signature"])
+def test_capability_upgrade_never_reuses_ambiguous_evidence(job, problem):
+    from contextlib import closing
+
+    worker, _, restrictions = job
+    worker.record_completed_probe(PROBE, now=NOW)
+    assert worker.refresh(now=NOW) == "published"
+    updated = next_capability(worker)
+    if problem == "bad_signature":
+        data = worker.client.post.call_args.args[1] | {"signature_base64": "broken"}
+        with closing(checks._db(worker.database)) as db, db:
+            db.execute("UPDATE current_probe SET verification=?", (json.dumps(data),))
+    else:
+        change = {
+            "same_id": {"version_id": worker.registered.version_id},
+            "other_engine": {"engine_binding_id": str(uuid4())},
+            "same_version": {"version": worker.registered.version},
+        }
+        updated = replace(updated, registered=replace(updated.registered, **change[problem]))
+    with pytest.raises(ValueError):
+        updated.refresh(now=NOW + timedelta(seconds=4))
+    assert restrictions.read.call_count == worker.client.post.call_count == 1
 
 
 def test_active_verification_uses_hourly_read_and_replays_one_violation_after_restart(job):

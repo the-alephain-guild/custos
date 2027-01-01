@@ -162,6 +162,14 @@ read-only checks. A lost reply is retried with the same document and a new
 authenticated machine request id. The published response must identify the
 exact pending document. No raw venue response or credential is published.
 
+After an unbound runner receives a new capability, the worker checks the
+account again even if the previous verification has time left. For a new
+version of the same runner, signing key and engine binding, the worker
+verifies the earlier document as history only. It never republishes that
+document under the new version. The new verification requires a fresh
+account read and cannot extend the original probe or machine deadline.
+A renewal does not change a previously approved profile.
+
 A failed read prevents issuance. It does not revoke a prior publication or
 stop a running position. Runtime enforcement and emergency revocation remain
 independent responsibilities. Monitoring must investigate persistent
