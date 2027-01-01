@@ -7,6 +7,8 @@ only a `published` set may, and only after its signature was verified upstream.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import re
 from collections.abc import Mapping
@@ -14,6 +16,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from acceptance.runtime import wire
 
@@ -54,6 +59,23 @@ class Case:
         return wire.command_fingerprint(self.subject, wire.event_of(self.envelope)[0])
 
 
+@dataclass(frozen=True, repr=False)
+class LiveRelease:
+    """Private inputs for the one scenario that must verify a published strategy."""
+
+    files: Mapping[str, bytes]
+    response: dict[str, Any]
+    policy_key: str
+
+    def blobs(self) -> tuple[bytes, ...]:
+        binding = self.response["strategy_release_material"]["artifact_binding"]
+        return (
+            self.files["strategy.whl"],
+            self.files["bundle.json"],
+            binding["release_statement_canonical_json"].encode("utf-8"),
+        )
+
+
 @dataclass(frozen=True)
 class FixtureSet:
     digest: str
@@ -63,6 +85,7 @@ class FixtureSet:
     test_public_keys: Mapping[str, str]
     cases: Mapping[str, Case]
     artifacts: Mapping[str, bytes]
+    release: LiveRelease | None = None
 
     def __getitem__(self, case_id: str) -> Case:
         try:
@@ -119,8 +142,106 @@ def read(layout: Path, digest: str, *, now: datetime | None = None) -> FixtureSe
     """Return the set with this manifest digest, checking every byte on the way."""
     try:
         return _read(layout, digest, now or datetime.now(UTC))
-    except (AttributeError, KeyError, OSError, TypeError) as error:
-        raise FixtureError(f"malformed fixture set: {type(error).__name__}") from error
+    except (AttributeError, KeyError, OSError, TypeError, binascii.Error) as error:
+        # This runs before disclosure filtering. Do not include private input values.
+        raise FixtureError(f"malformed fixture set: {type(error).__name__}") from None
+
+
+def live_release(
+    cases: Mapping[str, Case], files: Mapping[str, bytes], references: object
+) -> LiveRelease:
+    """Check the selected bytes before handing them to the runner for verification."""
+    required = {
+        "material.json",
+        "strategy.whl",
+        "bundle.json",
+        "policy.json",
+        "policy.pub",
+        "root.json",
+    }
+    if set(files) != required or not all(files.values()):
+        raise FixtureError("the published fixture set needs the complete private release")
+    start, policy = cases["start-live"], cases["policy-live"]
+    command = start.command
+    cap = policy.command["policy"]
+    if (
+        start.expect != "accept"
+        or policy.expect != "accept"
+        or command["mode"] != "live"
+        or command["lifecycle_state"] != "running"
+        or cap["trading_mode"] != "live"
+        or any(
+            command[k] != cap[k] or command[k] != cases["start"].command[k]
+            for k in ("runner_id", "tenant_id")
+        )
+    ):
+        raise FixtureError("the live command and policy must name the enrolled runner")
+    material = _object(files["material.json"], "strategy release material")
+    binding = material["artifact_binding"]
+    snapshot = material["snapshot"]
+    source = command["deployment_spec"]["artifact_source"]
+    if source["kind"] != "strategy_release":
+        raise FixtureError("live acceptance requires a published release")
+    selected = source["snapshot"]
+    artifact = wire.sha256(files["strategy.whl"])
+    manifest = wire.sha256(binding["manifest_canonical_json"].encode())
+    bom = wire.sha256(binding["release_bom_canonical_json"].encode())
+    ref = {
+        "artifact_digest": "sha256:" + artifact,
+        "manifest_digest": "sha256:" + manifest,
+        "bom_digest": "sha256:" + bom,
+    }
+    detached = binding["detached_attestation_ref"]
+    if (
+        not isinstance(references, list)
+        or ref not in references
+        or binding["artifact_ref"]["artifact_size_bytes"] != len(files["strategy.whl"])
+        or selected["manifest_digest"] != manifest
+        or selected["artifact_digest"] != artifact
+        or selected["release_id"] != snapshot["release_id"]
+        or selected["snapshot_digest"] != snapshot["snapshot_digest"]
+        or binding["artifact_ref"]["artifact_sha256"] != artifact
+        or binding["release_bom_digest"] != bom
+        or snapshot["release_bom_digest"] != bom
+        or wire.sha256(files["bundle.json"]) != detached["bundle_sha256"]
+        or wire.sha256(binding["release_statement_canonical_json"].encode())
+        != detached["statement_sha256"]
+    ):
+        raise FixtureError("the live release differs from the command or reviewed references")
+    public = files["policy.pub"].strip()
+    try:
+        decoded = base64.b64decode(public, validate=True)
+    except binascii.Error:
+        raise FixtureError("invalid release policy public key") from None
+    if len(decoded) != 32 or base64.b64encode(decoded) != public:
+        raise FixtureError("invalid release policy public key")
+    envelope = _object(files["policy.json"], "release policy")
+    key = envelope["signature_key_id"]
+    if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", key):
+        raise FixtureError("invalid release policy key ID")
+    if (
+        envelope.get("signature_profile") != "custos-release-trust-policy-ed25519-v1-exact-bytes"
+        or envelope.get("payload_encoding") != "application/json;base64url"
+        or envelope.get("schema_version") != 1
+    ):
+        raise FixtureError("unexpected release policy envelope")
+    try:
+        raw = wire.b64url_decode(envelope["policy_bytes"])
+        signature = wire.b64url_decode(envelope["signature"])
+        if (
+            wire.b64url(raw) != envelope["policy_bytes"]
+            or wire.b64url(signature) != envelope["signature"]
+        ):
+            raise FixtureError("noncanonical release policy encoding")
+        Ed25519PublicKey.from_public_bytes(decoded).verify(
+            signature, b"CUSTOS-RELEASE-TRUST-POLICY-V1\0" + len(raw).to_bytes(8, "big") + raw
+        )
+    except (InvalidSignature, binascii.Error, KeyError, TypeError):
+        raise FixtureError("invalid release policy signature") from None
+    policy_doc = _object(raw, "release policy payload")
+    if policy_doc["sigstore_trusted_root_sha256"] != wire.sha256(files["root.json"]):
+        raise FixtureError("the release trust root differs from the policy")
+    return LiveRelease(files, wire.strategy_material(start.subject, start.envelope, material), key)
 
 
 def _read(layout: Path, digest: str, now: datetime) -> FixtureSet:
@@ -155,8 +276,19 @@ def _read(layout: Path, digest: str, now: datetime) -> FixtureSet:
         )
     if len(cases) != len(config["cases"]):
         raise FixtureError("the fixture config repeats a case")
+    prefix = "live-release/"
+    private = {
+        name.removeprefix(prefix): content
+        for name, content in files.items()
+        if name.startswith(prefix)
+    }
+    if private and profile != PUBLISHED:
+        raise FixtureError("local fixtures must not contain a private release")
     return FixtureSet(
         digest=digest,
+        release=live_release(cases, private, config["strategy_refs"])
+        if profile == PUBLISHED
+        else None,
         profile=profile,
         source_revision=config["source_revision"],
         contracts=config["contracts"],

@@ -30,6 +30,20 @@ This makes throwaway fixtures, signed with a key that exists for one run only. T
 no published strategy release, so `live-needs-admission` fails by design and the result
 is not acceptable. The target passes when that is the only failure.
 
+## Testing a live refusal
+
+The published fixture set must carry a live command, a live safety policy for the
+same runner and a matching private strategy release. The acceptance program
+supplies the selected release material through the test control endpoint. It
+stages the wheel, release statement and signature bundle by digest in the
+isolated cache. Only this scenario receives the release trust policy, public
+verification key and trusted root. The runner must still verify the release.
+
+A missing release, an invalid policy or an unrelated failure cannot pass the
+live refusal check. Local runs keep their placeholder release and remain
+ineligible for a signed acceptance. Do not copy private fixture files into
+this repository or attach them to a public run.
+
 ## How a receipt is made
 
 1. A reviewed pull request adds the candidate's declaration and the signature bundle of

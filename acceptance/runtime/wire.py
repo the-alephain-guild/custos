@@ -221,6 +221,59 @@ def development_material(subject: str, envelope: bytes, source_path: str) -> dic
     }
 
 
+def strategy_material(subject: str, envelope: bytes, material: dict[str, Any]) -> dict[str, Any]:
+    """Bind the reviewed release to the exact command. No signing happens here."""
+    event, document = event_of(envelope)
+    command = document["payload"]
+    spec = command["deployment_spec"]
+    source = spec["artifact_source"]["snapshot"]
+    identity = {
+        key: command[key]
+        for key in (
+            "deployment_instance_id",
+            "deployment_spec_id",
+            "deployment_spec_digest",
+            "generation",
+        )
+    }
+    config = sha256(canonical(spec["execution_config"], ascii_only=False))
+    release = material["artifact_binding"]
+    binding = {
+        "kind": "strategy_release",
+        "binding": {
+            "schema_version": 1,
+            **identity,
+            "effective_config_digest": config,
+            "strategy_release_id": source["release_id"],
+            "release_bom_digest": release["release_bom_digest"],
+            "artifact_ref": release["artifact_ref"],
+        },
+    }
+    return {
+        "schema_version": 1,
+        **identity,
+        "tenant_id": command["tenant_id"],
+        "runner_id": command["runner_id"],
+        "trading_mode": command["mode"],
+        "command_subject": subject,
+        "command_event_sha256": sha256(event),
+        "command_fingerprint": command_fingerprint(subject, event),
+        "stored_command_fingerprint": digest(
+            {
+                "schema_version": 1,
+                **identity,
+                "artifact_source_digest": source["snapshot_digest"],
+                "effective_config_digest": config,
+                "desired_lifecycle_state": command["lifecycle_state"],
+            }
+        ),
+        "artifact_binding_digest": sha256(canonical(binding, ascii_only=False)),
+        "artifact_binding": binding,
+        "development_source_ref": None,
+        "strategy_release_material": material,
+    }
+
+
 # NATS authority ---------------------------------------------------------------------
 
 

@@ -67,6 +67,9 @@ class Curtain:
 
     def __init__(self, fixtures: FixtureSet) -> None:
         texts = [text for name, raw in fixtures.artifacts.items() for text in _texts(name, raw)]
+        if fixtures.release is not None:
+            for name, raw in fixtures.release.files.items():
+                texts.extend(_texts(name, raw))
         for case in fixtures.cases.values():
             settings = _settings(case.envelope)
             for separators in ((",", ":"), (", ", ": ")):

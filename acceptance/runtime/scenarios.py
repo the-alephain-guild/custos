@@ -600,6 +600,40 @@ def admission_inputs(b: Bench, note: Callable[[str, str], None]) -> Iterator[str
     yield "live-admission-inputs"
 
 
+def _install_live_release(runner: Runner, fixtures: FixtureSet) -> list[str]:
+    release = fixtures.release
+    if release is None:
+        require(fixtures.profile != "published", "the published set lacks its private release")
+        return []
+    # The runner applies its usual signature, toolkit and archive checks to
+    # exactly these bytes. Its isolated network cannot fetch a missing layer.
+    runner.world.lab.write(
+        runner.state,
+        {
+            f"artifacts/cache/sha256/{wire.sha256(data)}": File(data, 0o400)
+            for data in release.blobs()
+        },
+    )
+    runner.world.lab.write(
+        runner.inputs,
+        {
+            name: File(release.files[name], 0o444)
+            for name in ("root.json", "policy.json", "policy.pub")
+        },
+    )
+    runner.tenancy.materials[fixtures["start-live"].fingerprint] = release.response
+    return [
+        "--artifact-release-policy-envelope",
+        f"{INPUTS}/policy.json",
+        "--artifact-release-policy-key-id",
+        release.policy_key,
+        "--artifact-release-policy-public-key",
+        f"{INPUTS}/policy.pub",
+        "--artifact-sigstore-trusted-root",
+        f"{INPUTS}/root.json",
+    ]
+
+
 def live(b: Bench, note: Callable[[str, str], None]) -> Iterator[str]:
     """A signed live command reaches a Runner that was given no runtime admission.
 
@@ -617,8 +651,9 @@ def live(b: Bench, note: Callable[[str, str], None]) -> Iterator[str]:
     runner.publish_capability([command.command])
     runner.tenancy.policies["live"] = (limits.subject, limits.envelope)
     runner.mode = "live"
+    release_args = _install_live_release(runner, fixtures)
     # A Runner for live alone runs, but it must not call itself ready while live is closed.
-    runner.launch(runner.start_arguments(engine="nautilus"))
+    runner.launch([*runner.start_arguments(engine="nautilus"), *release_args])
     report = runner.wait_health({"transport_modes": {"live": True}, "live_admission": "absent"})
     require(report["ready"] is False, "a Runner for live alone is ready without an admission")
     b.world.broker.publish(command.subject, command.envelope)
