@@ -9,7 +9,10 @@ import time
 from decimal import Decimal
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
+
+from custos_toolkit.signals.types import Signal, SignalDirection
 
 from custos.core.platform_process_fence import PlatformProcessRegistry
 from tests.fixtures.binance_trading_loopback import SYMBOL, TradingLoopback
@@ -23,6 +26,16 @@ class RefusingVenue(TradingLoopback):
         super().__init__()
         self.lost = None
         self.rejections = []
+
+    async def _before_reply(self, method, path, status, answer):
+        if (
+            method == "POST"
+            and path == "/fapi/v1/order"
+            and status == 400
+            and answer["code"] == -2019
+        ):
+            # Leave the original close in flight past the strategy's five-second timer.
+            await asyncio.sleep(8)
 
     def lose_stop(self):
         """Withdraw the stop from the exchange side only, without a runner request."""
@@ -118,6 +131,27 @@ async def rejected_closes(host, store, verified, venue):
         strategy._execution_coordinator._execute_trailing_stop_exit_for_pair(
             ctx, Decimal("60132"), "local protected tick exit"
         )
+        if number == 1:
+            async with asyncio.timeout(7):
+                while len(venue.orders) < 3 or not tracker.can_submit_close(
+                    strategy.clock.timestamp_ns()
+                ):
+                    await asyncio.sleep(0.05)
+            assert tracker.close_reject_count == 1
+            (inflight,) = runtime.cache.orders_inflight(instrument_id=ctx.instrument_id)
+            assert inflight.is_reduce_only
+            count = len(runtime.cache.orders())
+            strategy._signal_execution_coordinator.execute_exit_for_pair(
+                ctx,
+                Signal(direction=SignalDirection.EXIT_LONG, price=Decimal("60132")),
+                SimpleNamespace(close=Decimal("60132")),
+            )
+            assert len(runtime.cache.orders()) == count
+            assert len(venue.orders) == 3 and runtime.cache.orders_open() == [original]
+            print(
+                "Late answer: a bar exit sent no duplicate and retained the original stop",
+                flush=True,
+            )
         async with asyncio.timeout(6):
             while tracker.close_reject_count < number + 1:
                 await asyncio.sleep(0.05)

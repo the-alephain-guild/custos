@@ -227,6 +227,7 @@ class BinanceFuturesLoopback:
                 self.requests.append((method, url.path))
                 asked = {k: v[0] for k, v in parse_qs(f"{url.query}&{body.decode()}").items()}
                 status, answer = self._answer(method, url.path, asked)
+                await self._before_reply(method, url.path, status, answer)
                 content = json.dumps(answer).encode()
                 writer.write(
                     f"HTTP/1.1 {status} Answer\r\nContent-Type: application/json\r\n"
@@ -238,6 +239,9 @@ class BinanceFuturesLoopback:
             pass
         finally:
             writer.close()
+
+    async def _before_reply(self, method: str, path: str, status: int, answer: Any) -> None:
+        """Let one test delay a reply without stalling other requests or the feed."""
 
     def _connected(self, private: bool, writer: asyncio.StreamWriter) -> None:
         pass

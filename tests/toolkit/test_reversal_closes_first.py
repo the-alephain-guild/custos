@@ -21,10 +21,18 @@ from custos_toolkit_nautilus.adapter.coordinators.signal_execution import (  # n
     ENTRY_AFTER_CLOSE_SECS,
 )
 from custos_toolkit_nautilus.adapter.execution import ExecutionManager  # noqa: E402
+from custos_toolkit_nautilus.adapter.protective_replacement import RunDeclaration  # noqa: E402
 from custos_toolkit_nautilus.adapter.sltp_mode import SLTPMode  # noqa: E402
 from custos_toolkit_nautilus.adapter.trading_strategy import NautilusTradingStrategy  # noqa: E402
 from nautilus_trader.execution import StaticLatencyModel  # noqa: E402
-from nautilus_trader.model import AccountType, Bar, OrderType, Price, QuoteTick  # noqa: E402
+from nautilus_trader.model import (  # noqa: E402
+    AccountType,
+    Bar,
+    OrderSide,
+    OrderType,
+    Price,
+    QuoteTick,
+)
 
 from tests.toolkit._protective_harness import any_venue_measured  # noqa: E402,F401
 from tests.toolkit._strategy_harness import Harness  # noqa: E402
@@ -465,3 +473,129 @@ def test_the_break_even_move_owed_from_a_hold_is_made_when_it_ends() -> None:
     assert not bar("-1", reached=False, held=False), "a stop at the entry would fire at once"
     assert bar("0.5", reached=False, held=False), "below the trigger again, and still owed"
     assert not bar("0.5", reached=False, held=False), "made once"
+
+
+def _live_reversal() -> _Reversing:
+    r = _Reversing()
+    r.h.run_declaration = RunDeclaration.of("live")
+    return r
+
+
+def _live_bar(r: _Reversing, *, reverse=False, side=SignalDirection.EXIT_LONG):
+    bar = NS(close=Price.from_str("100.00"))
+    if reverse:
+        r.c.execute_entry_for_pair(r.h.ctx, r.signal, Decimal("200"), bar)
+    else:
+        r.c.execute_exit_for_pair(r.h.ctx, Signal(direction=side, price=Decimal("100")), bar)
+
+
+@pytest.mark.parametrize("queue", ["open", "inflight", "emulated"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_live_bar_waits_for_a_partial_close_after_the_timer(queue, reverse):
+    r = _live_reversal()
+    h = r.h
+    close = r.reverse()
+    close.filled_qty = Decimal("0.4")
+    close.leaves_qty = h.position.quantity = Decimal("0.6")
+    if queue != "open":
+        close.is_open = False
+        setattr(h.cache, "orders_" + queue, lambda **kw: [close])
+    h.advance(6)
+    _live_bar(r, reverse=reverse)
+    assert not h.sent and not h.cancelled
+    close.is_closed, close.is_open = True, False
+    _live_bar(r, reverse=reverse)
+    (remaining,) = h.sent
+    assert remaining.is_reduce_only and Decimal(str(remaining.quantity)) == Decimal("0.6")
+
+
+@pytest.mark.parametrize("reduce_only", [False, True])
+def test_live_bar_waits_for_a_recovered_market_exit_without_tracker_history(reduce_only):
+    r = _live_reversal()
+    h = r.h
+    existing = h.order(
+        OrderType.MARKET, order_side=OrderSide.SELL, quantity=Decimal("1"), reduce_only=reduce_only
+    )
+    _live_bar(r, reverse=True)
+    assert h.sent == [] and h.ctx.entry_after_close is None
+    assert not h.cancelled
+    existing.is_open, existing.is_closed = False, True
+    _live_bar(r)
+    assert len(h.sent) == 1
+
+
+def test_live_reversal_during_rejection_cooldown_does_not_arm_an_entry():
+    r = _live_reversal()
+    r.h.ctx.order_tracker.set_close_cooldown(r.h.now_ns, 60 * _SEC)
+    _live_bar(r, reverse=True)
+    r.h.flat()
+    r.c.enter_after_close(r.h.ctx)
+    assert not r.h.sent and r.h.ctx.entry_after_close is None
+
+
+def test_live_reversal_does_not_turn_a_missing_close_into_permission_to_enter():
+    r = _live_reversal()
+    close = r.reverse()
+    r.h.orders.pop(close.client_order_id)
+    r.h.flat()
+    r.c.enter_after_close(r.h.ctx)
+    assert not r.h.sent
+
+
+def test_live_bar_rechecks_the_position_side_before_using_the_plain_attempt():
+    r = _live_reversal()
+    r.h.ctx.order_tracker.record_reduce_only_refusal()
+    _live_bar(r, side=SignalDirection.EXIT_SHORT)
+    assert not r.h.sent
+    assert not r.h.ctx.order_tracker.plain_close_submitted
+
+
+def test_live_bar_keeps_a_synchronous_rejection_backoff():
+    r = _live_reversal()
+
+    def refused(order):
+        r.h.sent.append(order)
+        order.is_open, order.is_closed = False, True
+        r.h.ctx.order_tracker.set_close_cooldown(r.h.now_ns, 60 * _SEC)
+
+    r.h.submit_order = refused
+    _live_bar(r)
+    r.h.advance(6)
+    _live_bar(r)
+    assert len(r.h.sent) == 1
+
+
+def test_live_bar_waits_for_terminal_evidence_before_a_fresh_entry_from_flat():
+    r = _live_reversal()
+    h = r.h
+    active = r.reverse()
+    h.flat()
+    h.advance(6)
+    _live_bar(r, reverse=True)
+    assert not h.sent
+    active.is_closed, active.is_open = True, False
+    _live_bar(r, reverse=True)
+    assert len(h.sent) == 1
+    assert h.sent[0].side == OrderSide.SELL
+
+
+def test_live_bar_close_preserves_the_guard_and_uses_the_full_short_position():
+    r = _live_reversal()
+    h = r.h
+    h.position.is_long, h.position.is_short = False, True
+    stop = h.order(
+        OrderType.STOP_MARKET, order_side=OrderSide.BUY, quantity=Decimal("1"), reduce_only=True
+    )
+    h.ctx.order_tracker.add_sl_order(stop.client_order_id, Decimal("1"))
+    _live_bar(r, side=SignalDirection.EXIT_SHORT)
+    (close,) = h.sent
+    assert close.is_reduce_only and close.side == OrderSide.BUY
+    assert not h.cancelled and h.ctx.order_tracker.sl_order_ids == [stop.client_order_id]
+
+
+def test_live_reversal_requires_one_current_position():
+    r = _live_reversal()
+    h = r.h
+    h.positions.append(NS(**vars(h.position)))
+    _live_bar(r)
+    assert not h.sent and not h.cancelled

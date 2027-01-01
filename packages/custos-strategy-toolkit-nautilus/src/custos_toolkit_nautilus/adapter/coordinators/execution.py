@@ -34,6 +34,68 @@ if TYPE_CHECKING:
     from ..runtime_types import Position
 
 
+def live_exit_pending(
+    strategy: NautilusTradingStrategy,
+    ctx: PairContext,
+    position: Position | None,
+    *,
+    cancel_take_profit: bool = False,
+) -> bool:
+    """An outstanding market exit can outlive the clock gate or a restart.
+
+    A bar signal leaves resting profit targets to their normal lifecycle. A
+    full tick exit can request cancellation of its own limits. Neither path
+    withdraws a protective stop or assumes a missing close has finished.
+    """
+    tracker = ctx.order_tracker
+    tracked = set(tracker.close_order_ids)
+    targets = set(tracker.tp_order_ids)
+    pending = False
+    seen = set()
+    for orders in (
+        strategy.cache.orders_open(instrument_id=ctx.instrument_id),
+        strategy.cache.orders_inflight(instrument_id=ctx.instrument_id),
+        strategy.cache.orders_emulated(instrument_id=ctx.instrument_id),
+    ):
+        for order in orders:
+            oid = order.client_order_id
+            if oid in seen or order.is_closed:
+                continue
+            seen.add(oid)
+            if is_reduce_only_stop(order):
+                continue
+            if order.order_type == OrderType.LIMIT and oid in targets:
+                if cancel_take_profit:
+                    pending = True
+                    if (
+                        order.strategy_id == strategy.strategy_id
+                        and order.is_open
+                        and not order.is_pending_cancel
+                    ):
+                        strategy.cancel_order(order)
+                continue
+            # A recovered plain market close no longer has a tracker entry.
+            # A flat cache cannot assign the order to a side of the old position.
+            reducing_side = position is None or order.side == (
+                OrderSide.SELL if position.is_long else OrderSide.BUY
+            )
+            if (
+                oid in tracked
+                or oid in targets
+                or (order.order_type == OrderType.MARKET and reducing_side)
+                or (
+                    order.is_reduce_only
+                    and (cancel_take_profit or order.order_type != OrderType.LIMIT)
+                )
+            ):
+                pending = True
+    for oid in tracked - seen:
+        cached = strategy.cache.order(oid)
+        if cached is None or not cached.is_closed:
+            return True
+    return pending
+
+
 class ExecutionCoordinator:
     """Tick-monitor execution path.
 
@@ -246,41 +308,6 @@ class ExecutionCoordinator:
             color=LogColor.MAGENTA,
         )
 
-    def _live_exit_pending(self, ctx: PairContext) -> bool:
-        """An unanswered close can outlive the timer. Only cancel our resting TP limits."""
-        s = self._strategy
-        tracker = ctx.order_tracker
-        pending = False
-        seen = set()
-        for orders in (
-            s.cache.orders_open(instrument_id=ctx.instrument_id),
-            s.cache.orders_inflight(instrument_id=ctx.instrument_id),
-            s.cache.orders_emulated(instrument_id=ctx.instrument_id),
-        ):
-            for order in orders:
-                oid = order.client_order_id
-                if oid in seen or order.is_closed:
-                    continue
-                seen.add(oid)
-                if is_reduce_only_stop(order):
-                    continue
-                if not (
-                    order.is_reduce_only
-                    or oid in tracker.close_order_ids
-                    or oid in tracker.tp_order_ids
-                ):
-                    continue
-                pending = True
-                if (
-                    oid in tracker.tp_order_ids
-                    and order.strategy_id == s.strategy_id
-                    and order.order_type == OrderType.LIMIT
-                    and order.is_open
-                    and not order.is_pending_cancel
-                ):
-                    s.cancel_order(order)
-        return pending
-
     def _execute_trailing_stop_exit_for_pair(
         self, ctx: PairContext, current_price: Decimal, reason: str
     ) -> None:
@@ -323,7 +350,7 @@ class ExecutionCoordinator:
         if live_margin:
             # Neither another tick nor a successful close is guaranteed. Keep
             # the guard until flat, including when the close is refused or partial.
-            if self._live_exit_pending(ctx):
+            if live_exit_pending(s, ctx, position, cancel_take_profit=True):
                 return
         else:
             protection = ctx.order_tracker.protection_order_ids

@@ -23,8 +23,10 @@ from nautilus_trader.common import LogColor
 from nautilus_trader.model import Bar, ClientOrderId
 
 from custos_toolkit_nautilus.adapter.coordinators.entry_reservation import unowned_entry_orders
+from custos_toolkit_nautilus.adapter.coordinators.execution import live_exit_pending
 from custos_toolkit_nautilus.adapter.execution import ExecutionManager
 from custos_toolkit_nautilus.adapter.orders import _CLOSE_INFLIGHT_TIMEOUT_NS
+from custos_toolkit_nautilus.adapter.protective_replacement import RunEnvironment
 from custos_toolkit_nautilus.adapter.runtime_types import Indicator, Order
 from custos_toolkit_nautilus.adapter.signal_correlation import (
     make_signal_tag,
@@ -227,6 +229,10 @@ class SignalExecutionCoordinator:
                 color=LogColor.YELLOW,
             )
 
+    def _live(self) -> bool:
+        declaration = getattr(self._strategy, "run_declaration", None)
+        return declaration is not None and declaration.environment is RunEnvironment.LIVE
+
     def enter_after_close(self, ctx: PairContext) -> None:
         """Send the entry that waited for the position on the other side to be closed.
 
@@ -238,7 +244,7 @@ class SignalExecutionCoordinator:
         if waiting is None or ctx.spot_release is not None:
             return
         closes = (s.cache.order(order_id) for order_id in waiting.close_order_ids)
-        if any(order is not None and not order.is_closed for order in closes):
+        if any(self._live() if order is None else not order.is_closed for order in closes):
             return
         ctx.entry_after_close = None
         what = f"[{ctx.pair}] {waiting.signal.direction.name}"
@@ -313,6 +319,9 @@ class SignalExecutionCoordinator:
         s = self._strategy
         if self.holds_several_positions(ctx):
             return True  # said there
+        if self._live() and not self.positions_for_pair(ctx) and live_exit_pending(s, ctx, None):
+            s.log.warning(f"[{ctx.pair}] Holding entry until the earlier order has settled")
+            return True
         # Cancel any previous pending entry order before submitting new one
         if self._cancel_pending_entry_order(ctx):
             # The order or its cancel is unconfirmed. Entering now would point the single
@@ -551,6 +560,15 @@ class SignalExecutionCoordinator:
         if position is None or position.is_closed:
             return False
 
+        live = self._live()
+        if live and (
+            len(positions) != 1
+            or signal.direction
+            != (SignalDirection.EXIT_LONG if position.is_long else SignalDirection.EXIT_SHORT)
+        ):
+            s.log.warning(f"[{ctx.pair}] Exit does not match a single current position")
+            return False
+
         # In-flight gate: the exit is a market IOC order, but its fill event lags back to
         # the local cache, so within that window the decoupled reversal-EXIT path (which
         # emits an exit every bar while the position is open) could re-submit the same
@@ -558,7 +576,12 @@ class SignalExecutionCoordinator:
         # close in flight per position, shared with the tick exit path.
         now_ns = s.clock.timestamp_ns()
         if not ctx.order_tracker.can_submit_close(now_ns):
-            return True
+            # A cooldown is not an outstanding order. A reversal can wait
+            # only for an identifiable close, never for an unrelated stop.
+            return not live or (
+                ctx.order_tracker.close_is_on_its_way(now_ns)
+                and bool(ctx.order_tracker.close_order_ids)
+            )
 
         execution_manager = cast(ExecutionManager, ctx.execution_manager)
         # A cash account closes with a plain order: it cannot sell what it does not hold,
@@ -576,6 +599,8 @@ class SignalExecutionCoordinator:
         #     position looks open, and re-sending a plain order on each of them is how a
         #     stale view turns into a new position.
         cash_account = read_cash_account(s.cache, ctx.instrument_id, s.log.warning)
+        if live and not cash_account and live_exit_pending(s, ctx, position):
+            return False
         attempt = plan_close_attempt(
             reduce_only_refused=ctx.order_tracker.reduce_only_refused,
             plain_close_submitted=ctx.order_tracker.plain_close_submitted,
@@ -647,8 +672,12 @@ class SignalExecutionCoordinator:
             # runner's order gate may send the order on only once less is held.
             ctx.order_tracker.add_close_order(order.client_order_id)
             s._exit_order_built(order)
+            # A refusal can install a longer cooldown inside submit_order.
+            ctx.order_tracker.mark_closing(now_ns, _CLOSE_INFLIGHT_TIMEOUT_NS)
             dispatched = cast(bool | None, s.submit_order(order))
             if dispatched is False:
+                if ctx.order_tracker.close_is_on_its_way(now_ns):
+                    ctx.order_tracker.clear_closing()
                 ctx.order_tracker.remove_order(order.client_order_id)
                 s.log.warning(
                     f"[{ctx.pair}] EXIT was refused locally before dispatch; "
@@ -664,7 +693,6 @@ class SignalExecutionCoordinator:
                     f"reduce-only form for this position; size={position.quantity} taken from "
                     f"the open position. This is the one plain attempt",
                 )
-            ctx.order_tracker.mark_closing(now_ns, _CLOSE_INFLIGHT_TIMEOUT_NS)
             s.log.info(
                 f"[{ctx.pair}] EXIT: {signal.direction.name} | size={size}",
                 color=LogColor.MAGENTA,
