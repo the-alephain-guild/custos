@@ -796,6 +796,9 @@ class NtTradingNodeHost:
         self._opening_fact_reads: dict[str, tuple[RunnerFactObservationToken, asyncio.Task]] = {}
         self._papertrade_opening_reads: dict[str, PapertradeOpeningRead] = {}
         self._runner_safety_boundaries: dict[str, RunnerReservationBoundary] = {}
+        # Local requests can arrive after the old node left and before its
+        # replacement is visible, even after the replacement read the store.
+        self._pending_reduce_only: dict[str, UUID] = {}
         # A real venue credential scope represents one account-level order/position
         # stream. Two active deployment nodes on the same scope would both observe and
         # mutate the same net position while claiming instance-scoped facts. Sandbox
@@ -2220,6 +2223,16 @@ class NtTradingNodeHost:
                     lifecycle_authority.deployment_instance_id,
                     registered_native_strategy_id(strategy),
                 )
+            # Last synchronous step before the strategy can run. The pending
+            # request may be newer than either the inherited or stored hold.
+            pending = self._pending_reduce_only.get(deployment_instance_id)
+            if pending is not None:
+                if runner_safety_boundary is None:
+                    raise EngineDependencyUnavailable(
+                        "a pending reduce-only hold needs an order gate"
+                    )
+                runner_safety_boundary.enter_reduce_only(pending)
+                self._tell_strategy_of_hold(runner_safety_boundary, strategy, False)
             # Captured before the run: run_async moves the node into the awaitable, and
             # reaching for these through the node afterwards raises.
             handle, cache, portfolio = node.handle(), node.cache, node.portfolio
@@ -2254,6 +2267,7 @@ class NtTradingNodeHost:
             ),
         )
         self._start_order_watch(deployment_instance_id, order_watch)
+        self._pending_reduce_only.pop(deployment_instance_id, None)
         self._start_standing_reports(deployment_instance_id)
         self._lifecycle_authorities[deployment_instance_id] = lifecycle_authority
         # Derived from the pairs rather than the open positions: at this moment there are
@@ -3616,20 +3630,23 @@ class NtTradingNodeHost:
         return tuple(rows)
 
     def enter_reduce_only(self, deployment_instance_id: str, identity: UUID) -> None:
-        """Let this deployment only reduce. A run that starts later reads it from the store."""
+        """Close the gate now or carry the request to the next node of this instance."""
         boundary = self._runner_safety_boundaries.get(deployment_instance_id)
         if boundary is None or deployment_instance_id not in self._active_nodes:
+            self._pending_reduce_only[deployment_instance_id] = identity
             return
         boundary.enter_reduce_only(identity)
         self._tell_strategies_of_hold(deployment_instance_id, boundary)
 
     def leave_reduce_only(self, deployment_instance_id: str, identity: UUID) -> None:
         """Let this deployment add exposure again, as its store already says."""
+        if self._pending_reduce_only.get(deployment_instance_id) == identity:
+            del self._pending_reduce_only[deployment_instance_id]
         boundary = self._runner_safety_boundaries.get(deployment_instance_id)
-        if boundary is None or deployment_instance_id not in self._active_nodes:
-            return
-        boundary.leave_reduce_only(identity)
-        self._tell_strategies_of_hold(deployment_instance_id, boundary)
+        if boundary is not None:
+            boundary.leave_reduce_only(identity)
+            if deployment_instance_id in self._active_nodes:
+                self._tell_strategies_of_hold(deployment_instance_id, boundary)
 
     def _tell_strategies_of_hold(self, deployment_instance_id: str, boundary: Any) -> None:
         for strategy in self._active_nodes[deployment_instance_id].strategies:
@@ -3647,9 +3664,12 @@ class NtTradingNodeHost:
     def new_exposure_refusals(self, deployment_instance_id: str) -> tuple[str, ...]:
         """Everything the runner knows of that keeps this run from adding exposure now."""
         boundary = self._runner_safety_boundaries.get(deployment_instance_id)
+        pending = deployment_instance_id in self._pending_reduce_only
         if boundary is None:
-            return ("not_running",)
+            return ("not_running", "reduce_only") if pending else ("not_running",)
         refusals = boundary.new_exposure_refusals()
+        if pending and "reduce_only" not in refusals:
+            refusals = (*refusals, "reduce_only")
         if self.takeover_in_progress(deployment_instance_id):
             refusals = ("takeover_in_progress", *refusals)
         # The strategy's own, not the gate's: it asks for no entry while this stands.

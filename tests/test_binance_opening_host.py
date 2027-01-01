@@ -527,6 +527,54 @@ async def test_a_replacement_process_must_prove_every_dimension(released_account
     await second.stop(instance)
 
 
+@pytest.mark.parametrize("when", ["between_nodes", "after_state_read", "older_release"])
+async def test_a_hold_arriving_while_the_engine_is_being_rebuilt_closes_its_gate(
+    released_account, monkeypatch, when
+):
+    subject = released_account
+    instance = subject.spec["deployment_instance_id"]
+    request, entered = uuid4(), []
+    original = host_module.NtTradingNodeHost._build_runner_safety_boundary
+
+    async def during_build(host, spec):
+        if when == "between_nodes":
+            host.enter_reduce_only(instance, request)
+            assert host.new_exposure_refusals(instance) == ("not_running", "reduce_only")
+        boundary = await original(host, spec)
+        if when != "between_nodes":
+            load = subject.runtime.store.load_released_generation
+
+            async def after_state_read(identity):
+                generation = await load(identity)
+                host.enter_reduce_only(instance, request)
+                if when == "older_release":
+                    host.leave_reduce_only(instance, uuid4())
+                assert "reduce_only" in host.new_exposure_refusals(instance)
+                return generation
+
+            monkeypatch.setattr(subject.runtime.store, "load_released_generation", after_state_read)
+        return boundary
+
+    monkeypatch.setattr(
+        host_module.NtTradingNodeHost, "_build_runner_safety_boundary", during_build
+    )
+    monkeypatch.setattr(
+        _GatedStrategy, "hold_new_exposure", lambda self, held: entered.append(held), raising=False
+    )
+    await subject.command_release()
+    host = await subject.host()
+    try:
+        assert await subject.cycle(host) == "awaiting_release"
+        assert await subject.cycle(host) == "released"
+        assert host._runner_safety_boundaries[instance].reduce_only == request
+        assert "reduce_only" in host.new_exposure_refusals(instance)
+        assert entered and entered[-1] is True
+        host.leave_reduce_only(instance, request)
+        assert "reduce_only" not in host.new_exposure_refusals(instance)
+    finally:
+        await host.stop(instance)
+
+
 async def test_unrecorded_hold_survives_engine_replacement_before_first_release(
     released_account, monkeypatch
 ):

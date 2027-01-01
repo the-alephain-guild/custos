@@ -108,6 +108,12 @@ Before `release-reduce-only`, look at the venue: the position's stop has to be t
 
 `release-reduce-only` and `reset-drawdown-peak` name the generation and the event they answer to, as `control show` gives them. A command prepared for an earlier event is refused. Every change is recorded with `--operator` and `--reason` and reported in a signed fact. `--operator` is attribution, not authentication: whoever can run a command in the container can use it.
 
+If only the trading engine restarts, the daemon keeps the local hold for the same
+deployment. A hold requested while the engine is restarting also applies before
+the strategy can send an order. A new daemon cannot recover an in-memory hold.
+While the hold lacks a confirmed record, `control plan-restart` refuses a new
+maintenance announcement. It cannot prevent an external shutdown or a crash.
+
 An announced restart is used up by the next start within 12 hours, and a generation may have three. The announcement is refused when `restart check` would not pass, or when a deployment could not be taken over again.
 
 | Exit code | Meaning |
