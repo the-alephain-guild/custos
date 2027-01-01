@@ -10,6 +10,7 @@ import asyncio
 import json
 import sqlite3
 import sys
+import threading
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -18,11 +19,12 @@ from uuid import UUID, uuid4
 import pytest
 
 from custos.cli import _daemon
-from custos.core import planned_restart, reduce_only
+from custos.core import deployment_controls, planned_restart, reduce_only
 from custos.core.deployment_controls import DeploymentControls
 from custos.core.runner_control import (
     ControlRefused,
     ControlUnavailable,
+    RunnerControlServer,
     control_address,
     send_command,
 )
@@ -284,6 +286,130 @@ async def test_a_change_that_cannot_be_signed_is_not_made(desk: Desk, monkeypatc
     assert desk.node.identity is not None
 
 
+async def test_an_emergency_hold_during_account_comparison_invalidates_release(
+    desk: Desk, monkeypatch
+) -> None:
+    identity = desk.take_over()
+    comparing, proceed = asyncio.Event(), asyncio.Event()
+
+    async def slow_check(_running: Any) -> tuple[str, ...]:
+        comparing.set()
+        await proceed.wait()
+        return ()
+
+    monkeypatch.setattr(desk.controls, "_differences", slow_check)
+    release = asyncio.create_task(desk.release(identity))
+    await asyncio.wait_for(comparing.wait(), 2)
+    try:
+        hold = await asyncio.wait_for(desk.enter(), 2)
+        assert hold["takeover_id"] == str(identity)
+        assert not hold["changed"]
+    finally:
+        proceed.set()
+    assert await refused(release) == "deployment_busy"
+    assert desk.in_force() == desk.node.identity == identity
+    assert not desk.signed()
+    assert all(call[0] != "leave" for call in desk.node.calls)
+    assert (await desk.release(identity))["changed"] is True
+
+
+async def test_an_emergency_hold_during_release_commit_reinstates_the_durable_limit(
+    desk: Desk, monkeypatch
+) -> None:
+    identity = desk.take_over()
+    writing, proceed = threading.Event(), threading.Event()
+    original = deployment_controls.release
+
+    def delayed_release(*args: Any, **kwargs: Any) -> bool:
+        writing.set()
+        assert proceed.wait(timeout=5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(deployment_controls, "release", delayed_release)
+    release = asyncio.create_task(desk.release(identity))
+    assert await asyncio.to_thread(writing.wait, 2)
+    try:
+        hold = asyncio.create_task(desk.enter())
+        await asyncio.sleep(0)
+        assert desk.node.identity not in (None, identity)
+        assert ("withdraw", None) in desk.node.calls
+    finally:
+        proceed.set()
+        result, renewed = await asyncio.gather(release, hold)
+    assert result["changed"] and "reduce_only" in result["still_refused_by"]
+    assert renewed["changed"]
+    assert desk.node.identity == desk.in_force() == UUID(renewed["takeover_id"])
+    assert desk.node.identity != identity
+    assert [fact["message"] for fact in desk.signed()] == [
+        "reduce_only_released",
+        "reduce_only_entered",
+    ]
+    assert await refused(desk.release(identity)) == "takeover_id_not_current"
+
+
+async def test_cancel_is_requested_even_when_the_hold_cannot_be_persisted(
+    desk: Desk, monkeypatch
+) -> None:
+    def fail(*_args: Any, **_kwargs: Any) -> None:
+        raise sqlite3.OperationalError("disk full")
+
+    monkeypatch.setattr(desk.live.store._outbox, "_enqueue_in_transaction", fail)
+    with pytest.raises(sqlite3.OperationalError):
+        await desk.enter()
+    assert ("withdraw", None) in desk.node.calls
+    assert desk.node.identity is not None
+    assert desk.in_force() is None and not desk.signed()
+
+
+async def test_a_cancel_failure_does_not_prevent_the_signed_hold(desk: Desk, monkeypatch) -> None:
+    def unreadable(*_args: Any) -> int:
+        raise RuntimeError("venue unavailable")
+
+    monkeypatch.setattr(desk.node, "withdraw_added_exposure", unreadable)
+    hold = await desk.enter()
+    assert hold["orders_that_could_still_add"] is None
+    assert UUID(hold["takeover_id"]) == desk.in_force() == desk.node.identity
+    assert [fact["message"] for fact in desk.signed()] == ["reduce_only_entered"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux abstract sockets")
+async def test_control_socket_keeps_a_hold_renewed_during_release(desk: Desk, monkeypatch) -> None:
+    comparing, proceed = asyncio.Event(), asyncio.Event()
+    address = control_address(desk.live.database)
+    server = RunnerControlServer(address, desk.controls.handlers())
+
+    async def ask(command: str, **arguments: Any) -> Any:
+        return await asyncio.to_thread(send_command, address, command, arguments)
+
+    async def compare(_running: Any) -> tuple[str, ...]:
+        comparing.set()
+        await proceed.wait()
+        return ()
+
+    monkeypatch.setattr(desk.controls, "_differences", compare)
+    await server.start()
+    try:
+        target = {"deployment_instance_id": str(desk.instance), **WHO}
+        first = await ask("enter_reduce_only", **target)
+        named = {**target, "generation": 1, "takeover_id": first["takeover_id"]}
+        releasing = asyncio.create_task(ask("release_reduce_only", **named))
+        try:
+            await asyncio.wait_for(comparing.wait(), 3)
+            renewed = await asyncio.wait_for(ask("enter_reduce_only", **target), 3)
+            assert renewed["takeover_id"] == first["takeover_id"]
+        finally:
+            proceed.set()
+        assert await refused(releasing) == "deployment_busy"
+        [status] = (await ask("show"))["deployments"]
+        assert status["reduce_only"]["takeover_id"] == first["takeover_id"]
+        assert "reduce_only" in status["new_exposure_refused_by"]
+        assert len(desk.signed()) == 1
+        assert (await ask("release_reduce_only", **named))["changed"] is True
+        assert desk.in_force() is desk.node.identity is None
+    finally:
+        await server.close()
+
+
 async def test_a_request_is_recorded_and_withdraws_what_could_still_add(desk: Desk) -> None:
     answer = await desk.enter()
     identity = UUID(answer["takeover_id"])
@@ -293,7 +419,7 @@ async def test_a_request_is_recorded_and_withdraws_what_could_still_add(desk: De
         "orders_that_could_still_add": 1,
     }
     assert (desk.in_force(), desk.node.identity) == (identity, identity)
-    assert [call[0] for call in desk.node.calls] == ["enter", "enter", "withdraw"]
+    assert [call[0] for call in desk.node.calls] == ["enter", "withdraw", "enter"]
     (fact,) = desk.signed()
     assert fact["message"] == "reduce_only_entered"
 

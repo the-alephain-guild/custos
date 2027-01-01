@@ -12,6 +12,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import UUID, uuid4
+from weakref import WeakValueDictionary
 
 from custos.core.log import get_logger
 from custos.core.planned_restart import (
@@ -64,6 +65,21 @@ class ControlledHost(Protocol):
     ) -> Mapping[str, Any]: ...
 
 
+class _HoldChanges:
+    """One deployment's overlapping commands in the daemon event loop."""
+
+    def __init__(self) -> None:
+        self.writes = asyncio.Lock()
+        self.requests = 0
+
+    def check_release(self, reviewed: int) -> None:
+        if self.writes.locked() or self.requests != reviewed:
+            raise ControlRefused(
+                "deployment_busy",
+                "reduce-only was requested during the review; check the deployment again",
+            )
+
+
 class DeploymentControls:
     def __init__(
         self,
@@ -85,6 +101,7 @@ class DeploymentControls:
         self._differences = differences
         # Why a restart of this runner would not be admitted for live, or None.
         self._restart_refusal = restart_refusal
+        self._holds: WeakValueDictionary[UUID, _HoldChanges] = WeakValueDictionary()
 
     def handlers(self) -> dict[str, ControlHandler]:
         return {
@@ -119,27 +136,38 @@ class DeploymentControls:
         return {"deployments": rows}
 
     async def enter_reduce_only(self, arguments: Mapping[str, Any]) -> Mapping[str, Any]:
-        """Stop the deployment from adding to its position. It waits for nothing."""
+        """Block additions immediately, then confirm the signed record."""
         wanted = _arguments(arguments, "deployment_instance_id", "operator", "reason")
         instance = _identity(wanted, "deployment_instance_id")
         running = self._running(instance)
+        changes = self._holds.setdefault(instance, _HoldChanges())
+        changes.requests += 1
+        # Do not wait for the venue check, signing, or an earlier commit to
+        # stop new entries and ask for outstanding additions to be cancelled.
+        self._host.enter_reduce_only(str(instance), uuid4())
+        try:
+            found = self._host.withdraw_added_exposure(str(instance), "reduce_only_requested")
+        except Exception as error:  # noqa: BLE001 - persist the hold even if cancellation failed
+            found = None
+            _log.error(
+                "runner_reduce_only_cancel_failed",
+                deployment_instance_id=str(instance),
+                error_type=type(error).__name__,
+            )
         authority = self._authority_for(running.verified)
-        # Before the record: a record that cannot be written must not let an order through.
-        provisional = uuid4()
-        self._host.enter_reduce_only(str(instance), provisional)
         operator, reason = wanted["operator"], wanted["reason"]
-        entered, changed = await asyncio.to_thread(
-            enter_on_request,
-            self._store,
-            authority,
-            operator=operator,
-            reason=reason,
-            signed=lambda identity: self._fact(
-                authority, "reduce_only_entered", identity, operator, reason
-            ),
-        )
-        self._host.enter_reduce_only(str(instance), entered.takeover_id)
-        found = self._host.withdraw_added_exposure(str(instance), "reduce_only_requested")
+        async with changes.writes:
+            entered, changed = await asyncio.to_thread(
+                enter_on_request,
+                self._store,
+                authority,
+                operator=operator,
+                reason=reason,
+                signed=lambda identity: self._fact(
+                    authority, "reduce_only_entered", identity, operator, reason
+                ),
+            )
+            self._host.enter_reduce_only(str(instance), entered.takeover_id)
         _log.warning(
             "runner_reduce_only_entered",
             deployment_instance_id=str(instance),
@@ -171,7 +199,11 @@ class DeploymentControls:
             running = self._running(instance)
             if running.verified.command.generation != wanted["generation"]:
                 raise ControlRefused("generation_not_current", "another generation is running")
+            changes = self._holds.setdefault(instance, _HoldChanges())
+            reviewed = changes.requests
+            changes.check_release(reviewed)
             differences = await self._differences(running)
+            changes.check_release(reviewed)
             _require_protection(differences)
             if differences:
                 raise ControlRefused(
@@ -180,21 +212,24 @@ class DeploymentControls:
                     + ", ".join(differences),
                 )
             authority = self._authority_for(running.verified)
-            try:
-                changed = await asyncio.to_thread(
-                    release,
-                    self._store,
-                    authority,
-                    identity,
-                    operator=operator,
-                    reason=reason,
-                    signed=lambda named: self._fact(
-                        authority, "reduce_only_released", named, operator, reason
-                    ),
-                )
-            except ReduceOnlyRefused as error:
-                raise ControlRefused(error.code, str(error)) from error
-            self._host.leave_reduce_only(str(instance), identity)
+            # No network reads inside this lock. An emergency request arriving
+            # during the commit has already installed a different local hold.
+            async with changes.writes:
+                try:
+                    changed = await asyncio.to_thread(
+                        release,
+                        self._store,
+                        authority,
+                        identity,
+                        operator=operator,
+                        reason=reason,
+                        signed=lambda named: self._fact(
+                            authority, "reduce_only_released", named, operator, reason
+                        ),
+                    )
+                except ReduceOnlyRefused as error:
+                    raise ControlRefused(error.code, str(error)) from error
+                self._host.leave_reduce_only(str(instance), identity)
         _log.warning(
             "runner_reduce_only_released",
             deployment_instance_id=str(instance),
