@@ -439,6 +439,61 @@ async def test_an_admitted_newer_command_replaces_the_older_one(live: Live) -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", [404, 409], ids=["superseded", "withdrawn"])
+async def test_recovery_rechecks_the_kept_live_command_before_using_keys(
+    live: Live, monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    """No new delivery tells the restarted runner that the old start has lost authority."""
+    from datetime import UTC, datetime
+    from io import BytesIO
+    from urllib.error import HTTPError
+    from uuid import uuid4
+
+    from custos.artifacts.release_resolver import CrucibleStrategyReleaseArtifactResolverV1
+    from custos.core.machine_credential_vault import MachineCredential, generate_machine_identity
+    from custos.core.runner_material_authority import RunnerMaterialAuthorityClient
+
+    await live.run_first()
+    command = live.first.command
+    private, key_id = generate_machine_identity()
+    machine = MachineCredential(
+        tenant_id=command.tenant_id,
+        runner_id=command.runner_id,
+        credential_id=uuid4(),
+        credential_version=1,
+        credential_valid_until=datetime.now(UTC) + timedelta(hours=1),
+        machine_key_id=key_id,
+        machine_credential="rkc1.local-recovery-fixture",
+        private_key_bytes=private.private_bytes_raw(),
+    )
+    requests: list[dict[str, Any]] = []
+
+    def refuse(request: Any, **kwargs: Any) -> None:
+        assert request.selector == "/api/v1/runner-material/resolve"
+        requests.append(json.loads(request.data))
+        raise HTTPError(request.full_url, status, "refused", {}, BytesIO(b"{}"))
+
+    monkeypatch.setattr("urllib.request.build_opener", lambda *_: SimpleNamespace(open=refuse))
+    live.release_resolver = CrucibleStrategyReleaseArtifactResolverV1(
+        authority=RunnerMaterialAuthorityClient("https://authority.invalid", machine),
+        materializer=SimpleNamespace(),
+    )
+    await live.restart_runner()
+    await live.recover()
+    [sent] = requests
+    assert sent["deployment_instance_id"] == str(command.deployment_instance_id)
+    assert sent["generation"] == 1
+    assert sent["command_fingerprint"] == live.first.command_fingerprint
+    assert (live.engine.events, live.keys_read) == ([], 0)
+    assert live.supervised_generation is None
+    assert live.row() == {
+        "desired_status": "quarantined",
+        "quarantine_reason": "artifact_authority_rejected:strategyreleaseresolutionrejected",
+    }
+    await live.finish()
+
+
+@pytest.mark.asyncio
 async def test_an_admitted_deployment_is_recovered(live: Live) -> None:
     await live.run_first()
     await live.restart_runner()
