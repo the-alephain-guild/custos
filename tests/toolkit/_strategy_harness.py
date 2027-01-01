@@ -137,6 +137,7 @@ class Harness:
         # What the runner's prepare_shutdown declared, if anything.
         self._shutdown_position_policy: str | None = None
         self.new_exposure_held = False
+        self._equity_provider = NS(entry_balance=lambda: Decimal("1000"))
         self._order_signal_map: dict[str, str] = {}
         self._capital_allocator = None
         self._risk_controller = MagicMock()

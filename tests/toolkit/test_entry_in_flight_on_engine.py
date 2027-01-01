@@ -216,3 +216,60 @@ def test_a_stop_fires_while_an_add_has_no_answer_and_the_add_is_protected(tmp_pa
         engine.dispose()
     assert 5.5 in stops
     assert strategy.at_fill[-1][:2] == (Decimal("2"), Decimal("2"))
+
+
+@pytest.mark.parametrize("trigger", ["exit", "stop"])
+@pytest.mark.parametrize("loss_at", ["before_signal", "during_sizing"])
+def test_lost_balance_holds_explicit_add_and_keeps_the_existing_exit(
+    tmp_path, monkeypatch, trigger, loss_at
+) -> None:
+    """An explicit amount must not override a lost quote balance."""
+    observed = []
+
+    def add(s, ctx, bar):
+        def lose_balance():
+            monkeypatch.setattr(s._equity_provider, "_free_balance", lambda: None)
+
+        if loss_at == "during_sizing":
+            size = s._sizing_coordinator.default_position_size
+
+            def size_after_loss(*args):
+                lose_balance()
+                return size(*args)
+
+            monkeypatch.setattr(s._sizing_coordinator, "default_position_size", size_after_loss)
+        else:
+            lose_balance()
+        return _enter("200")(s, ctx, bar)
+
+    def check(s, ctx, bar):
+        observed.append(
+            (
+                s._equity_provider.entry_balance(),
+                [p.quantity.as_decimal() for p in s.cache.positions_open()],
+                [
+                    o.quantity.as_decimal()
+                    for o in s.cache.orders_open()
+                    if o.is_reduce_only and o.order_type.name in _STOPS
+                ],
+            )
+        )
+        return _exit()(s, ctx, bar) if trigger == "exit" else None
+
+    strategy = _in_mode(tmp_path, "exchange", {0: _enter("600"), 2: add, 3: check})
+    bars = _bars(7)
+    if trigger == "stop":
+        bars = [*bars[:4], ("100", "100", "85", "85"), *[("85",) * 4] * 2]
+    engine = _engine(strategy, bars)
+    try:
+        engine.run()
+        assert observed == [(Decimal(0), [Decimal("6")], [Decimal("6")])]
+        assert len([o for o in strategy.cache.orders() if not o.is_reduce_only]) == 1
+        assert not strategy.cache.positions_open()
+        closing = [
+            o for o in strategy.cache.orders() if o.is_reduce_only and o.status.name == "FILLED"
+        ]
+        assert len(closing) == 1
+        assert closing[0].order_type.name == ("MARKET" if trigger == "exit" else "STOP_MARKET")
+    finally:
+        engine.dispose()

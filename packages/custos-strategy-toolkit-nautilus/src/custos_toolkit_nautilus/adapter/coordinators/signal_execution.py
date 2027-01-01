@@ -307,7 +307,7 @@ class SignalExecutionCoordinator:
         return True
 
     def _entry_is_held(self, ctx: PairContext) -> bool:
-        """Whether an earlier order, or the runner, keeps any entry back just now."""
+        """Whether the runner, available funds or an earlier order holds the entry."""
         s = self._strategy
         if self.holds_several_positions(ctx):
             return True  # said there
@@ -346,6 +346,15 @@ class SignalExecutionCoordinator:
             s.log.warning(
                 f"[{ctx.pair}] Holding this entry: the runner lets nothing out that adds "
                 "exposure until it knows what became of an earlier order",
+                color=LogColor.YELLOW,
+            )
+            return True
+        # Sizing happens after the signal gate. An explicit signal amount can
+        # override even a zero size. Recheck before reserving capital or
+        # closing a protected position for a reversal.
+        if s._equity_provider.entry_balance() <= 0:
+            s.log.warning(
+                f"[{ctx.pair}] Holding this entry: no confirmed positive free quote balance",
                 color=LogColor.YELLOW,
             )
             return True

@@ -341,6 +341,24 @@ def test_a_hold_that_began_during_the_close_leaves_the_account_flat() -> None:
     assert r.ends(close, flat=True) == []
 
 
+def test_no_balance_before_a_reversal_keeps_the_position_and_stop() -> None:
+    r = _Reversing(amount=Decimal("200"))
+    r.h._equity_provider.entry_balance = lambda: Decimal(0)
+    r.c.execute_entry_for_pair(r.h.ctx, r.signal, Decimal(0), NS(close=Price.from_str("100.00")))
+    assert r.h.sent == [] and r.h.cancelled == []
+    assert r.h.ctx.entry_after_close is None
+    assert "free quote balance" in _warned(r.h)
+
+
+def test_losing_funds_after_a_reversal_close_does_not_open_the_other_side() -> None:
+    r = _Reversing(amount=Decimal("200"))
+    close = r.reverse()
+    r.h._equity_provider.entry_balance = lambda: Decimal(0)
+    assert r.ends(close, flat=True) == []
+    assert r.h.ctx.entry_after_close is None
+    assert "free quote balance" in _warned(r.h)
+
+
 def test_a_close_the_runner_refuses_leaves_everything_as_it_was() -> None:
     r = _Reversing()
     r.h.submit_order = lambda _order: False
