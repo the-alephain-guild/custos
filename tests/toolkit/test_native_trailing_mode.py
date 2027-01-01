@@ -464,6 +464,7 @@ def _break_even_stub(sl_tp_mode, cache, risk_manager):
     config = SimpleNamespace(risk=SimpleNamespace(trade=trade))
     return SimpleNamespace(
         cache=cache,
+        strategy_id=cache.positions_open.return_value[0].strategy_id,
         config=config,
         _mode=SLTPMode(sl_tp_mode),
         _risk_manager=risk_manager,

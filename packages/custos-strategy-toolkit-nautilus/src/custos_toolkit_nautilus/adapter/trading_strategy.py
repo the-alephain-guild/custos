@@ -59,9 +59,9 @@ from nautilus_trader.model import (
     OrderDenied,
     OrderExpired,
     OrderFilled,
-    OrderUpdated,
     OrderRejected,
     OrderSide,
+    OrderUpdated,
     PositionClosed,
     Price,
     Quantity,
@@ -88,11 +88,11 @@ from custos_toolkit_nautilus.adapter.coordinators import (
     SignalExecutionCoordinator,
     SizingCoordinator,
     SLTPCoordinator,
-    TakeProfitCoordinator,
-    UnprotectedCoordinator,
     SnapshotCoordinator,
     StartupValidator,
+    TakeProfitCoordinator,
     TradeEventHandler,
+    UnprotectedCoordinator,
     WarmupCoordinator,
 )
 from custos_toolkit_nautilus.adapter.coordinators.entry_reservation import unowned_entry_orders
@@ -1299,6 +1299,7 @@ class NautilusTradingStrategy(NautilusStrategyCore):
         with self._checkpoint.event():
             self._spot_release.advance(ctx)
             self._reconciler.sweep_stale_orders_for_pair(ctx)
+            self._signal_execution_coordinator.holds_several_positions(ctx)
             self._reconciler.ensure_exchange_sl_protection(ctx)
             self._take_profits.maintain(ctx)
             self._reconciler.ensure_native_trailing_protection(ctx)

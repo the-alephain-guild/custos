@@ -154,6 +154,9 @@ class PairContext:
     # Stale-order sweep rate guard: client_order_id -> last cancel attempt (ns)
     stale_cancel_attempts: dict[object, int] = field(default_factory=dict)
 
+    # When it was last said that this instrument has more than one position.
+    several_positions_said_ns: int | None = None
+
     # Set while a stop is missing (``coordinators.unprotected``).
     unprotected: Unprotected | None = None
     # When a stop was last sent.
