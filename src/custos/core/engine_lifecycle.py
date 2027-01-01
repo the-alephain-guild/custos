@@ -401,6 +401,7 @@ class EngineLifecycleSupervisor:
         venue_credential_restrictions: VenueCredentialRestrictionsCheck | None = None,
         venue_account_identity: VenueAccountIdentityCheck | None = None,
         live_admission: LiveAdmission | None = None,
+        restart_refusal: Callable[[VerifiedRunnerCommand], Awaitable[str | None]] | None = None,
         position_takeover: PositionTakeover | None = None,
     ) -> None:
         self._engine = engine
@@ -414,6 +415,7 @@ class EngineLifecycleSupervisor:
         self._venue_account_identity = venue_account_identity
         # Without an admission every start of a live deployment is refused.
         self._live_admission = live_admission or not_admitted()
+        self._restart_refusal = restart_refusal
         self._position_takeover = position_takeover
         self._sleep = sleep
         self._clock_ns = clock_ns
@@ -935,6 +937,28 @@ class EngineLifecycleSupervisor:
                 verified=verified,
                 lease_until_ns=self._lease_deadline_ns(),
             )
+            # A crashed engine reuses its artifact. The broker may have lost a
+            # newer command while this runner was away. Ask again on each retry,
+            # then renew the lease in case a local stop arrived during the read.
+            if (
+                authority.trading_mode == "live"
+                and (recovered_applied or restart_count > 0)
+                and self._restart_refusal is not None
+            ):
+                refusal = await self._restart_refusal(verified)
+                await self._store.record_in_progress_lease(
+                    delivery_id=delivery_id,
+                    verified=verified,
+                    lease_until_ns=self._lease_deadline_ns(),
+                )
+                if refusal is not None:
+                    await self._give_up_restart(
+                        delivery_id=delivery_id,
+                        verified=verified,
+                        reason_code=refusal,
+                        artifact_activation_id=artifact_activation_id,
+                        artifact_policy_id=artifact_policy_id,
+                    )
             # Before every attempt: a stop can fill while a start fails.
             takeover = await self._settle_position(
                 delivery_id=delivery_id,

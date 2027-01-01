@@ -694,6 +694,7 @@ def _build_engine_lifecycle(
     live_admission: LiveAdmission,
     venue_proxy: VenueProxy | None,
     venue_account_uids: BinanceAccountUids | None = None,
+    material_authority: RunnerMaterialAuthorityClient | None = None,
     position_takeover: PositionTakeover | None = None,
 ) -> EngineLifecycleSupervisor:
     return EngineLifecycleSupervisor(
@@ -701,6 +702,7 @@ def _build_engine_lifecycle(
         state_store=state_store,
         artifact_capability=ArtifactRuntimeCapabilityV1.production_ready(),
         live_admission=live_admission,
+        restart_refusal=material_authority.restart_refusal if material_authority else None,
         venue_credential_restrictions=_venue_credential_restrictions(engine, venue_proxy),
         venue_account_identity=(
             venue_account_uids.require if venue_account_uids is not None else None
@@ -715,6 +717,7 @@ def _compose_host_and_lifecycle(
     environ: Mapping[str, str],
     live_admission: LiveAdmission,
     state_store: object,
+    material_authority: RunnerMaterialAuthorityClient | None = None,
     **host_options: Any,
 ) -> tuple[RunnerExecutionHost, EngineLifecycleSupervisor]:
     """Build the engine host and its lifecycle around the one venue proxy read here.
@@ -744,6 +747,7 @@ def _compose_host_and_lifecycle(
         live_admission=live_admission,
         venue_proxy=venue_proxy,
         venue_account_uids=venue_account_uids,
+        material_authority=material_authority,
         position_takeover=_position_takeover(
             engine,
             state_store=state_store,
@@ -2038,9 +2042,14 @@ async def _run_session(
             ledger_credential_resolver = VaultRunnerCredentialResolverV1(
                 _build_vault(args), managed_live=verifier.vault if verifier is not None else None
             )
+            material_authority = RunnerMaterialAuthorityClient(
+                metadata.backend_url,
+                machine_credential,
+            )
             host, lifecycle = _compose_host_and_lifecycle(
                 args,
                 environ=os.environ,
+                material_authority=material_authority,
                 live_admission=live_admission,
                 state_store=state_store,
                 native_runtime_artifact_identity=native_runtime_artifact_identity,
@@ -2058,10 +2067,6 @@ async def _run_session(
             # A stop whose node was still being reaped when the last process ended
             # is settled before any command is taken: that node ended with its process.
             await lifecycle.recover_pending_stops()
-            material_authority = RunnerMaterialAuthorityClient(
-                metadata.backend_url,
-                machine_credential,
-            )
             development_runtime = DevelopmentStrategyArtifactRuntimeV1(
                 state=state_store,
                 material_resolver=material_authority,

@@ -438,22 +438,13 @@ async def test_an_admitted_newer_command_replaces_the_older_one(live: Live) -> N
 # After a restart of the runner
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("status", [404, 409], ids=["superseded", "withdrawn"])
-async def test_recovery_rechecks_the_kept_live_command_before_using_keys(
-    live: Live, monkeypatch: pytest.MonkeyPatch, status: int
-) -> None:
-    """No new delivery tells the restarted runner that the old start has lost authority."""
+def _material_client(live: Live) -> Any:
     from datetime import UTC, datetime
-    from io import BytesIO
-    from urllib.error import HTTPError
     from uuid import uuid4
 
-    from custos.artifacts.release_resolver import CrucibleStrategyReleaseArtifactResolverV1
     from custos.core.machine_credential_vault import MachineCredential, generate_machine_identity
     from custos.core.runner_material_authority import RunnerMaterialAuthorityClient
 
-    await live.run_first()
     command = live.first.command
     private, key_id = generate_machine_identity()
     machine = MachineCredential(
@@ -466,6 +457,22 @@ async def test_recovery_rechecks_the_kept_live_command_before_using_keys(
         machine_credential="rkc1.local-recovery-fixture",
         private_key_bytes=private.private_bytes_raw(),
     )
+    return RunnerMaterialAuthorityClient("https://authority.invalid", machine)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [404, 409], ids=["superseded", "withdrawn"])
+async def test_recovery_rechecks_the_kept_live_command_before_using_keys(
+    live: Live, monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    """No new delivery tells the restarted runner that the old start has lost authority."""
+    from io import BytesIO
+    from urllib.error import HTTPError
+
+    from custos.artifacts.release_resolver import CrucibleStrategyReleaseArtifactResolverV1
+
+    await live.run_first()
+    command = live.first.command
     requests: list[dict[str, Any]] = []
 
     def refuse(request: Any, **kwargs: Any) -> None:
@@ -475,7 +482,7 @@ async def test_recovery_rechecks_the_kept_live_command_before_using_keys(
 
     monkeypatch.setattr("urllib.request.build_opener", lambda *_: SimpleNamespace(open=refuse))
     live.release_resolver = CrucibleStrategyReleaseArtifactResolverV1(
-        authority=RunnerMaterialAuthorityClient("https://authority.invalid", machine),
+        authority=_material_client(live),
         materializer=SimpleNamespace(),
     )
     await live.restart_runner()
@@ -555,6 +562,109 @@ async def test_a_command_that_never_ran_is_a_new_start_after_a_restart(
 
 
 # After a crash inside the runner
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply,blocked",
+    [
+        ("runner_command_superseded", True),
+        ("runner_account_withdrawn", True),
+        ("runner_material_conflict", False),
+        ("wrong_request", False),
+        ("retryable", False),
+        ("duplicate", False),
+        ("gateway", False),
+        ("offline", False),
+    ],
+)
+async def test_crash_rechecks_the_command_even_without_a_new_delivery(
+    live: Live, monkeypatch: pytest.MonkeyPatch, reply: str, blocked: bool
+) -> None:
+    from io import BytesIO
+    from urllib.error import HTTPError, URLError
+
+    await live.run_first()
+    live.supervisor._restart_refusal = _material_client(live).restart_refusal
+    requests: list[dict[str, Any]] = []
+
+    def respond(request: Any, **kwargs: Any) -> None:
+        sent = json.loads(request.data)
+        requests.append(sent)
+        if reply == "offline":
+            raise URLError("offline")
+        document = {
+            "code": reply if reply.startswith("runner_") else "runner_command_superseded",
+            "correlation_id": "other" if reply == "wrong_request" else sent["correlation_id"],
+            "message": "refused",
+            "retryable": reply == "retryable",
+        }
+        raw = json.dumps(document)
+        if reply == "duplicate":
+            raw = '{"retryable":true,' + raw[1:]
+        status = 404 if reply == "gateway" else 409
+        raise HTTPError(request.full_url, status, "refused", {}, BytesIO(raw.encode()))
+
+    monkeypatch.setattr("urllib.request.build_opener", lambda *_: SimpleNamespace(open=respond))
+    await live.crash()
+    assert live.engine.events == (["stop"] if blocked else ["stop", "deploy"])
+    [sent] = requests
+    assert sent["command_fingerprint"] == live.first.command_fingerprint
+    assert sent["generation"] == 1
+    assert live.row()["quarantine_reason"] == (reply if blocked else None)
+    if blocked:
+        assert live.facts_for(1)[-1] == ("retry_exhausted", "stopped")
+        assert await live.store.list_recoverable_desired_command_identities() == ()
+    await live.finish()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", [None, "runner_account_withdrawn"])
+async def test_a_stop_recorded_during_the_remote_check_wins(live: Live, answer: str | None) -> None:
+    await live.run_first()
+
+    def stop(event: dict[str, Any]) -> None:
+        replacement._next_generation(event)
+        event["payload"]["lifecycle_state"] = "stopped"
+
+    _, _, newer = live_command(mutate_event=stop)
+
+    async def during_read(verified: Any) -> str | None:
+        await live.store.record_desired_command(
+            command=newer.command,
+            command_fingerprint=newer.command_fingerprint,
+            verification_receipt=newer.verification_receipt,
+        )
+        return answer
+
+    before = live.facts_for(1)
+    live.supervisor._restart_refusal = during_read
+    await live.crash()
+    assert live.engine.events == ["stop"]
+    assert live.facts_for(1) == before
+    assert live.row()["desired_status"] != "quarantined"
+    await live.finish()
+
+
+@pytest.mark.asyncio
+async def test_the_next_deploy_attempt_sees_a_later_withdrawal(live: Live) -> None:
+    await live.run_first()
+    decisions = iter([None, "runner_account_withdrawn"])
+    attempts = []
+
+    async def recheck(verified: Any) -> str | None:
+        return next(decisions)
+
+    async def fail(*args: Any) -> None:
+        attempts.append(1)
+        raise RuntimeError("first restart failed")
+
+    live.engine.deploy = fail
+    live.supervisor._restart_refusal = recheck
+    await live.crash()
+    assert attempts == [1]
+    assert live.row()["quarantine_reason"] == "runner_account_withdrawn"
+    await live.finish()
 
 
 @pytest.mark.asyncio

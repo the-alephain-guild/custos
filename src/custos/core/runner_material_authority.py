@@ -9,7 +9,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 from uuid import uuid4
 
 from custos_toolkit.contracts.strategy_execution import (
@@ -25,6 +25,7 @@ from custos.contracts.deployment import (
     DevelopmentArtifactSourceV1,
     StrategyReleaseArtifactSourceV1,
 )
+from custos.core.log import get_logger
 from custos.core.machine_credential_vault import (
     MachineCredential,
     MachineCredentialError,
@@ -32,6 +33,11 @@ from custos.core.machine_credential_vault import (
     MachineCredentialRejectedError,
     MachineCredentialTransportError,
 )
+
+if TYPE_CHECKING:
+    from custos.core.runner_command_intake import VerifiedRunnerCommand
+
+log = get_logger("custos.runner-material")
 
 RUNNER_MATERIAL_RESOLUTION_PATH = "/api/v1/runner-material/resolve"
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -137,6 +143,10 @@ class RunnerMaterialResolutionError(ValueError):
     """Crucible returned material that differs from the signed command."""
 
 
+class _RestartRefused(RunnerMaterialResolutionError):
+    """The current owner explicitly invalidated this exact live command."""
+
+
 class RunnerMaterialUnavailableError(RuntimeError):
     """Crucible material authority is temporarily unavailable."""
 
@@ -208,6 +218,33 @@ class RunnerMaterialAuthorityClient:
             command_fingerprint=command_fingerprint,
         )
 
+    async def restart_refusal(self, verified: VerifiedRunnerCommand) -> str | None:
+        """Recheck an already running deployment after an engine crash.
+
+        Only an explicit withdrawal supersedes local position protection. A failed
+        read grants nothing: fresh deployments must still resolve all material.
+        """
+        command = verified.command
+        try:
+            async with asyncio.timeout(5):
+                await self.resolve_strategy_release(
+                    command=command, command_fingerprint=verified.command_fingerprint
+                )
+        except _RestartRefused as refusal:
+            return str(refusal)
+        except (
+            TimeoutError,
+            RunnerMaterialUnavailableError,
+            RunnerMaterialResolutionError,
+        ) as error:
+            log.warning(
+                "engine_restart_authority_unavailable",
+                deployment_instance_id=str(command.deployment_instance_id),
+                generation=command.generation,
+                error_type=type(error).__name__,
+            )
+        return None
+
     async def _resolve(
         self,
         command: CrucibleRunnerDeploymentCommandV1,
@@ -246,7 +283,12 @@ class RunnerMaterialAuthorityClient:
             raise RunnerMaterialUnavailableError(
                 "runner material authority is unavailable"
             ) from error
-        except (MachineCredentialRejectedError, MachineCredentialError) as error:
+        except MachineCredentialError as error:
+            if isinstance(error, MachineCredentialRejectedError) and error.conflict_code in (
+                "runner_command_superseded",
+                "runner_account_withdrawn",
+            ):
+                raise _RestartRefused(error.conflict_code) from error
             raise RunnerMaterialResolutionError(
                 "runner material authority rejected the signed command binding"
             ) from error
