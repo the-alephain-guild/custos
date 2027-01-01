@@ -564,3 +564,57 @@ def test_a_stream_made_anew_under_a_stop_that_is_carried_out(
             await control_plane.close()
 
     _plays(tmp_path, scenario)
+
+
+def test_a_missing_command_channel_reports_over_the_surviving_fact_path(tmp_path: Path) -> None:
+    from custos.core.command_channel_report import CommandChannelReporter
+    from custos.core.runner_fact import RunnerFactEmitter
+    from custos.core.runtime_log_fact import RunnerRuntimeLogEmitter, RuntimeLogRedactor
+    from tests.test_runner_fact_store import _runner_authority, _verified_command
+
+    async def scenario(url: str) -> None:
+        async with _runner(url, tmp_path, ask_secs=0.2, health_grace_secs=1.5) as runner:
+            lane = runner.lane
+            authority = _runner_authority(_verified_command()[2])
+            identity = lane.store._signing_identity  # noqa: SLF001 - the running lane's signer
+            reporter = CommandChannelReporter(
+                control=lane.control,
+                clients={"sandbox": runner.client},
+                deployments=lambda: (
+                    [SimpleNamespace(authority=authority)] if lane.engine.running else []
+                ),
+                logs=RunnerRuntimeLogEmitter(
+                    emitter=RunnerFactEmitter(lane.outbox, identity, lambda: None),
+                    capability=SimpleNamespace(binding_status="validated"),
+                    redactor=RuntimeLogRedactor(),
+                ),
+            )
+            await runner.loses_the_consumer()
+            await until(lambda: not runner.passes(), timeout=8)
+            await reporter.observe()
+            await reporter.observe()
+            await runner.makes_the_consumer()
+            await until(lambda: lane.control.channel_status("sandbox").confirmed, timeout=10)
+            await reporter.observe()
+            await reporter.observe()
+            assert lane.engine.running
+            last = await asyncio.wait_for(runner.facts_told(), timeout=10)
+            reports = []
+            for seq in range(1, last + 1):
+                message = await runner.js.get_msg("FACTS", seq=seq)
+                batch = json.loads(message.data)
+                for fact in batch["facts"]:
+                    if fact.get("component") == "custos.command_channel":
+                        assert batch["signature"] and batch["trading_mode"] == "sandbox"
+                        assert batch["runner_id"] == str(RUNNER_ID)
+                        reports.append(fact)
+            assert [fact["message"] for fact in reports] == [
+                "runner_commands_unheard",
+                "runner_control_consumer_replaced",
+                "runner_commands_heard_again",
+            ]
+            assert reports[0]["correlation_id"] == reports[-1]["correlation_id"]
+            await runner.publishes(lane.command(2, "stopped"))
+            await runner.stops_within(10)
+
+    _plays(tmp_path, scenario)

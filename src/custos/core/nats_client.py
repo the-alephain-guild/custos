@@ -41,6 +41,7 @@ class CrucibleNatsClient:
     _js: Any = field(default=None, init=False, repr=False)
     _jsm: Any = field(default=None, init=False, repr=False)
     _consumer_made_at: datetime | None = field(default=None, init=False, repr=False)
+    consumer_replaced_at: datetime | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
         self.machine_credential.assert_active()
@@ -131,6 +132,7 @@ class CrucibleNatsClient:
         before, self._consumer_made_at = self._consumer_made_at, made_at
         if before is None or before == made_at:
             return
+        self.consumer_replaced_at = made_at
         log.error(
             "runner_control_consumer_replaced",
             trading_mode=self.trading_mode,

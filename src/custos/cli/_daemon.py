@@ -56,6 +56,7 @@ from custos.artifacts.verification_types import RunnerLocalArtifactVerificationC
 from custos.contracts.crucible_runner_safety_policy import (
     CrucibleRunnerSafetyPolicyAuthenticator,
 )
+from custos.core.command_channel_report import CommandChannelReporter
 from custos.core.credential_resolver import VaultRunnerCredentialResolverV1
 from custos.core.deployment_controls import DeploymentControls
 from custos.core.engine_lifecycle import (
@@ -2209,6 +2210,17 @@ async def _run_session(
                     clients=clients,
                     enabled_modes=args.enabled_modes,
                     stop=stop,
+                )
+            )
+            tasks.append(
+                asyncio.create_task(
+                    CommandChannelReporter(
+                        control=control_consumer,
+                        clients=clients,
+                        deployments=host.runner_fact_deployments,
+                        logs=runtime_logs,
+                    ).run(stop),
+                    name="runner-command-channel-reports",
                 )
             )
             source_options = getattr(args, "source_runner_options", None)

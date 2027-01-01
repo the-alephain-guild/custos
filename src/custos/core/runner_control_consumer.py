@@ -134,6 +134,7 @@ class _Hearing:
     # The moments the broker was asked at, each with the count at which it is caught up with.
     open: deque[tuple[int, _Moment]] = field(default_factory=deque)
     consumer_made_at: datetime | None = None
+    caught_up: bool = False
 
     def left_at(self, moment: _Moment, backlog: ControlBacklog) -> None:
         if backlog.consumer_made_at != self.consumer_made_at:
@@ -141,6 +142,7 @@ class _Hearing:
             # it brings again does not stand for what the one before had left.
             self.consumer_made_at, self.last = backlog.consumer_made_at, 0
             self.open.clear()
+            self.caught_up = False
         count = self.done + backlog.messages
         # A later moment that is caught up with no later says more. Messages can also go from
         # the stream without the runner, and are not waited for.
@@ -161,6 +163,13 @@ class _Hearing:
     def _catch_up(self) -> None:
         while self.open and self.open[0][0] <= self.done:
             _, self.heard_all = self.open.popleft()
+            self.caught_up = True
+
+
+@dataclass(frozen=True, slots=True)
+class CommandChannelStatus:
+    overdue_since: datetime | None = None
+    confirmed: bool = False
 
 
 class RunnerControlConsumerV1:
@@ -192,6 +201,17 @@ class RunnerControlConsumerV1:
     def bound(self) -> bool:
         """Whether every mode has its subscription, by what was last known."""
         return bool(self._hearing) and all(each.bound for each in self._hearing.values())
+
+    def channel_status(self, mode: str) -> CommandChannelStatus:
+        """Only progress observed on this mode can end its interruption."""
+        hearing = self._hearing.get(mode)
+        if hearing is None:
+            return CommandChannelStatus()
+        if time.monotonic() - hearing.heard_all.clock < ANSWERS_MISSED * self._ask_secs:
+            return CommandChannelStatus(confirmed=hearing.bound and hearing.caught_up)
+        if datetime.now(UTC) >= hearing.heard_all.at + self._health_grace:
+            return CommandChannelStatus(overdue_since=hearing.heard_all.at)
+        return CommandChannelStatus()
 
     def commands(self) -> dict[str, str | None]:
         """What the health check is to know: since when a command may have been missed, if that
