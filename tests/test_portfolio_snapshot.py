@@ -396,11 +396,16 @@ async def test_host_marks_inactive_or_unreliable_status_fail_closed() -> None:
 
 
 async def test_host_capital_basis_uses_strategy_sizing_and_durable_exposure() -> None:
+    funds = {"USDT": SimpleNamespace(free=_DecimalValue("4463.27"))}
+    account = SimpleNamespace(balances=lambda: funds)
+    portfolio = SimpleNamespace(account=lambda venue: account if venue == "BINANCE" else None)
     strategy = SimpleNamespace(
         config=SimpleNamespace(
             position=SimpleNamespace(initial_capital=Decimal("10000"), capital_mode="compound")
         ),
-        _get_actual_balance=lambda: Decimal("4463.27"),
+        # The strategy uses a configured fallback for diagnostics. It must
+        # never become an observation of cash at the venue.
+        _get_actual_balance=lambda: Decimal("10000"),
         _get_effective_capital=lambda: Decimal("4463.27"),
     )
 
@@ -415,7 +420,9 @@ async def test_host_capital_basis_uses_strategy_sizing_and_durable_exposure() ->
             )
 
     host = NtTradingNodeHost(tenant_id="tenant", runner_id="runner")
-    _register(host, "instance", strategies=(strategy,))
+    _register(
+        host, "instance", cache=_Cache(mark_price=100), portfolio=portfolio, strategies=(strategy,)
+    )
     host._settlement_currencies["instance"] = "USDT"
     host._runner_safety_boundaries["instance"] = _Boundary()
 
@@ -430,6 +437,51 @@ async def test_host_capital_basis_uses_strategy_sizing_and_durable_exposure() ->
     assert capital.total_exposure == "450"
     assert capital.max_total_notional == "1000"
     assert capital.within_policy is True
+
+    for balances in (
+        {},
+        {"BTC": SimpleNamespace(free=_DecimalValue("1"))},
+        {"USDT": SimpleNamespace(free=_DecimalValue("NaN"))},
+        {"USDT": SimpleNamespace(free=_DecimalValue("-1"))},
+    ):
+        funds = balances
+        missing = await host.runner_fact_capital_snapshot("instance", "USDT")
+        assert missing.venue_available is None
+        assert missing.strategy_sizing_basis is None
+        assert missing.configured_initial_capital == "10000"
+        assert missing.total_exposure == "450"
+
+    funds = {"USDT": SimpleNamespace(free=_DecimalValue("0"))}
+    strategy._get_effective_capital = lambda: Decimal(0)
+    zero = await host.runner_fact_capital_snapshot("instance", "USDT")
+    assert zero.venue_available == zero.strategy_sizing_basis == "0"
+
+    funds = {
+        "USDT": SimpleNamespace(
+            free=SimpleNamespace(currency="BTC", as_decimal=lambda: Decimal("4"))
+        )
+    }
+    assert (await host.runner_fact_capital_snapshot("instance", "USDT")).venue_available is None
+
+    def unavailable(_venue):
+        raise TimeoutError("account unavailable")
+
+    portfolio.account = unavailable
+    assert (await host.runner_fact_capital_snapshot("instance", "USDT")).venue_available is None
+
+    funds = {"USDT": SimpleNamespace(free=_DecimalValue("123.45"))}
+    portfolio.account = lambda _: account
+    strategy._get_effective_capital = lambda: unavailable("BINANCE")
+    partial = await host.runner_fact_capital_snapshot("instance", "USDT")
+    assert partial.venue_available == "123.45"
+    assert partial.strategy_sizing_basis is None
+
+    strategy.config.position.capital_mode = "fixed_capital"
+    strategy._get_effective_capital = lambda: Decimal("10000")
+    portfolio.account = lambda _: None
+    fixed = await host.runner_fact_capital_snapshot("instance", "USDT")
+    assert fixed.venue_available is None
+    assert fixed.strategy_sizing_basis == "10000"
 
 
 class _SafetyEngine:

@@ -7,6 +7,8 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
+import pytest
+
 from custos.core.runner_fact_producer import (
     RunnerCapitalBasisSnapshot,
     RunnerFactProductionLoop,
@@ -451,8 +453,8 @@ class _CapitalBasisHost:
         assert currency == "USDT"
         return RunnerCapitalBasisSnapshot(
             currency="USDT",
-            venue_available="4463.27",
-            strategy_sizing_basis="4463.27",
+            venue_available=self.deployment.available,
+            strategy_sizing_basis=self.deployment.available,
             configured_initial_capital="10000",
             capital_mode="compound",
             reserved_notional="7",
@@ -463,7 +465,8 @@ class _CapitalBasisHost:
         )
 
 
-async def test_observability_emits_signed_capital_basis_without_log_inference() -> None:
+@pytest.mark.parametrize("available", ["4463.27", "0", None])
+async def test_observability_emits_signed_capital_basis_without_log_inference(available) -> None:
     authority = SimpleNamespace(
         stream_key="default:testnet:runner:instance",
         tenant_id="default",
@@ -492,6 +495,7 @@ async def test_observability_emits_signed_capital_basis_without_log_inference() 
         period_retry_secs=1,
     )
 
+    deployment.available = available
     await loop._emit_observability(deployment)
 
     assert len(emitter.emissions) == 1
@@ -509,8 +513,11 @@ async def test_observability_emits_signed_capital_basis_without_log_inference() 
         "schema_version": 1,
         "currency": "USDT",
         "venue_equity": "4470",
-        "venue_available": "4463.27",
-        "strategy_sizing_basis": "4463.27",
+        **(
+            {"venue_available": available, "strategy_sizing_basis": available}
+            if available is not None
+            else {}
+        ),
         "configured_initial_capital": "10000",
         "capital_mode": "compound",
         "reserved_notional": "7",

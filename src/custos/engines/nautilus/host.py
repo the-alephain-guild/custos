@@ -5208,14 +5208,22 @@ class NtTradingNodeHost:
             raise RuntimeError("capital basis currency differs from deployment settlement")
         position = getattr(getattr(strategy, "config", None), "position", None)
         effective = getattr(strategy, "_get_effective_capital", None)
-        available = getattr(strategy, "_get_actual_balance", None)
-        if position is None or not callable(effective) or not callable(available):
+        if position is None or not callable(effective):
             raise RuntimeError("strategy does not expose the canonical capital basis interface")
         exposure = await boundary.exposure_snapshot()
+        available = NautilusPortfolioSnapshotProvider.observed_free_balance(runtime, currency)
+        sizing = None
+        if available is not None or position.capital_mode == "fixed_capital":
+            try:
+                basis = effective()
+                if isinstance(basis, Decimal) and basis.is_finite() and basis >= 0:
+                    sizing = str(basis)
+            except Exception as exc:  # noqa: BLE001 - retain the venue reading if sizing fails
+                _log.warning("nt_sizing_basis_unavailable", error_type=type(exc).__name__)
         return RunnerCapitalBasisSnapshot(
             currency=currency,
-            venue_available=str(available()),
-            strategy_sizing_basis=str(effective()),
+            venue_available=str(available) if available is not None else None,
+            strategy_sizing_basis=sizing,
             configured_initial_capital=str(position.initial_capital),
             capital_mode=str(position.capital_mode),
             reserved_notional=str(exposure.reserved_notional),

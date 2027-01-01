@@ -174,8 +174,8 @@ class RunnerCapitalBasisSnapshot:
     """Non-secret execution-capital inputs observed by the running strategy."""
 
     currency: str
-    venue_available: str
-    strategy_sizing_basis: str
+    venue_available: str | None
+    strategy_sizing_basis: str | None
     configured_initial_capital: str
     capital_mode: str
     reserved_notional: str
@@ -321,7 +321,13 @@ def _capital_basis_fact(
     }
     normalized = {}
     for field, value in decimal_fields.items():
+        # Send the current partial observation instead of leaving a stale,
+        # complete observation on screen. Missing fields differ from real zeros.
+        if value is None and field in {"venue_available", "strategy_sizing_basis"}:
+            continue
         amount = Decimal(str(value))
+        if not amount.is_finite():
+            raise RunnerFactContractError("capital basis amounts must be finite")
         text = format(amount, "f")
         if "." in text:
             text = text.rstrip("0").rstrip(".")
