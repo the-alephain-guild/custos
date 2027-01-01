@@ -10,7 +10,7 @@ Two things differ between the lanes:
 | | Signed lane | Offline testnet lane |
 |---|---|---|
 | Record of the stops over a restart | Kept in the state directory | None. A start that finds a position or a stop always quarantines it |
-| Orders | Only after the platform has released the instance. See [production preparation](/operator-guide/production-preparation#opening-preparation-is-currently-closed) for the current state | Not held back |
+| Orders | Only after the platform has released the instance. See [production preparation](/operator-guide/production-preparation#opening-release) for the current state | Not held back |
 
 ## Where the mode can be deployed
 

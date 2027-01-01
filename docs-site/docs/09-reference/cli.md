@@ -17,6 +17,7 @@ sidebar_position: 1
 | `nats bootstrap` | Provision owned offline streams with `--profile standalone` |
 | `deployment validate/publish/schema` | Validate or publish `OfflineDeploymentSpec` (sandbox/testnet only), or print the spec version and schema it accepts |
 | `nats-transport enroll/rotate/revoke/resume/verify` | Manage signed-lane transport authority |
+| `platform-storage` | Initialize the host registry, register or check existing storage, or inspect publication records offline |
 | `publish-capability` | Publish a signed capability revision using an enrolled identity |
 | `release-policy generate-development-authority/issue` | Create local trust-policy material; development authorities are not production approval |
 | `restart check` | Ask whether a restart of this runner would be admitted for live, before restarting it |
@@ -27,6 +28,11 @@ sidebar_position: 1
 
 ## Starting a runner
 
+On a stopped, isolated Nautilus host, `start --account-review-only` runs the
+account reader without starting trading. It requires `--enabled-mode live` alone
+and the registered `--production-state-root`. Account review and execution cannot
+run together. Use the ordinary deployment flow for automatic account checks.
+
 Use `--reconcile` to consume signed deployment commands. This requires enrolled identity, capability and trust inputs, and at least one `--enabled-mode`. Repeat the latter for additional signed transport sessions. The Nautilus host allows one active node per event loop.
 
 For a single mode with `--production-state-root`, the Nautilus host also accepts an explicit choice in place of `--reconcile`. Use `--deployment-subscription=transport` to establish transport only. After the safety policy is active, restart with `--deployment-subscription=signed` to request the same verified command path as `--reconcile`. Confirm the actual subscription in `health --json`. Neither choice grants trading permission.
@@ -36,6 +42,17 @@ Offline operation requires `--reconcile-strategy-id`, an existing local identity
 Experimental external-source intake on the signed sandbox/testnet lane requires all three `--external-source-*` options together, a running admitted Nautilus deployment, and a separate pre-provisioned NATS credential. It is off by default and unavailable in live or the offline lane. If source authorization or transport fails, new source entries stop while existing positions remain under local protection; check the runner's source-subscription fault log.
 
 See [signed sandbox](/getting-started/first-sandbox-run), [standalone sandbox](/getting-started/standalone-sandbox) and [configuration](/reference/configuration).
+
+## Managed host storage
+
+Use `platform-storage check` to verify the existing local registration. A failed
+check is a reason to inspect the original storage and its binding. Do not
+initialize a replacement to bypass a failed check.
+
+The installer uses `platform-storage initialize` for a new registry and
+`platform-storage register` to bind an existing runner state directory.
+`platform-storage publications` reads publication records from a stopped,
+read-only copy of the registered state.
 
 ## Publishing a capability
 
@@ -321,14 +338,18 @@ The following tables are generated from the actual parser. Defaults are shown wi
 | `--tenant-id` | required | — | — |
 | `--runner-id` | required | — | — |
 | `--agent-version` | optional | — | — |
+| `--trading-mode` | optional | — | `testnet`, `live` |
 | `--runner-toml` | optional | `~/.arx/runner.toml` | — |
 | `--machine-vault` | optional | `~/.arx/vault/runner-machine.enc` | — |
 | `--age-recipient` | optional | — | — |
+
+### platform-storage
 
 ### publish-capability
 
 | Option | Requirement | Default | Choices / repetition |
 |---|---|---|---|
+| `--trading-mode` | optional | — | `testnet`, `live` |
 | `--manifest` | one in group | — | — |
 | `--initial-onboarding` | one in group | — | — |
 | `--existing-only` | optional | `False` | — |
@@ -381,6 +402,7 @@ The following tables are generated from the actual parser. Defaults are shown wi
 | `--runtime-source-revision` | optional | — | — |
 | `--runtime-revocation-list` | optional | — | — |
 | `--runtime-revocation-bundle` | optional | — | — |
+
 ### revocation-list
 
 ### revocation-list check
@@ -705,6 +727,7 @@ The following tables are generated from the actual parser. Defaults are shown wi
 | `--nats-live-server-name` | optional | — | — |
 | `--nats-live-issuer-public-key` | optional | — | — |
 | `--vault-dir` | optional | `~/.arx/vault` | — |
+| `--account-review-only` | optional | `False` | — |
 | `--reconcile` | optional | `False` | — |
 | `--deployment-subscription` | optional | — | `transport`, `signed`; repeatable |
 | `--reconcile-strategy-id` | optional | — | — |

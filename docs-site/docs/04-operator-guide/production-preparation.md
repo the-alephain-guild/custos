@@ -25,29 +25,35 @@ The signed lane starts only when its capability receipt declares the runtime run
 
 ## Runtime approval
 
-### Opening preparation is currently closed
+### Waiting for a signed opening release {#opening-release}
 
-The signed runner now keeps every deployment in opening preparation. It may
-connect, reconcile and observe the account, but refuses all order creation and
-modification, including reduce-only closes. Restarting the runner or changing a
-strategy setting does not release this restriction. The signed release and
-acknowledgement path is not delivered yet, so this version cannot resume signed
-trading. No local flag or configuration override enables it.
+A running process can observe and reconcile the account while orders are still
+blocked. For a signed Binance perpetual deployment (`binance_perpetual`), the
+runner checks the approved account, funding and current account state. It checks
+the account again before accepting the signed release for this deployment.
+An empty wallet, zero allocation or a different account prevents release. The
+runner reports the result automatically. Operators do not need to move files.
 
-Do not upgrade an active trading runner to this foundation. First stop new
-activity, clear working orders and positions through your authorized venue
-procedures, and verify the final account state. Preserve execution records and
-the persistent runner storage. Do not delete its database to try to resume.
-Existing installations receive no automatic trading exemption; missing or
-invalid stored preparation state also prevents new orders.
+- If the deployment is waiting, check the account, current reconciliation and
+  runner connectivity. A restart or a strategy setting cannot grant permission.
+  The runner needs its persistent state and opening checks to accept a live start.
+- Until the release is confirmed, do not count on new orders, modifications or
+  reduce-only closes. Cancellation still requires current deployment authority.
+  A stop or pause supersedes the previous generation. Check open orders,
+  positions and protective stops at the venue before changing hosts.
+- Preserve the state directory and execution records. A restart must reconcile
+  existing positions before it can resume. If the runner reports reduce-only
+  operation, follow the authorized recovery procedure before increasing exposure.
 
-Cancellation remains available for the current deployment authority. A newer
-stop or pause retires the old generation's ability to send further actions.
-Do not rely on automatic reduce-only containment to close inherited positions
-while preparation is closed. Testnet and production rollout must wait for the
-release protocol, account evidence and restart acceptance to be delivered.
+This describes the signed Binance perpetual path. Check the supported venue,
+account mode and stop policy for the exact build. Passing a testnet check does
+not authorize live trading.
 
-Live needs seven inputs together. Each comes from its environment variable. The first five also have an option of `start`, which goes before the variable.
+### Runtime verification inputs {#runtime-verification-inputs}
+
+The deployment administrator provisions the following seven inputs for the
+runner. For the first five, an explicit `start` option takes precedence over the
+environment variable.
 
 | Environment variable | Option | Purpose |
 |---|---|---|

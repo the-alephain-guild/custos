@@ -17,6 +17,7 @@ sidebar_position: 1
 | `nats bootstrap` | 通过 `--profile standalone` 初始化自有离线 stream |
 | `deployment validate/publish/schema` | 校验或发布 `OfflineDeploymentSpec`（仅限 sandbox/testnet），或输出其接受的 spec 版本与 schema |
 | `nats-transport enroll/rotate/revoke/resume/verify` | 管理签名通道传输授权 |
+| `platform-storage` | 初始化主机登记表，登记或检查已有存储，离线查看发布记录 |
 | `publish-capability` | 使用已注册身份发布签名能力版本 |
 | `release-policy generate-development-authority/issue` | 创建本地发布信任策略材料；开发 authority 不构成生产批准 |
 | `restart check` | 重启 runner 之前，检查重启后能否获准运行 live |
@@ -27,6 +28,8 @@ sidebar_position: 1
 
 ## 启动 runner
 
+在已经停机并隔离的 Nautilus 主机上，`start --account-review-only` 只运行账户核对，不启动交易。使用此模式时只能启用 `--enabled-mode live`，并指定已登记的 `--production-state-root`。账户核对模式和交易进程不能同时运行。日常部署由系统自动核对账户。
+
 使用 `--reconcile` 接收签名部署命令，需要已注册身份、能力与信任输入，以及至少一个 `--enabled-mode`。重复该参数可增加签名传输会话。Nautilus 宿主在同一事件循环上只允许一个活动节点。
 
 指定 `--production-state-root` 且只启用一种模式时，Nautilus 宿主还允许用显式选项替代 `--reconcile`。首次接入用 `--deployment-subscription=transport`，只建立通信。安全策略生效后，改用 `--deployment-subscription=signed` 重启，沿用 `--reconcile` 的签名命令验证。用 `health --json` 核实实际订阅。这两个选项都不授予交易权限。
@@ -36,6 +39,12 @@ sidebar_position: 1
 签名 sandbox/testnet 通道的实验性外部来源接收，需要同时提供三个 `--external-source-*` 参数、正在运行且已准入的 Nautilus 部署，以及独立预配置的 NATS 凭据。该功能默认关闭，不用于 live 或离线通道。若来源授权或传输失效，新的来源入场将停止，已有仓位继续受本地保护；可查看 runner 的来源订阅故障日志。
 
 详见[签名 sandbox](/getting-started/first-sandbox-run)、[独立 sandbox](/getting-started/standalone-sandbox)和[配置参考](/reference/configuration)。
+
+## 托管主机存储
+
+使用 `platform-storage check` 核对本机已有登记。检查未通过时，请核对原存储目录及其绑定关系，不要重新初始化来绕过检查。
+
+安装程序使用 `platform-storage initialize` 初始化新的主机登记表，使用 `platform-storage register` 绑定已有的 runner 状态目录。`platform-storage publications` 从已停机且以只读方式挂载的登记存储中读取发布记录。
 
 ## 发布能力
 
@@ -321,14 +330,18 @@ Custos 目前还不能自行导出这份材料。请向部署管理员索取每�
 | `--tenant-id` | 必填 | — | — |
 | `--runner-id` | 必填 | — | — |
 | `--agent-version` | 可选 | — | — |
+| `--trading-mode` | 可选 | — | `testnet`, `live` |
 | `--runner-toml` | 可选 | `~/.arx/runner.toml` | — |
 | `--machine-vault` | 可选 | `~/.arx/vault/runner-machine.enc` | — |
 | `--age-recipient` | 可选 | — | — |
+
+### platform-storage
 
 ### publish-capability
 
 | 参数 | 要求 | 默认值 | 可选值 / 重复 |
 |---|---|---|---|
+| `--trading-mode` | 可选 | — | `testnet`, `live` |
 | `--manifest` | 同组选一 | — | — |
 | `--initial-onboarding` | 同组选一 | — | — |
 | `--existing-only` | 可选 | `False` | — |
@@ -381,6 +394,7 @@ Custos 目前还不能自行导出这份材料。请向部署管理员索取每�
 | `--runtime-source-revision` | 可选 | — | — |
 | `--runtime-revocation-list` | 可选 | — | — |
 | `--runtime-revocation-bundle` | 可选 | — | — |
+
 ### revocation-list
 
 ### revocation-list check
@@ -705,6 +719,7 @@ Custos 目前还不能自行导出这份材料。请向部署管理员索取每�
 | `--nats-live-server-name` | 可选 | — | — |
 | `--nats-live-issuer-public-key` | 可选 | — | — |
 | `--vault-dir` | 可选 | `~/.arx/vault` | — |
+| `--account-review-only` | 可选 | `False` | — |
 | `--reconcile` | 可选 | `False` | — |
 | `--deployment-subscription` | 可选 | — | `transport`, `signed`; 可重复 |
 | `--reconcile-strategy-id` | 可选 | — | — |

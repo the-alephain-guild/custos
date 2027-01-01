@@ -10,7 +10,7 @@ sidebar_position: 8
 | | 签名通道 | 离线 testnet 通道 |
 |---|---|---|
 | 跨重启的止损记录 | 保存在状态目录里 | 没有。启动时只要发现持仓或止损，就会隔离 |
-| 下单 | 平台放行实例之后才能下单。目前的状态见[生产准备](/operator-guide/production-preparation#当前开账准备阶段保持关闭) | 不受限制 |
+| 下单 | 平台放行实例之后才能下单。目前的状态见[生产准备](/operator-guide/production-preparation#opening-release) | 不受限制 |
 
 ## 哪里可以部署这个模式 {#where-the-mode-can-be-deployed}
 
