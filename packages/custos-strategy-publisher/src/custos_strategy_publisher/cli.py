@@ -27,7 +27,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from .oci_primitives import PRODUCER_REPOSITORY_PATTERN
-from .toolkit_authority import AUTHORITY_RECEIPT_PATH
+from .toolkit_authority import AUTHORITY_RECEIPT_PATH, CustosToolkitAuthorityV1
 from .toolkit_history import registration_commit
 
 RELEASE_REPOSITORY_SUFFIX = "strategy-releases"
@@ -86,16 +86,29 @@ def _producer_repository(value: str | None) -> str:
     return repository
 
 
-def _locked_toolkit_version(repo_root: Path) -> str | None:
+def _toolchain_lock(repo_root: Path) -> dict[str, object]:
     lock = repo_root / "toolchain.lock.toml"
-    if not lock.is_file():
-        return None
-    version = tomllib.loads(lock.read_text(encoding="utf-8")).get("toolkit", {}).get("version")
-    return version if isinstance(version, str) else None
+    if not lock.exists() and not lock.is_symlink():
+        return {}
+    if lock.is_symlink() or not lock.is_file():
+        raise ReleaseCommandError("toolchain.lock.toml must be a regular file")
+    data = tomllib.loads(lock.read_text(encoding="utf-8"))
+    schema = data.get("schema_version", 1)
+    if type(schema) is not int or schema != 1:
+        raise ReleaseCommandError("unsupported toolchain.lock.toml schema")
+    toolkit = data.get("toolkit")
+    if (
+        not isinstance(toolkit, dict)
+        or not isinstance(toolkit.get("version"), str)
+        or not toolkit["version"].strip()
+    ):
+        raise ReleaseCommandError("toolchain.lock.toml must name a toolkit version")
+    return data
 
 
-def _toolkit_version(repo_root: Path, requested: str | None) -> str:
-    locked = _locked_toolkit_version(repo_root)
+def _toolkit_version(lock: dict[str, object], requested: str | None) -> str:
+    toolkit = lock.get("toolkit")
+    locked = toolkit.get("version") if isinstance(toolkit, dict) else None
     if requested and locked and requested != locked:
         raise ReleaseCommandError(
             f"toolchain.lock.toml pins toolkit {locked}, but {requested} was requested"
@@ -104,6 +117,60 @@ def _toolkit_version(repo_root: Path, requested: str | None) -> str:
     if not version:
         raise ReleaseCommandError("give --toolkit-version (no toolchain.lock.toml pins one)")
     return version
+
+
+def _check_toolchain(
+    lock: dict[str, object],
+    authority: CustosToolkitAuthorityV1,
+    workflow_identity: str,
+    custos_root: Path,
+) -> None:
+    if not lock:
+        return
+    toolkit = lock["toolkit"]
+    if not isinstance(toolkit, dict):
+        raise ReleaseCommandError("invalid toolkit in toolchain.lock.toml")
+    # Older producers may supply just a version. A declared registry binding
+    # must describe the complete pair of wheels for this exact manifest.
+    expected = {
+        "registry": authority.registry,
+        "repository": authority.repository,
+        "manifest_digest": authority.manifest_digest,
+    }
+    if expected.keys() & toolkit.keys() or "wheels" in toolkit:
+        for field, value in expected.items():
+            if toolkit.get(field) != value:
+                raise ReleaseCommandError(f"toolchain.lock.toml has a different toolkit {field}")
+        wheels = toolkit.get("wheels")
+        if (
+            not isinstance(wheels, list)
+            or not all(isinstance(wheel, str) for wheel in wheels)
+            or sorted(wheels)
+            != sorted([authority.base_contracts_wheel.title, authority.nautilus_wheel.title])
+        ):
+            raise ReleaseCommandError("toolchain.lock.toml names different toolkit wheels")
+
+    publisher = lock.get("publisher")
+    if publisher is None and "runner" not in lock:
+        return
+    if not isinstance(publisher, dict) or not all(
+        isinstance(publisher.get(key), str) and publisher[key] for key in ("workflow", "ref")
+    ):
+        raise ReleaseCommandError("toolchain.lock.toml must identify the publisher")
+    tag = publisher["ref"]
+    if workflow_identity != f"https://github.com/{publisher['workflow']}@refs/tags/{tag}":
+        raise ReleaseCommandError("toolchain.lock.toml names another publisher workflow or tag")
+    if "runner" in lock:
+        runner = lock["runner"]
+        if (
+            not isinstance(runner, dict)
+            or not isinstance(runner.get("package_version"), str)
+            or f"v{runner['package_version']}" != tag
+            or runner.get("revision") != _git(custos_root, "rev-parse", "HEAD")
+        ):
+            raise ReleaseCommandError(
+                "toolchain.lock.toml runner differs from the publisher checkout"
+            )
 
 
 def _authority_commit(custos_root: Path, version: str, requested: str | None) -> str:
@@ -150,12 +217,14 @@ def run_build(args: argparse.Namespace) -> int:
     )
     spec = template_strategy_spec(repo_root, args.strategy, producer)
     inventory = template_source_inventory(repo_root, args.strategy, spec)
-    version = _toolkit_version(repo_root, args.toolkit_version)
+    lock = _toolchain_lock(repo_root)
+    version = _toolkit_version(lock, args.toolkit_version)
     authority = load_toolkit_authority(
         custos_root,
         candidate_version=version,
         authority_commit=_authority_commit(custos_root, version, args.authority_commit),
     )
+    _check_toolchain(lock, authority, producer.workflow_identity, custos_root)
     toolkit = ToolkitRegistryV1(
         authority,
         actor=_from_environment(_TOOLKIT_ACTOR_VARIABLES, "actor"),

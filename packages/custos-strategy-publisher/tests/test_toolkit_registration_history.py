@@ -115,3 +115,107 @@ def test_fetch_refuses_a_different_commit_before_registry_access(
         )
         == 2
     )
+
+
+def test_build_checks_all_declared_pins_before_it_asks_for_registry_access(
+    registered: tuple[Path, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import argparse
+    import json
+
+    from custos_strategy_publisher import template
+
+    checkout, _ = registered
+    repo = tmp_path / "producer"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    monkeypatch.setattr(template, "template_strategy_spec", lambda *_: object())
+    monkeypatch.setattr(template, "template_source_inventory", lambda *_: object())
+
+    class ReachedRegistry(Exception):
+        pass
+
+    def credentials(*_args: object) -> str:
+        raise ReachedRegistry
+
+    monkeypatch.setattr(cli, "_from_environment", credentials)
+    receipt = json.loads((checkout / RECEIPT).read_bytes())
+    pub = receipt["publication_receipt"]
+    names = [layer["title"] for layer in pub["layers"] if layer["role"].endswith(".wheel")]
+    workflow = "the-alephain-guild/custos/.github/workflows/publish-strategy-release.yml"
+    revision = git(checkout, "rev-parse", "HEAD")
+    args = argparse.Namespace(
+        repo_root=repo,
+        custos_root=checkout,
+        producer_repository="example/producer",
+        ghcr_repository=None,
+        strategy="strategies/example/test",
+        toolkit_version=None,
+        authority_commit=None,
+        workflow_identity=f"https://github.com/{workflow}@refs/tags/v0.8.0",
+    )
+    values = {
+        "version": VERSION,
+        "registry": pub["registry"],
+        "repository": pub["repository"],
+        "manifest_digest": pub["manifest_digest"],
+        "wheels": names,
+    }
+    path = repo / "toolchain.lock.toml"
+
+    def write(**changes: object) -> None:
+        data = values | changes
+        lines = ["schema_version = 1", "[toolkit]"] + [
+            f"{k} = {json.dumps(data[k])}" for k in values
+        ]
+        lines += [
+            "[publisher]",
+            f'workflow = "{data.get("workflow", workflow)}"',
+            f'ref = "{data.get("ref", "v0.8.0")}"',
+            "[runner]",
+            f'revision = "{data.get("revision", revision)}"',
+            'package_version = "0.8.0"',
+        ]
+        path.write_text("\n".join(lines) + "\n")
+        commit(repo, path.name)
+
+    write()
+    with pytest.raises(ReachedRegistry):
+        cli.run_build(args)
+    for field, value in [
+        ("manifest_digest", "sha256:" + "1" * 64),
+        ("repository", "another/repo"),
+        ("registry", "registry.invalid"),
+        ("wheels", [names[0], names[0]]),
+        ("workflow", "other/repo/.github/workflows/foo.yml"),
+        ("ref", "v0.7.0"),
+        ("revision", "1" * 40),
+    ]:
+        write(**{field: value})
+        with pytest.raises(cli.ReleaseCommandError, match="toolchain.lock.toml"):
+            cli.run_build(args)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '[toolkit]\nversion = ""\n',
+        'schema_version = true\n[toolkit]\nversion = "0.1.0rc10"\n',
+        'schema_version = 2\n[toolkit]\nversion = "0.1.0rc10"\n',
+    ],
+)
+def test_an_explicit_version_cannot_replace_an_invalid_lock(tmp_path: Path, body: str) -> None:
+    (tmp_path / "toolchain.lock.toml").write_text(body)
+    with pytest.raises(cli.ReleaseCommandError, match="toolchain.lock.toml"):
+        cli._toolkit_version(cli._toolchain_lock(tmp_path), VERSION)
+
+
+def test_explicit_version_without_a_lock_and_a_version_only_lock(tmp_path: Path) -> None:
+    assert cli._toolkit_version(cli._toolchain_lock(tmp_path), VERSION) == VERSION
+    (tmp_path / "toolchain.lock.toml").write_text(f'[toolkit]\nversion = "{VERSION}"\n')
+    lock = cli._toolchain_lock(tmp_path)
+    assert cli._toolkit_version(lock, None) == VERSION
+    with pytest.raises(cli.ReleaseCommandError):
+        cli._toolkit_version(lock, "0.1.0rc11")
