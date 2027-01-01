@@ -25,6 +25,7 @@ from decimal import Decimal, DecimalException, Inexact, InvalidOperation, localc
 from typing import Any, Generic, Protocol, TypeVar
 
 from custos.core.opening_inventory_contract import BINANCE_ACCOUNT_UID_MAX
+from custos.engines.nautilus.binance_answers import order_not_found
 from custos.engines.nautilus.binance_income_window import (
     ECONOMIC_KINDS,
     LATE_POST_MS,
@@ -57,7 +58,6 @@ from custos.engines.nautilus.binance_takeover import (
 )
 from custos.engines.nautilus.ledger_http import VenueLedgerError
 
-_NO_SUCH_ORDER = -2013
 _PAGE = 1000
 # Binance refuses a history query over a span of seven days or more.
 _WINDOW_MS = 7 * 24 * 60 * 60 * 1000 - 1
@@ -237,9 +237,12 @@ class _Requests:
 
     def ask_for_order(self, path: str, parameters: Row, what: str) -> Row | None:
         try:
-            return _row(self.ask(path, parameters), what)
+            result = _row(self.ask(path, parameters), what)
+            if "code" in result:
+                raise _unusable("Binance returned an error with an order")
+            return result
         except BinanceRefused as refusal:
-            if refusal.code == _NO_SUCH_ORDER:
+            if order_not_found(refusal.status, refusal.code):
                 self.answers.append(refusal.answer)
                 return None
             raise
@@ -702,6 +705,8 @@ class BinanceAccountReader:
 
     def _account_uid(self, requests: _Requests) -> int:
         row = _row(requests.ask("/api/v3/account", {"omitZeroBalances": "true"}), "account")
+        if "code" in row:
+            raise _unusable("Binance answered an account request with an error")
         uid = row.get("uid")
         if uid is None and self._reads.trading_mode == "testnet":
             raise BinanceNotOffered("Demo does not name the account's UID")

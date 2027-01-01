@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import asyncio
 from decimal import Decimal
+from io import BytesIO
 from types import SimpleNamespace as NS
+from urllib.error import HTTPError
 from uuid import uuid4
 
 import pytest
@@ -23,7 +25,6 @@ from nautilus_trader.adapters.binance import (  # noqa: E402
     decode_binance_spot_client_order_id,
 )
 
-from custos.engines.nautilus import binance_ledger  # noqa: E402
 from custos.engines.nautilus import host as nautilus_host  # noqa: E402
 from custos.engines.nautilus.binance_ledger import (  # noqa: E402
     BinanceVenueLedgerError,
@@ -69,7 +70,7 @@ class OrderCanceled:
 class _Rig:
     """An OrderWatch over a real discipline, a scripted venue and a clock the test moves."""
 
-    def __init__(self, *, cancel_answer=UNCLASSIFIED, standing=None) -> None:
+    def __init__(self, *, cancel_answer=UNCLASSIFIED, standing=None, lookup=None) -> None:
         self.clock = _Clock()
         self.orders: dict[str, NS] = {}
         self.cancel_answer = cancel_answer
@@ -92,7 +93,7 @@ class _Rig:
             adds_exposure=lambda order: not order.is_reduce_only,
             hold=self.holds.append,
             report=lambda issue: self.reported.append((issue.client_order_id, issue.reason)),
-            lookup=None if standing is None else self._look_up,
+            lookup=lookup if standing is None else self._look_up,
         )
 
     def order(self, order_id: str, *, reduce_only: bool = False, filled: str = "0") -> NS:
@@ -657,16 +658,76 @@ def test_one_orders_standing_is_read_from_its_own_endpoint(
         ("<html>bad gateway</html>", None),
     ],
 )
-def test_only_binances_own_no_such_order_means_absent(monkeypatch, body, expected) -> None:
-    def refuse(_self, _path, _parameters):
-        error = BinanceVenueLedgerError("Binance HTTP 400")
-        error.code = binance_ledger._error_code(body)  # noqa: SLF001 - what the reader sets
-        raise error
-
-    monkeypatch.setattr(BinanceVenueLedgerSource, "_signed_get", refuse)
-    reading = _ledger("binance_perpetual").order_standing(PERP, UUID_HEX)
+def test_only_binances_own_no_such_order_means_absent(body, expected) -> None:
+    ledger = _ledger("binance_perpetual")
+    ledger._opener = _http_failure(400, body.encode())
+    reading = ledger.order_standing(PERP, UUID_HEX)
     if expected is None:
         with pytest.raises(BinanceVenueLedgerError):
             asyncio.run(reading)
     else:
         assert asyncio.run(reading) == expected
+
+
+def _http_failure(status: int, body: bytes):
+    def refuse(request, **_kwargs):
+        raise HTTPError(request.full_url, status, "refused", {}, BytesIO(body))
+
+    return NS(open=refuse)
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (400, b'{"code":-2013,"status":"NEW"}'),
+        (429, b'{"code":-2013}'),
+        (503, b'{"code":-2013}'),
+        (401, b'{"code":-2013}'),
+        (400, b'{"code":-1021,"code":-2013}'),
+        (400, b'{"code":-2013,"extra":NaN}'),
+        (400, b'{"code":-2013}' + b" " * 512 + b"invalid"),
+    ],
+)
+def test_unreliable_order_answers_cannot_release_new_exposure(status, body) -> None:
+    ledger = _ledger("binance_perpetual")
+    ledger._opener = _http_failure(status, body)
+    rig = _Rig(lookup=ledger.order_standing)
+    rig.order(UUID_HEX).is_closed = True
+    rig.event(OrderRejected(UUID_HEX, "INFLIGHT_TIMEOUT"))
+    rig.run(31)
+    assert rig.holds == [True]
+    assert rig.reported == [(UUID_HEX, "unconfirmed")]
+
+    ledger._opener = _http_failure(400, b'{"code":-2013}')
+    rig.run(10)
+    assert rig.holds == [True]
+    ledger._opener = _http_failure(status, body)
+    rig.run(10)
+    ledger._opener = _http_failure(400, b'{"code":-2013}')
+    rig.run(10)
+    assert rig.holds == [True]
+    rig.run(10)
+    assert rig.holds == [True, False]
+
+
+def test_venue_error_does_not_echo_response_text_or_signed_url() -> None:
+    ledger = _ledger("binance_perpetual")
+    ledger._opener = _http_failure(400, b'{"code":-1021,"msg":"private detail"}')
+    with pytest.raises(BinanceVenueLedgerError) as caught:
+        asyncio.run(ledger.order_standing(PERP, UUID_HEX))
+    assert caught.value.code == -1021
+    assert "private detail" not in str(caught.value)
+    assert "signature=" not in str(caught.value)
+    assert caught.value.__cause__ is None
+
+
+def test_a_duplicate_status_cannot_turn_a_resting_order_into_a_closed_one() -> None:
+    ledger = _ledger("binance_perpetual")
+    venue_id = venue_client_order_id(UUID_HEX, futures=True)
+    body = (
+        f'{{"symbol":"BTCUSDT","clientOrderId":"{venue_id}",'
+        '"executedQty":"0","status":"NEW","status":"CANCELED"}'
+    ).encode()
+    ledger._opener = NS(open=lambda *_args, **_kwargs: BytesIO(body))
+    with pytest.raises(BinanceVenueLedgerError):
+        asyncio.run(ledger.order_standing(PERP, UUID_HEX))

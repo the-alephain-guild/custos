@@ -349,9 +349,27 @@ def test_a_connection_that_never_came_about_carried_nothing(serve) -> None:
     with socket.socket() as nobody_listens:
         nobody_listens.bind(("127.0.0.1", 0))
         server.port = nobody_listens.getsockname()[1]
-        with pytest.raises(BinanceUnavailable) as raised:
+        # A bound, non-listening socket can drop SYNs or actively refuse them.
+        with pytest.raises((BinanceUnavailable, BinanceTimeout)) as raised:
             send(server)
 
+    assert not raised.value.may_have_arrived
+    assert server.asked == []
+
+
+def test_an_explicit_connection_refusal_is_unavailable_before_delivery() -> None:
+    class Refusing(http.client.HTTPConnection):
+        def connect(self) -> None:
+            raise ConnectionRefusedError
+
+    transport = BinanceRestClient(
+        trading_mode="testnet",
+        credential=KEY,
+        limits=LIMITS,
+        connection=lambda host, timeout: Refusing(host, timeout=timeout),
+    )
+    with pytest.raises(BinanceUnavailable) as raised:
+        transport.send("GET", "/fapi/v1/order", {"symbol": "BTCUSDT"})
     assert not raised.value.may_have_arrived
 
 
@@ -495,3 +513,11 @@ def test_a_venue_proxy_is_asked_for_a_tunnel_to_binance(serve, no_process_proxy)
     assert asked.startswith(b"CONNECT fapi.binance.com:443 HTTP/1.")
     assert b"Proxy-Authorization: Basic dXMgZXI6cEBzcw==" in asked
     assert b"the-key" not in asked
+
+
+def test_a_contradictory_refusal_is_not_evidence_of_order_absence(serve) -> None:
+    server = serve(answer('{"code":-2013,"status":"NEW"}', "400 Bad Request"))
+    with pytest.raises(BinanceRefused) as raised:
+        send(server)
+    assert raised.value.code is None
+    assert len(server.asked) == 1

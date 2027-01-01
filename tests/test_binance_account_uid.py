@@ -37,7 +37,7 @@ class Opener:
         answer = self.answers.pop(0)
         if isinstance(answer, Exception):
             raise answer
-        return io.BytesIO(json.dumps(answer).encode())
+        return io.BytesIO(answer if isinstance(answer, bytes) else json.dumps(answer).encode())
 
 
 def http_error(status, code):
@@ -129,3 +129,25 @@ async def test_other_venues_and_sandbox_are_not_asked(other):
     opener = Opener()
     await BinanceAccountUids(opener=opener).require(other, CREDENTIAL)
     assert opener.requests == []
+
+
+@pytest.mark.parametrize("mode", ["testnet", "live"])
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b'{"uid":99,"uid":34567890}',
+        b'{"uid":34567890,"balances":[{"free":"1","free":"2"}]}',
+        b'{"uid":34567890,"data":Infinity}',
+        b'{"code":-2015,"uid":34567890}',
+    ],
+)
+async def test_ambiguous_account_answers_cannot_be_cached(mode, payload):
+    opener = Opener(payload, {"uid": 34567890})
+    uids = BinanceAccountUids(opener=opener)
+    with pytest.raises(BinanceAccountUidError, match="binance_account_uid_unread") as unread:
+        await uids.require(spec(mode=mode), CREDENTIAL)
+    assert not unread.value.violation
+    assert uids.known(mode, CREDENTIAL) is None
+    await uids.require(spec(mode=mode), CREDENTIAL)
+    assert len(opener.requests) == 2
+    assert uids.known(mode, CREDENTIAL) == 34567890

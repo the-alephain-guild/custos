@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import base64
 import http.client
-import json
 import ssl
 import time
 import urllib.parse
@@ -29,6 +28,7 @@ from email.utils import parsedate_to_datetime
 from typing import Any
 
 from custos.core.venue_proxy import VenueProxy
+from custos.engines.nautilus.binance_answers import decode_answer, refusal_code
 from custos.engines.nautilus.binance_ledger import (
     _FUTURES_DEMO,
     _FUTURES_LIVE,
@@ -37,12 +37,7 @@ from custos.engines.nautilus.binance_ledger import (
     BinanceVenueLedgerError,
     sign_request,
 )
-from custos.engines.nautilus.ledger_http import (
-    USER_AGENT,
-    VenueLedgerError,
-    _reject_constant,
-    _unique_object,
-)
+from custos.engines.nautilus.ledger_http import USER_AGENT
 
 _MAX_ANSWER_BYTES = 16 * 1024 * 1024
 _CHUNK_BYTES = 64 * 1024
@@ -265,13 +260,15 @@ class BinanceRestClient:
             read_at_ms=self._clock_ms(),
             used_weight=next((weight for weight in weights if weight is not None), None),
         )
-        payload, readable = _decode(body)
+        payload, readable = decode_answer(body)
         code = payload.get("code") if isinstance(payload, dict) else None
         code = code if type(code) is int else None
         if code in _UNSETTLED_CODES or response.status == 408:
             raise BinanceTimeout("Binance does not know what came of it", may_have_arrived=True)
         if 400 <= response.status < 500:
-            raise BinanceRefused(response.status, code, answer, _count(headers.get("Retry-After")))
+            raise BinanceRefused(
+                response.status, refusal_code(payload), answer, _count(headers.get("Retry-After"))
+            )
         if response.status != 200:
             raise BinanceUnavailable(f"Binance answered HTTP {response.status}")
         if not readable:
@@ -342,15 +339,6 @@ class BinanceReads:
         within_secs: float | None = None,
     ) -> RestAnswer:
         return self._client.send("GET", path, parameters, signed=signed, within_secs=within_secs)
-
-
-def _decode(body: bytes) -> tuple[Any, bool]:
-    try:
-        return json.loads(
-            body, object_pairs_hook=_unique_object, parse_constant=_reject_constant
-        ), True
-    except (ValueError, RecursionError, VenueLedgerError):
-        return None, False
 
 
 def _count(value: str | None) -> int | None:

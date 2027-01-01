@@ -502,6 +502,8 @@ def test_an_incomplete_credential_is_refused_before_anything_is_sent(missing: st
             False,
         ),
         (503, "Service Unavailable", KeyRestrictionsCode.HTTP_ERROR, False),
+        (503, {"code": -2015}, KeyRestrictionsCode.HTTP_ERROR, False),
+        (408, {"code": -1022}, KeyRestrictionsCode.HTTP_ERROR, False),
         (403, None, KeyRestrictionsCode.HTTP_ERROR, False),
     ],
 )

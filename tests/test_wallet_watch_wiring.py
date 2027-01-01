@@ -153,6 +153,8 @@ def test_the_daemon_keeps_the_progress_and_runs_the_watch() -> None:
         (418, None, "venue_refused"),
         (429, -2015, None),
         (500, None, None),
+        (503, -2015, None),
+        (408, -1022, None),
     ],
 )
 async def test_wallet_http_classification_keeps_the_response_private(status, code, reason):

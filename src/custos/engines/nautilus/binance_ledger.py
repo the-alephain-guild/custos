@@ -26,6 +26,7 @@ from custos.core.runner_fact import SUPPORTED_CURRENCIES
 from custos.core.runner_fact_producer import VenueLedgerEvidence, VenueWalletLedgerWindow
 from custos.core.venue_proxy import VenueProxy
 from custos.core.wallet_watch import WalletObservation, WalletReadRefused
+from custos.engines.nautilus.binance_answers import decode_answer, error_code, order_not_found
 from custos.engines.nautilus.binance_cash_ledger import collect_cash_movements, observe_wallet
 from custos.engines.nautilus.binance_income_window import read_income
 from custos.engines.nautilus.cash_inventory import book_mid, cash_inventory, scoped_balances
@@ -41,7 +42,6 @@ _FUTURES_LIVE = "https://fapi.binance.com"
 _FUTURES_DEMO = "https://demo-fapi.binance.com"
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _PAGE_SIZE = 1000
-_NO_SUCH_ORDER = -2013
 # The broker prefix the engine's Binance adapter puts before every client order id it sends.
 _BROKER_ID = {True: "aHRE4BCj", False: "TD67BGP9"}
 _BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
@@ -51,6 +51,7 @@ class BinanceVenueLedgerError(RuntimeError):
     """``code`` is Binance's own error number, when the answer carried one."""
 
     code: int | None = None
+    http_status: int | None = None
 
 
 def venue_client_order_id(client_order_id: str, *, futures: bool) -> str:
@@ -73,14 +74,6 @@ def venue_client_order_id(client_order_id: str, *, futures: bool) -> str:
         number, digit = divmod(number, 62)
         digits = _BASE62[digit] + digits
     return f"x-{_BROKER_ID[futures]}-{signal}{digits}"
-
-
-def _error_code(body: str) -> int | None:
-    try:
-        code = json.loads(body).get("code")
-    except (ValueError, AttributeError):
-        return None
-    return code if isinstance(code, int) else None
 
 
 def sign_request(key_type: str, secret: str, payload: bytes) -> str:
@@ -199,10 +192,10 @@ class BinanceVenueLedgerSource:
         try:
             return await asyncio.to_thread(observe)
         except BinanceVenueLedgerError as exc:
-            status = exc.__cause__.code if isinstance(exc.__cause__, HTTPError) else None
+            status = exc.http_status
             if status in (418, 451):
                 raise WalletReadRefused("venue_refused") from exc
-            if status != 429 and exc.code in (-2014, -2015, -1022):
+            if status in (400, 401, 403) and exc.code in (-2014, -2015, -1022):
                 raise WalletReadRefused("credential_refused") from exc
             raise
 
@@ -327,11 +320,12 @@ class BinanceVenueLedgerSource:
         try:
             row = self._signed_get(path, {"symbol": symbol, "origClientOrderId": venue_id})
         except BinanceVenueLedgerError as exc:
-            if exc.code == _NO_SUCH_ORDER:
+            if order_not_found(exc.http_status, exc.code):
                 return VenueOrderStanding("absent")
             raise
         if (
             not isinstance(row, dict)
+            or "code" in row
             or row.get("symbol") != symbol
             or row.get("clientOrderId") != venue_id
         ):
@@ -348,6 +342,7 @@ class BinanceVenueLedgerSource:
         )
         if (
             not isinstance(row, dict)
+            or "code" in row
             or row.get("symbol") != symbol
             or row.get("clientOrderId") != client_order_id
         ):
@@ -895,18 +890,18 @@ class BinanceVenueLedgerSource:
                     int(weight) if weight.isascii() and weight.isdecimal() else self._used_weight
                 )
         except HTTPError as exc:
-            body = exc.read(512).decode("utf-8", errors="replace")
-            error = BinanceVenueLedgerError(f"Binance HTTP {exc.code}: {body}")
-            error.code = _error_code(body)
-            raise error from exc
-        except URLError as exc:
-            raise BinanceVenueLedgerError(f"Binance venue API unavailable: {exc.reason}") from exc
+            error = BinanceVenueLedgerError(f"Binance HTTP {exc.code}")
+            error.http_status = exc.code
+            error.code = error_code(exc, limit=512)
+            raise error from None
+        except URLError:
+            raise BinanceVenueLedgerError("Binance venue API unavailable") from None
         if len(payload) > _MAX_RESPONSE_BYTES:
             raise BinanceVenueLedgerError("Binance response exceeds 16 MiB")
-        try:
-            return json.loads(payload)
-        except json.JSONDecodeError as exc:
-            raise BinanceVenueLedgerError("Binance response is not JSON") from exc
+        document, readable = decode_answer(payload)
+        if not readable:
+            raise BinanceVenueLedgerError("Binance response is not valid JSON")
+        return document
 
     def _quote_currency(self, symbol: str) -> str:
         for (_base, quote), configured in zip(self._pairs, self._symbols, strict=True):

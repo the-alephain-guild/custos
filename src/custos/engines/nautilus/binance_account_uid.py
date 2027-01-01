@@ -18,7 +18,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import http.client
-import json
 import time
 import urllib.error
 import urllib.parse
@@ -31,6 +30,7 @@ from custos.core.log import get_logger
 from custos.core.opening_inventory_contract import BINANCE_ACCOUNT_UID_MAX
 from custos.core.platform_process_identity import specified_binance_uid
 from custos.core.venue_proxy import VenueProxy
+from custos.engines.nautilus.binance_answers import decode_answer
 from custos.engines.nautilus.binance_key_restrictions import READ_DEADLINE_SECS, _http_failure
 from custos.engines.nautilus.binance_ledger import (
     _SPOT_DEMO,
@@ -153,11 +153,10 @@ class BinanceAccountUids:
             VenueLedgerError,
         ):
             raise BinanceAccountUidError("binance_unreachable", violation=False) from None
-        try:
-            document = json.loads(payload) if len(payload) <= _MAX_RESPONSE_BYTES else None
-        except (ValueError, UnicodeError, RecursionError):
-            document = None
-        uid = document.get("uid") if isinstance(document, dict) else None
+        document, _ = (
+            decode_answer(payload) if len(payload) <= _MAX_RESPONSE_BYTES else (None, False)
+        )
+        uid = document.get("uid") if isinstance(document, dict) and "code" not in document else None
         if type(uid) is not int or not 1 <= uid <= BINANCE_ACCOUNT_UID_MAX:
             # The answer carries no usable account: unread, never the specified one.
             raise BinanceAccountUidError("binance_account_uid_unread", violation=False)

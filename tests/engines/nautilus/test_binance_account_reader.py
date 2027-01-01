@@ -809,6 +809,7 @@ def test_the_uid_comes_from_the_spot_account(mode) -> None:
         ("live", {}, BinanceUnavailable),
         ("testnet", {"uid": "354937868"}, BinanceUnavailable),
         ("live", {"uid": 0}, BinanceUnavailable),
+        ("live", {"uid": 354937868, "code": -2015}, BinanceUnavailable),
         ("live", {"uid": True}, BinanceUnavailable),
         ("live", {"uid": 2**53}, BinanceUnavailable),
     ],
@@ -1010,3 +1011,14 @@ def test_recovery_splits_income_windows_and_rejects_duplicate_identifiers_across
     venue.repeated = True
     with pytest.raises(BinanceUnavailable):
         load_statement()
+
+
+@pytest.mark.parametrize("status", [401, 418, 429])
+def test_order_absence_requires_a_matching_http_status(status):
+    with pytest.raises(BinanceRefused):
+        outcome(Venue(order=BinanceRefused(status, -2013, stamped(1))))
+
+
+def test_a_successful_order_must_not_carry_a_refusal():
+    with pytest.raises(BinanceUnavailable):
+        outcome(Venue(order=order("CANCELED", "0.000") | {"code": -2013}))
