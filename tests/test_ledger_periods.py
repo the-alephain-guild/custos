@@ -76,6 +76,7 @@ class Runner:
         store = SimpleNamespace(_outbox=self.outbox)
         self.progress = SimpleNamespace(
             load_reported_through=partial(RunnerStateStore.load_reported_through, store),
+            pending_wallet_closes=partial(RunnerStateStore.pending_wallet_closes, store),
             advance_wallet_trail_sync=partial(RunnerStateStore.advance_wallet_trail_sync, store),
         )
         self.kept = partial(RunnerStateStore.load_wallet_trail_sync, store, self.instance)
@@ -503,6 +504,99 @@ def test_a_transfer_the_balance_explains_ends_the_period_early(runner) -> None:
     runner.wallet = [seen(500), seen(600, transferred=True)]
     runner.run(day(0, 1), day(0, 2), watch=True, loop=loop)
     runner.run(day(0, 3), loop=loop)
+    assert runner.periods() == named(day(0), day(0, 2))
+
+
+def test_restart_during_the_transfer_wait_keeps_the_early_close(runner) -> None:
+    runner.wallet = [seen(500), seen(600, transferred=True)]
+    runner.run(day(0, 1), day(0, 2), watch=True)
+    assert runner.kept("42") == trail("1", 600)
+    # No new movement on restart. Neither the balance nor the request is replayed.
+    runner.run(day(0, 2, 1, 59))
+    assert runner.asked == []
+    runner.run(day(0, 2, 2))
+    runner.run(day(0, 2, 3), day(1, 0, 1))
+    assert runner.periods() == named(day(0), day(0, 2), day(1))
+
+
+def test_restart_does_not_skip_the_first_transfer_before_midnight(runner) -> None:
+    runner.wallet = [seen(600, transferred=True)]
+    runner.run(day(0, 23, 59), watch=True)
+    runner.run(day(1, 0, 3), day(1, 1))
+    assert runner.periods() == named(day(0), day(1))
+
+
+def test_transfer_in_the_last_fraction_of_a_second_is_inside_its_period(runner) -> None:
+    moment = day(0, 2) + timedelta(milliseconds=450)
+    runner.wallet = [seen(600, transferred=True, read_at_ms=at_ms(moment))]
+    loop = runner.run(moment, watch=True)
+    runner.run(day(0, 2, 3), loop=loop)
+    assert runner.periods() == named(day(0), day(0, 2, 0, 1))
+
+
+def test_recurring_transfers_do_not_postpone_the_first_close_forever(runner) -> None:
+    loop = runner.process()
+    for minute in range(6):
+        runner.wallet = [seen(600 + minute, transferred=True)]
+        runner.run(day(0, 2, minute), watch=True, loop=loop)
+        runner.run(day(0, 2, minute), loop=loop)
+    assert runner.periods(), "the first group must finish despite continuing transfers"
+    runner.run(day(0, 2, 10), day(0, 2, 11), day(0, 2, 12), day(1, 0, 1))
+    assert runner.periods() == named(day(0), day(0, 2, 1), day(0, 2, 3), day(0, 2, 5), day(1))
+
+
+def test_pending_transfer_closes_are_only_for_their_generation(runner) -> None:
+    runner.wallet = [seen(600, transferred=True)]
+    runner.run(day(0, 2), watch=True)
+    authority = runner.deployment.authority
+    runner.deployment = replace(
+        runner.deployment, authority=replace(authority, generation=authority.generation + 1)
+    )
+    runner.run(day(0, 3), day(1, 0, 1))
+    assert runner.periods() == named(day(0), day(1))
+    assert not asyncio.run(
+        runner.progress.pending_wallet_closes(runner.instance, authority.generation)
+    )
+
+
+def test_pending_close_and_wallet_progress_roll_back_together(runner, monkeypatch) -> None:
+    from custos.core import ledger_progress
+
+    runner.wallet = [seen(500), seen(600, transferred=True)]
+    write = ledger_progress.request_wallet_close
+
+    def fail(*args):
+        write(*args)
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(ledger_progress, "request_wallet_close", fail)
+    runner.run(day(0, 1), day(0, 2), watch=True)
+    assert runner.kept("42") == trail("1", 500)
+    assert not asyncio.run(
+        runner.progress.pending_wallet_closes(
+            runner.instance, runner.deployment.authority.generation
+        )
+    )
+    runner.run(day(0, 3))
+    assert not runner.asked
+
+
+def test_a_delayed_repeat_does_not_reopen_a_reported_interval(runner) -> None:
+    generation = runner.deployment.authority.generation
+    request = (generation, day(0, 2))
+    for _ in range(2):
+        runner.progress.advance_wallet_trail_sync(
+            runner.instance, trail("1", 500), close_request=request
+        )
+    assert asyncio.run(runner.progress.pending_wallet_closes(runner.instance, generation)) == [
+        day(0, 2)
+    ]
+    runner.run(day(0, 3))
+    runner.progress.advance_wallet_trail_sync(
+        runner.instance, trail("1", 600), close_request=request
+    )
+    assert not asyncio.run(runner.progress.pending_wallet_closes(runner.instance, generation))
+    runner.run(day(0, 4))
     assert runner.periods() == named(day(0), day(0, 2))
 
 

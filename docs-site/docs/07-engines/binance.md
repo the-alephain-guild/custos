@@ -76,7 +76,9 @@ A ledger period says that its cash flows are complete only when all of this hold
 
 So the first period after the runner starts to follow an account is never complete. Demo Trading has no transfer history: a period with a transfer is not complete there.
 
-A period normally ends at midnight UTC. A transfer ends the running period early, and the next one ends at midnight as usual. Such a period is reported two minutes after it ended. After a restart the runner goes on where the last reported period ended; days without a runner are reported as one longer period, split at the end of a month. If rows are missing when a period ends, the runner waits up to an hour for them and then reports the period as incomplete.
+A ledger period normally ends at midnight UTC. When the wallet balance confirms a transfer, the runner saves a request to report early. Nearby transfers can share a report. The runner waits at least two minutes after the group's cutoff for late rows, then retries automatically. Continued transfers start another group. The next regular boundary stays at midnight.
+
+After a restart the runner resumes pending requests for the same deployment generation. It starts where the last reported period ended. Days without a runner are reported as one longer period, split at month end. Missing rows can delay an early report until the regular boundary. The runner waits up to an hour beyond that boundary before reporting an incomplete period. There is no need to repeat a transfer to trigger a report.
 
 A row can be posted after the time it carries: Binance pays funding up to 15 seconds after the hour. The runner looks for such rows up to ten minutes back. When a transfer is posted only after its period was reported, the next period is reported as incomplete.
 

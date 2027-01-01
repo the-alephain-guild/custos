@@ -180,6 +180,45 @@ def test_a_transfer_after_close_belongs_only_to_the_next_period(runner):
     assert Decimal(report["structured_fields"]["ratio"]) == Decimal("1.1")
 
 
+def test_transfer_seen_before_restart_is_signed_once_after_retry(runner, monkeypatch):
+    from custos.core import runner_fact_producer as producer
+    from tests.engines.nautilus.test_binance_cash_ledger import FIRST, UID, Venue, spot_to_futures
+
+    venue = Venue(monkeypatch)
+    assert venue.follow()
+    venue.watch(FIRST - 1000)
+    venue.move("TRANSFER", 7, "50", FIRST + 100)
+    venue.own = [spot_to_futures(7, "50", FIRST + 90)]
+    observation = venue.watch(FIRST + 1000)
+    assert observation.transferred and observation.matched
+    runner.wallet = [observation]
+    runner.run(day(0, 0, 0, 1), watch=True)
+
+    async def ledger(_instance, start, end):
+        # A restart reads only the balance the transaction actually committed.
+        venue.kept = runner.kept(UID)
+        return venue.close(start, end)
+
+    monkeypatch.setattr(runner, "runner_fact_venue_ledger", ledger)
+    write = producer.record_reported_through
+
+    def fail(*args):
+        write(*args)
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(producer, "record_reported_through", fail)
+    runner.run(day(0, 0, 3))
+    assert not runner.facts()
+    monkeypatch.setattr(producer, "record_reported_through", write)
+    runner.run(day(0, 0, 4))
+    runner.run(day(0, 1), day(1, 0, 1))
+    assert len(runner.periods()) == 2
+    (report,) = reports(runner)
+    assert report["message"] == "equity_change_counted"
+    assert report["structured_fields"]["transfers"] == 1
+    assert Decimal(report["structured_fields"]["amount"]) == 50
+
+
 def signed_period_sample(*, matched: bool):
     """Produce a disposable signed LIVE-mode batch for the Rust receiver test."""
     import asyncio

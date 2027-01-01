@@ -12,7 +12,7 @@ import sqlite3
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import UUID
 
@@ -98,6 +98,47 @@ def record_reported_through(
         "reported_through=excluded.reported_through, recorded_at_ns=excluded.recorded_at_ns "
         "WHERE excluded.generation>=runner_ledger_period.generation",
         (str(instance), generation, render_utc(through), time.time_ns()),
+    )
+
+    # This runs in the same transaction that records the signed period.
+    # A later observation may already be waiting for the next one.
+    connection.execute(
+        "DELETE FROM runner_ledger_close_request WHERE deployment_instance_id=? "
+        "AND (generation<? OR (generation=? AND through_second<=?))",
+        (str(instance), generation, generation, int(through.timestamp())),
+    )
+
+
+def pending_wallet_closes(
+    connection: sqlite3.Connection, instance: UUID, generation: int
+) -> list[datetime]:
+    return [
+        datetime.fromtimestamp(row[0], UTC)
+        for row in connection.execute(
+            "SELECT through_second FROM runner_ledger_close_request "
+            "WHERE deployment_instance_id=? AND generation=? ORDER BY through_second",
+            (str(instance), generation),
+        )
+    ]
+
+
+def request_wallet_close(
+    connection: sqlite3.Connection, instance: UUID, generation: int, through: datetime
+) -> None:
+    """The wallet read and the period commit can finish in either order."""
+    previous = connection.execute(
+        "SELECT generation,reported_through FROM runner_ledger_period "
+        "WHERE deployment_instance_id=?",
+        (str(instance),),
+    ).fetchone()
+    if previous and (
+        previous[0] > generation
+        or (previous[0] == generation and datetime.fromisoformat(previous[1]) >= through)
+    ):
+        return
+    connection.execute(
+        "INSERT INTO runner_ledger_close_request VALUES (?,?,?) ON CONFLICT DO NOTHING",
+        (str(instance), generation, int(through.timestamp())),
     )
 
 

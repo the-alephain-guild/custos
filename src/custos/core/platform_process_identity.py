@@ -140,6 +140,18 @@ PROBE_RESERVATION_DDL = """
       released INTEGER NOT NULL DEFAULT 0 CHECK(released IN (0,1))
     )
 """
+# Matched wallet movements awaiting a signed period. Keep the existing
+# balance and period tables readable when upgrading from earlier releases.
+LEDGER_CLOSE_TABLE = "runner_ledger_close_request"
+LEDGER_CLOSE_DDL = """
+    CREATE TABLE IF NOT EXISTS runner_ledger_close_request (
+      deployment_instance_id TEXT NOT NULL,
+      generation INTEGER NOT NULL CHECK (generation > 0),
+      through_second INTEGER NOT NULL CHECK (through_second > 0),
+      PRIMARY KEY (deployment_instance_id, generation, through_second)
+    )
+"""
+
 # Tables added to the runner state after the opening extensions, by DDL, oldest release
 # first. A store written before one of them existed is upgraded in place by creating it.
 RUNNER_STATE_EXTENSION_STEPS = (
@@ -152,6 +164,7 @@ RUNNER_STATE_EXTENSION_STEPS = (
         WALLET_BALANCE_TABLE: WALLET_BALANCE_DDL,
     },
     {PROBE_RESERVATION_TABLE: PROBE_RESERVATION_DDL},
+    {LEDGER_CLOSE_TABLE: LEDGER_CLOSE_DDL},
 )
 RUNNER_STATE_EXTENSION_DDL = {
     table: ddl for step in RUNNER_STATE_EXTENSION_STEPS for table, ddl in step.items()

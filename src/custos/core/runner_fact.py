@@ -6350,14 +6350,34 @@ class RunnerStateStore:
         with self._outbox.scoped_connection(instance=deployment_instance_id) as connection:
             return load_wallet_trail(connection, deployment_instance_id, account)
 
-    def advance_wallet_trail_sync(self, deployment_instance_id: UUID, wallet: WalletTrail) -> bool:
-        """Keep a newly matched balance. A reading older than the kept one changes nothing."""
-        from custos.core.ledger_progress import advance_wallet_trail
+    async def pending_wallet_closes(
+        self, deployment_instance_id: UUID, generation: int
+    ) -> list[datetime]:
+        from custos.core.ledger_progress import pending_wallet_closes
+
+        def load() -> list[datetime]:
+            with self._outbox.scoped_connection(instance=deployment_instance_id) as connection:
+                return pending_wallet_closes(connection, deployment_instance_id, generation)
+
+        return await asyncio.to_thread(load)
+
+    def advance_wallet_trail_sync(
+        self,
+        deployment_instance_id: UUID,
+        wallet: WalletTrail,
+        *,
+        close_request: tuple[int, datetime] | None = None,
+    ) -> bool:
+        """Persist the close with the balance, even if a concurrent read advanced it."""
+        from custos.core.ledger_progress import advance_wallet_trail, request_wallet_close
 
         with self._outbox.scoped_connection(
             instance=deployment_instance_id, write=True
         ) as connection:
-            return advance_wallet_trail(connection, deployment_instance_id, wallet)
+            changed = advance_wallet_trail(connection, deployment_instance_id, wallet)
+            if close_request is not None:
+                request_wallet_close(connection, deployment_instance_id, *close_request)
+            return changed
 
     def load_reduce_only_sync(self, deployment_instance_id: UUID) -> ReduceOnly | None:
         """Why this deployment may only reduce its position now, or None."""

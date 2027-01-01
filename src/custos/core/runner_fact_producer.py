@@ -1360,8 +1360,16 @@ class LedgerProgressStore(Protocol):
         self, deployment_instance_id: UUID, generation: int
     ) -> datetime | None: ...
 
+    async def pending_wallet_closes(
+        self, deployment_instance_id: UUID, generation: int
+    ) -> list[datetime]: ...
+
     def advance_wallet_trail_sync(
-        self, deployment_instance_id: UUID, wallet: WalletTrail
+        self,
+        deployment_instance_id: UUID,
+        wallet: WalletTrail,
+        *,
+        close_request: tuple[int, datetime] | None = None,
     ) -> bool: ...
 
 
@@ -1423,6 +1431,7 @@ class RunnerFactProductionLoop:
         # When a deployment's running period is to end, where that is before its boundary.
         # One that is not after the start of the period belongs to an earlier one.
         self._early_closes: dict[str, datetime] = {}
+        self._wallet_closes: dict[tuple[str, int], set[datetime]] = {}
         # What was said of each followed wallet, by the watch and by the period close.
         self._wallet_reports: dict[str, WalletReports] = {}
         self._wallet_reads: dict[RunnerFactAuthority, tuple[str | None, str | None]] = {}
@@ -1686,6 +1695,15 @@ class RunnerFactProductionLoop:
                 for key, value in self._period_coverage_starts.items()
                 if key in active_keys
             }
+            active_wallet_keys = {
+                (deployment.authority.stream_key, deployment.authority.generation)
+                for deployment in active
+            }
+            self._wallet_closes = {
+                key: value
+                for key, value in self._wallet_closes.items()
+                if key in active_wallet_keys
+            }
             self._pending_month_closes = {
                 key: value
                 for key, value in self._pending_month_closes.items()
@@ -1794,14 +1812,30 @@ class RunnerFactProductionLoop:
         if any(late.transfer for late in missed):
             # Left for the period close to come across: that period says it is incomplete.
             return
-        if seen.matched and self._progress is not None:
+        if not seen.matched:
+            return
+        request = None
+        if seen.transferred:
+            # The ledger excludes its right endpoint. A transfer the watch just
+            # saw can belong to the current second, including its first instant.
+            now = datetime.now(UTC)
+            through = now.replace(microsecond=0)
+            if now.microsecond or (
+                seen.read_at_ms is not None and seen.read_at_ms >= int(through.timestamp()) * 1000
+            ):
+                through += timedelta(seconds=1)
+            request = (authority.generation, through)
+        if self._progress is not None:
             await asyncio.to_thread(
                 self._progress.advance_wallet_trail_sync,
-                deployment.authority.deployment_instance_id,
+                authority.deployment_instance_id,
                 seen.wallet,
+                close_request=request,
             )
-        if seen.transferred:
-            self.request_period_close(instance)
+        if request is not None:
+            self._wallet_closes.setdefault((authority.stream_key, authority.generation), set()).add(
+                request[1]
+            )
 
     def _report_rows(
         self, deployment: RunnerFactDeployment, evidence: VenueLedgerEvidence, *, last: bool
@@ -1834,12 +1868,18 @@ class RunnerFactProductionLoop:
         key = deployment.authority.stream_key
         instance = deployment.deployment_instance_id
         generation = deployment.authority.generation
+        pending = self._wallet_closes.setdefault((key, generation), set())
         if key not in self._period_starts:
             reported = None
             if self._progress is not None:
                 try:
                     reported = await self._progress.load_reported_through(
                         deployment.authority.deployment_instance_id, generation
+                    )
+                    pending.update(
+                        await self._progress.pending_wallet_closes(
+                            deployment.authority.deployment_instance_id, generation
+                        )
                     )
                 except Exception as exc:
                     # Starting anywhere else would leave a hole or report a span twice.
@@ -1849,7 +1889,10 @@ class RunnerFactProductionLoop:
                         error_type=type(exc).__name__,
                     )
                     return
-            start = self._floor_period(now) if reported is None else reported
+            # A first transfer just before a boundary can survive a restart
+            # without any previous period having been committed yet.
+            first = min(now, min(pending) - timedelta(seconds=1)) if pending else now
+            start = self._floor_period(first) if reported is None else reported
             self._period_starts[key] = start
             self._period_coverage_starts[key] = (
                 min(deployment.reconciliation_coverage_started_at or start, start)
@@ -1861,8 +1904,16 @@ class RunnerFactProductionLoop:
         period = timedelta(seconds=self._period_secs)
         # Periods end at the same boundaries wherever they start, also after an early close.
         boundary = closed_at = self._floor_period(start) + period
+        pending.difference_update([end for end in pending if end <= start])
         if now < closed_at:
             asked = self._early_closes.get(instance)
+            if pending:
+                # Group nearby movements without letting a steady stream of
+                # transfers postpone an earlier report indefinitely.
+                cutoff = min(pending) + _EARLY_CLOSE_WAIT
+                due = max(end for end in pending if end < cutoff)
+                if asked is None or asked <= start or due < asked:
+                    asked = due
             if asked is None or asked <= start or now - asked < _EARLY_CLOSE_WAIT:
                 return
             closed_at = asked
@@ -1898,6 +1949,7 @@ class RunnerFactProductionLoop:
             coverage_from=self._period_coverage_starts[key],
             wait_for_late_rows=now < boundary + _LATE_ROW_GRACE,
         ):
+            pending.difference_update([end for end in pending if end <= closed_at])
             self._period_starts[key] = closed_at
             self._period_coverage_starts[key] = closed_at
             self._period_generations[key] = generation
