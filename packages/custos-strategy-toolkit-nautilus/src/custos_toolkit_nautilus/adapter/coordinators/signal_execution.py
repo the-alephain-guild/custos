@@ -25,7 +25,7 @@ from nautilus_trader.model import Bar, ClientOrderId
 from custos_toolkit_nautilus.adapter.coordinators.entry_reservation import unowned_entry_orders
 from custos_toolkit_nautilus.adapter.execution import ExecutionManager
 from custos_toolkit_nautilus.adapter.orders import _CLOSE_INFLIGHT_TIMEOUT_NS
-from custos_toolkit_nautilus.adapter.runtime_types import Indicator, Order
+from custos_toolkit_nautilus.adapter.runtime_types import Indicator, Order, Position
 from custos_toolkit_nautilus.adapter.signal_correlation import (
     make_signal_tag,
     make_target_delivery_tag,
@@ -80,6 +80,9 @@ class EntryPlan:
     order_type: str
     signal_id: str | None
     reserved_capital: Decimal
+
+
+_SEVERAL_SAID_EVERY_NS = 3_600 * 1_000_000_000
 
 
 class SignalExecutionCoordinator:
@@ -149,7 +152,7 @@ class SignalExecutionCoordinator:
         follows its close (:meth:`enter_after_close`).
         """
         ctx.entry_after_close = None  # the newest signal decides
-        positions = self._strategy.cache.positions_open(instrument_id=ctx.instrument_id)
+        positions = self._positions_for_pair(ctx)
         if positions and positions[0].is_long != (signal.direction == SignalDirection.ENTER_LONG):
             self._close_before_entering(ctx, signal, size, bar)
             return
@@ -205,9 +208,7 @@ class SignalExecutionCoordinator:
             price=signal.price,
             pair=ctx.pair,
             metadata={
-                key: value
-                for key, value in (signal.metadata or {}).items()
-                if key == "_signal_id"
+                key: value for key, value in (signal.metadata or {}).items() if key == "_signal_id"
             },
         )
         # Waiting before the close is sent: its fill can arrive during the call.
@@ -239,7 +240,7 @@ class SignalExecutionCoordinator:
             return
         ctx.entry_after_close = None
         what = f"[{ctx.pair}] {waiting.signal.direction.name}"
-        if s.cache.positions_open(instrument_id=ctx.instrument_id):
+        if self._positions_for_pair(ctx):
             s.log.warning(
                 f"{what} is dropped: the close has ended and a position is still open",
                 color=LogColor.YELLOW,
@@ -268,9 +269,48 @@ class SignalExecutionCoordinator:
             return
         self._commit_entry(ctx, waiting.signal, waiting.bar, plan)
 
+    def _positions_for_pair(self, ctx: PairContext) -> list[Position]:
+        """Do not let cache order select another strategy's position for a reversal."""
+        s = self._strategy
+        positions = s.cache.positions_open(instrument_id=ctx.instrument_id)
+        if len(positions) == 1:
+            # Keep the handoff of a sole position without a strategy attribution.
+            owner = getattr(positions[0], "strategy_id", None)
+            if owner is None or str(owner) == "EXTERNAL":
+                return positions
+        return [position for position in positions if position.strategy_id == s.strategy_id]
+
+    def holds_several_positions(self, ctx: PairContext) -> bool:
+        """Whether this strategy has more than one position open on the instrument, said at
+        once and every hour.
+
+        The toolkit follows one position for each instrument, as a one-way account has. A
+        second one, as on an account in hedge mode, gets no stop, take profit or exit here, so
+        no entry goes out until somebody has closed one of them. Another strategy's position
+        on the same instrument, as in a backtest of both, is none of this one's."""
+        s = self._strategy
+        own = self._positions_for_pair(ctx)
+        if len(own) < 2:
+            ctx.several_positions_said_ns = None
+            return False
+        now_ns = s.clock.timestamp_ns()
+        said_ns = ctx.several_positions_said_ns
+        if said_ns is None or now_ns - said_ns >= _SEVERAL_SAID_EVERY_NS:
+            ctx.several_positions_said_ns = now_ns
+            held = ", ".join(f"{position.side} {position.quantity}" for position in own)
+            s.log.error(
+                f"[{ctx.pair}] several_positions {held}: the toolkit follows one position for "
+                "each instrument. New entries are paused. Review the positions and their "
+                "protective orders before resuming.",
+                color=LogColor.RED,
+            )
+        return True
+
     def _entry_is_held(self, ctx: PairContext) -> bool:
         """Whether an earlier order, or the runner, keeps any entry back just now."""
         s = self._strategy
+        if self.holds_several_positions(ctx):
+            return True  # said there
         # Cancel any previous pending entry order before submitting new one
         if self._cancel_pending_entry_order(ctx):
             # The order or its cancel is unconfirmed. Entering now would point the single
@@ -455,7 +495,7 @@ class SignalExecutionCoordinator:
             ctx.position_tracker.clear_pending_signal()
             # With a position open the attempt must not count as one more entry into it.
             ctx.position_tracker.restore_entry_state(before)
-            if not s.cache.positions_open(instrument_id=ctx.instrument_id):
+            if not self._positions_for_pair(ctx):
                 ctx.position_tracker.reset()
             s.log.warning(
                 f"[{ctx.pair}] ENTRY was refused locally before dispatch; "
@@ -495,7 +535,7 @@ class SignalExecutionCoordinator:
         """Close the open position, or the part the signal names. Whether a close is on its
         way now."""
         s = self._strategy
-        positions = s.cache.positions_open(instrument_id=ctx.instrument_id)
+        positions = self._positions_for_pair(ctx)
         position = positions[0] if positions else None
         if position is None or position.is_closed:
             return False
@@ -624,7 +664,7 @@ class SignalExecutionCoordinator:
     def manage_positions_for_pair(self, ctx: PairContext, bar: Bar) -> None:
         """Manage stop loss and take profit for open positions of a specific pair."""
         s = self._strategy
-        positions = s.cache.positions_open(instrument_id=ctx.instrument_id)
+        positions = self._positions_for_pair(ctx)
         position = positions[0] if positions else None
         if position is None or position.is_closed:
             return
