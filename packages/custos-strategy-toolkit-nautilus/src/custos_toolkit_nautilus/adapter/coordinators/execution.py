@@ -22,7 +22,11 @@ from nautilus_trader.common import LogColor
 from nautilus_trader.model import OrderSide, OrderType, QuoteTick, TimeInForce, TradeTick
 
 from custos_toolkit_nautilus.adapter.coordinators.trade_event_handler import protection_atr
-from custos_toolkit_nautilus.adapter.orders import _CLOSE_INFLIGHT_TIMEOUT_NS, is_reduce_only_stop
+from custos_toolkit_nautilus.adapter.orders import (
+    _CLOSE_INFLIGHT_TIMEOUT_NS,
+    is_reduce_only_stop,
+    minimum_scaled_quantity,
+)
 from custos_toolkit_nautilus.adapter.protective_replacement import RunEnvironment
 from custos_toolkit_nautilus.adapter.spot_inventory import size_spot_exit
 from custos_toolkit_nautilus.adapter.strategy_core import build_close_order, read_order_form
@@ -194,7 +198,7 @@ class ExecutionCoordinator:
                     f"[{ctx.pair}] take_profit_atr={atr}: taken now, the position had none",
                     color=LogColor.CYAN,
                 )
-        step = Decimal(0)
+        minimum = Decimal(0)
         if monitor.uses_scaled_exits:
             # If both submit and the cache read failed, the lot may have
             # reached the venue. Keep its reservation until the cache answers.
@@ -213,13 +217,13 @@ class ExecutionCoordinator:
             instrument = s.cache.instrument(ctx.instrument_id)
             if instrument is None:
                 return
-            step = instrument.size_increment.as_decimal()
+            minimum = minimum_scaled_quantity(instrument)
         offered: set[int] = set()
         while True:
             positions = s._signal_execution_coordinator.positions_for_pair(ctx)
             if len(positions) != 1 or positions[0].is_closed:
                 return
-            action = monitor.check(price, quantity_step=step)
+            action = monitor.check(price, quantity_step=minimum)
             if action is None:
                 return
             if action.level is not None:
@@ -318,7 +322,7 @@ class ExecutionCoordinator:
             sized.announce(ctx.pair, warning=s.log.warning, info=s.log.info)
             raw_exit_qty = sized.quantity
         size = floor_to_step(raw_exit_qty, instrument.size_increment.as_decimal())
-        if size <= 0:
+        if size < minimum_scaled_quantity(instrument):
             abandon_level()
             return
         exit_qty = instrument.make_qty(size)

@@ -10,7 +10,7 @@ pytest.importorskip("nautilus_trader")
 from custos_toolkit.risk.orders import OrderPriceCalculator
 from custos_toolkit.signals.types import Signal
 from custos_toolkit_nautilus.adapter.orders import StopLossSubmitter, TakeProfitSubmitter
-from nautilus_trader.model import InstrumentId, OrderSide, TimeInForce
+from nautilus_trader.model import InstrumentId, OrderSide, Quantity, TimeInForce
 
 # =============================================================================
 # Mock Classes
@@ -22,6 +22,9 @@ class MockInstrument:
 
     price_precision = 2
     price_increment = Decimal("0.01")
+    size_increment = Quantity.from_str("0.001")
+    min_quantity = None
+    min_notional = None
 
     def make_qty(self, qty):
         """Return quantity as-is for testing."""

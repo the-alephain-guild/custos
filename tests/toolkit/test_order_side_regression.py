@@ -36,7 +36,7 @@ from custos_toolkit.risk.orders import OrderPriceCalculator
 # Use normal imports - the dependency issue has been resolved
 from custos_toolkit.signals.types import Signal, SignalDirection
 from custos_toolkit_nautilus.adapter.orders import StopLossSubmitter, TakeProfitSubmitter
-from nautilus_trader.model import InstrumentId, OrderSide
+from nautilus_trader.model import InstrumentId, OrderSide, Quantity
 
 # =============================================================================
 # Mock Classes
@@ -48,6 +48,9 @@ class MockInstrument:
 
     price_precision = 2
     price_increment = Decimal("0.01")
+    size_increment = Quantity.from_str("0.001")
+    min_quantity = None
+    min_notional = None
 
     def make_qty(self, qty):
         """Return quantity as-is for testing."""

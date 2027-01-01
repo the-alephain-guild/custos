@@ -140,7 +140,11 @@ class ScaledExitLadder:
             # No base: the only target on record is what was actually dispatched.
             return max(entry.dispatched - entry.filled, _ZERO)
         if self.is_final(level):
-            planned_total = base * sum((one.exit_pct for one in self.levels), _ZERO)
+            # Even a final tier configured to take 100% can take only what
+            # remains after the earlier tiers of this same position.
+            planned_total = base * min(
+                Decimal(1), sum((one.exit_pct for one in self.levels), _ZERO)
+            )
             filled_total = sum((one.filled for one in self.levels), _ZERO)
             return max(planned_total - filled_total, _ZERO)
         return max(base * entry.exit_pct - entry.filled, _ZERO)

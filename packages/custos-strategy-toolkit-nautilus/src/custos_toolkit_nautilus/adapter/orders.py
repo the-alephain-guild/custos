@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from decimal import ROUND_DOWN, ROUND_UP, Decimal
 from typing import TYPE_CHECKING, cast
 
+from custos_toolkit.position.dust import floor_to_step
 from custos_toolkit.risk.orders import OrderPriceCalculator
 from custos_toolkit.signals.types import Signal, SignalDirection
 from nautilus_trader.model import (
@@ -26,7 +27,9 @@ from nautilus_trader.model import (
     TriggerType,
 )
 
-from .runtime_types import Cache, Logger, Order, OrderFactory, Position
+from .runtime_types import Cache, Instrument, Logger, Order, OrderFactory, Position
+from .scaled_exit_ladder import ScaledExitLadder
+from .spot_inventory import read_tradable_minimum
 from .strategy_core import order_only_reduces, read_order_form
 
 if TYPE_CHECKING:
@@ -587,6 +590,13 @@ def is_stale_order(
     return False
 
 
+def minimum_scaled_quantity(instrument: Instrument) -> Decimal:
+    """The first whole size step meeting the instrument's quantity minimum."""
+    step = instrument.size_increment.as_decimal()
+    minimum = read_tradable_minimum(instrument).quantity
+    return step * (minimum / step).to_integral_value(rounding=ROUND_UP)
+
+
 def is_reduce_only_stop(order: Order) -> bool:
     """An exchange guard may be visible before the restarted tracker knows its id."""
     return order.is_reduce_only and order.order_type in (
@@ -1061,7 +1071,8 @@ class TakeProfitSubmitter:
 
         For each level up to `levels`:
         - Calculate TP price: entry * (1 + target_pct) for long, (1 - target_pct) for short
-        - Calculate qty: total_qty * exit_pct
+        - Floor each share to the venue step. The final level takes only the
+          unallocated portion of the plan, including any earlier rounding.
 
         Args:
             instrument_id: The instrument to trade
@@ -1107,9 +1118,25 @@ class TakeProfitSubmitter:
 
         form = read_order_form(self._cache, instrument_id, self._log.warning)
         orders: list[Order] = []
-        for level in scaled_levels:
-            target_pct = Decimal(str(level.target_pct))
-            exit_pct = Decimal(str(level.exit_pct))
+        # Use the same accounting as tick exits. Each limit remains capable
+        # of filling while we build the next one, including for partial entries.
+        ladder = ScaledExitLadder.from_specs(
+            [
+                {
+                    "target_pct": Decimal(str(level.target_pct)),
+                    "exit_pct": Decimal(str(level.exit_pct)),
+                }
+                for level in scaled_levels
+            ]
+        )
+        ladder.extend_base(total_qty)
+        step = instrument.size_increment.as_decimal()
+        minimum = minimum_scaled_quantity(instrument)
+        for index, tier in enumerate(ladder.levels, start=1):
+            target_pct = tier.target_pct
+            scale_qty = floor_to_step(ladder.planned_exit_quantity(index, total_qty), step)
+            if scale_qty < minimum:
+                continue
 
             # Calculate price based on direction
             if is_long:
@@ -1119,9 +1146,6 @@ class TakeProfitSubmitter:
 
             # Align take profit price to tick size
             aligned_tp_price = align_limit_price_to_tick(tp_price, tick_size, side)
-
-            # Calculate quantity for this level
-            scale_qty = total_qty * exit_pct
 
             order = self._order_factory.limit(
                 instrument_id=instrument_id,
@@ -1133,5 +1157,6 @@ class TakeProfitSubmitter:
                 tags=tags,  # pass-through signal_id tag
             )
             orders.append(order)
+            ladder.record_dispatch(index, scale_qty)
 
         return orders
