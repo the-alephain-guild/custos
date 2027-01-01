@@ -134,11 +134,15 @@ jobs:
             sha256sum "$file"
           done | tee dist/SHA256SUMS
 
-      - name: Sign every wheel with Sigstore keyless
+      - name: Sign the runner and verify all release inputs
+        shell: bash
         run: |
-          uv sync --extra dev --extra lts --extra nautilus
-          uv run bash .github/workflows/scripts/sign-wheel.sh
-          uv run pytest tests/test_wheel_signature.py -v -m ci_only
+          set -euo pipefail
+          test -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}"
+          uv sync --frozen --extra dev --extra lts --extra nautilus
+          uv run --no-sync bash .github/workflows/scripts/sign-wheel.sh
+          uv run --no-sync pytest tests/test_wheel_signature.py -v -m ci_only
+          sha256sum --strict --check dist/SHA256SUMS
 
       - name: Upload exact signed Python artifacts
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5

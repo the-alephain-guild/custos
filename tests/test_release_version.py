@@ -39,7 +39,7 @@ def test_the_workflow_refuses_mislabelling_before_build_and_checks_again_before_
     names = [step["name"] for step in steps]
     resolve = names.index("Resolve package version")
     build = names.index("Build reproducible wheel inputs")
-    assert resolve < build < names.index("Sign every wheel with Sigstore keyless")
+    assert resolve < build < names.index("Sign the runner and verify all release inputs")
     commands = steps[build]["run"]
     assert (
         commands.index("make dist-release")

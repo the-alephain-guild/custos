@@ -231,3 +231,83 @@ def test_the_release_build_pins_fetches_checks_and_records_the_authority(
     (fetch,) = [call for call in calls if "custos_strategy_publisher.toolkit_fetch" in call]
     assert fetch[fetch.index("--toolkit-version") + 1] == version
     assert fetch[fetch.index("--authority-commit") + 1] == document["authority_commit"]
+
+    release.verify_staged_toolkit(ROOT, out)
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "none",
+        "empty",
+        "missing_role",
+        "renamed",
+        "other_commit",
+        "extra_wheel",
+        "missing_wheel",
+        "truncated",
+        "replaced",
+        "replaced_and_rehashed",
+        "linked",
+        "linked_runner",
+        "linked_manifest",
+    ],
+)
+def test_post_sign_check_reloads_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
+    version = "0.1.0rc11"
+    _three_wheels(tmp_path, version)
+    base = tmp_path / f"custos_strategy_toolkit-{version}-py3-none-any.whl"
+    _wheel(base, "custos-strategy-toolkit", version, [])
+    rc = release._load_pin_check().authorized_rc(ROOT)
+    rc["candidate_version"] = version
+    commit = "a" * 40
+    paths = {
+        "base_contracts_wheel": base,
+        "nautilus_wheel": next(tmp_path.glob("custos_strategy_toolkit_nautilus-*.whl")),
+    }
+    expected = {
+        role: {
+            "filename": path.name,
+            "size": path.stat().st_size,
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        }
+        for role, path in paths.items()
+    }
+    monkeypatch.setattr(release, "_registered_toolkit", lambda root: (rc, commit, expected))
+    doc = release.authority_document(rc, commit, expected)
+    if damage == "empty":
+        doc["wheels"] = {}
+    elif damage == "missing_role":
+        del doc["wheels"]["nautilus_wheel"]
+    elif damage == "renamed":
+        doc["wheels"]["base_contracts_wheel"]["filename"] = "../other.whl"
+    elif damage == "other_commit":
+        doc["authority_commit"] = "b" * 40
+    elif damage == "extra_wheel":
+        (tmp_path / "extra.whl").write_bytes(b"another artifact")
+    elif damage == "missing_wheel":
+        base.unlink()
+    elif damage == "truncated":
+        base.write_bytes(base.read_bytes()[:-1])
+    elif damage in {"replaced", "replaced_and_rehashed"}:
+        base.write_bytes(b"x" * base.stat().st_size)
+        if damage == "replaced_and_rehashed":
+            doc["wheels"]["base_contracts_wheel"]["sha256"] = hashlib.sha256(
+                base.read_bytes()
+            ).hexdigest()
+    elif damage in {"linked", "linked_runner"}:
+        path = base if damage == "linked" else next(tmp_path.glob("custos_runner-*.whl"))
+        copy = path.rename(tmp_path / "copy")
+        path.symlink_to(copy)
+
+    (tmp_path / release.AUTHORITY_FILE).write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n")
+    if damage == "linked_manifest":
+        manifest = tmp_path / release.AUTHORITY_FILE
+        manifest.symlink_to(manifest.rename(tmp_path / "copy"))
+    if damage == "none":
+        release.verify_staged_toolkit(ROOT, tmp_path)
+    else:
+        with pytest.raises(release.ReleaseDistError):
+            release.verify_staged_toolkit(ROOT, tmp_path)

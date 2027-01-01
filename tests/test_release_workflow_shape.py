@@ -182,6 +182,10 @@ def test_runtime_is_fully_tested_before_wheels_and_image_publication() -> None:
     wheel = text.index("make dist-release", release_pin)
     wheel_signature = text.index(".github/workflows/scripts/sign-wheel.sh")
     signature_tests = text.index("pytest tests/test_wheel_signature.py", wheel_signature)
+    identity = text.index('test -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}"')
+    recheck = text.index("sha256sum --strict --check dist/SHA256SUMS")
+    upload = text.index("Upload exact signed Python artifacts")
+    assert wheel < identity < wheel_signature < signature_tests < recheck < upload
     image = text.index("docker/build-push-action@")
     assert (
         install
