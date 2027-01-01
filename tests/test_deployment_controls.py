@@ -624,6 +624,22 @@ async def test_a_generation_has_three_announcements(desk: Desk) -> None:
     assert await refused(desk.plan()) == "planned_restarts_used_up"
 
 
+async def test_planned_restart_waits_for_the_emergency_hold_record(desk: Desk, monkeypatch) -> None:
+    def full(*_args: Any, **_kwargs: Any) -> None:
+        raise sqlite3.OperationalError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(desk.live.store._outbox, "_enqueue_in_transaction", full)
+        with pytest.raises(sqlite3.OperationalError):
+            await desk.enter()
+    assert desk.in_force() is None
+    assert await refused(desk.plan()) == "reduce_only_not_recorded"
+    assert not desk.signed("planned_restart")
+    hold = await desk.enter()
+    assert UUID(hold["takeover_id"]) == desk.in_force()
+    assert (await desk.plan())["deployments"][0]["left"] == 2
+
+
 async def test_a_restart_that_would_not_come_back_is_not_announced(desk: Desk) -> None:
     desk.not_admitted = "promotion_receipt_expiring"
     assert await refused(desk.plan()) == "restart_not_admitted"
@@ -799,6 +815,18 @@ async def test_control_cli_recovers_an_unrecorded_hold_over_the_local_socket(
         assert "reduce_only" in row["new_exposure_refused_by"] and row["reduce_only"] is None
         assert "before restarting" in err
         assert not desk.signed()
+        plan = (
+            "plan-restart",
+            "--cause",
+            "host_maintenance",
+            "--operator",
+            "ops",
+            "--reason",
+            "maintenance",
+        )
+        code, _, err = await cli(*plan)
+        assert code == 1 and "reduce_only_not_recorded" in err
+        assert not desk.signed("planned_restart")
         code, out, err = await cli("enter-reduce-only", *target)
         assert code == 0 and "check open orders at the venue" in err
         identity = json.loads(out)["takeover_id"]
@@ -807,5 +835,7 @@ async def test_control_cli_recovers_an_unrecorded_hold_over_the_local_socket(
         assert json.loads(out)["deployments"][0]["reduce_only"]["takeover_id"] == identity
         assert UUID(identity) == desk.node.identity == desk.in_force()
         assert [fact["message"] for fact in desk.signed()] == ["reduce_only_entered"]
+        code, out, _ = await cli(*plan)
+        assert code == 0 and json.loads(out)["deployments"][0]["left"] == 2
     finally:
         await server.close()

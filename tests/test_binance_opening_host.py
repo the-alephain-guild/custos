@@ -42,6 +42,7 @@ from custos.engines.nautilus.binance_account_uid import BinanceAccountUids
 from custos.engines.nautilus.binance_ledger import BinanceVenueLedgerSource
 from custos.engines.nautilus.opening_inventory import InventoryUnavailable
 from custos.engines.nautilus.platform_account_identity import PlatformExecutionProcessFence
+from tests._retiring_order_gate import order as venue_order
 from tests.engines.nautilus.test_runner_safety_execution_boundary import _GatedStrategy, _order
 from tests.fixtures.fake_live_node import FakeLiveNodeType
 from tests.fixtures.platform_opening import closed_platform_runtime
@@ -524,6 +525,46 @@ async def test_a_replacement_process_must_prove_every_dimension(released_account
     await subject.continued(second)
     assert subject.gate(second) == "released"
     await second.stop(instance)
+
+
+async def test_unrecorded_hold_survives_engine_replacement_before_first_release(
+    released_account, monkeypatch
+):
+    subject = released_account
+    instance = subject.spec["deployment_instance_id"]
+    first = await subject.host()
+    # The emergency gate closed in memory but signing the record failed.
+    provisional = uuid4()
+    first.enter_reduce_only(instance, provisional)
+    assert subject.reduce_only() is None
+    await first.stop(instance)
+
+    told, refused = [], []
+    monkeypatch.setattr(
+        _GatedStrategy, "hold_new_exposure", lambda self, held: told.append(held), raising=False
+    )
+    monkeypatch.setattr(
+        RunnerFactEventBridge,
+        "record_local_refusal",
+        lambda self, **fields: refused.append(fields["reason_code"]),
+    )
+    await subject.command_release()
+    second = await subject.host()
+    try:
+        assert not second.takeover_in_progress(instance)
+        assert await subject.cycle(second) == "awaiting_release"
+        assert await subject.cycle(second) == "released"
+        assert subject.reduce_only() is None
+        assert "reduce_only" in second.new_exposure_refusals(instance)
+        assert told and told[-1] is True
+        (strategy,) = second._active_nodes[instance].strategies
+        strategy.submit_order(venue_order("no-new-risk", side="BUY", quantity="0.001"))
+        assert refused == ["custos_runner_reduce_only"]
+        assert strategy.submitted == []
+        strategy.submit_order(venue_order("exit", reduce_only=True, quantity="0.001"))
+        assert len(strategy.submitted) == 1
+    finally:
+        await second.stop(instance)
 
 
 async def test_a_run_that_could_be_taken_over_opens_under_a_release(released_account):

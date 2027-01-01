@@ -1142,6 +1142,10 @@ def _build_runner_safety_boundary_factory(
                 state_store, EngineLifecycleAuthority.from_spec(spec)
             ),
         )
+        # A local emergency hold closes the gate before its signed record
+        # commits. Rebuilding the engine must not clear it on a failed write.
+        if prior_boundary is not None and prior_boundary.reduce_only is not None:
+            boundary.enter_reduce_only(prior_boundary.reduce_only)
         if boundaries is not None:
             boundaries[instance_id] = boundary
         return boundary

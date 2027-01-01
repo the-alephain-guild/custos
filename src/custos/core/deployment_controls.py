@@ -330,6 +330,14 @@ class DeploymentControls:
                         "deployment_busy", "a deployment is being started, stopped or taken over"
                     )
                 differences = await self._differences(running)
+                # A fresh daemon cannot inherit a hold that exists only in memory.
+                if "reduce_only" in self._host.new_exposure_refusals(str(instance)):
+                    recorded = await asyncio.to_thread(self._store.load_reduce_only_sync, instance)
+                    if recorded is None:
+                        raise ControlRefused(
+                            "reduce_only_not_recorded",
+                            f"{instance} has an unrecorded reduce-only hold; verify storage and signing before restart",
+                        )
             _require_protection(differences)
             if differences:
                 raise ControlRefused(

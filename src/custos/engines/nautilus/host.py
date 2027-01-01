@@ -2200,7 +2200,8 @@ class NtTradingNodeHost:
                     )
                     if reduce_only is not None:
                         runner_safety_boundary.enter_reduce_only(reduce_only.takeover_id)
-                        self._tell_strategy_of_hold(runner_safety_boundary, strategy, False)
+                if getattr(runner_safety_boundary, "reduce_only", None) is not None:
+                    self._tell_strategy_of_hold(runner_safety_boundary, strategy, False)
             self._cancel_disciplines[deployment_instance_id] = discipline
             self._dust_at_stop.pop(deployment_instance_id, None)
             self._stopped_unread.discard(deployment_instance_id)

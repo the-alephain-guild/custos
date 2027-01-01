@@ -122,6 +122,32 @@ async def test_boundary_factory_uses_durable_owner_policy_identity() -> None:
     assert replacement.fallback_breaker.frozen is True
 
 
+@pytest.mark.asyncio
+async def test_only_the_same_instance_inherits_an_unrecorded_emergency_hold() -> None:
+    factory = _build_runner_safety_boundary_factory(
+        state_store=_EmptyBreakerStore(), safety_policy_resolver=_Resolver(), boundaries={}
+    )
+    spec = {
+        "deployment_instance_id": str(DEPLOYMENT_INSTANCE_ID),
+        "deployment_spec_id": "33333333-3333-4333-8333-333333333333",
+        "deployment_spec_digest": "a" * 64,
+        "generation": 1,
+        "trading_mode": "live",
+    }
+    first = await factory(spec)
+    hold = UUID("44444444-4444-4444-8444-444444444444")
+    first.enter_reduce_only(hold)
+    other = await factory(
+        {**spec, "deployment_instance_id": "55555555-5555-4555-8555-555555555555"}
+    )
+    assert other.reduce_only is None
+    replacement = await factory(spec)
+    assert replacement is not first
+    assert replacement.reduce_only == hold
+    replacement.leave_reduce_only(hold)
+    assert (await factory(spec)).reduce_only is None
+
+
 class _EmptyBreakerStore:
     """A store that has never recorded breaker state, and forgets what it is told.
 
