@@ -17,6 +17,7 @@ import json
 import re
 import subprocess
 import sys
+import tomllib
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
@@ -24,6 +25,7 @@ from typing import Any
 
 from custos_toolkit.contracts import ToolkitRcAuthorityReadyReceiptV1
 
+from scripts import check_release_version as notes
 from scripts import release_dist
 from scripts.toolkit_rc_promote import require_production_publication_receipt
 
@@ -192,9 +194,29 @@ def _diff(name: str, old: bytes, new: bytes) -> bytes:
     )
 
 
+def _notes_patch(root: Path, previous: str, candidate: str) -> bytes:
+    # A toolkit promotion can precede the next runner version bump. Never rewrite
+    # a published release to advertise a toolkit it did not ship.
+    version = tomllib.loads(_read(root, "pyproject.toml").decode())["project"]["version"]
+    before = _read(root, "CHANGELOG.md")
+    text = before.decode()
+    entry = notes.release_entry(text, version)
+    if entry.splitlines()[0] != f"## [{version}] - Unreleased":
+        return b""
+    adapter = _read(root, notes.ADAPTER).decode()
+    line = notes.dependency_line(entry)
+    if line not in (notes.PENDING, notes.dependency_note(adapter, previous)):
+        raise RegistrationError("unexpected existing toolkit dependency in the release notes")
+    replacement = notes.dependency_note(adapter, candidate)
+    revised = re.sub(
+        rf"^{re.escape(line)}(?=\r?$)", lambda _: replacement, entry, flags=re.MULTILINE
+    )
+    return _diff("CHANGELOG.md", before, text.replace(entry, revised, 1).encode())
+
+
 def _patch(root: Path, old: dict[str, Any], updated: dict[str, Any], raw: bytes) -> bytes:
     name = updated["receipt_path"]
-    result = []
+    result = [_notes_patch(root, old["candidate_version"], updated["candidate_version"])]
     for path in (MANIFEST, ECOSYSTEM, GATE):
         before = _read(root, path)
         after = before
@@ -242,6 +264,8 @@ def preview(root: Path, run_id: int, get: Get) -> bytes:
         "--",
         *pin.TOOLKIT_DIRECTORIES,
         MANIFEST,
+        "CHANGELOG.md",
+        "pyproject.toml",
         GATE,
         ECOSYSTEM,
         RELEASE,

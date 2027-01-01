@@ -15,8 +15,8 @@ protocol — is published at
 
 ## [0.9.0] - Unreleased
 
-The source targets `publish-strategy-release.yml@v0.9.0` and NautilusTrader
-`2.0.0rc5+sodex.3`. The local build uses toolkit `0.1.0rc12` for rehearsal.
+The source targets `publish-strategy-release.yml@v0.9.0`.
+The toolkit version is pending registration.
 Before publishing, verify the registered toolkit against this source and
 use the image digest from that release. Do not reuse the 0.8.0 image.
 A local version string alone grants no deployment authority.

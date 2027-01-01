@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 import tarfile
@@ -14,9 +15,58 @@ from pathlib import Path
 _STABLE = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 
 
+ADAPTER = "packages/custos-strategy-toolkit-nautilus/pyproject.toml"
+PENDING = "The toolkit version is pending registration."
+
+
 def _require(condition: bool, reason: str) -> None:
     if not condition:
         raise ValueError(reason)
+
+
+def release_entry(notes: str, version: str) -> str:
+    entries = re.split(r"(?m)(?=^## \[)", notes)
+    matches = [entry for entry in entries if entry.startswith(f"## [{version}]")]
+    _require(
+        len(matches) == 1 and bool(matches[0].partition("\n")[2].strip()),
+        f"expected one release note for v{version}",
+    )
+    return matches[0]
+
+
+def dependency_note(adapter: str, candidate: str) -> str:
+    _require(
+        re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+rc[1-9][0-9]*", candidate) is not None,
+        "invalid toolkit candidate",
+    )
+    dependencies = tomllib.loads(adapter)["project"]["dependencies"]
+    pins = [dep for dep in dependencies if dep.startswith("nautilus-trader")]
+    _require(
+        len(pins) == 1
+        and re.fullmatch(r"nautilus-trader==[0-9][a-zA-Z0-9.+-]*", pins[0]) is not None,
+        "expected one pinned NautilusTrader dependency",
+    )
+    engine = pins[0].removeprefix("nautilus-trader==")
+    return f"Requires NautilusTrader `{engine}` and toolkit `{candidate}`."
+
+
+def dependency_line(entry: str) -> str:
+    lines = [
+        line
+        for line in entry.splitlines()
+        if line == PENDING or line.startswith("Requires NautilusTrader ")
+    ]
+    _require(len(lines) == 1, "expected one toolkit dependency line in the release notes")
+    return lines[0]
+
+
+def check_release_dependencies(root: Path, directory: Path, version: str) -> None:
+    authority = json.loads((directory / "toolkit-authority.json").read_bytes())
+    expected = dependency_note((root / ADAPTER).read_text(), authority["candidate_version"])
+    entry = release_entry((root / "CHANGELOG.md").read_text(), version)
+    _require(
+        dependency_line(entry) == expected, f"release notes mismatch for v{version}. {expected}"
+    )
 
 
 def source_version(root: Path, ref: str, image_tag: str) -> str:
@@ -44,9 +94,7 @@ def source_version(root: Path, ref: str, image_tag: str) -> str:
         # Manual builds can also use a unique non-version discovery name.
         _require(image_tag in (version, tag), f"image tag differs from {tag}")
     notes = (root / "CHANGELOG.md").read_text(encoding="utf-8")
-    entries = re.split(r"(?m)(?=^## \[)", notes)
-    matches = [entry.partition("\n")[2] for entry in entries if entry.startswith(f"## [{version}]")]
-    _require(len(matches) == 1 and bool(matches[0].strip()), f"expected one release note for {tag}")
+    release_entry(notes, version)
     return version
 
 
@@ -96,6 +144,7 @@ def main() -> int:
         version = source_version(Path.cwd(), args.ref, args.image_tag)
         if args.dist is not None:
             check_dist(args.dist, version)
+            check_release_dependencies(Path.cwd(), args.dist, version)
     except (
         OSError,
         KeyError,

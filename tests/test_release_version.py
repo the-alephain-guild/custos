@@ -117,3 +117,49 @@ def test_only_a_single_matching_runner_pair_can_be_signed(tmp_path: Path):
     (tmp_path / "custos_runner-0.8.0-py3-none-any.whl").touch()
     with pytest.raises(ValueError, match="runner wheel"):
         check_dist(tmp_path, VERSION)
+
+
+@pytest.mark.parametrize(
+    "problem",
+    ["valid", "pending", "stale", "wrong_engine", "wrong_section", "duplicate", "no_manifest"],
+)
+def test_signing_requires_notes_for_the_built_toolkit_and_engine(tmp_path: Path, problem: str):
+    project(tmp_path)
+    engine = tmp_path / "packages/custos-strategy-toolkit-nautilus/pyproject.toml"
+    engine.parent.mkdir(parents=True)
+    engine.write_text('[project]\ndependencies=["nautilus-trader==2.0.0rc5+sodex.3"]\n')
+    current = "Requires NautilusTrader `2.0.0rc5+sodex.3` and toolkit `0.1.0rc99`."
+    requested = {
+        "pending": "The toolkit version is pending registration.",
+        "stale": current.replace("rc99", "rc98"),
+        "wrong_engine": current.replace("sodex.3", "sodex.2"),
+        "wrong_section": "Read previous notes.",
+        "duplicate": current + "\n" + current,
+    }.get(problem, current)
+    (tmp_path / "CHANGELOG.md").write_text(
+        f"## [{VERSION}] - Unreleased\n{requested}\n\n## [0.8.0]\n{current}\n"
+    )
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    distributions(dist, VERSION, VERSION)
+    if problem != "no_manifest":
+        (dist / "toolkit-authority.json").write_text('{"candidate_version":"0.1.0rc99"}')
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts/check_release_version.py"),
+            "--ref",
+            REF,
+            "--image-tag",
+            TAG,
+            "--dist",
+            "dist",
+        ],
+        cwd=tmp_path,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == (0 if problem == "valid" else 2), result
+    if problem != "valid":
+        assert not result.stdout and "release version refused" in result.stderr

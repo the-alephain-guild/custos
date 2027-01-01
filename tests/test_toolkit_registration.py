@@ -40,6 +40,9 @@ class Promotion:
             reg.ECOSYSTEM,
             reg.GATE,
             reg.MANIFEST,
+            "CHANGELOG.md",
+            "pyproject.toml",
+            "packages/custos-strategy-toolkit-nautilus/pyproject.toml",
             prior,
             prior + ".sha256",
             reg.RELEASE,
@@ -50,6 +53,14 @@ class Promotion:
         for name in self.files:
             (root / name).parent.mkdir(parents=True, exist_ok=True)
             (root / name).write_bytes((ROOT / name).read_bytes())
+        (root / "CHANGELOG.md").write_text(
+            "## [0.9.0] - Unreleased\n\nThe toolkit version is pending registration.\n\n"
+            "## [0.8.0] - 2026-10-18\nPrior toolkit `0.1.0rc10`.\n"
+        )
+        (root / "pyproject.toml").write_text('[project]\nname="custos-runner"\nversion="0.9.0"\n')
+        (root / "packages/custos-strategy-toolkit-nautilus/pyproject.toml").write_text(
+            '[project]\ndependencies=["nautilus-trader==2.0.0rc5+sodex.3"]\n'
+        )
         # Keep both revisions local even in a shallow checkout of the test suite.
         self.commit([reg.RELEASE, reg.PROMOTE])
         base = git(root, "rev-parse", "HEAD").decode().strip()
@@ -168,7 +179,10 @@ def test_review_patch_changes_only_the_registration_and_preserves_history(case: 
     git(case.root, "apply", "-", data=patch)
     new_files = [case.path, case.path + ".sha256"]
     assert (case.root / case.path).read_bytes() == canonical(case.receipt)
-    changes = [reg.ECOSYSTEM, reg.GATE, reg.MANIFEST, *new_files]
+    notes = (case.root / "CHANGELOG.md").read_text()
+    assert f"Requires NautilusTrader `2.0.0rc5+sodex.3` and toolkit `{case.version}`." in notes
+    assert notes.endswith("## [0.8.0] - 2026-10-18\nPrior toolkit `0.1.0rc10`.\n")
+    changes = [reg.ECOSYSTEM, reg.GATE, reg.MANIFEST, "CHANGELOG.md", *new_files]
     case.commit(changes)
     assert set(git(case.root, "diff", "--name-only", "HEAD^", "HEAD").decode().splitlines()) == set(
         changes
@@ -345,3 +359,48 @@ def test_command_reads_only_pinned_repository_and_outputs_an_applicable_patch(
     assert reg.main() == 1
     denied = capsys.readouterr()
     assert not denied.out and "approval" in denied.err
+
+
+@pytest.mark.parametrize("damage", ["dirty", "missing", "duplicate", "wrong_version"])
+def test_registration_refuses_to_guess_which_notes_to_change(case: Promotion, damage: str):
+    notes = case.root / "CHANGELOG.md"
+    pending = "The toolkit version is pending registration."
+    replacement = {
+        "dirty": "Local edits",
+        "missing": "Other note",
+        "duplicate": pending + "\n" + pending,
+        "wrong_version": "Requires NautilusTrader `2.0.0rc5+sodex.3` and toolkit `0.1.0rc222`.",
+    }[damage]
+    notes.write_text(notes.read_text().replace(pending, replacement))
+    if damage != "dirty":
+        case.commit(["CHANGELOG.md"])
+    before = notes.read_bytes()
+    with pytest.raises(ValueError):
+        reg.preview(case.root, case.run_id, case.get)
+    assert notes.read_bytes() == before
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_refresh_only_the_current_unreleased_dependency_line(case: Promotion, published: bool):
+    from scripts.check_release_version import check_release_dependencies
+
+    path = case.root / "CHANGELOG.md"
+    prior = case.old["candidate_version"]
+    line = f"Requires NautilusTrader `2.0.0rc5+sodex.3` and toolkit `{prior}`."
+    previous = path.read_text().replace("The toolkit version is pending registration.", line)
+    if published:
+        previous = previous.replace(" - Unreleased", " - 2027-01-01")
+    path.write_text(previous)
+    case.commit(["CHANGELOG.md"])
+    patch = reg.preview(case.root, case.run_id, case.get)
+    git(case.root, "apply", "-", data=patch)
+    if published:
+        assert b"CHANGELOG.md" not in patch and path.read_text() == previous
+    else:
+        assert path.read_text() == previous.replace(line, line.replace(prior, case.version))
+        dist = case.root / "dist"
+        dist.mkdir()
+        (dist / "toolkit-authority.json").write_bytes(
+            canonical({"candidate_version": case.version})
+        )
+        check_release_dependencies(case.root, dist, "0.9.0")
