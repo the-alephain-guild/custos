@@ -28,6 +28,7 @@ from custos.core.runner_fact import (
 )
 from custos.core.runner_toml import RunnerToml, require_attested
 from custos.core.runtime_identity import OCI_IMAGE, declare_runtime, observe_runtime_identity
+from custos.core.utc_time import normalize_utc_timestamp
 
 _PUBLICATION_PATH = "/api/v1/runner/capability-publications"
 
@@ -119,6 +120,16 @@ def _initial_manifest() -> dict[str, object]:
         "fact_kind_projectors": projectors,
         "runner_fact_contracts": contracts,
     }
+
+
+def _is_key_start(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        normalize_utc_timestamp(value)
+    except (ValueError, OverflowError):
+        return False
+    return True
 
 
 def _initial_result(path: Path, expected: dict[str, object], tenant: str, state: str) -> int:
@@ -259,7 +270,7 @@ def _publish(args: argparse.Namespace, *, initial: list[str] | None) -> int:
     binding_status = response.get("binding_status")
     binding_evidence_digest = response.get("binding_evidence_digest")
     if (
-        not isinstance(response.get("valid_from"), str)
+        not _is_key_start(response.get("valid_from"))
         or not _is_lower_sha256(response.get("key_authority_digest"))
         or not _is_lower_sha256(response.get("proof_digest"))
         or binding_status not in {"validated", "pending_projection"}

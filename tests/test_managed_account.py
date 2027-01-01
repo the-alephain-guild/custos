@@ -268,6 +268,7 @@ def test_configured_worker_uses_the_pinned_key_and_the_registered_machine(
         capability_version=CAPABILITY.version,
         manifest_digest=CAPABILITY.manifest_digest,
         binding_status="validated",
+        valid_from=checks.render_utc(NOW),
     )
 
     def load():
@@ -282,6 +283,10 @@ def test_configured_worker_uses_the_pinned_key_and_the_registered_machine(
     capability.capability_version_id = str(uuid4())
     capability.capability_version = 2
     capability.manifest_digest = "e" * 64
+    capability.valid_from = checks.render_utc(NOW + timedelta(seconds=5))
+    with pytest.raises(ValueError):
+        load().refresh(now=NOW + timedelta(seconds=4, microseconds=999999))
+    assert worker.client.post.call_count == 1
     assert load().refresh(now=NOW + timedelta(seconds=5)) == "published"
     assert (
         worker.client.post.call_args.args[1]["document"]["capability_version_id"]
@@ -371,6 +376,46 @@ def acknowledge(path, body, *, correlation_id):
         "replayed": False,
         "recorded_at": body["observed_at"],
     }
+
+
+def test_pending_verification_from_before_key_activation_is_replaced_after_restart(job):
+    worker, _, restrictions = job
+    worker.record_completed_probe(PROBE, now=NOW)
+    at = NOW + timedelta(seconds=5)
+    publish = worker.client.post.side_effect
+    seen = []
+
+    def platform(path, body, *, correlation_id):
+        seen.append(body)
+        if checks._time(body["document"]["issued_at"]) < at:
+            raise MachineCredentialError("key was not valid at issuance")
+        return publish(path, body, correlation_id=correlation_id)
+
+    worker.client.post.side_effect = platform
+    # An earlier binary saved a document before the platform's key start time.
+    with pytest.raises(MachineCredentialError):
+        worker.refresh(now=NOW)
+    updated = replace(worker, key_valid_from=checks.render_utc(at))
+    assert updated.refresh(now=at) == "published"
+    assert restrictions.read.call_count == 2
+    assert (
+        seen[0]["document"]["availability_receipt_id"]
+        != seen[1]["document"]["availability_receipt_id"]
+    )
+    assert checks._time(seen[1]["document"]["issued_at"]) == at
+    assert replace(updated).refresh(now=at) == "current"
+    assert len(seen) == 2
+
+
+def test_clock_lag_does_not_delay_a_confirmed_venue_violation(job):
+    worker, _, restrictions = job
+    worker.record_completed_probe(PROBE, now=NOW)
+    worker = replace(worker, key_valid_from=checks.render_utc(NOW + timedelta(seconds=5)))
+    worker.client.post.side_effect = acknowledge
+    restrictions.read.return_value["enableWithdrawals"] = True
+    assert worker.refresh(now=NOW) == "awaiting_probe"
+    assert worker.client.post.call_count == 1
+    assert worker.client.post.call_args.args[1]["reason_code"].endswith("withdrawals_enabled")
 
 
 def next_capability(worker):

@@ -33,7 +33,7 @@ from custos.core.machine_credential_vault import MachineCredentialHttpClient
 from custos.core.managed_venue_key import ManagedVenueKey
 from custos.core.order_probe_evidence import ConfirmedProbe, ProbeKey, _time, verify_probe_pair
 from custos.core.readiness import AccountVerificationHealth
-from custos.core.utc_time import render_utc
+from custos.core.utc_time import render_utc, utc_timestamp_key
 from custos.core.venue_proxy import venue_proxy_from_environment
 from custos.engines.nautilus.binance_account_reader import BinanceAccountReader
 from custos.engines.nautilus.binance_key_restrictions import (
@@ -98,6 +98,7 @@ class AccountVerifier:
     vault: CredentialVaultV1
     scope_id: UUID
     symbol: str
+    key_valid_from: str | None = None
     health: AccountVerificationHealth = field(
         default_factory=AccountVerificationHealth, init=False, compare=False, repr=False
     )
@@ -254,6 +255,11 @@ class AccountVerifier:
             "signature_base64": self.client.credential.sign(availability_preimage(doc)),
         }
 
+    def _key_active_at(self, instant: str) -> bool:
+        return self.key_valid_from is None or utc_timestamp_key(instant) >= utc_timestamp_key(
+            self.key_valid_from
+        )
+
     def _can_reuse_verification(
         self, probe: CompletedProbe, signed: dict[str, Any], now: datetime
     ) -> bool:
@@ -282,7 +288,9 @@ class AccountVerifier:
             registered=registered,
             now=now,
         )
-        return not previous
+        # A pending document from a slower clock can never satisfy the platform's
+        # key start time, even after the local clock catches up.
+        return not previous and self._key_active_at(doc["issued_at"])
 
     def refresh(self, *, now: datetime) -> str:
         with closing(_db(self.database)) as db, db:
@@ -340,6 +348,8 @@ class AccountVerifier:
             if current:
                 return "current"
             if not signed or delivered or _time(signed["document"]["expires_at"]) <= now:
+                # Still read and report violations while the local clock lags.
+                _require(self._key_active_at(render_utc(now)))
                 signed = self._issue(probe.expected, now, deadline)
                 verify_availability_bundle(
                     approval=probe.approval,
@@ -432,4 +442,5 @@ def configured_verifier(
         ManagedVenueKey(vault, database, identity.tenant_id, str(identity.runner_id), str(scope)),
         scope,
         symbol,
+        key_valid_from=capability.valid_from,
     )

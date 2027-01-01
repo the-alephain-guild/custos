@@ -14,6 +14,7 @@ from pathlib import Path
 from uuid import UUID, uuid4, uuid5
 
 from custos.cli.subcommands.publish_capability import (
+    _is_key_start,
     _is_lower_sha256,
     _write_receipt,
     confirm_pending_live,
@@ -161,7 +162,7 @@ def prepare(
                 for k, v in expected.items()
             )
             or not _is_lower_sha256(response.get("key_authority_digest"))
-            or not isinstance(response.get("valid_from"), str)
+            or not _is_key_start(response.get("valid_from"))
         ):
             raise RunnerFactError("live preparation response differs from signed scope")
         _write_receipt(

@@ -12740,6 +12740,7 @@ class RunnerCapabilityReceipt:
     binding_evidence_digest: str
     capability_manifest: Mapping[str, Any]
     scope_bindings: tuple[RunnerCapabilityScopeBinding, ...]
+    valid_from: str | None = None
 
     def require_scope_bindings(
         self,
@@ -12887,8 +12888,13 @@ class RunnerCapabilityReceipt:
                 binding_evidence_digest=evidence_digest,
                 capability_manifest=manifest,
                 scope_bindings=bindings,
+                valid_from=(
+                    normalize_utc_timestamp(document["valid_from"])
+                    if "valid_from" in document
+                    else None
+                ),
             )
-        except (TypeError, ValueError, AttributeError) as exc:
+        except (TypeError, ValueError, AttributeError, OverflowError) as exc:
             raise RunnerFactContractError("Runner capability receipt identity is invalid") from exc
 
 

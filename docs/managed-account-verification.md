@@ -170,6 +170,13 @@ document under the new version. The new verification requires a fresh
 account read and cannot extend the original probe or machine deadline.
 A renewal does not change a previously approved profile.
 
+If the local clock lags behind the new key's activation time, the worker
+continues to check for account violations and waits until a later pass to
+sign. A pending verification issued before that key became active cannot be
+accepted even after the clock catches up. The worker verifies the saved
+signature, rereads the account and replaces that document. A lost response
+for a valid publication still retries the original document.
+
 A failed read prevents issuance. It does not revoke a prior publication or
 stop a running position. Runtime enforcement and emergency revocation remain
 independent responsibilities. The optional `account_verification` field in

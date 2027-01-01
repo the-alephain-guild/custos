@@ -240,6 +240,30 @@ def test_malformed_configured_digest_fails_publication(
     assert "runtime_image_digest_invalid" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("bad", ["not-a-time", "2027-01-01T00:00:00", "2027-02-30T00:00:00Z"])
+def test_unusable_key_start_never_replaces_a_working_capability(publication, monkeypatch, bad):
+    from custos.core.runner_fact import RunnerFactContractError
+
+    monkeypatch.setenv(RUNTIME_IMAGE_DIGEST_ENV, IMAGE_DIGEST)
+    assert publication.run(publication.template()) == 0
+    original = publication.receipt_path.read_bytes()
+    doc = json.loads(original)
+    with pytest.raises(RunnerFactContractError):
+        RunnerCapabilityReceipt.from_document({**doc, "valid_from": bad})
+    del doc["valid_from"]
+    assert RunnerCapabilityReceipt.from_document(doc).valid_from is None
+    client = publication.client("", None)
+    post = client.post
+
+    def malformed(*args, **kwargs):
+        return {**post(*args, **kwargs), "valid_from": bad}
+
+    client.post = malformed
+    monkeypatch.setattr(publish_capability, "MachineCredentialHttpClient", lambda *args: client)
+    assert publication.run(publication.template()) == 1
+    assert publication.receipt_path.read_bytes() == original
+
+
 def test_pending_live_scope_retries_without_replacing_recovery_identity(
     publication: Publication, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -304,5 +328,6 @@ def test_pending_live_scope_retries_without_replacing_recovery_identity(
     result = confirm()
     assert result == RunnerCapabilityReceipt.load(path)
     assert result.capability_version == 2 and not pending.exists()
+    assert result.valid_from == "2026-10-03T00:00:00Z"
     assert len({request_id for request_id, _ in requests}) == 3
     assert requests[0][1] == requests[1][1] == requests[2][1]
