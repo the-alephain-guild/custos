@@ -835,6 +835,15 @@ class RunnerFillCapLatch:
 
 
 @dataclass(frozen=True, slots=True)
+class RememberedClose:
+    """An engine reduction whose opening order cannot be matched after recovery."""
+
+    client_order_id: str
+    instrument_id: str | None
+    side: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class OrderReservationSnapshot:
     deployment_instance_id: UUID
     client_order_id: str
@@ -9311,7 +9320,8 @@ class RunnerStateStore:
         position_id: str,
         reduction_notional: Decimal,
         reduction_quantity: Decimal,
-    ) -> OrderReservationSnapshot:
+        remembered_close: RememberedClose | None = None,
+    ) -> OrderReservationSnapshot | None:
         instance = _uuid(deployment_instance_id, "deployment_instance_id")
         position = _non_empty(position_id, "position_id")
         reduction = Decimal(_decimal(reduction_notional, "reduction_notional", positive=True))
@@ -9324,12 +9334,30 @@ class RunnerStateStore:
             "reduction_quantity": _decimal(quantity, "reduction_quantity"),
         }
         with self._outbox.scoped_connection(instance=instance, write=True) as connection:
+            if remembered_close is not None:
+                # An account stream also reports other deployments' fills. Check
+                # ownership in the same transaction that consumes the opening lots.
+                placed = connection.execute(
+                    "SELECT direction, order_role FROM runner_order_identity "
+                    "WHERE deployment_instance_id = ? AND client_order_id = ?",
+                    (instance, remembered_close.client_order_id),
+                ).fetchone()
+                if placed is None:
+                    return None
+                side = _non_empty(remembered_close.side, "side").lower().split(".")[-1]
+                if (
+                    side not in ("buy", "sell")
+                    or placed["direction"] != side
+                    or placed["order_role"] not in ("position_reduction", "protective_stop")
+                ):
+                    raise RunnerStateAuthorityError("reduction differs from the recorded exit")
             replay = self._reservation_event_replay(connection, event_id, payload)
             if replay is not None:
                 return self._reservation_from_document(replay)
             rows = connection.execute(
                 """
-                SELECT reservation.* FROM runner_position_exposure_lot AS lot
+                SELECT reservation.*, lot.instrument_id, lot.side
+                FROM runner_position_exposure_lot AS lot
                 JOIN order_reservation AS reservation
                   ON reservation.deployment_instance_id = lot.deployment_instance_id
                  AND reservation.client_order_id = lot.client_order_id
@@ -9339,6 +9367,12 @@ class RunnerStateStore:
                 """,
                 (instance, position),
             ).fetchall()
+            if remembered_close is not None and any(
+                row["instrument_id"] != remembered_close.instrument_id
+                or row["side"] == placed["direction"]
+                for row in rows
+            ):
+                raise RunnerStateAuthorityError("recorded exit does not reduce these position lots")
             available = sum(
                 (Decimal(str(row["filled_quantity"])) for row in rows),
                 Decimal("0"),

@@ -16,6 +16,7 @@ from custos.core.execution_reservation_store import (
     SUPERSEDED_VERDICTS,
     OrderGateVerdicts,
     PlatformOpeningGate,
+    PlatformReservationStore,
     RunnerOpeningGateClosed,
 )
 from custos.core.fallback_breaker import FallbackBreaker
@@ -23,7 +24,7 @@ from custos.core.local_runtime_state import RuntimeLease
 from custos.core.log import get_logger
 from custos.core.reduce_only import REDUCE_ONLY_REFUSAL
 from custos.core.reduction_claims import DurableReductionPort
-from custos.core.runner_fact import RunnerPostTradeRiskBreach
+from custos.core.runner_fact import RememberedClose, RunnerPostTradeRiskBreach
 from custos.core.runtime_authority import RuntimeAuthorityError
 
 _log = get_logger("custos.order_reservation_boundary")
@@ -1125,11 +1126,21 @@ class RunnerReservationBoundary:
         )
         source_order_id = semantics.event_exposure_source_order_id(event) if risk_reducing else None
         position_id = semantics.event_position_id(event)
+        recovery = {}
         if risk_reducing:
             if client_order_id not in self._risk_reducing_order_ids and (
                 source_order_id is None or not self._has_reservation(source_order_id)
             ):
-                return
+                # Native closes bypass submit_order. After reconstruction the engine
+                # may assign a synthetic opening id. Only a recorded exit for this
+                # instance can substitute for the missing opening reservation.
+                if position_id is None or not isinstance(self._store, PlatformReservationStore):
+                    return
+                recovery["remembered_close"] = RememberedClose(
+                    client_order_id,
+                    semantics.event_instrument_id(event),
+                    semantics.event_side(event),
+                )
         elif not self._has_reservation(client_order_id):
             return
         notional = semantics.fill_notional(event)
@@ -1145,6 +1156,7 @@ class RunnerReservationBoundary:
                         position_id=position_id,
                         reduction_notional=notional,
                         reduction_quantity=quantity,
+                        **recovery,
                     )
                 else:
                     if source_order_id is None or not self._has_reservation(source_order_id):

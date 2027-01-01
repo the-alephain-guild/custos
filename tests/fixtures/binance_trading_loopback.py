@@ -21,6 +21,7 @@ class TradingLoopback(BinanceFuturesLoopback):
         self.orders = []
         self.entry = None
         self.trade = None
+        self.exit_trade = None
         self.protection = None
         self.wallet = Decimal("1000")
         self.first_ms = (time.time_ns() // 60_000_000_000 - 14) * 60_000
@@ -168,7 +169,7 @@ class TradingLoopback(BinanceFuturesLoopback):
                 for key, amount in values.items():
                     if amount == "1000":
                         values[key] = str(self.wallet)
-            if self.trade:
+            if self.trade and not self.exit_trade:
                 row["positions"] = [
                     dict(
                         symbol=symbol,
@@ -188,7 +189,7 @@ class TradingLoopback(BinanceFuturesLoopback):
                     )
                 ]
             return 200, row
-        if path.endswith("/positionRisk") and self.trade:
+        if path.endswith("/positionRisk") and self.trade and not self.exit_trade:
             return 200, [
                 dict(
                     symbol=symbol,
@@ -223,31 +224,29 @@ class TradingLoopback(BinanceFuturesLoopback):
             and params.get("origClientOrderId") == self.entry["clientOrderId"]
         ):
             return 200, self.entry
-        if path == "/fapi/v1/income":
-            if not self.trade:
-                return 200, []
-            at = self.trade["time"]
-            if not int(params.get("startTime", 0)) <= at <= int(params.get("endTime", at)):
-                return 200, []
-            # The account endpoint has already debited this execution's fee.
+        if path in ("/fapi/v1/income", "/fapi/v1/userTrades"):
+            trades = [
+                trade
+                for trade in (self.trade, self.exit_trade)
+                if trade
+                and int(params.get("startTime", 0)) <= trade["time"]
+                and trade["time"] <= int(params.get("endTime", trade["time"]))
+            ]
+            if path.endswith("/userTrades"):
+                order_id = params.get("orderId")
+                return 200, [t for t in trades if order_id is None or str(t["orderId"]) == order_id]
             return 200, [
                 dict(
                     symbol=SYMBOL,
                     incomeType="COMMISSION",
-                    asset=self.trade["commissionAsset"],
-                    income=format(-Decimal(self.trade["commission"]), "f"),
-                    time=at,
-                    tranId=self.trade["id"],
-                    tradeId=str(self.trade["id"]),
+                    asset=t["commissionAsset"],
+                    income=format(-Decimal(t["commission"]), "f"),
+                    time=t["time"],
+                    tranId=t["id"],
+                    tradeId=str(t["id"]),
                 )
+                for t in trades
             ]
-        if path.endswith("/userTrades"):
-            if not self.trade or params.get("orderId", "551") != "551":
-                return 200, []
-            at = self.trade["time"]
-            return 200, [self.trade] if int(params.get("startTime", 0)) <= at <= int(
-                params.get("endTime", at)
-            ) else []
         return super()._answer("GET", path, params)
 
     def _answer(self, method, path, asked):
@@ -283,8 +282,6 @@ class TradingLoopback(BinanceFuturesLoopback):
             return 400, {"code": -2019, "msg": "Unexpected simulated entry"}
         client = order["newClientOrderId"]
         qty = order["quantity"]
-        self._loop.call_later(0.03, self._entry_update, client, qty, False)
-        self._loop.call_later(0.09, self._entry_update, client, qty, True)
         self.entry = dict(
             orderId=551,
             symbol=SYMBOL,
@@ -312,17 +309,25 @@ class TradingLoopback(BinanceFuturesLoopback):
             updateTime=now,
         )
 
+        self._loop.call_later(0.03, self._market_update, self.entry, 901, False)
+        self._loop.call_later(0.09, self._market_update, self.entry, 901, True)
         return 200, self.entry
 
-    def _entry_update(self, client, qty, filled):
+    def _market_update(self, order, trade_id, filled):
+        """Fill at the current price. The protected exit scenario uses a flat price path."""
+        qty = order["origQty"]
+        closing = order["reduceOnly"]
+        if closing:
+            assert self.trade and not self.exit_trade and self.trade["qty"] == qty
+            assert self.price == Decimal(self.trade["price"])
         when = time.time_ns() // 1_000_000
         amount = qty if filled else "0"
         price = str(self.price) if filled else "0"
         fee = format(Decimal(amount) * Decimal(price) * Decimal("0.0004"), "f")
         event = dict(
             s=SYMBOL,
-            c=client,
-            S="BUY",
+            c=order["clientOrderId"],
+            S=order["side"],
             o="MARKET",
             f="GTC",
             q=qty,
@@ -331,18 +336,18 @@ class TradingLoopback(BinanceFuturesLoopback):
             sp="0",
             x="TRADE" if filled else "NEW",
             X="FILLED" if filled else "NEW",
-            i=551,
+            i=order["orderId"],
             l=amount,
             z=amount,
             L=price,
             N="USDT",
             n=fee,
             T=when,
-            t=901 if filled else 0,
+            t=trade_id if filled else 0,
             b="0",
             a="0",
             m=False,
-            R=False,
+            R=closing,
             wt="CONTRACT_PRICE",
             ot="MARKET",
             ps="BOTH",
@@ -359,26 +364,30 @@ class TradingLoopback(BinanceFuturesLoopback):
         if filled:
             self.wallet -= Decimal(fee)
             quote = str(Decimal(amount) * Decimal(price))
-            self.entry.update(
+            order.update(
                 status="FILLED", avgPrice=price, executedQty=amount, cumQuote=quote, updateTime=when
             )
-            self.trade = dict(
+            trade = dict(
                 symbol=SYMBOL,
-                id=901,
-                orderId=551,
+                id=trade_id,
+                orderId=order["orderId"],
                 price=price,
                 qty=amount,
                 quoteQty=quote,
                 realizedPnl="0",
-                side="BUY",
+                side=order["side"],
                 positionSide="BOTH",
                 time=when,
-                buyer=True,
+                buyer=not closing,
                 maker=False,
                 commission=fee,
                 commissionAsset="USDT",
                 marginAsset="USDT",
             )
+            if closing:
+                self.exit_trade = trade
+            else:
+                self.trade = trade
             cash = str(self.wallet)
             account = {
                 "m": "ORDER",
@@ -386,9 +395,9 @@ class TradingLoopback(BinanceFuturesLoopback):
                 "P": [
                     dict(
                         s=SYMBOL,
-                        pa=qty,
-                        ep=price,
-                        bep=price,
+                        pa="0" if closing else qty,
+                        ep="0" if closing else price,
+                        bep="0" if closing else price,
                         cr="0",
                         up="0",
                         mt="isolated",

@@ -143,7 +143,17 @@ def artifact(root, home, command):
     return release_artifact(fresh, bom=bom)
 
 
-async def start(home, registry, venue, recover, root, *, after_recovery=None):
+async def start(
+    home,
+    registry,
+    venue,
+    recover,
+    root,
+    *,
+    after_recovery=None,
+    expected_fills=1,
+    verify_restart=None,
+):
     cap = _FactCapabilityReceipt()
     cap.capability_manifest = manifest()
     cap.manifest_digest = MANIFEST_DIGEST
@@ -217,7 +227,7 @@ async def start(home, registry, venue, recover, root, *, after_recovery=None):
             await exercise_protected_entry(venue, host, store, v)
             print("Abrupt exit after the original stop", flush=True)
             os._exit(CRASH)
-        await verify_recovery(host, store, v, venue)
+        await (verify_restart or verify_recovery)(host, store, v, venue)
         if after_recovery is not None:
             await after_recovery(host, store, v, venue)
         assert (
@@ -226,7 +236,7 @@ async def start(home, registry, venue, recover, root, *, after_recovery=None):
                 for row in await outbox.pending()
                 for f in json.loads(row.payload)["facts"]
             )
-            == 1
+            == expected_fills
         )
 
 

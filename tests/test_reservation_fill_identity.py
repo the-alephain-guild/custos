@@ -156,6 +156,90 @@ def test_replayed_venue_close_releases_cost_once(restart, tmp_path):
     assert not breaker.frozen
 
 
+def _recovered_position(path, *, owner=INSTANCE_A, role="position_reduction", side="sell"):
+    store, _, _ = _boundary(path, seed=True)
+    store.record_order_fill_sync(
+        event_id="seed-open-fill",
+        deployment_instance_id=INSTANCE_A,
+        client_order_id="entry",
+        fill_notional=Decimal("100"),
+        fill_quantity=Decimal("1"),
+        position_id="net-position",
+        instrument_id="BTCUSD.PAPERTRADE",
+        side="buy",
+    )
+    store._outbox.remember_order_sync(
+        deployment_instance_id=str(owner),
+        client_order_id="close",
+        direction=side,
+        order_role=role,
+    )
+
+
+def _recovered_boundary(path):
+    store, boundary, breaker = _boundary(path)
+    # After engine reconstruction this is a synthetic opening id. Only the
+    # deployment's own durable exit can establish ownership of this fill.
+    boundary._semantics.event_exposure_source_order_id = lambda event: "synthetic-entry"
+    return store, boundary, breaker
+
+
+@pytest.mark.parametrize("role", ["position_reduction", "protective_stop"])
+def test_recovered_native_exit_reduces_the_lot_once_across_restarts(tmp_path, role):
+    path = tmp_path / "state.sqlite3"
+    _recovered_position(path, role=role)
+    for index in range(2):
+        store, boundary, breaker = _recovered_boundary(path)
+        boundary.on_order_event(
+            OrderFilled(f"event-{index}", "venue-close", reducing=True, position_id="net-position")
+        )
+        snapshot = store.load_order_reservation_sync(INSTANCE_A, "entry")
+        assert snapshot.filled_exposure == Decimal("90")
+        assert snapshot.filled_quantity == Decimal("0.9")
+        assert not breaker.frozen
+
+
+@pytest.mark.parametrize(
+    "case", ["foreign", "side", "same_side", "instrument", "position", "entry", "oversize"]
+)
+def test_recovered_native_exit_never_reduces_unrelated_lots(tmp_path, case):
+    path = tmp_path / "state.sqlite3"
+    _recovered_position(
+        path,
+        owner=INSTANCE_B if case == "foreign" else INSTANCE_A,
+        side="buy" if case in {"side", "same_side"} else "sell",
+        role="strategy_entry" if case == "entry" else "position_reduction",
+    )
+    store, boundary, breaker = _recovered_boundary(path)
+    event = OrderFilled("event-1", "venue-close", reducing=True, position_id="net-position")
+    if case == "same_side":
+        boundary._semantics.event_side = lambda event: "BUY"
+    if case == "instrument":
+        boundary._semantics.event_instrument_id = lambda event: "ETHUSD.PAPERTRADE"
+    if case == "position":
+        event.position_id = "other"
+    if case == "oversize":
+        event.quantity = Decimal("1.1")
+    boundary.on_order_event(event)
+    snapshot = store.load_order_reservation_sync(INSTANCE_A, "entry")
+    assert snapshot.filled_exposure == Decimal("100")
+    assert snapshot.filled_quantity == Decimal("1")
+    assert breaker.frozen == (case != "foreign")
+
+
+def test_conflicting_recovered_exit_fails_closed_without_reducing_twice(tmp_path):
+    path = tmp_path / "state.sqlite3"
+    _recovered_position(path)
+    store, boundary, breaker = _recovered_boundary(path)
+    boundary.on_order_event(OrderFilled("first", "902", reducing=True, position_id="net-position"))
+    store, boundary, breaker = _recovered_boundary(path)
+    boundary.on_order_event(
+        OrderFilled("again", "902", reducing=True, position_id="net-position", notional="12")
+    )
+    assert breaker.frozen
+    assert store.load_order_reservation_sync(INSTANCE_A, "entry").filled_quantity == Decimal("0.9")
+
+
 def test_conflicting_venue_fill_keeps_committed_fact_and_freezes_risk(tmp_path):
     store, boundary, breaker = _boundary(tmp_path / "state.sqlite3", seed=True)
     boundary.on_order_event(OrderFilled("engine-1", "venue-1"))
