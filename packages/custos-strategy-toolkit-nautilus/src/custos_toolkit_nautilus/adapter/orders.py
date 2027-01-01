@@ -18,6 +18,7 @@ from nautilus_trader.model import (
     ClientOrderId,
     InstrumentId,
     OrderSide,
+    OrderType,
     Price,
     Quantity,
     TimeInForce,
@@ -584,6 +585,16 @@ def is_stale_order(
     if order.side != protective_side:
         return True
     return False
+
+
+def is_reduce_only_stop(order: Order) -> bool:
+    """An exchange guard may be visible before the restarted tracker knows its id."""
+    return order.is_reduce_only and order.order_type in (
+        OrderType.STOP_MARKET,
+        OrderType.STOP_LIMIT,
+        OrderType.TRAILING_STOP_MARKET,
+        OrderType.TRAILING_STOP_LIMIT,
+    )
 
 
 def align_stop_price_to_tick(price: Decimal, tick_size: Decimal, side: OrderSide) -> Decimal:

@@ -113,7 +113,11 @@ async def rejected_closes(host, store, verified, venue):
         async with asyncio.timeout(6):
             while not tracker.can_submit_close(strategy.clock.timestamp_ns()):
                 await asyncio.sleep(0.05)
-        strategy.close_position(position, reduce_only=True)
+        # Exercise the exit path before dispatch, not only the rejection
+        # handler. The hybrid stop must still be resting when the close arrives.
+        strategy._execution_coordinator._execute_trailing_stop_exit_for_pair(
+            ctx, Decimal("60132"), "local protected tick exit"
+        )
         async with asyncio.timeout(6):
             while tracker.close_reject_count < number + 1:
                 await asyncio.sleep(0.05)

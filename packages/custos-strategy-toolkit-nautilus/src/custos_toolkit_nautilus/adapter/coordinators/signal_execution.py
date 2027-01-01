@@ -25,7 +25,7 @@ from nautilus_trader.model import Bar, ClientOrderId
 from custos_toolkit_nautilus.adapter.coordinators.entry_reservation import unowned_entry_orders
 from custos_toolkit_nautilus.adapter.execution import ExecutionManager
 from custos_toolkit_nautilus.adapter.orders import _CLOSE_INFLIGHT_TIMEOUT_NS
-from custos_toolkit_nautilus.adapter.runtime_types import Indicator, Order, Position
+from custos_toolkit_nautilus.adapter.runtime_types import Indicator, Order
 from custos_toolkit_nautilus.adapter.signal_correlation import (
     make_signal_tag,
     make_target_delivery_tag,
@@ -40,6 +40,8 @@ from custos_toolkit_nautilus.adapter.strategy_core import (
 )
 
 if TYPE_CHECKING:
+    from nautilus_trader.model import Position
+
     from custos_toolkit_nautilus.adapter.pair_context import PairContext
     from custos_toolkit_nautilus.adapter.trading_strategy import NautilusTradingStrategy
 
@@ -152,7 +154,7 @@ class SignalExecutionCoordinator:
         follows its close (:meth:`enter_after_close`).
         """
         ctx.entry_after_close = None  # the newest signal decides
-        positions = self._positions_for_pair(ctx)
+        positions = self.positions_for_pair(ctx)
         if positions and positions[0].is_long != (signal.direction == SignalDirection.ENTER_LONG):
             self._close_before_entering(ctx, signal, size, bar)
             return
@@ -240,7 +242,7 @@ class SignalExecutionCoordinator:
             return
         ctx.entry_after_close = None
         what = f"[{ctx.pair}] {waiting.signal.direction.name}"
-        if self._positions_for_pair(ctx):
+        if self.positions_for_pair(ctx):
             s.log.warning(
                 f"{what} is dropped: the close has ended and a position is still open",
                 color=LogColor.YELLOW,
@@ -269,8 +271,8 @@ class SignalExecutionCoordinator:
             return
         self._commit_entry(ctx, waiting.signal, waiting.bar, plan)
 
-    def _positions_for_pair(self, ctx: PairContext) -> list[Position]:
-        """Do not let cache order select another strategy's position for a reversal."""
+    def positions_for_pair(self, ctx: PairContext) -> list[Position]:
+        """Use the same position ownership rules for bar signals and tick exits."""
         s = self._strategy
         positions = s.cache.positions_open(instrument_id=ctx.instrument_id)
         if len(positions) == 1:
@@ -289,7 +291,7 @@ class SignalExecutionCoordinator:
         no entry goes out until somebody has closed one of them. Another strategy's position
         on the same instrument, as in a backtest of both, is none of this one's."""
         s = self._strategy
-        own = self._positions_for_pair(ctx)
+        own = self.positions_for_pair(ctx)
         if len(own) < 2:
             ctx.several_positions_said_ns = None
             return False
@@ -504,7 +506,7 @@ class SignalExecutionCoordinator:
             ctx.position_tracker.clear_pending_signal()
             # With a position open the attempt must not count as one more entry into it.
             ctx.position_tracker.restore_entry_state(before)
-            if not self._positions_for_pair(ctx):
+            if not self.positions_for_pair(ctx):
                 ctx.position_tracker.reset()
             s.log.warning(
                 f"[{ctx.pair}] ENTRY was refused locally before dispatch; "
@@ -544,7 +546,7 @@ class SignalExecutionCoordinator:
         """Close the open position, or the part the signal names. Whether a close is on its
         way now."""
         s = self._strategy
-        positions = self._positions_for_pair(ctx)
+        positions = self.positions_for_pair(ctx)
         position = positions[0] if positions else None
         if position is None or position.is_closed:
             return False
@@ -673,7 +675,7 @@ class SignalExecutionCoordinator:
     def manage_positions_for_pair(self, ctx: PairContext, bar: Bar) -> None:
         """Manage stop loss and take profit for open positions of a specific pair."""
         s = self._strategy
-        positions = self._positions_for_pair(ctx)
+        positions = self.positions_for_pair(ctx)
         position = positions[0] if positions else None
         if position is None or position.is_closed:
             return

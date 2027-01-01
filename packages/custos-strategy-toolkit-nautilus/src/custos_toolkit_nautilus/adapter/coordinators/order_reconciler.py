@@ -53,6 +53,7 @@ from custos_toolkit_nautilus.adapter.entry_order_ids import EntryOrigin, entry_o
 from custos_toolkit_nautilus.adapter.orders import (
     _CLOSE_INFLIGHT_TIMEOUT_NS,
     STALE_SWEEP_RETRY_COOLDOWN_NS,
+    is_reduce_only_stop,
     is_stale_order,
 )
 from custos_toolkit_nautilus.adapter.protective_replacement import RunEnvironment
@@ -956,17 +957,7 @@ class OrderReconciler:
                 continue
             # During recovery the engine may see an accepted stop before the
             # tracker does. A failed close must not sweep that stop as an orphan.
-            if (
-                preserve
-                and order.is_reduce_only
-                and order.order_type
-                in (
-                    OrderType.STOP_MARKET,
-                    OrderType.STOP_LIMIT,
-                    OrderType.TRAILING_STOP_MARKET,
-                    OrderType.TRAILING_STOP_LIMIT,
-                )
-            ):
+            if preserve and is_reduce_only_stop(order):
                 continue
             s.cancel_order(order)
 
