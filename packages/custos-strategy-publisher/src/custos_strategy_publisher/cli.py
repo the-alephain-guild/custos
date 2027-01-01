@@ -27,7 +27,11 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from .oci_primitives import PRODUCER_REPOSITORY_PATTERN
-from .toolkit_authority import AUTHORITY_RECEIPT_PATH, CustosToolkitAuthorityV1
+from .toolkit_authority import (
+    AUTHORITY_RECEIPT_PATH,
+    CustosToolkitAuthorityV1,
+    require_runner_toolkit,
+)
 from .toolkit_history import registration_commit
 
 RELEASE_REPOSITORY_SUFFIX = "strategy-releases"
@@ -162,15 +166,18 @@ def _check_toolchain(
         raise ReleaseCommandError("toolchain.lock.toml names another publisher workflow or tag")
     if "runner" in lock:
         runner = lock["runner"]
+        revision = _git(custos_root, "rev-parse", "HEAD")
         if (
             not isinstance(runner, dict)
             or not isinstance(runner.get("package_version"), str)
             or f"v{runner['package_version']}" != tag
-            or runner.get("revision") != _git(custos_root, "rev-parse", "HEAD")
+            or runner.get("revision") != revision
         ):
             raise ReleaseCommandError(
                 "toolchain.lock.toml runner differs from the publisher checkout"
             )
+        record = _git(custos_root, "show", f"{revision}:docs/authority/ecosystem-authority.json")
+        require_runner_toolkit(authority, record.encode("utf-8"))
 
 
 def _authority_commit(custos_root: Path, version: str, requested: str | None) -> str:

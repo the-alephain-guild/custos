@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import subprocess
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from custos_strategy_publisher import cli, toolkit_fetch
 
 RECEIPT = "docs/authority/receipts/custos-toolkit-rc10-authority-v1.json"
 VERSION = "0.1.0rc10"
+ECOSYSTEM = "docs/authority/ecosystem-authority.json"
 ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -45,8 +47,23 @@ def registered(tmp_path: Path) -> tuple[Path, str]:
     for path in (RECEIPT, RECEIPT + ".sha256"):
         (root / path).write_bytes((ROOT / path).read_bytes())
     revision = commit(root, RECEIPT, RECEIPT + ".sha256")
-    (root / "later").write_text("other files change")
-    commit(root, "later")
+    receipt = json.loads((root / RECEIPT).read_bytes())
+    pub = receipt["publication_receipt"]
+    address = f"{pub['registry']}/{pub['repository']}"
+    record = {
+        "receipt_status": "READY_TOOLKIT_RC",
+        "receipt_present": True,
+        "handoff_ready": True,
+        "receipt_path": RECEIPT,
+        "receipt_sha256": hashlib.sha256((root / RECEIPT).read_bytes()).hexdigest(),
+        "candidate_version": VERSION,
+        "source_commit": receipt["source_commit"],
+        "registry_repository": address,
+        "manifest_digest": pub["manifest_digest"],
+        "oci_coordinate": f"{address}@{pub['manifest_digest']}",
+    }
+    (root / ECOSYSTEM).write_text(json.dumps({"toolkit_rc_release": record}))
+    commit(root, ECOSYSTEM)
     return root, revision
 
 
@@ -123,7 +140,6 @@ def test_build_checks_all_declared_pins_before_it_asks_for_registry_access(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import argparse
-    import json
 
     from custos_strategy_publisher import template
 
@@ -184,6 +200,13 @@ def test_build_checks_all_declared_pins_before_it_asks_for_registry_access(
     write()
     with pytest.raises(ReachedRegistry):
         cli.run_build(args)
+    # The checkout may retain earlier valid receipts. Only the one registered
+    # for the runner revision may supply the build behind this particular pin.
+    original = (checkout / ECOSYSTEM).read_bytes()
+    (checkout / ECOSYSTEM).write_bytes(b"{}")
+    with pytest.raises(ReachedRegistry):
+        cli.run_build(args)
+    (checkout / ECOSYSTEM).write_bytes(original)
     for field, value in [
         ("manifest_digest", "sha256:" + "1" * 64),
         ("repository", "another/repo"),
@@ -196,6 +219,33 @@ def test_build_checks_all_declared_pins_before_it_asks_for_registry_access(
         write(**{field: value})
         with pytest.raises(cli.ReleaseCommandError, match="toolchain.lock.toml"):
             cli.run_build(args)
+
+    record = json.loads(original)["toolkit_rc_release"]
+    accepted = []
+    for field, value in {
+        "receipt_status": "pending",
+        "receipt_present": 1,
+        "handoff_ready": False,
+        "candidate_version": "0.1.0rc11",
+        "source_commit": "f" * 40,
+        "registry_repository": "ghcr.io/other/toolkit",
+        "manifest_digest": "sha256:" + "b" * 64,
+        "oci_coordinate": "ghcr.io/other/toolkit@" + pub["manifest_digest"],
+        "receipt_sha256": "1" * 64,
+        "receipt_path": RECEIPT.replace("rc10", "rc11"),
+    }.items():
+        (checkout / ECOSYSTEM).write_text(
+            json.dumps({"toolkit_rc_release": record | {field: value}})
+        )
+        write(revision=commit(checkout, ECOSYSTEM))
+        (checkout / ECOSYSTEM).write_bytes(original)
+        try:
+            cli.run_build(args)
+        except ReachedRegistry:
+            accepted.append(field)
+        except ValueError as exc:
+            assert "runner toolkit" in str(exc)
+    assert not accepted, accepted
 
 
 @pytest.mark.parametrize(
