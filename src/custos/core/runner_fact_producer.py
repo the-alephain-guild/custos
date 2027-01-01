@@ -1433,7 +1433,7 @@ class RunnerFactProductionLoop:
         self._early_closes: dict[str, datetime] = {}
         self._wallet_closes: dict[tuple[str, int], set[datetime]] = {}
         # What was said of each followed wallet, by the watch and by the period close.
-        self._wallet_reports: dict[str, WalletReports] = {}
+        self._wallet_reports: dict[RunnerFactAuthority, WalletReports] = {}
         self._wallet_reads: dict[RunnerFactAuthority, tuple[str | None, str | None]] = {}
 
     async def run_observability(self, stop: asyncio.Event) -> None:
@@ -1739,12 +1739,11 @@ class RunnerFactProductionLoop:
         """
         while not stop.is_set():
             active = tuple(self._host.runner_fact_deployments())
-            names = {deployment.deployment_instance_id for deployment in active}
             current = {deployment.authority for deployment in active}
             for retired in self._wallet_reads.keys() - current:
                 del self._wallet_reads[retired]
-            for name in self._wallet_reports.keys() - names:
-                del self._wallet_reports[name]
+            for retired in self._wallet_reports.keys() - current:
+                del self._wallet_reports[retired]
             for deployment in active:
                 if self._awaits_start(deployment):
                     continue
@@ -1758,15 +1757,18 @@ class RunnerFactProductionLoop:
                     )
             await self._wait(stop, _WALLET_WATCH_SECS)
 
-    def _reports_of(self, deployment_instance_id: str) -> WalletReports:
-        if deployment_instance_id not in self._wallet_reports:
+    def _is_current(self, authority: RunnerFactAuthority) -> bool:
+        return any(d.authority == authority for d in self._host.runner_fact_deployments())
+
+    def _reports_of(self, authority: RunnerFactAuthority) -> WalletReports:
+        if authority not in self._wallet_reports:
             host = cast("WalletWatchHost", self._host)
-            self._wallet_reports[deployment_instance_id] = WalletReports(
-                partial(host.sign_runner_report, deployment_instance_id),
+            self._wallet_reports[authority] = WalletReports(
+                partial(host.sign_runner_report, str(authority.deployment_instance_id)),
                 clock=time.monotonic,
                 now_ns=_now_ns,
             )
-        return self._wallet_reports[deployment_instance_id]
+        return self._wallet_reports[authority]
 
     def _record_unavailable(
         self, authority: RunnerFactAuthority, last: str | None, reason: str | None
@@ -1779,17 +1781,34 @@ class RunnerFactProductionLoop:
         host = cast("WalletWatchHost", self._host)
         instance = deployment.deployment_instance_id
         authority = deployment.authority
+        if deployment.connector != "binance_perpetual" or authority.trading_mode == "sandbox":
+            return
+        if not self._is_current(authority):
+            return
+        reports = self._reports_of(authority)
+        if deployment.wallet_account_missing:
+            reports.observe_read(None, "account_not_named")
+            return
         last, reason = self._wallet_reads.get(authority, (None, None))
         try:
             seen = await host.runner_fact_wallet(instance)
         except WalletReadRefused as exc:
-            self._wallet_reads[authority] = last, exc.reason
+            if self._is_current(authority):
+                self._wallet_reads[authority] = last, exc.reason
+                reports.observe_read(None, exc.reason)
             raise
         except Exception:
-            self._record_unavailable(authority, last, reason)
+            if self._is_current(authority):
+                self._record_unavailable(authority, last, reason)
+                reports.observe_read(None, "read_failed")
             raise
+        # A replaced engine can finish a read after the new one has taken over
+        # the same instance. Its report and restart cursor belong to neither run now.
+        if not self._is_current(authority):
+            return
         if seen is None:
             self._record_unavailable(authority, last, reason)
+            reports.observe_read(None, "read_failed")
             return
         if seen.read_at_ms is not None:
             # Invalid venue time must not interrupt the accounting path below.
@@ -1806,9 +1825,10 @@ class RunnerFactProductionLoop:
             if start is not None and late.occurred_ms < start.timestamp() * 1000
         )
         # Said before the balance moves on: afterwards these rows are not read again.
-        self._reports_of(instance).observe(
+        reports.observe(
             replace(seen, unexplained=(*seen.unexplained, *(late.row for late in missed)))
         )
+        reports.observe_read(seen.read_at_ms, None)
         if any(late.transfer for late in missed):
             # Left for the period close to come across: that period says it is incomplete.
             return
@@ -1843,7 +1863,7 @@ class RunnerFactProductionLoop:
         if not evidence.unexplained_rows:
             return
         try:
-            self._reports_of(deployment.deployment_instance_id).observe_period(
+            self._reports_of(deployment.authority).observe_period(
                 evidence.unexplained_rows, last=last
             )
         except Exception as exc:  # noqa: BLE001 - the period does not wait for its report
@@ -2046,6 +2066,8 @@ class RunnerFactProductionLoop:
                 owned = evidence
                 owned.owner.assert_current()
                 evidence = owned.evidence
+            if not self._is_current(authority):
+                raise RunnerFactObservationRetired("deployment changed during ledger collection")
             waits = evidence.cash_flows_may_settle and wait_for_late_rows
             self._report_rows(deployment, evidence, last=not waits)
             if waits:
@@ -2203,6 +2225,9 @@ class RunnerFactProductionLoop:
                         ),
                     ),
                 )
+            # A checkpoint can await another reading after the initial collection.
+            if not self._is_current(authority):
+                raise RunnerFactObservationRetired("deployment changed during ledger valuation")
             # One write commits the transfer report, ledger, and restart cursor.
             if self._progress is not None:
                 transfer = period_transfer(deployment, evidence, started_at, closed_at, snapshot_id)

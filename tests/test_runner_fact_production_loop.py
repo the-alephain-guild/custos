@@ -67,6 +67,9 @@ class _CapturingEmitter:
 
 
 class _CoverageHost:
+    def runner_fact_deployments(self):
+        return (self.current,)
+
     def __init__(self) -> None:
         self.requests = []
 
@@ -125,6 +128,7 @@ async def test_first_reconciliation_period_can_cover_from_signed_command_time() 
         reconciliation_available=True,
     )
 
+    host.current = deployment
     assert await loop._close_reconciliation_period(
         deployment,
         started_at,
@@ -214,6 +218,7 @@ async def test_period_close_emits_one_owner_signed_common_valuation_fact() -> No
         valuation_checkpoint_available=True,
     )
 
+    host.current = deployment
     assert await loop._close_reconciliation_period(
         deployment, started_at, started_at + timedelta(seconds=60)
     )
@@ -290,9 +295,6 @@ async def test_generation_change_keeps_one_instance_period_coverage(monkeypatch)
     class Host(_ValuationHost):
         current = deployment(first, started_at)
 
-        def runner_fact_deployments(self):
-            return (self.current,)
-
         async def runner_fact_venue_ledger(self, *args):
             evidence = await super().runner_fact_venue_ledger(*args)
             return replace(evidence, fills=(external_fill,))
@@ -366,9 +368,6 @@ async def test_generation_change_after_long_gap_resets_without_fabricated_close(
 
     class Host(_CoverageHost):
         current = deployment(first, started_at)
-
-        def runner_fact_deployments(self):
-            return (self.current,)
 
     class Clock(datetime):
         @classmethod
@@ -625,8 +624,9 @@ async def test_valuation_failure_publishes_no_partial_period() -> None:
             raise ValueError("mark unavailable")
 
     emitter = _CapturingEmitter()
+    host = UnpricedHost()
     loop = RunnerFactProductionLoop(
-        host=UnpricedHost(),
+        host=host,
         emitter=emitter,
         snapshot_interval_secs=1,
         period_secs=60,
@@ -640,6 +640,7 @@ async def test_valuation_failure_publishes_no_partial_period() -> None:
         valuation_checkpoint_available=True,
     )
     start = datetime(2026, 9, 20, tzinfo=UTC)
+    host.current = deployment
     assert not await loop._close_reconciliation_period(
         deployment, start, start + timedelta(seconds=60)
     )
@@ -648,8 +649,9 @@ async def test_valuation_failure_publishes_no_partial_period() -> None:
 
 async def test_required_checkpoint_missing_data_cannot_close_period():
     emitter = _CapturingEmitter()
+    host = _CoverageHost()
     loop = RunnerFactProductionLoop(
-        host=_CoverageHost(),
+        host=host,
         emitter=emitter,
         snapshot_interval_secs=1,
         period_secs=60,
@@ -663,6 +665,7 @@ async def test_required_checkpoint_missing_data_cannot_close_period():
         valuation_checkpoint_available=True,
     )
     start = datetime(2026, 9, 20, tzinfo=UTC)
+    host.current = deployment
     assert not await loop._close_reconciliation_period(
         deployment, start, start + timedelta(seconds=60)
     )
@@ -697,8 +700,9 @@ async def test_cash_checkpoint_compares_account_inventory_without_strategy_cost(
             raise AssertionError("cash inventory must not use derivative cost basis")
 
     emitter = _CapturingEmitter()
+    host = CashHost()
     loop = RunnerFactProductionLoop(
-        host=CashHost(),
+        host=host,
         emitter=emitter,
         snapshot_interval_secs=1,
         period_secs=60,
@@ -712,6 +716,7 @@ async def test_cash_checkpoint_compares_account_inventory_without_strategy_cost(
         valuation_checkpoint_available=True,
     )
     start = datetime(2026, 9, 20, tzinfo=UTC)
+    host.current = deployment
     assert await loop._close_reconciliation_period(deployment, start, start + timedelta(seconds=60))
     fact = next(
         facts[0]

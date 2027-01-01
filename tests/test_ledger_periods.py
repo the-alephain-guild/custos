@@ -806,3 +806,179 @@ def test_a_transfer_without_its_other_side_is_said_after_five_minutes_and_once()
     assert look(500) == look(700, 8) == []
     (report,) = look(701, 7, 8, last=True)
     assert [row["id"] for row in report["structured_fields"]["detail"]] == ["8"]
+
+
+def test_a_retired_wallet_read_never_changes_the_replacement(runner) -> None:
+    old = runner.deployment
+    new = replace(old, authority=replace(old.authority, generation=old.authority.generation + 1))
+
+    async def after_replacement(_instance):
+        runner.deployment = new
+        return seen(500, transferred=True, unexplained=unmatched(7))
+
+    runner.runner_fact_wallet = after_replacement
+    loop = runner.run(day(0, 8), watch=True)
+    assert runner.reports == []
+    assert runner.kept("42") is None
+    assert not asyncio.run(
+        runner.progress.pending_wallet_closes(runner.instance, old.authority.generation)
+    )
+    assert loop.wallet_readings()[str(runner.instance)]["reason"] == "not_read_yet"
+
+
+def test_a_retired_period_cannot_report_a_transfer_for_the_new_generation(runner) -> None:
+    old = runner.deployment
+    runner.answer = {"unexplained_rows": unmatched(9)}
+    collect = runner.runner_fact_venue_ledger
+
+    async def after_replacement(*args):
+        evidence = await collect(*args)
+        runner.deployment = replace(
+            old, authority=replace(old.authority, generation=old.authority.generation + 1)
+        )
+        return evidence
+
+    runner.runner_fact_venue_ledger = after_replacement
+    runner.run(day(0, 8), day(1, 0, 1))
+    assert runner.reports == []
+    assert runner.periods() == []
+
+
+def test_wallet_alerts_require_current_evidence_and_report_only_transitions(runner, monkeypatch):
+    elapsed = [0]
+    start = at_ms(MIDNIGHT)
+    monkeypatch.setattr(
+        producer,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: elapsed[0],
+            time_ns=lambda: (start + elapsed[0] * 1000) * 1_000_000,
+        ),
+    )
+    loop = runner.process()
+
+    def step(seconds, answer):
+        elapsed[0] = seconds
+        runner.wallet = [answer]
+        runner.run(MIDNIGHT + timedelta(seconds=seconds), watch=True, loop=loop)
+        return [r["message"] for r in runner.reports]
+
+    assert step(0, seen(500, read_at_ms=start)) == []
+    assert step(180, RuntimeError("private")) == []
+    assert step(299, None) == []
+    assert step(300, TimeoutError()) == ["wallet_unreadable"]
+    assert step(360, seen(600, read_at_ms=start)) == ["wallet_unreadable"]
+    assert step(420, seen(700, read_at_ms=start + 421000)) == ["wallet_unreadable"]
+    assert step(480, seen(800, read_at_ms=start + 480000, off="0.01")) == [
+        "wallet_unreadable",
+        "wallet_readable",
+    ]
+    opened, closed = runner.reports
+    assert opened["level"] == "ERROR" and closed["level"] == "INFO"
+    assert opened["structured_fields"]["hold_id"] == closed["structured_fields"]["hold_id"]
+    assert opened["structured_fields"]["at_start"] is False
+    assert "private" not in json.dumps(runner.reports)
+    assert step(481, WalletReadRefused("credential_refused"))[-1] == "wallet_unreadable"
+    assert step(482, WalletReadRefused("venue_refused")).count("wallet_unreadable") == 2
+    assert (
+        opened["structured_fields"]["hold_id"] != runner.reports[-1]["structured_fields"]["hold_id"]
+    )
+    assert runner.reports[-1]["structured_fields"]["reason"] == "credential_refused"
+
+
+def test_wallet_missing_identity_is_reported_only_in_supported_modes(runner):
+    loop = runner.process()
+    runner.deployment = replace(runner.deployment, wallet_account_missing=True)
+    runner.wallet = [None, None]
+    runner.run(day(0, 1), day(0, 2), watch=True, loop=loop)
+    assert [(r["message"], r["level"]) for r in runner.reports] == [("wallet_not_followed", "WARN")]
+    runner.deployment = replace(
+        runner.deployment, authority=replace(runner.deployment.authority, trading_mode="sandbox")
+    )
+    runner.run(day(0, 3), watch=True, loop=loop)
+    assert len(runner.reports) == 1
+
+
+def test_wallet_alerts_are_not_inherited_by_a_new_generation(runner):
+    loop = runner.process()
+    for generation in (7, 8):
+        runner.deployment = replace(
+            runner.deployment, authority=replace(runner.deployment.authority, generation=generation)
+        )
+        runner.wallet = [WalletReadRefused("venue_refused")]
+        runner.run(day(0, generation), watch=True, loop=loop)
+    assert [r["message"] for r in runner.reports] == ["wallet_unreadable"] * 2
+    fields = [r["structured_fields"] for r in runner.reports]
+    assert fields[0]["hold_id"] != fields[1]["hold_id"]
+    assert all(row["at_start"] for row in fields)
+
+
+def test_wallet_read_alert_retries_the_same_hold_after_a_failed_signature(runner):
+    attempts = []
+    keep = runner.sign_runner_report
+
+    def fail_once(instance, **report):
+        attempts.append(report["structured_fields"]["hold_id"])
+        if len(attempts) == 1:
+            raise OSError("unavailable")
+        keep(instance, **report)
+
+    runner.sign_runner_report = fail_once
+    runner.wallet = [WalletReadRefused("credential_refused"), None, None]
+    runner.run(day(0, 1), day(0, 2), day(0, 3), watch=True)
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    assert [r["message"] for r in runner.reports] == ["wallet_unreadable"]
+
+
+def test_refusal_and_recovery_enter_the_signed_wallet_outbox(runner, monkeypatch):
+    from custos.core.runtime_log_fact import RunnerRuntimeLogEmitter, RuntimeLogRedactor
+
+    runner.deployment = replace(
+        runner.deployment, authority=replace(runner.deployment.authority, trading_mode="live")
+    )
+    authority = runner.deployment.authority
+    emitter = RunnerFactEmitter(
+        runner.outbox, RunnerFactIdentity(runner.key, "periods"), lambda: None
+    )
+    logs = RunnerRuntimeLogEmitter(
+        emitter=emitter,
+        capability=SimpleNamespace(binding_status="validated"),
+        redactor=RuntimeLogRedactor(),
+    )
+
+    def sign(instance, **report):
+        assert instance == str(authority.deployment_instance_id)
+        logs.emit_sync(authority, correlation_id=authority.deployment_instance_id, **report)
+
+    runner.sign_runner_report = sign
+    now = [at_ms(MIDNIGHT)]
+    monkeypatch.setattr(producer, "_now_ns", lambda: now[0] * 1_000_000)
+    loop = runner.process()
+    runner.wallet = [
+        WalletReadRefused("venue_refused"),
+        TimeoutError("private"),
+        seen(800, read_at_ms=now[0] + 10),
+    ]
+    runner.run(MIDNIGHT, MIDNIGHT, watch=True, loop=loop)
+    now[0] += 10
+    runner.run(MIDNIGHT, watch=True, loop=loop)
+    opened, ended = runner.facts()
+    assert (opened["message"], ended["message"]) == ("wallet_unreadable", "wallet_readable")
+    assert opened["structured_fields"]["hold_id"] == ended["structured_fields"]["hold_id"]
+    assert opened["structured_fields"]["reason"] == "venue_refused"
+    for batch in asyncio.run(runner.outbox.pending(limit=5)):
+        signed = json.loads(batch.payload)
+        assert signed["trading_mode"] == "live"
+        assert signed["signature"] and signed["generation"] == authority.generation
+        assert signed["deployment_instance_id"] == str(authority.deployment_instance_id)
+        assert "private" not in json.dumps(signed["facts"])
+
+
+def test_an_old_read_does_not_postpone_the_wallet_deadline():
+    said = Said()
+    now_ms = 1_790_000_000_000
+    said.reports.observe_read(now_ms - 299_000, None)
+    assert said.rows == []
+    said.now += 1
+    said.reports.observe_read(None, "read_failed")
+    assert [row["message"] for row in said.rows] == ["wallet_unreadable"]

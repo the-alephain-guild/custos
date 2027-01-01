@@ -144,6 +144,9 @@ async def test_outside_trade_is_signed_only_as_venue_evidence(
     assert not await outbox.pending(limit=10)
 
     class Host:
+        def runner_fact_deployments(self):
+            return (deployment,)
+
         async def runner_fact_venue_ledger(self, instance, start, end):
             assert (instance, start, end) == (deployment.deployment_instance_id, START, CLOSE)
             return await source.collect(start, end)

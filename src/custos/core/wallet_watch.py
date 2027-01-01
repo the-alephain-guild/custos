@@ -97,6 +97,53 @@ class WalletReports:
         self._said: set[tuple[str, int]] = set()
         self._waiting: dict[tuple[str, int], float] = {}
         self._first = True
+        self._read_since = clock()
+        self._last_stamp: int | None = None
+        self._unread: _Standing | None = None
+        self._read_reason = "not_read_yet"
+        self._missing_said = False
+
+    def observe_read(self, read_at_ms: int | None, reason: str | None) -> None:
+        """A readable account and a matching balance are separate observations."""
+        if reason == "account_not_named":
+            if not self._missing_said:
+                self._say("wallet_not_followed", level="WARN", reason=reason)
+                self._missing_said = True
+            return
+
+        now = self._clock()
+        stamp = self._now_ns()
+        fresh = (
+            reason is None
+            and type(read_at_ms) is int
+            and 0 <= stamp // 1_000_000 - read_at_ms < WAIT_SECS * 1000
+            and (self._last_stamp is None or read_at_ms > self._last_stamp)
+            and (self._unread is None or read_at_ms >= self._unread.since_ns // 1_000_000)
+        )
+        refused = reason in ("credential_refused", "venue_refused")
+        if not fresh and self._unread is None and (refused or now - self._read_since >= WAIT_SECS):
+            self._unread = _Standing(str(uuid4()), now, stamp, self._last_stamp is None)
+            self._read_reason = reason if reason is not None else "stale_read"
+
+        # A failed write is retried with the original id before any recovery.
+        if self._unread is not None and not self._unread.reported:
+            self._say(
+                "wallet_unreadable",
+                level="ERROR",
+                hold_id=self._unread.hold_id,
+                since=render_utc_nanos(self._unread.since_ns),
+                reason=self._read_reason,
+                at_start=self._unread.at_start,
+            )
+            self._unread.reported = True
+        if not fresh or read_at_ms is None:
+            return
+        if self._unread is not None:
+            self._say("wallet_readable", level="INFO", hold_id=self._unread.hold_id)
+            self._unread = None
+        # A late result cannot buy another five minutes of apparent freshness.
+        self._read_since = now - (stamp // 1_000_000 - read_at_ms) / 1000
+        self._last_stamp = read_at_ms
 
     def observe(self, seen: WalletObservation) -> None:
         for currency, difference in sorted(seen.differences.items()):
@@ -169,7 +216,8 @@ class WalletReports:
 
     def _say(self, message: str, *, level: str, **fields: Any) -> None:
         self._sign(level=level, component=COMPONENT, message=message, structured_fields=fields)
-        (_log.info if level == "INFO" else _log.error)(f"runner_{message}", **fields)
+        log = {"INFO": _log.info, "WARN": _log.warning, "ERROR": _log.error}[level]
+        log(f"runner_{message}", **fields)
 
 
 __all__ = [
