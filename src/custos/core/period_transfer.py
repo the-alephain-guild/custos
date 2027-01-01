@@ -57,8 +57,10 @@ def period_transfer(
         context.prec = 64
         result = _adjustment(evidence, currency, len(ids), started, closed)
     if result is not None:
-        amount, ratio = result
+        amount, ratio, movements = result
         fields.update(amount=format(amount, "f"), ratio=format(ratio, "f"))
+        if len(movements) > 1:
+            fields["movements"] = movements
     return {
         "kind": "RunnerRuntimeLogFact.v1",
         "event_id": str(runner_fact_event_id(stream, "period_transfer", snapshot_id)),
@@ -78,11 +80,12 @@ def _adjustment(
     count: int,
     started: datetime,
     closed: datetime,
-) -> tuple[Decimal, Decimal] | None:
+) -> tuple[Decimal, Decimal, list[dict[str, str]]] | None:
     account = evidence.sub_account
     wallet = evidence.wallet_trail
     if (
-        not account
+        count > 128  # Bound the signed log. The ledger still retains every row.
+        or not account
         or currency != "USDT"
         or evidence.valuation_wallet_type != "usdm_futures"
         or evidence.valuation_sub_account != account
@@ -118,6 +121,7 @@ def _adjustment(
         return None
     ours = {"wallet_type": "usdm_futures", "sub_account": account}
     total = Decimal(0)
+    movements: list[tuple[datetime, Decimal]] = []
     used: set[str] = set()
     for row in evidence.cash_flows:
         incoming = row["to"] == ours
@@ -132,7 +136,11 @@ def _adjustment(
             return None
         used.add(row["cash_flow_id"])
         amount = Decimal(str(row["amount"]))
-        total += amount if incoming else -amount
+        if not amount.is_finite() or amount <= 0:
+            return None
+        signed = amount if incoming else -amount
+        total += signed
+        movements.append((datetime.fromisoformat(str(row["occurred_at"])), signed))
 
     # marginBalance includes unrealized P&L. Hold it constant across the
     # external movement; the wallet balance alone is not account equity.
@@ -153,4 +161,8 @@ def _adjustment(
     ratio = (after / before).quantize(Decimal("1e-18"), rounding=ROUND_CEILING)
     if ratio > 1_000_000 or (total and ratio == 1):
         return None
-    return total, ratio
+    return (
+        total,
+        ratio,
+        [{"at": render_utc(at), "amount": format(signed, "f")} for at, signed in sorted(movements)],
+    )

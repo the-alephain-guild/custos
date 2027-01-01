@@ -94,6 +94,23 @@ def test_one_adjustment_for_the_net_movement(runner, movements, equity, expected
     assert Decimal(report["structured_fields"]["ratio"]) == Decimal(expected)
 
 
+@pytest.mark.parametrize("outgoing", ["-500", "-600"])
+def test_intermediate_deposit_is_signed_in_time_order(runner, outgoing):
+    runner.answer = answer(
+        flow(outgoing, 2, when=day(0, 22)),
+        flow("500", 1, when=day(0, 20)),
+        equity=str(1500 + int(outgoing)),
+    )
+    runner.run(day(0, 8), day(1, 0, 1))
+    (report,) = reports(runner)
+    fields = report["structured_fields"]
+    assert fields["movements"] == [
+        {"at": day(0, 20).strftime("%Y-%m-%dT%H:%M:%SZ"), "amount": "500"},
+        {"at": day(0, 22).strftime("%Y-%m-%dT%H:%M:%SZ"), "amount": outgoing},
+    ]
+    assert Decimal(fields["amount"]) == Decimal(500) + Decimal(outgoing)
+
+
 @pytest.mark.parametrize("case", ["wallet", "account", "missing", "unmatched", "basis", "later"])
 def test_uncertain_transfer_is_reported_without_moving_the_peak(runner, case):
     evidence = answer(flow("100"))
@@ -219,7 +236,17 @@ def test_transfer_seen_before_restart_is_signed_once_after_retry(runner, monkeyp
     assert Decimal(report["structured_fields"]["amount"]) == 50
 
 
-def signed_period_sample(*, matched: bool):
+def test_too_many_transfers_keep_the_ledger_but_refuse_a_partial_ratio(runner):
+    runner.answer = answer(*(flow("1", i) for i in range(129)), equity="1129")
+    runner.run(day(0, 8), day(1, 0, 1))
+    (report,) = reports(runner)
+    assert report["message"] == "equity_change_unresolved"
+    assert report["structured_fields"]["transfers"] == 129
+    assert "movements" not in report["structured_fields"]
+    assert "ratio" not in report["structured_fields"]
+
+
+def signed_period_sample(*, matched: bool, multiple: bool = False):
     """Produce a disposable signed LIVE-mode batch for the Rust receiver test."""
     import asyncio
     import json
@@ -233,6 +260,8 @@ def signed_period_sample(*, matched: bool):
             node.deployment, authority=replace(node.deployment.authority, trading_mode="live")
         )
         node.answer = answer(flow("-100"))
+        if multiple:
+            node.answer = answer(flow("500", when=day(0, 20)), flow("-600", 2, when=day(0, 22)))
         if not matched:
             node.answer["completeness"] = {**COMPLETE, "cash_flows_complete": False}
         node.run(day(0, 8), day(1, 0, 1))
@@ -247,4 +276,6 @@ def signed_period_sample(*, matched: bool):
 if __name__ == "__main__":
     import json
 
-    print(json.dumps([signed_period_sample(matched=ok) for ok in (True, False)]))
+    samples = [signed_period_sample(matched=ok) for ok in (True, False)]
+    samples.append(signed_period_sample(matched=True, multiple=True))
+    print(json.dumps(samples))
