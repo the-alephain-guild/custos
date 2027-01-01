@@ -22,14 +22,14 @@ from nautilus_trader.model import OrderSide, Quantity
 
 from custos_toolkit_nautilus.adapter.coordinators.entry_reservation import clear_settled_orders
 from custos_toolkit_nautilus.adapter.coordinators.trade_event_handler import protection_atr
-from custos_toolkit_nautilus.adapter.pair_context import LastStop
-from custos_toolkit_nautilus.adapter.signal_correlation import make_signal_tag
 from custos_toolkit_nautilus.adapter.orders import (
     StopLossSubmitter,
     TakeProfitSubmitter,
     align_stop_price_to_tick,
 )
+from custos_toolkit_nautilus.adapter.pair_context import LastStop
 from custos_toolkit_nautilus.adapter.runtime_types import Order, Position
+from custos_toolkit_nautilus.adapter.signal_correlation import make_signal_tag
 from custos_toolkit_nautilus.adapter.sltp_mode import SLTPMode
 
 if TYPE_CHECKING:
@@ -155,6 +155,14 @@ class SLTPCoordinator:
             color=LogColor.GREEN,
         )
         return True
+
+    def dispatch_take_profit(self, ctx: PairContext, order: Order) -> bool:
+        """Submit a tracked profit-taking order and unwind a definite local refusal."""
+        if self._dispatch_protection(ctx, order, "Take-profit", stop=False):
+            return True
+        if ctx.tick_monitor is not None:
+            ctx.tick_monitor.release_level_order(order.client_order_id)
+        return False
 
     def _dispatch_protection(
         self, ctx: PairContext, order: Order, kind: str, *, stop: bool = True
@@ -469,7 +477,7 @@ class SLTPCoordinator:
             )
             for order in orders:
                 ctx.order_tracker.add_tp_order(order.client_order_id, order.quantity)
-                if not self._dispatch_protection(ctx, order, "Take-profit", stop=False):
+                if not self.dispatch_take_profit(ctx, order):
                     continue
                 self._link_order_to_signal(order, ctx)
                 s.log.info(
@@ -495,7 +503,7 @@ class SLTPCoordinator:
             if single_order:
                 ctx.order_tracker.add_tp_order(single_order.client_order_id, single_order.quantity)
                 s._take_profits.placed(ctx, position, single_order)
-                if not self._dispatch_protection(ctx, single_order, "Take-profit", stop=False):
+                if not self.dispatch_take_profit(ctx, single_order):
                     return
                 self._link_order_to_signal(single_order, ctx)
                 s.log.info(
@@ -517,10 +525,8 @@ class SLTPCoordinator:
         if position is None:
             return
 
-        entry_price_raw = position.avg_px_open
-        if entry_price_raw is None:
+        if position.avg_px_open is None:
             return
-        entry_price = Decimal(str(entry_price_raw))
 
         max_loss_pct = Decimal(str(s.config.risk.trade.max_loss_pct))
         sl_price = self.loss_bound(position)

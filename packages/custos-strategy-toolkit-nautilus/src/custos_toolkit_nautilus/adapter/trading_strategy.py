@@ -1644,9 +1644,10 @@ class NautilusTradingStrategy(NautilusStrategyCore):
             )
 
     def on_order_expired(self, event: OrderExpired) -> None:
-        """An order the venue let expire: a stop it was is no longer there."""
+        """An expired stop is gone. An expired scaled exit owes its unfilled lot."""
         try:
             with self._checkpoint.event():
+                self._trade_event_handler.handle_order_expired(event)
                 _enter_after_close(self, event.instrument_id)
                 _wake_repair(self, event.instrument_id)
         except Exception as exc:  # noqa: BLE001 — engine doesn't guard callbacks; log and continue

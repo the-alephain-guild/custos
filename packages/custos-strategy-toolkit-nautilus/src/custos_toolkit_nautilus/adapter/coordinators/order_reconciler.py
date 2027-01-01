@@ -1068,6 +1068,8 @@ class OrderReconciler:
             ctx.position_tracker.clear_pending_signal()
         if order_id in tracker.close_order_ids and not order.is_reduce_only:
             tracker.plain_close_withheld()
+        if ctx.tick_monitor is not None:
+            ctx.tick_monitor.release_level_order(order_id)
         tracker.remove_order(order_id)
         self._strategy._order_signal_map.pop(str(order_id), None)
 

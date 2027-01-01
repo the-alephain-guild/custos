@@ -17,6 +17,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import TYPE_CHECKING, cast
 
+from custos_toolkit.position.dust import floor_to_step
 from nautilus_trader.common import LogColor
 from nautilus_trader.model import OrderSide, OrderType, QuoteTick, TimeInForce, TradeTick
 
@@ -40,6 +41,7 @@ def live_exit_pending(
     position: Position | None,
     *,
     cancel_take_profit: bool = False,
+    scaled: bool = False,
 ) -> bool:
     """An outstanding market exit can outlive the clock gate or a restart.
 
@@ -63,6 +65,13 @@ def live_exit_pending(
                 continue
             seen.add(oid)
             if is_reduce_only_stop(order):
+                continue
+            # Other levels of this ladder reserve their own shares.
+            if (
+                scaled
+                and ctx.tick_monitor is not None
+                and ctx.tick_monitor.carries_level_order(oid)
+            ):
                 continue
             if order.order_type == OrderType.LIMIT and oid in targets:
                 if cancel_take_profit:
@@ -185,12 +194,32 @@ class ExecutionCoordinator:
                     f"[{ctx.pair}] take_profit_atr={atr}: taken now, the position had none",
                     color=LogColor.CYAN,
                 )
+        step = Decimal(0)
+        if monitor.uses_scaled_exits:
+            # If both submit and the cache read failed, the lot may have
+            # reached the venue. Keep its reservation until the cache answers.
+            tracker = ctx.order_tracker
+            for oid in tracker.tp_order_ids:
+                if not tracker.submission_unknown(oid) or not monitor.carries_level_order(oid):
+                    continue
+                try:
+                    cached = s.cache.order(oid)
+                except Exception:  # noqa: BLE001 - still not safe to resubmit
+                    return
+                tracker.submission_judged(oid)
+                if cached is None:
+                    tracker.remove_order(oid)
+                    monitor.release_level_order(oid)
+            instrument = s.cache.instrument(ctx.instrument_id)
+            if instrument is None:
+                return
+            step = instrument.size_increment.as_decimal()
         offered: set[int] = set()
         while True:
             positions = s._signal_execution_coordinator.positions_for_pair(ctx)
             if len(positions) != 1 or positions[0].is_closed:
                 return
-            action = monitor.check(price)
+            action = monitor.check(price, quantity_step=step)
             if action is None:
                 return
             if action.level is not None:
@@ -256,6 +285,22 @@ class ExecutionCoordinator:
             abandon_level()
             return
         form = read_order_form(s.cache, ctx.instrument_id, s.log.warning)
+        if (
+            form.reduce_only
+            and s.run_declaration is not None
+            and s.run_declaration.environment is RunEnvironment.LIVE
+        ):
+            if not ctx.order_tracker.can_submit_close(s.clock.timestamp_ns()) or live_exit_pending(
+                s, ctx, position, scaled=True
+            ):
+                abandon_level()
+                return
+            if ctx.tick_monitor is not None:
+                free = remaining - ctx.tick_monitor.reserved_exit_quantity()
+                if free <= 0:
+                    abandon_level()
+                    return
+                raw_exit_qty = min(raw_exit_qty, free)
         if form.submitted:
             if s._spot_release.begin(
                 ctx,
@@ -272,11 +317,11 @@ class ExecutionCoordinator:
             )
             sized.announce(ctx.pair, warning=s.log.warning, info=s.log.info)
             raw_exit_qty = sized.quantity
-        exit_qty = instrument.make_qty(raw_exit_qty)
-
-        if exit_qty <= 0:
+        size = floor_to_step(raw_exit_qty, instrument.size_increment.as_decimal())
+        if size <= 0:
             abandon_level()
             return
+        exit_qty = instrument.make_qty(size)
 
         order = s.order_factory.market(
             instrument_id=ctx.instrument_id,
@@ -286,22 +331,14 @@ class ExecutionCoordinator:
             reduce_only=form.reduce_only,
         )
 
-        dispatched = cast(bool | None, s.submit_order(order))
-        if dispatched is False:
-            s.log.warning(
-                f"[{ctx.pair}] PARTIAL EXIT was refused locally before dispatch; "
-                "the level remains available",
-            )
-            abandon_level()
-            return
-
-        # Own the order. A partial take-profit that no tracker claims is read as a
-        # failed full close when the venue rejects it, and that path cancels every
-        # order for the instrument -- including a stop that is doing its job.
+        # The engine may deliver a fill or refusal inside submit_order.
         ctx.order_tracker.add_tp_order(order.client_order_id)
         if level is not None and ctx.tick_monitor is not None:
             ctx.tick_monitor.bind_level_order(level, order.client_order_id)
             ctx.tick_monitor.record_dispatch(level, Decimal(str(exit_qty)))
+
+        if not s._sltp_coordinator.dispatch_take_profit(ctx, order):
+            return
 
         s.log.info(
             f"[{ctx.pair}] PARTIAL EXIT: {reason} | qty={exit_qty} ({exit_pct * 100:.0f}%)",

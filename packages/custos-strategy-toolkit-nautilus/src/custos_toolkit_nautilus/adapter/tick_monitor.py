@@ -394,7 +394,13 @@ class TickMonitorManager:
         if self._trailing_manager is not None:
             self._trailing_manager.reset()
 
-    def check(self, current_price: Decimal | float) -> ExitAction | None:
+    @property
+    def uses_scaled_exits(self) -> bool:
+        return self._tp_method == "scaled"
+
+    def check(
+        self, current_price: Decimal | float, *, quantity_step: Decimal = Decimal(0)
+    ) -> ExitAction | None:
         """
         Check if take profit should trigger.
 
@@ -422,7 +428,7 @@ class TickMonitorManager:
         if self._tp_method == "fixed":
             return self._check_fixed_tp(current, pnl_pct)
         elif self._tp_method == "scaled":
-            return self._check_scaled_tp(current, pnl_pct)
+            return self._check_scaled_tp(current, pnl_pct, quantity_step)
         elif self._tp_method == "trailing":
             return self._check_trailing_tp(current)
         elif self._tp_method == "atr":
@@ -477,9 +483,11 @@ class TickMonitorManager:
         """Credit a fill to the level its order carries. Returns True if one matched."""
         return self._ladder.confirm_order(order_id, self._to_decimal(filled_quantity))
 
-    def release_level_order(self, order_id: object) -> bool:
+    def release_level_order(
+        self, order_id: object, *, cumulative_fill: Decimal = Decimal(0)
+    ) -> bool:
         """The order is done at the venue: settle its level by what it still owes."""
-        return self._ladder.release_order(order_id)
+        return self._ladder.release_order(order_id, cumulative_fill=cumulative_fill)
 
     def release_level(self, level: int) -> None:
         """Return a level that was triggered but never dispatched (``level`` is 1-based)."""
@@ -502,10 +510,13 @@ class TickMonitorManager:
         """The quantity this 1-based level should take now."""
         return self._ladder.planned_exit_quantity(level, remaining)
 
+    def reserved_exit_quantity(self) -> Decimal:
+        """Scaled lots dispatched but not yet filled or released."""
+        return self._ladder.reserved_quantity()
+
     def record_dispatch(self, level: int, quantity: Decimal) -> None:
         """Record the quantity actually sent for a 1-based level."""
         self._ladder.record_dispatch(level, Decimal(str(quantity)))
-
 
     def _check_fixed_tp(self, current_price: Decimal, pnl_pct: Decimal) -> ExitAction | None:
         """Check fixed take profit trigger."""
@@ -534,9 +545,11 @@ class TickMonitorManager:
             reason=f"ATR take profit reached: {self._tp_atr_multiplier} x {self._entry_atr}",
         )
 
-    def _check_scaled_tp(self, current_price: Decimal, pnl_pct: Decimal) -> ExitAction | None:
+    def _check_scaled_tp(
+        self, current_price: Decimal, pnl_pct: Decimal, quantity_step: Decimal
+    ) -> ExitAction | None:
         """Check scaled take profit levels."""
-        claimed = self._ladder.claim_next_reached(pnl_pct)
+        claimed = self._ladder.claim_next_reached(pnl_pct, quantity_step=quantity_step)
         if claimed is None:
             return None
         level, entry = claimed
@@ -544,8 +557,7 @@ class TickMonitorManager:
             exit_type="partial_tp",
             price=current_price,
             reason=(
-                f"Scaled take profit level {level} reached: "
-                f"{pnl_pct:.2%} >= {entry.target_pct:.2%}"
+                f"Scaled take profit level {level} reached: {pnl_pct:.2%} >= {entry.target_pct:.2%}"
             ),
             partial_pct=entry.exit_pct,
             level=level,

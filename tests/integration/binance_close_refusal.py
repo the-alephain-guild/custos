@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 from custos_toolkit.signals.types import Signal, SignalDirection
+from custos_toolkit_nautilus.adapter.tick_monitor import TakeProfitLevelState, TickMonitorManager
 
 from custos.core.platform_process_fence import PlatformProcessRegistry
 from tests.fixtures.binance_trading_loopback import SYMBOL, TradingLoopback
@@ -122,6 +123,17 @@ async def rejected_closes(host, store, verified, venue):
     assert any(str(order.status) == "DENIED" for order in runtime.cache.orders())
     print("No trade price: local denial left the original stop in force", flush=True)
     await venue.feed(13)
+    # Exercise two equal shares of a one-lot position in this process only.
+    # The first target is below the venue step. At the second, exactly one
+    # lot may be sent, provided no competing close is still waiting.
+    scaled = TickMonitorManager(
+        mode="hybrid",
+        tp_method="scaled",
+        tp_levels=[
+            {"target_pct": Decimal(pct), "exit_pct": Decimal("0.5")} for pct in ("0.02", "0.04")
+        ],
+    )
+    scaled.init_position(Decimal("60132"), True, quantity=Decimal(str(position.quantity)))
     for number in range(1, 4):
         async with asyncio.timeout(6):
             while not tracker.can_submit_close(strategy.clock.timestamp_ns()):
@@ -146,6 +158,14 @@ async def rejected_closes(host, store, verified, venue):
                 Signal(direction=SignalDirection.EXIT_LONG, price=Decimal("60132")),
                 SimpleNamespace(close=Decimal("60132")),
             )
+            previous = ctx.tick_monitor
+            try:
+                ctx.tick_monitor = scaled
+                strategy._execution_coordinator._drain_exit_actions(ctx, Decimal("64000"))
+                assert scaled.level_state(2) is TakeProfitLevelState.ARMED
+                assert scaled.reserved_exit_quantity() == 0
+            finally:
+                ctx.tick_monitor = previous
             assert len(runtime.cache.orders()) == count
             assert len(venue.orders) == 3 and runtime.cache.orders_open() == [original]
             print(
@@ -191,6 +211,26 @@ async def rejected_closes(host, store, verified, venue):
     assert working.protective and working.client_order_id == str(stop.client_order_id)
     print("Replacement stop accepted and recorded after independent cancellation", flush=True)
     await check_restored_protection(host, store, verified)
+    previous = ctx.tick_monitor
+    try:
+        ctx.tick_monitor = scaled
+        before = tracker.close_reject_count
+        strategy._execution_coordinator._drain_exit_actions(ctx, Decimal("62000"))
+        assert len(venue.orders) == 6 and scaled.reserved_exit_quantity() == 0
+        strategy._execution_coordinator._drain_exit_actions(ctx, Decimal("64000"))
+        async with asyncio.timeout(6):
+            while len(venue.orders) < 7 or scaled.level_state(2) is TakeProfitLevelState.PENDING:
+                await asyncio.sleep(0.02)
+        assert scaled.level_state(2) is TakeProfitLevelState.ARMED
+        assert scaled.reserved_exit_quantity() == 0
+        assert tracker.close_reject_count == before
+        assert runtime.cache.orders_open() == [stop] and ctx.unprotected is None
+        print(
+            "Scaled exit waited for the earlier close, sent one lot and kept the repaired stop",
+            flush=True,
+        )
+    finally:
+        ctx.tick_monitor = previous
 
 
 async def check_restored_protection(host, store, verified) -> None:
@@ -225,8 +265,8 @@ def main() -> None:
         stage(home, binding, market, False, start, root)
         original = market.protection.copy()
         run = partial(start, after_recovery=rejected_closes)
-        stage(home, binding, market, True, run, root, expected_orders=6)
-        assert market.rejections == [-2019, -2022, -2022]
+        stage(home, binding, market, True, run, root, expected_orders=7)
+        assert market.rejections == [-2019, -2022, -2022, -2022]
         assert not any(
             method == "DELETE" and "order" in path.lower() for method, path in market.requests
         )
@@ -236,7 +276,7 @@ def main() -> None:
         assert market.wallet == Decimal("999.9759472")
         assert len({row["newClientOrderId"] for row in market.orders[2:5]}) == 3
         print(
-            "Three refused closes, no runner cancellation, one stop repaired, no new fill",
+            "Three refused closes and a refused scaled exit, one stop repaired, no new fill",
             flush=True,
         )
 

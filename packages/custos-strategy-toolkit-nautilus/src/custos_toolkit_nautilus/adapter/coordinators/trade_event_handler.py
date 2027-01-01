@@ -19,15 +19,17 @@ from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, cast
 
 from custos_toolkit.risk import RiskController
-from custos_toolkit_nautilus.adapter.coordinators.entry_reservation import release_unfilled_entry
 from nautilus_trader.common import LogColor
 from nautilus_trader.model import (
+    ClientOrderId,
     OrderCanceled,
+    OrderExpired,
     OrderFilled,
     OrderSide,
     PositionClosed,
 )
 
+from custos_toolkit_nautilus.adapter.coordinators.entry_reservation import release_unfilled_entry
 from custos_toolkit_nautilus.adapter.entry_order_ids import EntryOrigin, entry_origin
 from custos_toolkit_nautilus.adapter.runtime_types import Indicator
 
@@ -97,9 +99,10 @@ class TradeEventHandler:
         # triggered it. This is settled before the entry-ownership gate below, which
         # returns early for any fill that is not the tracked entry.
         if ctx.tick_monitor is not None:
-            ctx.tick_monitor.confirm_level_order(
+            if ctx.tick_monitor.confirm_level_order(
                 event.client_order_id, Decimal(str(event.last_qty))
-            )
+            ) and not ctx.tick_monitor.carries_level_order(event.client_order_id):
+                ctx.order_tracker.remove_order(event.client_order_id)
 
         # Binance's user stream is account-wide. When two nodes share an account,
         # a sibling order fill can arrive while this strategy still has its own entry
@@ -241,8 +244,7 @@ class TradeEventHandler:
         entry_may_still_fill = entry_order is not None and not entry_order.is_closed
         surviving_positions = s.cache.positions_open(instrument_id=ctx.instrument_id)
         crossed_over = not s._mode.uses_strategy_stops and any(
-            position.is_long != (event.entry == OrderSide.BUY)
-            for position in surviving_positions
+            position.is_long != (event.entry == OrderSide.BUY) for position in surviving_positions
         )
 
         if crossed_over:
@@ -312,6 +314,21 @@ class TradeEventHandler:
             )
         s._signal_execution_coordinator.enter_after_close(ctx)
 
+    def _settle_scaled_exit(self, ctx: PairContext, order_id: ClientOrderId) -> None:
+        """Release a cancelled or expired scaled order after accounting for actual fills."""
+        monitor = ctx.tick_monitor
+        if monitor is None or not monitor.carries_level_order(order_id):
+            return
+        order = self._strategy.cache.order(order_id)
+        filled = Decimal(str(order.filled_qty)) if order is not None else Decimal(0)
+        if monitor.release_level_order(order_id, cumulative_fill=filled):
+            ctx.order_tracker.remove_order(order_id)
+
+    def handle_order_expired(self, event: OrderExpired) -> None:
+        ctx = self._strategy._get_context_from_instrument(event.instrument_id)
+        if ctx is not None:
+            self._settle_scaled_exit(ctx, event.client_order_id)
+
     def handle_order_canceled(self, event: OrderCanceled) -> None:
         """Handle order canceled event - clean up entry order tracker."""
         s = self._strategy
@@ -324,9 +341,7 @@ class TradeEventHandler:
         if s._mode.uses_strategy_stops:
             s._protective_stops.on_canceled(ctx, event.client_order_id)
 
-        # Likewise it took no quantity, so any scaled level it carried is still owed.
-        if ctx.tick_monitor is not None:
-            ctx.tick_monitor.release_level_order(event.client_order_id)
+        self._settle_scaled_exit(ctx, event.client_order_id)
 
         # Clean up entry order tracker if this was our tracked entry order
         if (
