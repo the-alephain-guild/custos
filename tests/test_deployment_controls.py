@@ -22,6 +22,7 @@ from custos.cli import _daemon
 from custos.core import deployment_controls, planned_restart, reduce_only
 from custos.core.deployment_controls import DeploymentControls
 from custos.core.runner_control import (
+    ControlOutcomeUnknown,
     ControlRefused,
     ControlUnavailable,
     RunnerControlServer,
@@ -624,6 +625,97 @@ async def test_a_generation_has_three_announcements(desk: Desk) -> None:
     assert await refused(desk.plan()) == "planned_restarts_used_up"
 
 
+async def _unrecorded(desk: Desk, monkeypatch: pytest.MonkeyPatch) -> None:
+    def full(*_args: Any, **_kwargs: Any) -> None:
+        raise sqlite3.OperationalError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(desk.live.store._outbox, "_enqueue_in_transaction", full)
+        with pytest.raises(sqlite3.OperationalError):
+            await desk.enter()
+    assert desk.node.identity is not None
+    assert desk.in_force() is None
+
+
+async def test_hold_retry_saves_the_original_request_once_without_another_cancel(
+    desk: Desk, monkeypatch
+) -> None:
+    await _unrecorded(desk, monkeypatch)
+    assert await refused(desk.release(uuid4())) == "reduce_only_not_recorded"
+    async with desk.live.coordinator.holding(desk.instance):
+        await desk.controls.retry_unrecorded()
+        assert desk.in_force() is None
+    await desk.controls.retry_unrecorded()
+    identity = desk.in_force()
+    assert identity is not None and desk.node.identity == identity
+    (fact,) = desk.signed()
+    assert fact["structured_fields"] == {"takeover_id": str(identity), **WHO}
+    assert desk.node.calls.count(("withdraw", None)) == 1
+    await desk.release(identity)
+    await desk.controls.retry_unrecorded()
+    assert desk.in_force() is desk.node.identity is None
+    assert [f["message"] for f in desk.signed()] == ["reduce_only_entered", "reduce_only_released"]
+
+
+async def test_hold_retry_does_not_replace_a_new_takeover(desk: Desk, monkeypatch) -> None:
+    await _unrecorded(desk, monkeypatch)
+    current = desk.take_over()
+    await desk.controls.retry_unrecorded()
+    assert desk.node.identity == desk.in_force() == current
+    assert desk.signed() == []
+    await desk.release(current)
+    await desk.controls.retry_unrecorded()
+    assert desk.in_force() is None
+
+
+async def test_hold_retry_stops_at_a_new_desired_command(desk: Desk, monkeypatch) -> None:
+    from tests import test_runner_replacement_failure_modes as replacement
+    from tests.test_live_admission_runtime import live_command
+
+    await _unrecorded(desk, monkeypatch)
+
+    def stop(event: dict[str, Any]) -> None:
+        replacement._next_generation(event)
+        event["payload"]["lifecycle_state"] = "stopped"
+
+    _, _, newer = live_command(mutate_event=stop)
+    await desk.live.store.record_desired_command(
+        command=newer.command,
+        command_fingerprint=newer.command_fingerprint,
+        verification_receipt=newer.verification_receipt,
+    )
+    await desk.controls.retry_unrecorded()
+    assert desk.in_force() is None and not desk.signed()
+    assert desk.node.identity is not None
+
+
+async def test_hold_retry_after_manual_recovery_never_reenters(desk: Desk, monkeypatch) -> None:
+    await _unrecorded(desk, monkeypatch)
+    signed = await desk.enter(operator="second-shift")
+    await desk.release(UUID(signed["takeover_id"]))
+    await desk.controls.retry_unrecorded()
+    assert desk.in_force() is desk.node.identity is None
+    assert len(desk.signed()) == 2
+
+
+async def test_hold_retry_survives_another_failure_and_skips_successes(
+    desk: Desk, monkeypatch
+) -> None:
+    await _unrecorded(desk, monkeypatch)
+    with monkeypatch.context() as patch:
+
+        def unavailable(*_args: Any, **_kwargs: Any) -> None:
+            raise sqlite3.OperationalError("still full")
+
+        patch.setattr(desk.live.store._outbox, "_enqueue_in_transaction", unavailable)
+        await desk.controls.retry_unrecorded()
+    assert desk.in_force() is None and desk.node.identity is not None
+    await desk.controls.retry_unrecorded()
+    await desk.controls.retry_unrecorded()
+    assert len(desk.signed()) == 1
+    assert desk.node.identity == desk.in_force()
+
+
 async def test_planned_restart_waits_for_the_emergency_hold_record(desk: Desk, monkeypatch) -> None:
     def full(*_args: Any, **_kwargs: Any) -> None:
         raise sqlite3.OperationalError("disk full")
@@ -700,9 +792,68 @@ async def test_arguments_that_do_not_fit_change_nothing(desk: Desk, changed: Any
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires Linux abstract sockets")
+async def test_daemon_retries_the_signed_hold_after_a_temporary_storage_failure(
+    desk: Desk, monkeypatch
+) -> None:
+    stop = asyncio.Event()
+    tasks: list[asyncio.Task] = []
+    monkeypatch.setattr(_daemon, "_HOLD_RETRY_SECS", 0.02)
+    monkeypatch.setattr(
+        _daemon, "_runner_fact_authority", lambda _capability, row: desk.authority(row)
+    )
+    server = await _daemon._start_local_control(
+        state_path=desk.live.database,
+        command_runtime=desk.live.coordinator,
+        host=desk.node,
+        state_store=desk.live.store,
+        capability=SimpleNamespace(binding_status="validated"),
+        fact_emitter=None,
+        position_takeover=None,
+        live_admission=SimpleNamespace(restart_refusal=desk.restart_refusal),
+        tasks=tasks,
+        stop=stop,
+    )
+    assert server is not None and len(tasks) == 1
+    address = control_address(desk.live.database)
+    target = {"deployment_instance_id": str(desk.instance), **WHO}
+    try:
+        with monkeypatch.context() as patch:
+
+            def full(*_args: Any, **_kwargs: Any) -> None:
+                raise sqlite3.OperationalError("temporarily full")
+
+            patch.setattr(desk.live.store._outbox, "_enqueue_in_transaction", full)
+            with pytest.raises(ControlOutcomeUnknown):
+                await asyncio.to_thread(send_command, address, "enter_reduce_only", target)
+            assert desk.node.identity is not None and desk.in_force() is None
+        # Nothing else is sent to the daemon before the record appears.
+        async with asyncio.timeout(3):
+            while desk.in_force() is None or desk.in_force() != desk.node.identity:
+                await asyncio.sleep(0.01)
+        assert desk.node.calls.count(("withdraw", None)) == 1
+        assert len(desk.signed()) == 1
+        [row] = (await asyncio.to_thread(send_command, address, "show", {}))["deployments"]
+        assert row["reduce_only"]["takeover_id"] == str(desk.in_force())
+        # A fresh connection to the same database reads the same open hold.
+        with sqlite3.connect(desk.live.database) as db:
+            db.row_factory = sqlite3.Row
+            persisted = reduce_only.current(db, desk.instance)
+        assert persisted is not None and persisted.takeover_id == desk.node.identity
+    finally:
+        stop.set()
+        await _daemon._close_local_control(server)
+        await asyncio.wait_for(asyncio.gather(*tasks), 3)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux abstract sockets")
 async def test_the_daemon_serves_the_commands(desk: Desk, monkeypatch) -> None:
+    tasks: list[asyncio.Task] = []
+    stop = asyncio.Event()
+
     def start(takeover: Any) -> Any:
         return _daemon._start_local_control(
+            tasks=tasks,
+            stop=stop,
             state_path=desk.live.database,
             command_runtime=desk.live.coordinator,
             host=desk.node,
@@ -734,6 +885,9 @@ async def test_the_daemon_serves_the_commands(desk: Desk, monkeypatch) -> None:
     assert await start(None) is None
     await _daemon._close_local_control(server)
     await _daemon._close_local_control(None)
+    stop.set()
+    await asyncio.gather(*tasks)
+    stop = asyncio.Event()
 
     server = await start(SimpleNamespace(differences=desk.takeover_differences))
     try:
@@ -749,7 +903,9 @@ async def test_the_daemon_serves_the_commands(desk: Desk, monkeypatch) -> None:
         again = await ask("release_reduce_only", **named)
         assert (again["changed"], desk.compared) == (False, 2)
     finally:
+        stop.set()
         await _daemon._close_local_control(server)
+        await asyncio.gather(*tasks)
     with pytest.raises(ControlUnavailable):
         await ask("show")
 

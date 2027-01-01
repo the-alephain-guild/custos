@@ -760,8 +760,21 @@ def _compose_host_and_lifecycle(
     return host, lifecycle
 
 
+_HOLD_RETRY_SECS: Final = 5.0
+
+
+async def _retry_unrecorded_holds(controls: DeploymentControls, stop: asyncio.Event) -> None:
+    while not stop.is_set():
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=_HOLD_RETRY_SECS)
+        except TimeoutError:
+            await controls.retry_unrecorded()
+
+
 async def _start_local_control(
     *,
+    tasks: list[asyncio.Task],
+    stop: asyncio.Event,
     state_path: Path,
     command_runtime: RunnerCommandRuntimeCoordinator,
     host: Any,
@@ -805,6 +818,11 @@ async def _start_local_control(
     except (ControlUnavailable, OSError) as error:
         _slog.error("runner_local_control_unavailable", error_type=type(error).__name__)
         return None
+    tasks.append(
+        asyncio.create_task(
+            _retry_unrecorded_holds(controls, stop), name="runner-reduce-only-persistence"
+        )
+    )
     return server
 
 
@@ -2205,6 +2223,8 @@ async def _run_session(
                 )
             )
             local_control = await _start_local_control(
+                tasks=tasks,
+                stop=stop,
                 state_path=args.runner_fact_outbox,
                 command_runtime=command_runtime,
                 host=host,

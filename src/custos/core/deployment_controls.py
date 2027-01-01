@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import UUID, uuid4
 from weakref import WeakValueDictionary
@@ -21,6 +22,7 @@ from custos.core.planned_restart import (
     register,
 )
 from custos.core.reduce_only import (
+    ReduceOnly,
     ReduceOnlyRefused,
     enter_on_request,
     release,
@@ -65,6 +67,13 @@ class ControlledHost(Protocol):
     ) -> Mapping[str, Any]: ...
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _PendingHold:
+    fingerprint: str
+    operator: str
+    reason: str
+
+
 class _HoldChanges:
     """One deployment's overlapping commands in the daemon event loop."""
 
@@ -101,6 +110,7 @@ class DeploymentControls:
         self._differences = differences
         # Why a restart of this runner would not be admitted for live, or None.
         self._restart_refusal = restart_refusal
+        self._pending: dict[UUID, _PendingHold] = {}
         self._holds: WeakValueDictionary[UUID, _HoldChanges] = WeakValueDictionary()
 
     def handlers(self) -> dict[str, ControlHandler]:
@@ -154,20 +164,12 @@ class DeploymentControls:
                 deployment_instance_id=str(instance),
                 error_type=type(error).__name__,
             )
-        authority = self._authority_for(running.verified)
         operator, reason = wanted["operator"], wanted["reason"]
+        pending = _PendingHold(running.verified.command_fingerprint, operator, reason)
         async with changes.writes:
-            entered, changed = await asyncio.to_thread(
-                enter_on_request,
-                self._store,
-                authority,
-                operator=operator,
-                reason=reason,
-                signed=lambda identity: self._fact(
-                    authority, "reduce_only_entered", identity, operator, reason
-                ),
-            )
-            self._host.enter_reduce_only(str(instance), entered.takeover_id)
+            # Retain no running context or venue credentials between attempts.
+            self._pending[instance] = pending
+            entered, changed = await self._record_hold(running, pending, retry=False)
         _log.warning(
             "runner_reduce_only_entered",
             deployment_instance_id=str(instance),
@@ -182,6 +184,69 @@ class DeploymentControls:
             # Asked to be cancelled, which the venue has yet to do. None: could not be read.
             "orders_that_could_still_add": found,
         }
+
+    async def _record_hold(
+        self, running: RunningDeployment, pending: _PendingHold, *, retry: bool
+    ) -> tuple[ReduceOnly, bool]:
+        authority = self._authority_for(running.verified)
+        entered, changed = await asyncio.to_thread(
+            enter_on_request,
+            self._store,
+            authority,
+            operator=pending.operator,
+            reason=pending.reason,
+            retry_fingerprint=pending.fingerprint if retry else None,
+            signed=lambda identity: self._fact(
+                authority, "reduce_only_entered", identity, pending.operator, pending.reason
+            ),
+        )
+        self._host.enter_reduce_only(str(authority.deployment_instance_id), entered.takeover_id)
+        self._pending.pop(authority.deployment_instance_id, None)
+        return entered, changed
+
+    async def retry_unrecorded(self) -> None:
+        """Retry only the signed record. No venue action or release is replayed."""
+        for instance, pending in tuple(self._pending.items()):
+            changes = self._holds.setdefault(instance, _HoldChanges())
+            if changes.writes.locked() or self._pending.get(instance) is not pending:
+                continue
+            try:
+                async with self._runtime.holding(instance) as held:
+                    if not held or self._host.takeover_in_progress(str(instance)):
+                        continue
+                    async with changes.writes:
+                        if self._pending.get(instance) is not pending:
+                            continue
+                        running = self._runtime.running_deployment(instance)
+                        if (
+                            running is None
+                            or running.verified.command_fingerprint != pending.fingerprint
+                        ):
+                            self._pending.pop(instance)
+                            _log.warning(
+                                "runner_reduce_only_retry_superseded",
+                                deployment_instance_id=str(instance),
+                            )
+                            continue
+                        entered, changed = await self._record_hold(running, pending, retry=True)
+                _log.info(
+                    "runner_reduce_only_record_recovered",
+                    deployment_instance_id=str(instance),
+                    takeover_id=str(entered.takeover_id),
+                    changed=changed,
+                )
+            except ReduceOnlyRefused:
+                if self._pending.get(instance) is pending:
+                    self._pending.pop(instance)
+                _log.warning(
+                    "runner_reduce_only_retry_superseded", deployment_instance_id=str(instance)
+                )
+            except Exception as error:  # noqa: BLE001 - a store fault must not stop the runner
+                _log.error(
+                    "runner_reduce_only_retry_failed",
+                    deployment_instance_id=str(instance),
+                    error_type=type(error).__name__,
+                )
 
     async def release_reduce_only(self, arguments: Mapping[str, Any]) -> Mapping[str, Any]:
         """Let the deployment add to its position again, if nothing about it differs now."""
@@ -200,6 +265,10 @@ class DeploymentControls:
             if running.verified.command.generation != wanted["generation"]:
                 raise ControlRefused("generation_not_current", "another generation is running")
             changes = self._holds.setdefault(instance, _HoldChanges())
+            if instance in self._pending:
+                raise ControlRefused(
+                    "reduce_only_not_recorded", "wait for the reduce-only record before release"
+                )
             reviewed = changes.requests
             changes.check_release(reviewed)
             differences = await self._differences(running)

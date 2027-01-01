@@ -100,10 +100,31 @@ def enter_on_request(
     operator: str,
     reason: str,
     signed: SignedChange,
+    retry_fingerprint: str | None = None,
 ) -> tuple[ReduceOnly, bool]:
     """Enter because a person asks for it; one already in force stands. Second value: changed."""
     instance = authority.deployment_instance_id
     with store._outbox.scoped_connection(instance=instance, write=True) as connection:
+        if retry_fingerprint is not None:
+            # The next command may already be durable while the host still
+            # reports its predecessor. Judge that race inside the same write.
+            matching = connection.execute(
+                "SELECT 1 FROM desired_deployments WHERE deployment_instance_id=? "
+                "AND tenant_id=? AND runner_id=? AND trading_mode=? AND generation=? "
+                "AND command_fingerprint=?",
+                (
+                    str(instance),
+                    authority.tenant_id,
+                    str(authority.runner_id),
+                    authority.trading_mode,
+                    authority.generation,
+                    retry_fingerprint,
+                ),
+            ).fetchone()
+            if matching is None:
+                raise ReduceOnlyRefused(
+                    "command_changed", "the original command is no longer current"
+                )
         entered = current(connection, instance)
         if entered is not None:
             return entered, False
