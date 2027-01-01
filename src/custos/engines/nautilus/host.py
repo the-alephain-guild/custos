@@ -2156,7 +2156,7 @@ class NtTradingNodeHost:
                 ledger=fact_context[1] if fact_context is not None else None,
                 strategy=strategy,
             )
-            self._attach_runtime_bridges(
+            fact_bridge = self._attach_runtime_bridges(
                 deployment_instance_id,
                 strategy,
                 node.cache,
@@ -2216,6 +2216,11 @@ class NtTradingNodeHost:
                     # Held here and not where the takeover is run, so that no other way of
                     # starting this deployment can skip it.
                     self._takeovers.add(deployment_instance_id)
+                    if fact_bridge is not None:
+                        books = await self._state_store.load_takeover_books(
+                            lifecycle_authority.deployment_instance_id
+                        )
+                        fact_bridge.bind_recovered_position(books)
                 # The engine names a position after the strategy, and gives the strategy its
                 # full name only now. Kept before the run, so that a first fill missed while
                 # the runner was down can still be booked under the position it made.

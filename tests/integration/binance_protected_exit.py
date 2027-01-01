@@ -139,12 +139,16 @@ async def verify_flat(host, store, verified, venue):
     batches = [json.loads(raw)["facts"] for raw in await signed_payloads(store, None)]
     (closed,) = [f for facts in batches for f in facts if f["kind"] == "position_closed"]
     print("Signed closed position", closed["realized_pnl"], closed["currency"], flush=True)
+    assert closed["currency"] == "USDT"
+    assert Decimal(closed["realized_pnl"]) == venue.wallet - Decimal("1000")
     executions = [facts for facts in batches if any(f["kind"] == "execution_fill" for f in facts)]
     assert len(executions) == 2
     by_trade = {
         execution["venue_trade_id"]: (execution, fill, fee) for execution, fill, fee in executions
     }
     assert set(by_trade) == {"901", "902"}
+    assert closed["opened_at"] == by_trade["901"][0]["occurred_at"]
+    assert closed["closed_at"] == by_trade["902"][0]["occurred_at"]
     for trade_id, side in (("901", "buy"), ("902", "sell")):
         execution, fill, fee = by_trade[trade_id]
         assert execution["side"] == side and execution["quantity"] == "0.001"

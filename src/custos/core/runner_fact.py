@@ -56,6 +56,7 @@ from custos.core.order_nonexecution import NativeDispatchAcknowledgement, Native
 from custos.core.platform_execution_history import (
     PLATFORM_HISTORY_DDL,
     capture_platform_history,
+    current_position_fills,
     install_platform_history,
     remember_platform_history_grant,
 )
@@ -12390,6 +12391,13 @@ class RunnerFactEmitter:
             direction=direction,
             order_role=order_role,
         )
+
+    def current_position_fills(self, authority: RunnerFactAuthority) -> list[dict[str, str]]:
+        with self._outbox.scoped_connection(instance=str(authority.deployment_instance_id)) as conn:
+            # One read snapshot even if other observations arrive between history pages.
+            if not conn.in_transaction:
+                conn.execute("BEGIN")
+            return current_position_fills(conn, authority)
 
     def recall_orders(self, deployment_instance_id: str) -> dict[str, tuple[str, str]]:
         return self._outbox.recall_orders_sync(deployment_instance_id)

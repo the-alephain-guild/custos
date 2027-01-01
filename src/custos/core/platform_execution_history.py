@@ -199,3 +199,53 @@ def capture_platform_history(
             authorization_epoch=authority.generation,
             process_generation=process_generation,
         )
+
+
+def current_position_fills(
+    connection: sqlite3.Connection, authority: RunnerFactAuthority
+) -> list[dict[str, str]]:
+    """The single-instrument takeover stream since the last signed position close."""
+    from custos.core.execution_history import read_history
+
+    run_id = _run_id(authority)
+    grant = connection.execute(
+        "SELECT document, authority_digest FROM execution_history_platform_grant WHERE run_id=?",
+        (str(run_id),),
+    ).fetchone()
+    if grant is None:
+        raise RuntimeStorageUnavailable("recovered close has no signed history grant")
+    after = connection.execute(
+        """SELECT COALESCE(MAX(h.sequence),0) FROM execution_history_event h
+           JOIN execution_event e ON e.sequence=h.execution_sequence AND e.run_id=h.run_id
+           WHERE h.run_id=? AND e.kind='position_closed'""",
+        (str(run_id),),
+    ).fetchone()[0]
+    fills = []
+    while True:
+        batch = read_history(connection, run_id, after=after, limit=1000)
+        if (
+            batch.run.canonical_json() != grant[0]
+            or batch.run.run_id != run_id
+            or batch.run.origin != "platform_signed"
+            or batch.run.connector != "binance_perpetual"
+            or batch.run.mode != authority.trading_mode
+            or batch.run.platform
+            != PlatformHistoryIdentity(
+                authority.tenant_id,
+                authority.deployment_instance_id,
+                authority.deployment_spec_digest,
+            )
+        ):
+            raise RuntimeAuthorityError("recovered close differs from the signed history run")
+        for event in batch.events:
+            if (
+                event.authorization_digest != grant[1]
+                or event.authorization_epoch != authority.generation
+                or event.kind in {"RunnerFillCorrectionFact.v1", "position_closed"}
+            ):
+                raise RuntimeAuthorityError("recovered close has unresolved execution history")
+            if event.kind == "execution_fill":
+                fills.append(json.loads(event.payload_json))
+            after = event.sequence
+        if after == batch.head:
+            return fills

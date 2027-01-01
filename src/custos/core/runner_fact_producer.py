@@ -28,6 +28,7 @@ from custos.core.opening_observation import (
     RiskSampleUnavailable,
 )
 from custos.core.period_transfer import period_transfer
+from custos.core.recovered_position import recovered_cycle
 from custos.core.runner_command_intake import CrucibleRunnerCommandAuthenticator
 from custos.core.runner_fact import (
     RunnerFactAuthority,
@@ -49,6 +50,7 @@ from custos.core.runner_fact import (
     valuation_checkpoint,
     venue_ledger_snapshot_facts,
 )
+from custos.core.takeover_state import TakeoverBooks
 from custos.core.utc_time import render_utc, render_utc_nanos
 from custos.core.wallet_watch import (
     UnexplainedRow,
@@ -521,6 +523,13 @@ class RunnerFactEventBridge:
         self._order_directions: dict[str, str] = {}
         self._order_roles: dict[str, str] = {}
         self._owned_order_ids: set[str] = set()
+        self._recovered_position: TakeoverBooks | None = None
+        self._recovered_close: tuple[tuple[str, ...], dict[str, Any]] | None = None
+
+    def bind_recovered_position(self, books: TakeoverBooks) -> None:
+        """Only the first close after a non-flat Binance takeover spans two engines."""
+        if books.lots:
+            self._recovered_position = books
 
     @property
     def authority(self) -> RunnerFactAuthority:
@@ -1048,6 +1057,42 @@ class RunnerFactEventBridge:
                 raise RunnerFactContractError(
                     "position PnL currency differs from the deployment settlement currency"
                 )
+            opened_at = _nt_timestamp(data.get("ts_opened"))
+            closed_at = _nt_timestamp(data.get("ts_closed") or data.get("ts_event"))
+            instrument = str(data.get("instrument_id") or "")
+            closing_order = str(data.get("closing_order_id") or "")
+            source = (
+                event_identity,
+                position_identity,
+                instrument,
+                opening_order,
+                closing_order,
+                opened_at,
+                closed_at,
+                pnl,
+                currency,
+            )
+            if self._recovered_close is not None and self._recovered_close[0][0] == event_identity:
+                original, recorded = self._recovered_close
+                if source != original:
+                    raise RunnerFactContractError("replayed position close changed")
+                self._emitter.emit_sync(authority, (recorded,))
+                return
+            if self._recovered_position is not None:
+                # The engine seeds its new position at restart, with a synthetic
+                # opening order and no prior fees. Use the actual signed trades.
+                cycle = recovered_cycle(
+                    self._emitter.current_position_fills(authority),
+                    self._recovered_position,
+                    position=position_identity,
+                    instrument=instrument,
+                    venue=self._deployment.venue,
+                    currency=currency,
+                    closing_order=closing_order,
+                    closed_at=closed_at,
+                )
+                opening_order, opened_at = cycle.opening_order, cycle.opened_at
+                pnl = format(cycle.net, "f")
             fact = position_closed(
                 event_id=_scoped_event_id(authority, "position_closed", event_identity),
                 # A netting slot keeps its engine position id across every reopen, so
@@ -1058,14 +1103,17 @@ class RunnerFactEventBridge:
                     "position_lifecycle",
                     position_identity,
                     opening_order,
-                    _nt_timestamp(data.get("ts_opened")),
+                    opened_at,
                 ),
                 realized_pnl=pnl,
                 currency=currency,
-                opened_at=_nt_timestamp(data.get("ts_opened")),
-                closed_at=_nt_timestamp(data.get("ts_closed") or data.get("ts_event")),
+                opened_at=opened_at,
+                closed_at=closed_at,
             )
             self._emitter.emit_sync(authority, (fact,))
+            if self._recovered_position is not None:
+                self._recovered_close = source, fact
+                self._recovered_position = None
         except Exception as exc:  # the forwarder isolates and records audit failures
             _log.error("runner_fact_position_event_failed", error=str(exc))
             raise
@@ -1084,6 +1132,7 @@ class RunnerFactEventBridge:
                 "event_id",
                 "instrument_id",
                 "opening_order_id",
+                "closing_order_id",
                 "position_id",
                 "realized_pnl",
                 "ts_closed",
