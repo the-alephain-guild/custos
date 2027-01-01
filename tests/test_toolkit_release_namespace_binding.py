@@ -18,13 +18,13 @@ exactly that divergence, so these checks cannot pass by extracting nothing.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/release-toolkit-rc.yml"
-RECEIPT = ROOT / "docs/authority/receipts/custos-toolkit-rc11-authority-v1.json"
 SNAPSHOT = ROOT / "docs/authority/ecosystem-authority.json"
 
 _NAMESPACE = re.compile(r"^[A-Za-z0-9][-A-Za-z0-9]*/[-A-Za-z0-9_.]+$")
@@ -35,7 +35,13 @@ def _workflow_text() -> str:
 
 
 def _receipt() -> dict:
-    return json.loads(RECEIPT.read_text(encoding="utf-8"))
+    release = _snapshot_release()
+    raw = (ROOT / release["receipt_path"]).read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == release["receipt_sha256"]
+    receipt = json.loads(raw)
+    assert receipt["candidate_version"] == release["candidate_version"]
+    assert receipt["source_commit"] == release["source_commit"]
+    return receipt
 
 
 def _publication() -> dict:

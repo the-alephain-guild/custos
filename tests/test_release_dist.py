@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import json
 import subprocess
+import tomllib
 import zipfile
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -138,7 +139,10 @@ def test_the_release_build_pins_fetches_checks_and_records_the_authority(
     """The whole sequence with the build and the registry replaced, nothing else."""
 
     out = tmp_path / "dist"
-    receipt = json.loads(RECEIPT.read_text(encoding="utf-8"))
+    pin = release._load_pin_check()
+    rc = {**pin.authorized_rc(ROOT), "toolkit_matches_rc": True, "differing_files": []}
+    receipt = json.loads((ROOT / rc["receipt_path"]).read_bytes())
+    version = receipt["candidate_version"]
     registered = release.receipt_wheels(receipt)
     calls: list[list[str]] = []
 
@@ -146,12 +150,13 @@ def test_the_release_build_pins_fetches_checks_and_records_the_authority(
         calls.append(args)
         if args[:2] == ["uv", "build"]:
             pyproject = (Path(kwargs["cwd"]) / "pyproject.toml").read_text(encoding="utf-8")
-            pin = "0.1.0rc11" if '"custos-strategy-toolkit==0.1.0rc11"' in pyproject else "0.1.0"
+            project = tomllib.loads(pyproject)["project"]
+            requirements = [*project["dependencies"], *project["optional-dependencies"]["nautilus"]]
             _wheel(
-                out / "custos_runner-0.8.0-py3-none-any.whl",
+                out / f"custos_runner-{project['version']}-py3-none-any.whl",
                 "custos-runner",
-                "0.8.0",
-                [f"custos-strategy-toolkit=={pin}", f"custos-strategy-toolkit-nautilus=={pin}"],
+                project["version"],
+                requirements,
             )
             return subprocess.CompletedProcess(args, 0, "", "")
         if "custos_strategy_publisher.toolkit_fetch" in args:
@@ -163,8 +168,8 @@ def test_the_release_build_pins_fetches_checks_and_records_the_authority(
                     _wheel(
                         out / wheel["filename"],
                         "custos-strategy-toolkit-nautilus",
-                        "0.1.0rc11",
-                        ["custos-strategy-toolkit==0.1.0rc11"],
+                        version,
+                        [f"custos-strategy-toolkit=={version}"],
                     )
                     content = (out / wheel["filename"]).read_bytes()
                 else:
@@ -177,16 +182,19 @@ def test_the_release_build_pins_fetches_checks_and_records_the_authority(
     monkeypatch.setattr(release, "receipt_wheels", lambda _receipt: registered)
     # The toolkit comparison has its own tests; here the checkout is taken to be the
     # rc so this test does not depend on whether the branch is ahead of it.
-    pin = release._load_pin_check()
-    rc = {**pin.authorized_rc(ROOT), "toolkit_matches_rc": True, "differing_files": []}
     monkeypatch.setattr(release, "_load_pin_check", lambda: SimpleNamespace(check=lambda _root: rc))
     monkeypatch.setenv("TOOLKIT_REGISTRY_ACTOR", "test")
     monkeypatch.setenv("TOOLKIT_REGISTRY_TOKEN", "test")
     document = release.build_release_dist(ROOT, out, runner)
 
-    assert document["candidate_version"] == "0.1.0rc11"
+    assert document["candidate_version"] == version
+    assert document["manifest_digest"] == receipt["publication_receipt"]["manifest_digest"]
+    assert document["receipt_path"] == rc["receipt_path"]
+    assert document["source_commit"] == receipt["source_commit"]
     written = json.loads((out / release.AUTHORITY_FILE).read_text(encoding="utf-8"))
     assert written == document
     assert written["wheels"]["nautilus_wheel"]["sha256"] == registered["nautilus_wheel"]["sha256"]
     assert any(call[:2] == ["uv", "build"] for call in calls)
-    assert any("custos_strategy_publisher.toolkit_fetch" in call for call in calls)
+    (fetch,) = [call for call in calls if "custos_strategy_publisher.toolkit_fetch" in call]
+    assert fetch[fetch.index("--toolkit-version") + 1] == version
+    assert fetch[fetch.index("--authority-commit") + 1] == document["authority_commit"]
