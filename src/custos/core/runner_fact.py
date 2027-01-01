@@ -2801,16 +2801,23 @@ def venue_ledger_snapshot_facts(
     normalized_positions.sort(
         key=lambda row: (str(row["instrument"]), str(row["side"]), str(row["venue_position_id"]))
     )
+    # Fills and fees use chronological keys in the consumer. The wire text
+    # alone sorts .001Z before Z within the same second. Cash flows have a
+    # separate wire-text ordering contract and keep it below.
     normalized_fills.sort(
         key=lambda row: (
-            str(row["occurred_at"]),
+            utc_timestamp_key(str(row["occurred_at"])),
             str(row["instrument"]),
             str(row["venue_trade_id"]),
             str(row["venue_order_id"]),
         )
     )
     normalized_fees.sort(
-        key=lambda row: (str(row["occurred_at"]), str(row["kind"]), str(row["fee_id"]))
+        key=lambda row: (
+            utc_timestamp_key(str(row["occurred_at"])),
+            str(row["kind"]),
+            str(row["fee_id"]),
+        )
     )
     normalized_cash_flows.sort(key=lambda row: (str(row["occurred_at"]), str(row["cash_flow_id"])))
     balance_keys = [balance_key(row) for row in normalized_balances]
