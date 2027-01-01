@@ -492,7 +492,10 @@ def test_machine_control_signs_a_new_nonce_for_identical_durable_notifications(
     from io import BytesIO
     from unittest.mock import Mock
 
-    from custos.core.machine_credential_vault import MachineCredentialHttpClient
+    from custos.core.machine_credential_vault import (
+        MachineCredentialHttpClient,
+        MachineCredentialTransportError,
+    )
     from custos.core.order_probe_control import MachineProbeControl
 
     execution, env = context
@@ -532,8 +535,9 @@ def test_machine_control_signs_a_new_nonce_for_identical_durable_notifications(
 
     monkeypatch.setattr("urllib.request.build_opener", lambda *_: Mock(open=respond))
     env.lost = "start"
-    with pytest.raises(TimeoutError):
+    with pytest.raises(MachineCredentialTransportError) as lost_start:
         execution.dispatch_once(APPROVAL, control, env)
+    assert isinstance(lost_start.value.__cause__, TimeoutError)
     with pytest.raises(ProbeRefused):
         control.started(b"{}")
     env.lost = None
@@ -548,8 +552,9 @@ def test_machine_control_signs_a_new_nonce_for_identical_durable_notifications(
     with pytest.raises(ProbeRefused):
         control.close(b"{}")
     env.lost = "close"
-    with pytest.raises(TimeoutError):
+    with pytest.raises(MachineCredentialTransportError) as lost_close:
         execution.deliver(control, PASSED)
+    assert isinstance(lost_close.value.__cause__, TimeoutError)
     env.lost = None
     restarted = replace(execution)
     assert restarted.deliver(MachineProbeControl(restarted)) == "handed_off"
