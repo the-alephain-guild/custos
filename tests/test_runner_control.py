@@ -421,3 +421,38 @@ def test_the_command_line_says_whether_anything_changed(
     argv = ["plan-restart", "--cause", "host_maintenance", *WHO]
     assert run(argv, tmp_path) == status
     assert words in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("working", [None, 0, 2])
+def test_enter_reports_orders_separately_from_the_hold(tmp_path, monkeypatch, capsys, working):
+    result = {"changed": True, "takeover_id": str(uuid4()), "orders_that_could_still_add": working}
+    monkeypatch.setattr(control, "control_address", lambda path: path.name)
+    monkeypatch.setattr(control, "send_command", lambda *_: result)
+    assert run(["enter-reduce-only", *TARGET[:2], *WHO], tmp_path) == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out) == result
+    if working == 0:
+        assert output.err == ""
+    else:
+        assert "check open orders at the venue" in output.err
+
+
+def test_show_warns_only_when_the_local_hold_has_no_record(tmp_path, monkeypatch, capsys):
+    item = {
+        "deployment_instance_id": str(INSTANCE),
+        "reduce_only": None,
+        "new_exposure_refused_by": ["breaker_frozen"],
+    }
+    result = {"deployments": [item]}
+    monkeypatch.setattr(control, "control_address", lambda path: path.name)
+    monkeypatch.setattr(control, "send_command", lambda *_: result)
+    assert run(["show"], tmp_path) == 0
+    assert capsys.readouterr().err == ""
+    item["new_exposure_refused_by"].append("reduce_only")
+    assert run(["show"], tmp_path) == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out) == result
+    assert "before restarting" in output.err
+    item["reduce_only"] = {"cause": "operator", "takeover_id": str(uuid4())}
+    assert run(["show"], tmp_path) == 0
+    assert capsys.readouterr().err == ""

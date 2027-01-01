@@ -95,6 +95,34 @@ def _add_common(parser: argparse.ArgumentParser, name: str, fields: tuple[str, .
     )
 
 
+def _warn_on_incomplete_hold(command: str, result: dict[str, object]) -> None:
+    if command == "enter_reduce_only" and result.get("orders_that_could_still_add") != 0:
+        print(
+            "Reduce-only is active. Please check open orders at the venue because cancellation is unconfirmed.",
+            file=sys.stderr,
+        )
+    if command != "show":
+        return
+    deployments = result.get("deployments")
+    if not isinstance(deployments, list):
+        return
+    for row in deployments:
+        if not isinstance(row, dict):
+            continue
+        reasons = row.get("new_exposure_refused_by")
+        if (
+            isinstance(reasons, list)
+            and "reduce_only" in reasons
+            and row.get("reduce_only") is None
+        ):
+            print(
+                "A local reduce-only hold has no confirmed record. Check storage and signing, "
+                "then confirm the hold with control show before restarting.",
+                file=sys.stderr,
+            )
+            return
+
+
 def _send(args: argparse.Namespace) -> int:
     arguments = {}
     for field in args.fields:
@@ -111,5 +139,6 @@ def _send(args: argparse.Namespace) -> int:
     except ControlOutcomeUnknown as exc:
         print(f"{exc}; it may have taken effect, so look at `control show` first", file=sys.stderr)
         return 2
+    _warn_on_incomplete_hold(args.command, result)
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0

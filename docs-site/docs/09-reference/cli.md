@@ -94,6 +94,16 @@ Success prints one JSON line containing `tenant_id`, `runner_id`, `capability_ve
 | `control reset-drawdown-peak` | Allows new entries again after the strategy's maximum drawdown stopped them. The account's present value becomes the new peak, so the whole drawdown may be lost once more |
 | `control plan-restart` | Announces a restart for maintenance, so that it uses up none of the restarts a deployment may make. It stops nothing |
 
+A successful `enter-reduce-only` blocks new exposure immediately. Check the venue for
+outstanding orders when the command warns that cancellation is unconfirmed. An
+order can fill before cancellation. Keep protective stops in place.
+
+If `control show` lists `reduce_only` in `new_exposure_refused_by` but the
+`reduce_only` record is null, the process is blocking new exposure without a
+confirmed durable record. Check storage and signing. Once they work, request
+reduce-only again and verify the record before restarting. A new hold during
+an account check interrupts the pending release. Review the current state again.
+
 Before `release-reduce-only`, look at the venue: the position's stop has to be there. Once released, the strategy may add to the position.
 
 `release-reduce-only` and `reset-drawdown-peak` name the generation and the event they answer to, as `control show` gives them. A command prepared for an earlier event is refused. Every change is recorded with `--operator` and `--reason` and reported in a signed fact. `--operator` is attribution, not authentication: whoever can run a command in the container can use it.

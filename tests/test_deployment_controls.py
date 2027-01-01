@@ -746,3 +746,66 @@ async def test_a_command_that_does_not_end_does_not_keep_the_daemon_from_stoppin
 
     monkeypatch.setattr(_daemon, "_CONTROL_CLOSE_SECS", 0.01)
     await asyncio.wait_for(_daemon._close_local_control(SimpleNamespace(close=close)), 1)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux abstract sockets")
+async def test_control_cli_recovers_an_unrecorded_hold_over_the_local_socket(
+    desk: Desk, monkeypatch
+) -> None:
+    # Invoke the arx-runner console entry point from a fresh process.
+    async def cli(*argv: str) -> tuple[int, str, str]:
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-B",
+            "-c",
+            "from custos.cli.subcommands import main; raise SystemExit(main())",
+            "control",
+            *argv,
+            "--runner-fact-outbox",
+            str(desk.live.database),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(process.communicate(), 30)
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+        assert process.returncode is not None
+        return process.returncode, stdout.decode(), stderr.decode()
+
+    def disk_full(*_args: Any, **_kwargs: Any) -> None:
+        raise sqlite3.OperationalError("disk full")
+
+    server = RunnerControlServer(control_address(desk.live.database), desk.controls.handlers())
+    await server.start()
+    target = (
+        "--deployment-instance-id",
+        str(desk.instance),
+        "--operator",
+        "ops",
+        "--reason",
+        "hold",
+    )
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(desk.live.store._outbox, "_enqueue_in_transaction", disk_full)
+            code, _, err = await cli("enter-reduce-only", *target)
+            assert code == 2 and "control show" in err
+        code, out, err = await cli("show")
+        assert code == 0
+        [row] = json.loads(out)["deployments"]
+        assert "reduce_only" in row["new_exposure_refused_by"] and row["reduce_only"] is None
+        assert "before restarting" in err
+        assert not desk.signed()
+        code, out, err = await cli("enter-reduce-only", *target)
+        assert code == 0 and "check open orders at the venue" in err
+        identity = json.loads(out)["takeover_id"]
+        code, out, err = await cli("show")
+        assert code == 0 and "before restarting" not in err
+        assert json.loads(out)["deployments"][0]["reduce_only"]["takeover_id"] == identity
+        assert UUID(identity) == desk.node.identity == desk.in_force()
+        assert [fact["message"] for fact in desk.signed()] == ["reduce_only_entered"]
+    finally:
+        await server.close()

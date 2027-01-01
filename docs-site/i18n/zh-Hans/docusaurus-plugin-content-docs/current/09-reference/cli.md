@@ -86,6 +86,10 @@ sidebar_position: 1
 | `control reset-drawdown-peak` | 策略因最大回撤停止开新仓之后，重新允许开仓。账户的当前价值成为新的峰值，所以可能再亏掉一整段回撤 |
 | `control plan-restart` | 预告一次维护重启，使它不占用部署可重启的次数。它不会停止任何东西 |
 
+进入只减仓后，系统立即阻止加仓。如果命令提示尚未确认撤单，请在交易所核对挂单和持仓。撤单完成前仍可能成交，请保留保护性止损单。
+
+若 `control show` 的 `new_exposure_refused_by` 中出现 `reduce_only`，但 `reduce_only` 的值为 null，当前进程已阻止加仓，持久化记录仍未确认。请先检查存储和签名，恢复后再次请求只减仓，确认记录后再重启。解除限制时如果又有人请求只减仓，尚在核对账户的解除操作会中止。请重新核对状态。
+
 执行 `release-reduce-only` 之前，先到交易所确认仓位的止损还在。放开之后，策略就可以加仓。
 
 `release-reduce-only` 和 `reset-drawdown-peak` 要写明代次和所针对的事件，取值以 `control show` 给出的为准。为更早事件准备的命令会被拒绝。每次改变都会连同 `--operator` 和 `--reason` 一起记录，并以签名事实上报。`--operator` 只是署名，不是身份验证：能在容器里执行命令的人都能使用它。
