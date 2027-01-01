@@ -42,6 +42,7 @@ class CrucibleNatsClient:
     _jsm: Any = field(default=None, init=False, repr=False)
     _consumer_made_at: datetime | None = field(default=None, init=False, repr=False)
     consumer_replaced_at: datetime | None = field(default=None, init=False)
+    startup_backlog: ControlBacklog | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
         self.machine_credential.assert_active()
@@ -94,6 +95,12 @@ class CrucibleNatsClient:
         config = info.config
         _assert_existing_consumer(config, expected)
         self._notice_another_consumer(info.created)
+        # A reconnect cannot replace the backlog observed at process startup.
+        if self.startup_backlog is None:
+            counts = (info.num_pending, info.num_ack_pending)
+            if any(type(count) is not int or count < 0 for count in counts):
+                raise RunnerNatsTransportError("missing initial control backlog")
+            self.startup_backlog = ControlBacklog(sum(counts), info.created)
         return await self._js.subscribe_bind(
             stream=stream,
             config=config,

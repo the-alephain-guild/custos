@@ -190,3 +190,111 @@ async def test_the_monitor_stops_without_waiting_for_another_command(tmp_path):
         stop.set()
         await asyncio.wait_for(task, 1)
     assert scene.messages() == [LOST]
+
+
+@pytest.mark.asyncio
+async def test_a_duplicate_across_the_first_poll_cannot_pay_for_a_queued_stop(tmp_path):
+    scene = Scene(tmp_path)
+    client = scene.clients["live"]
+    started = datetime.now(UTC)
+    client.startup_backlog = ControlBacklog(2, started)
+    hearing = scene.hearing["live"] = control._Hearing()
+    asks = 0
+
+    async def fresh():
+        nonlocal asks
+        asks += 1
+        return ControlBacklog(3, started)
+
+    client.control_backlog = fresh
+    waiting = asyncio.create_task(scene.consumer.wait_for_startup(client))
+    try:
+        hearing.dealt_with(19)
+        hearing.left_at(control._Moment(), ControlBacklog(1, started))
+        hearing.dealt_with(19)
+        await asyncio.sleep(0)
+        assert not waiting.done()
+        assert asks == 0
+        hearing.dealt_with(21)
+        assert await asyncio.wait_for(waiting, timeout=1)
+        assert asks == 1
+    finally:
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_recovery_cannot_borrow_progress_or_a_replacement_subscription(tmp_path):
+    scene = Scene(tmp_path)
+    client = scene.clients["live"]
+    started = datetime.now(UTC)
+    client.startup_backlog = ControlBacklog(1, started)
+    hearing = scene.hearing["live"] = control._Hearing()
+    other = scene.hearing["testnet"] = control._Hearing()
+
+    async def another():
+        return ControlBacklog(0, started + timedelta(minutes=1))
+
+    client.control_backlog = another
+    waiting = asyncio.create_task(scene.consumer.wait_for_startup(client))
+    other.dealt_with(10)
+    await asyncio.sleep(0)
+    assert not waiting.done()
+    hearing.dealt_with(11)
+    assert not await asyncio.wait_for(waiting, timeout=1)
+    client.startup_backlog = ControlBacklog(0, started)
+    client.consumer_replaced_at = started + timedelta(minutes=1)
+    assert not await scene.consumer.wait_for_startup(client)
+
+
+@pytest.mark.asyncio
+async def test_no_pending_commands_allow_recovery_without_a_second_query(tmp_path):
+    scene = Scene(tmp_path)
+    client = scene.clients["live"]
+    assert not await scene.consumer.wait_for_startup(client)
+    client.startup_backlog = ControlBacklog(0, datetime.now(UTC))
+    assert await scene.consumer.wait_for_startup(client)
+
+
+@pytest.mark.asyncio
+async def test_a_shrinking_backlog_cannot_replace_an_unheard_stop(tmp_path):
+    scene = Scene(tmp_path)
+    client = scene.clients["live"]
+    started = datetime.now(UTC)
+    client.startup_backlog = ControlBacklog(2, started)
+    hearing = scene.hearing["live"] = control._Hearing()
+
+    async def fresh():
+        return ControlBacklog(0, started)
+
+    client.control_backlog = fresh
+    waiting = asyncio.create_task(scene.consumer.wait_for_startup(client))
+    await asyncio.sleep(0)
+    hearing.left_at(control._Moment(), ControlBacklog(1, started))
+    # Two later deliveries cannot pay for the command that disappeared.
+    hearing.dealt_with(50)
+    hearing.dealt_with(51)
+    assert not await asyncio.wait_for(waiting, timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_startup_rechecks_the_same_consumer_after_a_transient_read_error(tmp_path):
+    scene = Scene(tmp_path)
+    scene.consumer._ask_secs = 0.01
+    client = scene.clients["live"]
+    started = datetime.now(UTC)
+    client.startup_backlog = ControlBacklog(1, started)
+    hearing = scene.hearing["live"] = control._Hearing()
+    attempts = 0
+
+    async def read():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise TimeoutError
+        return ControlBacklog(0, started)
+
+    client.control_backlog = read
+    hearing.dealt_with(9)
+    assert await asyncio.wait_for(scene.consumer.wait_for_startup(client), timeout=1)
+    assert attempts == 2

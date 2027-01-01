@@ -135,15 +135,27 @@ class _Hearing:
     open: deque[tuple[int, _Moment]] = field(default_factory=deque)
     consumer_made_at: datetime | None = None
     caught_up: bool = False
+    progress: asyncio.Event = field(default_factory=asyncio.Event)
+    # A drop below the startup count proves a message went away without a
+    # settlement here. Later traffic cannot repair that loss of evidence.
+    lowest_total: int | None = None
 
     def left_at(self, moment: _Moment, backlog: ControlBacklog) -> None:
         if backlog.consumer_made_at != self.consumer_made_at:
             # Another one begins from the start, and another stream has numbers of its own. What
             # it brings again does not stand for what the one before had left.
-            self.consumer_made_at, self.last = backlog.consumer_made_at, 0
+            # The first poll can follow a delivery. Keep its sequence so
+            # redelivery cannot stand in for another command in the queue.
+            if self.consumer_made_at is not None:
+                self.last = 0
+            self.consumer_made_at = backlog.consumer_made_at
             self.open.clear()
             self.caught_up = False
+            self.progress.set()
         count = self.done + backlog.messages
+        if self.lowest_total is None or count < self.lowest_total:
+            self.lowest_total = count
+            self.progress.set()
         # A later moment that is caught up with no later says more. Messages can also go from
         # the stream without the runner, and are not waited for.
         while self.open and self.open[-1][0] >= count:
@@ -159,6 +171,7 @@ class _Hearing:
         self.last = stream_sequence
         self.done += 1
         self._catch_up()
+        self.progress.set()
 
     def _catch_up(self) -> None:
         while self.open and self.open[0][0] <= self.done:
@@ -201,6 +214,42 @@ class RunnerControlConsumerV1:
     def bound(self) -> bool:
         """Whether every mode has its subscription, by what was last known."""
         return bool(self._hearing) and all(each.bound for each in self._hearing.values())
+
+    async def wait_for_startup(self, client: CrucibleNatsClient) -> bool:
+        """Wait for the commands already at the broker before resuming a stored run.
+
+        With one outstanding delivery, distinct settled messages consume the
+        initial backlog in order. A newer consumer cannot attest to the old one.
+        Never wait for this in the command handler itself.
+        """
+        initial = client.startup_backlog
+        if initial is None or client.consumer_replaced_at is not None:
+            return False
+        if not initial.messages:
+            return True
+        hearing = self._hearing[client.trading_mode]
+        while True:
+            if client.consumer_replaced_at is not None or (
+                hearing.lowest_total is not None and hearing.lowest_total < initial.messages
+            ):
+                return False
+            if hearing.done >= initial.messages:
+                try:
+                    seen = await client.control_backlog()
+                except Exception as exc:  # noqa: BLE001 - wait for the consumer to rebind
+                    log.warning(
+                        "startup_backlog_unconfirmed",
+                        trading_mode=client.trading_mode,
+                        error_type=type(exc).__name__,
+                    )
+                    await asyncio.sleep(self._ask_secs)
+                    continue
+                return (
+                    client.consumer_replaced_at is None
+                    and seen.consumer_made_at == initial.consumer_made_at
+                )
+            hearing.progress.clear()
+            await hearing.progress.wait()
 
     def channel_status(self, mode: str) -> CommandChannelStatus:
         """Only progress observed on this mode can end its interruption."""
@@ -337,6 +386,7 @@ class RunnerControlConsumerV1:
                 )
             else:
                 hearing.bound = True
+                hearing.progress.set()
                 log.info("runner_control_bound_again", trading_mode=client.trading_mode)
                 return made
             with contextlib.suppress(TimeoutError):

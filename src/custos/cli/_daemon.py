@@ -21,7 +21,7 @@ import os
 import signal
 import sys
 import time
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
@@ -894,8 +894,16 @@ async def _start_command_intake(
         )
         for mode, subscription in subscriptions.items()
     ]
+
+    async def before_running(mode: str) -> bool:
+        if mode not in subscriptions or stop.is_set():
+            return False
+        confirmed = await control_consumer.wait_for_startup(clients[mode])
+        return confirmed and not stop.is_set()
+
     try:
         await _recover_durable_commands(
+            before_running=before_running,
             state_store=state_store,
             command_runtime=command_runtime,
             capability=capability,
@@ -917,6 +925,7 @@ async def _recover_durable_commands(
     command_runtime,
     capability,
     held: Mapping[str, str] | None = None,
+    before_running: Callable[[str], Awaitable[bool]] | None = None,
 ) -> None:
     """Schedule the recovery of every recoverable desired command.
 
@@ -1000,7 +1009,11 @@ async def _recover_durable_commands(
     # Recovery waits for the engine and therefore for the venue; it runs in the
     # background so the runner is ready, reporting and taking commands meanwhile,
     # and one deployment that cannot recover leaves the rest alone.
-    command_runtime.schedule_recoveries([verified for _recorded, verified in recoverable])
+    ordered = [verified for _recorded, verified in recoverable]
+    if before_running is not None and any(v.command.lifecycle_state == "running" for v in ordered):
+        command_runtime.schedule_recoveries(ordered, before_running=before_running)
+    else:
+        command_runtime.schedule_recoveries(ordered)
 
 
 def _build_policy_renewal_notifier(

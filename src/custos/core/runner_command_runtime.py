@@ -423,6 +423,7 @@ class RunnerCommandRuntimeCoordinator:
         verified: VerifiedRunnerCommand,
         *,
         after: asyncio.Task[None] | None = None,
+        before_running: Callable[[str], Awaitable[bool]] | None = None,
     ) -> asyncio.Task[None]:
         """Recover one durable command in the background.
 
@@ -438,14 +439,19 @@ class RunnerCommandRuntimeCoordinator:
         if existing is not None and not existing.done():
             existing.cancel()
         task = asyncio.create_task(
-            self._recover_in_background(verified, after=after),
+            self._recover_in_background(verified, after=after, before_running=before_running),
             name=f"runner-recovery-{instance}",
         )
         self._recoveries[instance] = task
         task.add_done_callback(lambda done: self._forget_recovery(instance, done))
         return task
 
-    def schedule_recoveries(self, verified_commands: Sequence[VerifiedRunnerCommand]) -> None:
+    def schedule_recoveries(
+        self,
+        verified_commands: Sequence[VerifiedRunnerCommand],
+        *,
+        before_running: Callable[[str], Awaitable[bool]] | None = None,
+    ) -> None:
         """Recover durable commands, using a single queue for engine slot holders.
 
         An engine that runs one node per process can recover only one instance;
@@ -469,9 +475,11 @@ class RunnerCommandRuntimeCoordinator:
                 )
             takes_slot = command.lifecycle_state == "running" or papertrade_stop
             if self._node_capacity is None or not takes_slot:
-                self.schedule_recovery(verified)
+                self.schedule_recovery(verified, before_running=before_running)
                 continue
-            previous = self.schedule_recovery(verified, after=previous)
+            previous = self.schedule_recovery(
+                verified, after=previous, before_running=before_running
+            )
 
     def recovery_in_progress(self, instance: object) -> bool:
         task = self._recoveries.get(instance)
@@ -508,12 +516,24 @@ class RunnerCommandRuntimeCoordinator:
         verified: VerifiedRunnerCommand,
         *,
         after: asyncio.Task[None] | None = None,
+        before_running: Callable[[str], Awaitable[bool]] | None = None,
     ) -> None:
         if after is not None:
             # ``wait`` rather than ``gather``: cancelling this recovery must not
             # cancel the one it is waiting for.
             await asyncio.wait({after})
         instance = verified.command.deployment_instance_id
+        # A queued stop must be able to cancel this task without waiting on
+        # the lifecycle lock. Locally pending stops need no permission to run.
+        if before_running is not None and verified.command.lifecycle_state == "running":
+            if not await before_running(verified.command.trading_mode):
+                _slog.error(
+                    "durable_command_recovery_skipped",
+                    deployment_instance_id=str(instance),
+                    generation=verified.command.generation,
+                    reason="startup_control_history_unavailable",
+                )
+                return
         attempt = 1
         while True:
             async with self._lifecycle_lock(instance):

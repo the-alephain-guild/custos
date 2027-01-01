@@ -74,7 +74,12 @@ def _broker(directory: Path) -> Iterator[str]:
         "127.0.0.1::4222",
         "-v",
         f"{config}:/etc/signed-commands.conf:ro",
-        "nats:2.10-alpine",
+        # Exercise the production broker version locally without pulling images.
+        (
+            "nats:2.15.4-alpine@sha256:fa092d225d8f01cf6a2e8dd0cb51f2dc9457a4cabc47996c18eb1c0bd79aa523"
+            if os.environ.get("CUSTOS_TEST_SIGNED_COMMANDS_NATS_215") == "1"
+            else "nats:2.10-alpine"
+        ),
         "-c",
         "/etc/signed-commands.conf",
     )
@@ -513,10 +518,10 @@ def test_a_stream_made_anew_under_a_stop_that_is_carried_out(
                 at_it, goes_on, dies = asyncio.Event(), asyncio.Event(), asyncio.Event()
                 engine_stop, acknowledge = lane.engine.stop, JetStreamCommandDelivery.ack
 
-                async def slow(instance: str, *, cause: Any = None) -> None:
+                async def slow(instance: str) -> None:
                     at_it.set()
                     await goes_on.wait()
-                    await engine_stop(instance, cause=cause)
+                    await engine_stop(instance)
 
                 async def killed_first(_delivery: Any) -> None:
                     dies.set()
@@ -616,5 +621,101 @@ def test_a_missing_command_channel_reports_over_the_surviving_fact_path(tmp_path
             assert reports[0]["correlation_id"] == reports[-1]["correlation_id"]
             await runner.publishes(lane.command(2, "stopped"))
             await runner.stops_within(10)
+
+    _plays(tmp_path, scenario)
+
+
+@pytest.mark.parametrize("queued_stop", [True, False])
+def test_restart_hears_the_initial_backlog_before_recovering_running(
+    tmp_path: Path, queued_stop: bool
+) -> None:
+    """The broker already accepted the stop before the new process subscribes."""
+
+    async def scenario(url: str) -> None:
+        plane = await nats.connect(url, user="control-plane", password="control-plane")
+        tasks = []
+        stop = asyncio.Event()
+        release = asyncio.Event()
+        try:
+            async with _Wire(url) as wire:
+                old = _Runner(tmp_path, plane.jetstream(), wire, ask_secs=0.2)
+                await old.makes_the_stream()
+                await old.makes_the_consumer(ack_wait=3)
+                await old.publishes(old.lane.next_policy(), old.lane.command(1))
+
+                from tests.test_runner_command_runtime_failure_modes import _InstanceCapability
+                from tests.test_runner_fact_store import _verified_command
+
+                _, _, verified = _verified_command()
+                cap = _InstanceCapability(
+                    {
+                        verified.command.deployment_instance_id: verified.command.deployment_spec_digest
+                    }
+                )
+
+                async def begin(runner: _Runner):
+                    await runner.client.connect()
+                    return await _start_command_intake(
+                        state_store=runner.lane.store,
+                        command_runtime=runner.lane.runtime,
+                        capability=cap,
+                        control_consumer=runner.lane.control,
+                        clients={"sandbox": runner.client},
+                        enabled_modes=("sandbox",),
+                        stop=stop,
+                    )
+
+                tasks = await begin(old)
+                await until(lambda: old.lane.engine.running, timeout=10)
+                await old.everything_dealt_with()
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                await old.client._nc.close()
+                await old.lane.close()
+                runner = _Runner(tmp_path, old.js, wire, ask_secs=0.2, after=old.lane)
+                lane = runner.lane
+                # A policy ahead of the stop must not release the stale start.
+                await runner.publishes(lane.next_policy())
+                if queued_stop:
+                    await runner.publishes(lane.command(2, "stopped"))
+                arrival = asyncio.Event()
+                process = lane.control._process
+
+                async def delayed(client, delivery):
+                    if not queued_stop or delivery.subject == lane.command(2, "stopped")[0]:
+                        arrival.set()
+                        await release.wait()
+                    await process(client, delivery)
+
+                lane.control._process = delayed
+                tasks = await begin(runner)
+                await asyncio.wait_for(arrival.wait(), timeout=5)
+                await asyncio.sleep(0.3)
+                before = lane.deployed
+                release.set()
+                await runner.everything_dealt_with()
+                await asyncio.wait_for(lane.runtime.recoveries_settled(), timeout=5)
+                if queued_stop:
+                    assert lane.facts().count((2, "stopped", "applied")) == 1
+                    assert not lane.engine.running
+                    assert lane.deployed == 0, lane.engine.events
+                    await runner.publishes(lane.command(1))
+                    await runner.everything_dealt_with()
+                    assert lane.deployed == 0
+                else:
+                    await until(lambda: lane.engine.running)
+                    assert lane.deployed == 1
+                assert before == 0, "recovered before consuming the initial queue"
+                stop.set()
+                await asyncio.wait_for(asyncio.gather(*tasks), timeout=5)
+                await lane.close()
+                await runner.client.close()
+        finally:
+            release.set()
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await plane.close()
 
     _plays(tmp_path, scenario)
