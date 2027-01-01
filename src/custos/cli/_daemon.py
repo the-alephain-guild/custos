@@ -19,13 +19,15 @@ import hashlib
 import logging
 import os
 import signal
+import sys
 import time
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from typing import Any, Final, Protocol
-from uuid import UUID
+from typing import TYPE_CHECKING, Any, Final, Protocol
+from uuid import UUID, uuid4
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
@@ -55,10 +57,12 @@ from custos.contracts.crucible_runner_safety_policy import (
     CrucibleRunnerSafetyPolicyAuthenticator,
 )
 from custos.core.credential_resolver import VaultRunnerCredentialResolverV1
+from custos.core.deployment_controls import DeploymentControls
 from custos.core.engine_lifecycle import (
-    EngineLifecycleConfig,
     EngineLifecycleSupervisor,
+    PositionTakeover,
     VenueCredentialRestrictionsCheck,
+    takes_a_position_over,
 )
 from custos.core.engine_protocol import (
     EngineDependencyUnavailable,
@@ -69,6 +73,7 @@ from custos.core.engine_protocol import (
 from custos.core.engine_safety import EngineSafetySupervisor
 from custos.core.execution_reservation_store import PlatformOpeningGate, PlatformReservationStore
 from custos.core.fallback_breaker import FallbackBreaker
+from custos.core.live_admission import LiveAdmission
 from custos.core.log import get_logger
 from custos.core.machine_credential_vault import (
     MachineCredentialError,
@@ -97,7 +102,15 @@ from custos.core.runner_command_intake import (
     CrucibleRunnerCommandAuthenticator,
     VerifiedRunnerCommand,
 )
-from custos.core.runner_command_runtime import RunnerCommandRuntimeCoordinator
+from custos.core.runner_command_runtime import (
+    RunnerCommandRuntimeCoordinator,
+    RunningDeployment,
+)
+from custos.core.runner_control import (
+    ControlUnavailable,
+    RunnerControlServer,
+    control_address,
+)
 from custos.core.runner_control_consumer import RunnerControlConsumerV1
 from custos.core.runner_fact import (
     OPENING_RELEASE_FACT_KIND,
@@ -117,17 +130,28 @@ from custos.core.runner_fact import (
 from custos.core.runner_fact_producer import (
     RunnerFactHost,
     RunnerFactProductionLoop,
+    continue_taken_over_release,
     observe_pending_opening_release,
 )
+from custos.core.runner_fill_cap_report import RunnerFillCapReporter
 from custos.core.runner_material_authority import RunnerMaterialAuthorityClient
 from custos.core.runner_safety_policy import (
     DurableRunnerSafetyPolicyResolver,
     RunnerSafetyPolicyResolver,
     RunnerSafetyPolicyUnavailableError,
+    log_runner_policy_decision,
 )
 from custos.core.runner_safety_policy_authority import RunnerSafetyPolicyAuthorityClient
+from custos.core.runner_safety_policy_report import RunnerSafetyPolicyReporter
 from custos.core.runner_toml import RunnerToml
-from custos.core.runtime_identity import observe_runtime_identity, require_declared_runtime
+from custos.core.runtime_admission import Admission, AdmissionInputs, evaluate
+from custos.core.runtime_identity import (
+    NOT_ADMITTED,
+    RuntimeIdentityError,
+    observe_runtime_identity,
+    require_declared_runtime,
+)
+from custos.core.runtime_log_fact import RunnerRuntimeLogEmitter, RuntimeLogRedactor
 from custos.core.venue_proxy import (
     VenueProxy,
     VenueProxyError,
@@ -135,6 +159,9 @@ from custos.core.venue_proxy import (
     venue_proxy_from_environment,
 )
 from custos.engines.nautilus.runtime_loader import NautilusRuntimeEntryPointLoaderV1
+
+if TYPE_CHECKING:
+    from custos.engines.nautilus.binance_account_uid import BinanceAccountUids
 
 log = logging.getLogger("custos")
 # New code logs through structlog: this module's stdlib logger is configured with
@@ -274,11 +301,72 @@ def _runner_fact_authority(
     )
 
 
+def _bind_live_admission(
+    args: argparse.Namespace,
+    admission: Admission,
+    capability: RunnerCapabilityReceipt,
+    observed_runtime: Mapping[str, Any],
+) -> LiveAdmission:
+    """Check the declared runtime, and hold an admission against it.
+
+    A capability of another runtime ends the start, in every mode. One that declares the
+    running runtime but not the admitted image only keeps live closed.
+    """
+    decision = admission.decision
+    try:
+        require_declared_runtime(
+            capability.capability_manifest,
+            observed_runtime,
+            admission=decision if decision.accepted else None,
+        )
+    except RuntimeIdentityError as error:
+        if error.code not in NOT_ADMITTED:
+            raise
+        decision = decision.refuse(error.code)
+        print(decision.line("binding"), file=sys.stderr, flush=True)
+    if decision.outcome != "absent":
+        event = f"runtime_admission_{decision.outcome}"
+        level = "info" if decision.accepted else "error"
+        getattr(_slog, level)(
+            event, reason_code=decision.reason_code, reason_class=decision.reason_class
+        )
+    return LiveAdmission(
+        replace(admission, decision=decision),
+        state_root=getattr(args, "production_state_root", None),
+        capability=args.runner_capability,
+    )
+
+
+def _sign_admission_event(
+    logs: RunnerRuntimeLogEmitter,
+    authority_for: Callable[[Any], RunnerFactAuthority],
+    live_commands: Callable[[], Sequence[Any]],
+    level: str,
+    event: str,
+    fields: Mapping[str, Any],
+    verified: Any,
+) -> bool:
+    """Sign one admission event for its deployment, or for every live one that runs."""
+
+    commands = live_commands() if verified is None else (verified,)
+    for row in commands:
+        logs.emit_sync(
+            authority_for(row),
+            level={"info": "INFO", "warning": "WARN", "error": "ERROR"}[level],
+            component="custos.live_admission",
+            message=event,
+            structured_fields=dict(fields),
+            correlation_id=uuid4(),
+        )
+    return bool(commands)
+
+
 async def _watch_machine_authority(
     stop: asyncio.Event,
     *,
     backend_url: str,
     machine_credential: object,
+    require_live: bool = False,
     local_check_secs: float = 1.0,
     remote_check_secs: float = 30.0,
 ) -> None:
@@ -299,7 +387,10 @@ async def _watch_machine_authority(
         if elapsed >= remote_check_secs:
             elapsed = 0.0
             try:
-                await asyncio.to_thread(authority.verify_active)
+                if require_live:
+                    await asyncio.to_thread(authority.verify_active, require_live=True)
+                else:
+                    await asyncio.to_thread(authority.verify_active)
             except MachineCredentialTransportError as exc:
                 log.warning(
                     "machine_authority_check_unavailable",
@@ -404,6 +495,7 @@ def _build_host(
     ledger_credential_resolver=None,
     papertrade_stop_credential_resolver=None,
     venue_proxy: VenueProxy | None | object = _PROXY_FROM_ENVIRONMENT,
+    venue_account_uids: BinanceAccountUids | None = None,
 ) -> RunnerExecutionHost:
     """Pick the execution engine host from the clean-break ``--engine`` enum.
 
@@ -449,6 +541,7 @@ def _build_host(
             ledger_credential_resolver=ledger_credential_resolver,
             papertrade_stop_credential_resolver=papertrade_stop_credential_resolver,
             venue_proxy=venue_proxy,
+            venue_account_uids=venue_account_uids,
             source_inbox_path=(
                 args.source_runner_options.inbox_path
                 if getattr(args, "source_runner_options", None) is not None
@@ -525,20 +618,93 @@ def _venue_credential_restrictions(
     return binance_credential_restrictions_check(proxy=venue_proxy)
 
 
+def _venue_account_uids(engine: str, venue_proxy: VenueProxy | None) -> BinanceAccountUids | None:
+    """The accounts this process reads, shared by the start check and the engine host."""
+
+    if engine != "nautilus":
+        return None
+    from custos.engines.nautilus.binance_account_uid import BinanceAccountUids
+
+    return BinanceAccountUids(proxy=venue_proxy)
+
+
+_CONTROL_CLOSE_SECS: Final = 5.0
+_TAKEOVER_REST_LIMITS: Final = {
+    "connect_secs": 5.0,
+    "read_secs": 10.0,
+    "total_secs": 15.0,
+    "receive_window_ms": 5_000,
+}
+
+
+def _position_takeover(
+    engine: str,
+    *,
+    state_store: Any,
+    capability: RunnerCapabilityReceipt | None,
+    fact_emitter: Any,
+    venue_proxy: VenueProxy | None,
+    host: Any,
+) -> PositionTakeover | None:
+    """What settles a released deployment's books with its account before it starts again.
+
+    None where nothing can be signed or no real venue is reached; the lifecycle then refuses
+    to start such a deployment again.
+    """
+
+    if engine != "nautilus" or capability is None or fact_emitter is None:
+        return None
+    from custos.engines.nautilus.binance_account_reader import BinanceAccountReader
+    from custos.engines.nautilus.binance_position_takeover import BinancePositionTakeover
+    from custos.engines.nautilus.binance_rest import BinanceRestClient, RestLimits
+
+    def reader(trading_mode: str, credential: Mapping[str, Any]) -> BinanceAccountReader:
+        client = BinanceRestClient(
+            trading_mode=trading_mode,
+            credential=credential,
+            limits=RestLimits(**_TAKEOVER_REST_LIMITS),
+            proxy=venue_proxy,
+        )
+        return BinanceAccountReader(client.reads())
+
+    return BinancePositionTakeover(
+        store=state_store,
+        emitter=fact_emitter,
+        authority_for=partial(_runner_fact_authority, capability),
+        reader_for=reader,
+        host=host,
+        continue_release=partial(
+            continue_taken_over_release,
+            host=host,
+            state_store=state_store,
+            manifest=capability.capability_manifest,
+        ),
+        logs=RunnerRuntimeLogEmitter(
+            emitter=fact_emitter, capability=capability, redactor=RuntimeLogRedactor()
+        ),
+    )
+
+
 def _build_engine_lifecycle(
     *,
     engine: str,
     host: object,
     state_store: object,
-    live_enabled: bool,
+    live_admission: LiveAdmission,
     venue_proxy: VenueProxy | None,
+    venue_account_uids: BinanceAccountUids | None = None,
+    position_takeover: PositionTakeover | None = None,
 ) -> EngineLifecycleSupervisor:
     return EngineLifecycleSupervisor(
         engine=host,
         state_store=state_store,
         artifact_capability=ArtifactRuntimeCapabilityV1.production_ready(),
-        config=EngineLifecycleConfig(live_execution_enabled=live_enabled),
+        live_admission=live_admission,
         venue_credential_restrictions=_venue_credential_restrictions(engine, venue_proxy),
+        venue_account_identity=(
+            venue_account_uids.require if venue_account_uids is not None else None
+        ),
+        position_takeover=position_takeover,
     )
 
 
@@ -546,30 +712,105 @@ def _compose_host_and_lifecycle(
     args: argparse.Namespace,
     *,
     environ: Mapping[str, str],
-    runtime_admission: object | None,
+    live_admission: LiveAdmission,
     state_store: object,
     **host_options: Any,
 ) -> tuple[RunnerExecutionHost, EngineLifecycleSupervisor]:
     """Build the engine host and its lifecycle around the one venue proxy read here.
 
-    Live is enabled exactly when a runtime admission was loaded. The proxy is read
+    Live is enabled exactly when the runtime was admitted at startup. The proxy is read
     once and handed to both the host's clients and the credential reading, so the
     venue sees the key from the address its IP restriction names; a runner that may
     start live first refuses process-wide proxy variables.
     """
 
     engine = getattr(args, "engine", "nautilus")
-    live_enabled = runtime_admission is not None
-    venue_proxy = _daemon_venue_proxy(environ, engine=engine, live_enabled=live_enabled)
-    host = _build_host(args, state_store=state_store, venue_proxy=venue_proxy, **host_options)
+    venue_proxy = _daemon_venue_proxy(
+        environ, engine=engine, live_enabled=live_admission.decision.accepted
+    )
+    venue_account_uids = _venue_account_uids(engine, venue_proxy)
+    host = _build_host(
+        args,
+        state_store=state_store,
+        venue_proxy=venue_proxy,
+        venue_account_uids=venue_account_uids,
+        **host_options,
+    )
     lifecycle = _build_engine_lifecycle(
         engine=engine,
         host=host,
         state_store=state_store,
-        live_enabled=live_enabled,
+        live_admission=live_admission,
         venue_proxy=venue_proxy,
+        venue_account_uids=venue_account_uids,
+        position_takeover=_position_takeover(
+            engine,
+            state_store=state_store,
+            capability=host_options.get("capability_receipt"),
+            fact_emitter=host_options.get("fact_emitter"),
+            venue_proxy=venue_proxy,
+            host=host,
+        ),
     )
     return host, lifecycle
+
+
+async def _start_local_control(
+    *,
+    state_path: Path,
+    command_runtime: RunnerCommandRuntimeCoordinator,
+    host: Any,
+    state_store: RunnerStateStore,
+    capability: RunnerCapabilityReceipt,
+    fact_emitter: RunnerFactEmitter,
+    position_takeover: PositionTakeover | None,
+    live_admission: LiveAdmission,
+) -> RunnerControlServer | None:
+    """Answer ``arx-runner control``. Without it the runner trades on and says so.
+
+    What only a command can end then stays as it is, which is the narrower state.
+    """
+
+    async def differences(running: RunningDeployment) -> tuple[str, ...]:
+        mode = str(running.verified.command.trading_mode)
+        if not takes_a_position_over(running.runtime_spec, mode):
+            return ()
+        if position_takeover is None:
+            return ("account_not_readable",)
+        return await position_takeover.differences(
+            verified=running.verified,
+            runtime_spec=running.runtime_spec,
+            credential=running.credential,
+        )
+
+    controls = DeploymentControls(
+        runtime=command_runtime,
+        host=host,
+        store=state_store,
+        authority_for=partial(_runner_fact_authority, capability),
+        compose=RunnerRuntimeLogEmitter(
+            emitter=fact_emitter, capability=capability, redactor=RuntimeLogRedactor()
+        ).compose,
+        differences=differences,
+        restart_refusal=live_admission.restart_refusal,
+    )
+    try:
+        server = RunnerControlServer(control_address(state_path), controls.handlers())
+        await server.start()
+    except (ControlUnavailable, OSError) as error:
+        _slog.error("runner_local_control_unavailable", error_type=type(error).__name__)
+        return None
+    return server
+
+
+async def _close_local_control(server: RunnerControlServer | None) -> None:
+    """Take no more commands, and leave one under way a moment to answer."""
+    if server is None:
+        return
+    try:
+        await asyncio.wait_for(server.close(), _CONTROL_CLOSE_SECS)
+    except TimeoutError:
+        _slog.warning("runner_local_control_left_unanswered")
 
 
 async def _settle_refusal_pending_stops(state_store, command_runtime) -> dict[str, str]:
@@ -1034,6 +1275,32 @@ async def _run_signed_safety_supervision(
             continue
 
 
+async def _run_safety_policy_reports(
+    stop: asyncio.Event, *, reporter: RunnerSafetyPolicyReporter, interval_secs: float
+) -> None:
+    """Report the policy in use for each deployment soon after it starts running."""
+
+    while not stop.is_set():
+        await reporter.introduce()
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=interval_secs)
+        except TimeoutError:
+            continue
+
+
+async def _run_fill_cap_reports(
+    stop: asyncio.Event, *, reporter: RunnerFillCapReporter, interval_secs: float
+) -> None:
+    """Lift what fills over a cap latched once it no longer holds, and report both ends."""
+
+    while not stop.is_set():
+        await reporter.observe()
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=interval_secs)
+        except TimeoutError:
+            continue
+
+
 async def _synchronize_runner_safety_policies(
     *,
     authority: RunnerSafetyPolicyAuthorityClient,
@@ -1043,6 +1310,7 @@ async def _synchronize_runner_safety_policies(
     for trading_mode in trading_modes:
         verified = await authority.resolve_current(trading_mode)
         decision = await state_store.record_verified_runner_safety_policy(verified)
+        log_runner_policy_decision(verified.policy, decision)
         log.info(
             "runner_safety_policy_bootstrapped",
             extra={
@@ -1169,15 +1437,17 @@ async def _publish_runtime_readiness(
     stop: asyncio.Event,
     *,
     readiness: ReadinessFile,
+    live_admission: LiveAdmission,
     fact_outbox: RunnerFactOutbox,
     clients: dict[str, CrucibleNatsClient],
     transport_profiles: Mapping[str, RunnerNatsConnectionProfile],
     fact_publisher: RunnerFactJetStreamPublisher,
-    deployment_subscription: bool,
+    control: RunnerControlConsumerV1 | None,
     artifact_cache_dir: Path,
     artifact_activation_dir: Path,
     artifact_quarantine_dir: Path,
     interval_seconds: float = 10.0,
+    fact_production: RunnerFactProductionLoop | None = None,
 ) -> None:
     """Refresh one fail-closed operational projection from owner state."""
 
@@ -1197,9 +1467,12 @@ async def _publish_runtime_readiness(
         readiness.mark_ready(
             strategy_id=None,
             nats_connected=bool(transport_modes) and all(transport_modes.values()),
-            deployment_subscription=deployment_subscription,
+            deployment_subscription=control is not None and control.bound,
+            commands=control.commands() if control is not None else None,
+            wallet_readings=fact_production.wallet_readings() if fact_production else None,
             transport_modes=transport_modes,
             runtime_metrics=metrics.to_dict(),
+            **live_admission.health(),
         )
         try:
             await asyncio.wait_for(stop.wait(), timeout=interval_seconds)
@@ -1351,22 +1624,172 @@ def _require_source_runner_lane(args: argparse.Namespace) -> None:
         raise RuntimeError("external source requires the signed non-live Nautilus lane")
 
 
+async def _review_accounts(args: argparse.Namespace, fence) -> int:
+    """Only observe explicitly assigned accounts. Never start recovery or execution."""
+    from dataclasses import replace
+
+    from custos.cli.subcommands.platform_storage import bind_existing_store
+    from custos.core.account_verification import configured_verifier
+    from custos.core.capital_recovery import configured_worker
+
+    root = args.production_state_root
+    directory = root / "state" / "account-verification"
+    if (
+        not args.runtime_admission
+        or not args.runtime_admission.decision.accepted
+        or os.environ.get("CUSTOS_ACCOUNT_VERIFICATION_DIR") != str(directory)
+        or os.environ.get("CUSTOS_ORDER_PROBE_ENABLED", "0") != "0"
+    ):
+        raise RuntimeError("account review requires an admitted node with order probes off")
+    bind_existing_store(root, require_retired=True)
+    metadata = RunnerToml.read(args.runner_toml_path)
+    key = MachineCredentialVault(args.machine_vault).load()
+    key.assert_binding(metadata)
+    client = MachineCredentialHttpClient(metadata.backend_url, key)
+    client.verify_active(require_live=True)
+    capability = RunnerCapabilityReceipt.load(args.runner_capability)
+    if (
+        not capability.scope_bindings
+        or capability.public_key_digest != hashlib.sha256(key.public_key_bytes).hexdigest()
+    ):
+        raise RuntimeError("account review requires a bound capability")
+    observed = await asyncio.to_thread(observe_runtime_identity, os.environ)
+    admission = _bind_live_admission(args, args.runtime_admission, capability, observed)
+    if not admission.decision.accepted:
+        raise RuntimeError("runtime not admitted for account review")
+    verifier = configured_verifier(
+        directory=directory, client=client, vault=_build_vault(args), capability=capability
+    )
+    worker = replace(configured_worker(verifier, capability), execution_fence=fence)
+    stop = asyncio.Event()
+    while not stop.is_set():
+        if await admission.restart_refusal() is not None:
+            raise RuntimeError("account review admission no longer valid")
+        await asyncio.to_thread(bind_existing_store, root, require_retired=True)
+        await asyncio.to_thread(worker.poll, stop)
+        await asyncio.sleep(5)
+    return 0
+
+
 async def run_daemon(args: argparse.Namespace) -> int:
     """Start signed-command reconciliation and signed RunnerFact publication.
 
-    Body is verbatim from the pre-Plan-11 flat CLI ``_run`` coroutine
-    aside from the vault selection (see ``_build_vault``).
+    Interrupted probes get a local reconciliation pass before remote
+    admission. New attempts require the separate supervised live lane.
     """
+    from custos.core.runtime_admission import admit
+
+    terminate = asyncio.Event()
+    while not terminate.is_set():
+        reload_scope = asyncio.Event()
+        await _run_session(args, terminate, reload_scope)
+        if terminate.is_set() or not reload_scope.is_set():
+            break
+        # Only the dedicated, unbound session requests a reload. Tear down
+        # its process fence and consumers before reopening with the new key scope.
+        args.runtime_admission = await asyncio.to_thread(
+            admit, args.runtime_admission.inputs, args.production_state_root
+        )
+        if not args.runtime_admission.decision.accepted:
+            raise RuntimeError("live scope reload refused by runtime admission")
+    return 0
+
+
+async def _run_session(
+    args: argparse.Namespace, terminate: asyncio.Event, reload_scope: asyncio.Event
+) -> None:
     _require_source_runner_lane(args)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     args.ready_file.expanduser().resolve().unlink(missing_ok=True)
-    from custos.core.runtime_admission import load_runtime_admission
-
-    runtime_admission = await asyncio.to_thread(load_runtime_admission, args)
+    admission = getattr(args, "runtime_admission", None) or evaluate(AdmissionInputs(), None)
     metadata = RunnerToml.read(args.runner_toml_path)
     machine_credential = MachineCredentialVault(args.machine_vault).load()
     machine_credential.assert_binding(metadata)
-    MachineCredentialHttpClient(metadata.backend_url, machine_credential).verify_active()
+    machine_client = MachineCredentialHttpClient(metadata.backend_url, machine_credential)
+    require_live = "live" in args.enabled_modes
+    verification_dir = os.environ.get("CUSTOS_ACCOUNT_VERIFICATION_DIR")
+    probe_setting = os.environ.get("CUSTOS_ORDER_PROBE_ENABLED", "0")
+    if probe_setting not in ("0", "1") or (
+        probe_setting == "1"
+        and (
+            not verification_dir
+            or not require_live
+            or not args.reconcile
+            or getattr(args, "engine", "nautilus") != "nautilus"
+        )
+    ):
+        raise ValueError(
+            "order probes require explicit live account verification and reconciliation"
+        )
+    verifier = None
+    probe_capability = None
+    if verification_dir and require_live:
+        from custos.core.account_verification import configured_verifier
+        from custos.core.probe_supervisor import has_probe_history, recover_before_connect
+
+        probe_capability = RunnerCapabilityReceipt.load(args.runner_capability)
+        verifier = configured_verifier(
+            directory=Path(verification_dir),
+            client=machine_client,
+            vault=_build_vault(args),
+            capability=probe_capability,
+        )
+        if has_probe_history(verifier.database):
+            # This is intentionally before remote credential and transport
+            # checks. A control outage must not leave a resting probe untouched.
+            early_registry = await asyncio.to_thread(PlatformProcessRegistry.open_machine_authority)
+            if early_registry is None:
+                raise RuntimeError("platform registry required to recover probe state")
+            try:
+                recovery = asyncio.create_task(
+                    asyncio.to_thread(recover_before_connect, verifier, early_registry)
+                )
+                try:
+                    if not await asyncio.shield(recovery):
+                        log.error("order_probe_cancellation_pending")
+                except asyncio.CancelledError:
+                    # A worker thread can still own these descriptors.
+                    await asyncio.shield(recovery)
+                    raise
+            finally:
+                early_registry.close()
+    if verifier is not None and args.reconcile and getattr(args, "production_state_root", None):
+        from custos.cli.subcommands.platform_storage import bind_existing_store
+
+        root = Path(args.production_state_root)
+        if Path(verification_dir) != root / "state" / "account-verification":
+            raise RuntimeError("managed account verification must use the registered state root")
+        await asyncio.to_thread(bind_existing_store, root)
+    if require_live:
+        machine_client.verify_active(require_live=True)
+        from custos.cli.subcommands.publish_capability import confirm_pending_live, pending_path
+
+        capability_path = Path(args.runner_capability)
+        if os.path.lexists(pending_path(capability_path)) and not (
+            probe_capability is not None
+            and not probe_capability.scope_bindings
+            and args.reconcile
+            and tuple(args.enabled_modes) == ("live",)
+        ):
+            probe_capability = await asyncio.to_thread(
+                confirm_pending_live,
+                capability_path,
+                args.tenant_id,
+                UUID(args.runner_id),
+                machine_client,
+                RunnerFactIdentity.from_private_bytes(
+                    machine_credential.private_key_bytes, machine_credential.machine_key_id
+                ),
+            )
+            if verification_dir:
+                verifier = configured_verifier(
+                    directory=Path(verification_dir),
+                    client=machine_client,
+                    vault=_build_vault(args),
+                    capability=probe_capability,
+                )
+    else:
+        machine_client.verify_active()
     development_local_nats_url = str(getattr(args, "development_local_nats_url", "")).strip()
     if development_local_nats_url:
         if tuple(args.enabled_modes) != ("sandbox",):
@@ -1411,7 +1834,7 @@ async def run_daemon(args: argparse.Namespace) -> int:
         machine_credential.private_key_bytes,
         machine_credential.machine_key_id,
     )
-    capability = RunnerCapabilityReceipt.load(args.runner_capability)
+    capability = probe_capability or RunnerCapabilityReceipt.load(args.runner_capability)
     runner_id = UUID(args.runner_id)
     if capability.tenant_id != args.tenant_id or capability.runner_id != runner_id:
         raise RuntimeError("Runner capability receipt identity does not match runner.toml")
@@ -1426,9 +1849,7 @@ async def run_daemon(args: argparse.Namespace) -> int:
         )
     _require_opening_release_transport(capability, transport_profiles)
     observed_runtime = await asyncio.to_thread(observe_runtime_identity, os.environ)
-    require_declared_runtime(
-        capability.capability_manifest, observed_runtime, admission=runtime_admission
-    )
+    live_admission = _bind_live_admission(args, admission, capability, observed_runtime)
     from custos.core.native_runtime_bundle import (
         NativeRuntimeBundleError,
         measure_candidate_native_bundle,
@@ -1479,13 +1900,22 @@ async def run_daemon(args: argparse.Namespace) -> int:
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
+
+    def request_shutdown() -> None:
+        terminate.set()
+        stop.set()
+
     for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, stop.set)
+        loop.add_signal_handler(sig, request_shutdown)
+    if terminate.is_set():
+        stop.set()
 
     tasks: list[asyncio.Task] = []
     host: object | None = None
     command_runtime: RunnerCommandRuntimeCoordinator | None = None
     platform_registry: PlatformProcessRegistry | None = None
+    state_store: RunnerStateStore | None = None
+    local_control: RunnerControlServer | None = None
     try:
         tasks.append(
             asyncio.create_task(
@@ -1493,6 +1923,7 @@ async def run_daemon(args: argparse.Namespace) -> int:
                     stop,
                     backend_url=metadata.backend_url,
                     machine_credential=machine_credential,
+                    require_live=require_live,
                 ),
                 name="runner-machine-authority-watch",
             )
@@ -1509,7 +1940,8 @@ async def run_daemon(args: argparse.Namespace) -> int:
                 name="crucible-runner-fact-publisher",
             )
         )
-        deployment_subscription = False
+        control_consumer = None
+        fact_production = None
         if args.reconcile:
             key_id = str(args.crucible_domain_key_id).strip()
             if not key_id:
@@ -1518,6 +1950,8 @@ async def run_daemon(args: argparse.Namespace) -> int:
                 args.crucible_domain_public_key,
                 label="Crucible domain public key",
             )
+            if verifier is not None:
+                verifier.require_control_key(key_id, domain_public_key.public_bytes_raw())
             signature_keys = {key_id: domain_public_key}
             delivery_policy = CommandDeliveryPolicy()
             command_authenticator = CrucibleRunnerCommandAuthenticator(
@@ -1566,6 +2000,10 @@ async def run_daemon(args: argparse.Namespace) -> int:
                 platform_registry = await asyncio.to_thread(
                     PlatformProcessRegistry.open_machine_authority
                 )
+                if verifier is not None and getattr(args, "production_state_root", None):
+                    if platform_registry is None:
+                        raise PlatformFenceError("platform_registry_unavailable")
+                    await asyncio.to_thread(platform_registry.require_registered_store, state_store)
                 if platform_registry is not None:
                     from custos.engines.nautilus.platform_account_identity import (
                         PlatformExecutionProcessFence,
@@ -1574,11 +2012,13 @@ async def run_daemon(args: argparse.Namespace) -> int:
                     platform_process_fence = PlatformExecutionProcessFence(
                         platform_registry, state_store
                     )
-            ledger_credential_resolver = VaultRunnerCredentialResolverV1(_build_vault(args))
+            ledger_credential_resolver = VaultRunnerCredentialResolverV1(
+                _build_vault(args), managed_live=verifier.vault if verifier is not None else None
+            )
             host, lifecycle = _compose_host_and_lifecycle(
                 args,
                 environ=os.environ,
-                runtime_admission=runtime_admission,
+                live_admission=live_admission,
                 state_store=state_store,
                 native_runtime_artifact_identity=native_runtime_artifact_identity,
                 fact_emitter=fact_emitter,
@@ -1639,6 +2079,17 @@ async def run_daemon(args: argparse.Namespace) -> int:
                     verify_production_papertrade_opening, state_store
                 ),
             )
+            live_admission.alarms.sign = partial(
+                _sign_admission_event,
+                RunnerRuntimeLogEmitter(
+                    emitter=fact_emitter, capability=capability, redactor=RuntimeLogRedactor()
+                ),
+                partial(_runner_fact_authority, capability),
+                command_runtime.supervised_live_commands,
+            )
+            tasks.append(
+                asyncio.create_task(live_admission.watch(stop), name="runner-live-admission-watch")
+            )
             manifest = capability.capability_manifest
             opening_release_observer = None
             if _advertises_opening_release(capability):
@@ -1656,6 +2107,7 @@ async def run_daemon(args: argparse.Namespace) -> int:
                 period_secs=args.runner_fact_period_secs,
                 period_retry_secs=args.runner_fact_period_retry_secs,
                 opening_release_observer=opening_release_observer,
+                progress=state_store,
             )
             tasks.extend(
                 (
@@ -1672,6 +2124,10 @@ async def run_daemon(args: argparse.Namespace) -> int:
                         name="runner-fact-periods",
                     ),
                     asyncio.create_task(
+                        fact_production.run_wallet_watch(stop),
+                        name="runner-wallet-watch",
+                    ),
+                    asyncio.create_task(
                         _run_signed_safety_supervision(
                             stop,
                             host=host,
@@ -1682,6 +2138,48 @@ async def run_daemon(args: argparse.Namespace) -> int:
                     ),
                 )
             )
+            runtime_logs = RunnerRuntimeLogEmitter(
+                emitter=fact_emitter, capability=capability, redactor=RuntimeLogRedactor()
+            )
+            policy_reporter = RunnerSafetyPolicyReporter(
+                deployments=host.runner_fact_deployments,
+                logs=runtime_logs,
+                policies=state_store,
+            )
+            tasks.append(
+                asyncio.create_task(
+                    _run_fill_cap_reports(
+                        stop,
+                        reporter=RunnerFillCapReporter(
+                            deployments=host.runner_fact_deployments,
+                            logs=runtime_logs,
+                            latches=state_store,
+                        ),
+                        interval_secs=args.runner_fact_snapshot_interval_secs,
+                    ),
+                    name="runner-fill-cap-reports",
+                )
+            )
+            tasks.append(
+                asyncio.create_task(
+                    _run_safety_policy_reports(
+                        stop,
+                        reporter=policy_reporter,
+                        interval_secs=args.runner_fact_snapshot_interval_secs,
+                    ),
+                    name="runner-safety-policy-reports",
+                )
+            )
+            local_control = await _start_local_control(
+                state_path=args.runner_fact_outbox,
+                command_runtime=command_runtime,
+                host=host,
+                state_store=state_store,
+                capability=capability,
+                fact_emitter=fact_emitter,
+                position_takeover=lifecycle.position_takeover,
+                live_admission=live_admission,
+            )
             control_consumer = RunnerControlConsumerV1(
                 command_runtime=command_runtime,
                 policy_authenticator=policy_authenticator,
@@ -1691,6 +2189,7 @@ async def run_daemon(args: argparse.Namespace) -> int:
                     boundaries=runner_safety_boundaries,
                     safety_policy_resolver=safety_policy_resolver,
                 ),
+                policy_reporter=policy_reporter,
             )
             tasks.extend(
                 await _start_command_intake(
@@ -1719,17 +2218,18 @@ async def run_daemon(args: argparse.Namespace) -> int:
                         name="runner-external-source-subscription",
                     )
                 )
-            deployment_subscription = True
         tasks.append(
             asyncio.create_task(
                 _publish_runtime_readiness(
                     stop,
                     readiness=readiness,
+                    live_admission=live_admission,
                     fact_outbox=fact_outbox,
                     clients=clients,
                     transport_profiles=transport_profiles,
                     fact_publisher=fact_publisher,
-                    deployment_subscription=deployment_subscription,
+                    control=control_consumer,
+                    fact_production=fact_production,
                     artifact_cache_dir=args.artifact_cache_dir.expanduser().resolve(),
                     artifact_activation_dir=args.artifact_activation_dir.expanduser().resolve(),
                     artifact_quarantine_dir=args.artifact_quarantine_dir.expanduser().resolve(),
@@ -1738,9 +2238,69 @@ async def run_daemon(args: argparse.Namespace) -> int:
             )
         )
 
+        if verifier is not None:
+            from custos.core.probe_supervisor import configured_supervisor
+
+            supervisor = configured_supervisor(
+                verifier,
+                enabled=probe_setting == "1",
+                registry=platform_registry,
+                store=state_store,
+                admission=live_admission,
+                stop=stop,
+            )
+            if supervisor is not None:
+                tasks.append(asyncio.create_task(supervisor.run(), name="runner-order-probes"))
+            tasks.append(
+                asyncio.create_task(verifier.run(stop), name="runner-account-verification")
+            )
+            if (
+                args.reconcile
+                and tuple(args.enabled_modes) == ("live",)
+                and args.engine == "nautilus"
+                and capability.scope_bindings
+                and getattr(args, "production_state_root", None) is not None
+                and live_admission.decision.accepted
+            ):
+                from custos.core.capital_recovery import configured_worker
+
+                tasks.append(
+                    asyncio.create_task(
+                        configured_worker(verifier, capability).run(stop),
+                        name="runner-capital-recovery",
+                    )
+                )
+            if (
+                args.reconcile
+                and tuple(args.enabled_modes) == ("live",)
+                and args.engine == "nautilus"
+                and not capability.scope_bindings
+                and getattr(args, "production_state_root", None) is not None
+                and live_admission.decision.accepted
+            ):
+                from custos.cli.live_preparation import LocalBinding, watch
+
+                tasks.append(
+                    asyncio.create_task(
+                        watch(
+                            Path(args.runner_capability),
+                            capability,
+                            machine_client,
+                            identity,
+                            live_admission,
+                            stop,
+                            reload_scope,
+                            LocalBinding(
+                                verifier.scope_id, UUID(verifier.registered.engine_binding_id)
+                            ),
+                        ),
+                        name="runner-live-preparation",
+                    )
+                )
         await _supervise_long_running_tasks(tasks, stop)
     finally:
         readiness.clear()
+        await _close_local_control(local_control)
         await _shutdown_in_order(
             stop=stop,
             tasks=tasks,
@@ -1756,4 +2316,3 @@ async def run_daemon(args: argparse.Namespace) -> int:
             except PlatformFenceError as error:
                 _slog.warning("platform_process_registry_retained", reason_code=error.reason_code)
         log.info("runner_stopped")
-    return 0

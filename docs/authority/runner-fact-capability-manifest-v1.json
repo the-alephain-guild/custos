@@ -36,14 +36,20 @@
         "schema_revision": 1,
         "source_models": [
           "unavailable",
-          "sodex_public_account_v1"
+          "sodex_public_account_v1",
+          "binance-usdm-single-asset-one-way-v1"
         ],
         "capture_apis": [
-          "sodex_public_get_v1"
+          "sodex_public_get_v1",
+          "binance-usdm-rest-bracket-v1"
         ],
-        "mapping_revisions": [],
+        "mapping_revisions": [
+          "binance_usdm_asset_codes_v1"
+        ],
         "runtime_artifact_digests": [],
-        "complete_models": []
+        "complete_models": [
+          "binance-usdm-single-asset-one-way-v1"
+        ]
       },
       "position_snapshot": "v1",
       "heartbeat": "v1"

@@ -6,7 +6,7 @@ Tracks entry count, average entry price, and position quantity
 for scaling and P&L calculations.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
@@ -150,6 +150,14 @@ class PositionTracker:
 
         self._state.last_entry_price = price_d
         self._state.entry_count += 1
+
+    def entry_state(self) -> PositionState:
+        """The entries recorded so far, to go back to if the next one is never sent."""
+        return replace(self._state)
+
+    def restore_entry_state(self, state: PositionState) -> None:
+        """Forget every entry recorded since ``state`` was taken."""
+        self._state = replace(state)
 
     def record_partial_exit(self, quantity: Decimal) -> None:
         """

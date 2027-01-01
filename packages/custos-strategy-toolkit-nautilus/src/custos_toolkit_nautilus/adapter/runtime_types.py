@@ -42,6 +42,8 @@ class Order(Protocol):
     @property
     def leaves_qty(self) -> Quantity: ...
     @property
+    def filled_qty(self) -> Quantity: ...
+    @property
     def order_type(self) -> OrderType: ...
     @property
     def price(self) -> Price | None: ...
@@ -74,6 +76,10 @@ class Position(Protocol):
     def quantity(self) -> Quantity: ...
     @property
     def side(self) -> PositionSide: ...
+    @property
+    def ts_opened(self) -> int: ...
+    @property
+    def ts_last(self) -> int: ...
 
 
 class Instrument(Protocol):
@@ -134,6 +140,9 @@ class Logger(Protocol):
 
 
 class OrderFactory(Protocol):
+    @property
+    def trader_id(self) -> object: ...
+    def generate_client_order_id(self) -> ClientOrderId: ...
     def market(
         self,
         *,
@@ -155,6 +164,7 @@ class OrderFactory(Protocol):
         time_in_force: TimeInForce,
         reduce_only: bool = ...,
         tags: list[str] | None = ...,
+        client_order_id: ClientOrderId | None = ...,
     ) -> Order: ...
     def stop_market(
         self,

@@ -56,6 +56,7 @@ sidebar_position: 2
 | `CUSTOS_DEVELOPMENT_LOCAL_NATS_URL` | 签名开发路径中显式的 loopback sandbox 传输例外 |
 | `CUSTOS_VENUE_PROXY_URL` | 所有交易所流量的出站代理，见下文 |
 | `CUSTOS_RUNTIME_IMAGE_DIGEST` | 本 runner 运行镜像的索引摘要，写入能力声明；只有从源码仓库运行时才不设置。见[运行时身份](/operator-guide/production-preparation#runtime-identity) |
+| `CUSTOS_RUNTIME_PROMOTION_RECEIPT` / `CUSTOS_RUNTIME_PROMOTION_BUNDLE` / `CUSTOS_RUNTIME_SIGSTORE_TRUSTED_ROOT` / `CUSTOS_RUNTIME_ADMISSION_IMAGE_DIGEST` / `CUSTOS_RUNTIME_ADMISSION_SOURCE_REVISION` / `CUSTOS_RUNTIME_REVOCATION_LIST` / `CUSTOS_RUNTIME_REVOCATION_BUNDLE` | 开启实盘的七项输入，须一起给出。见[运行环境批准](/operator-guide/production-preparation#runtime-approval) |
 
 ### 交易所代理 {#venue-proxy}
 

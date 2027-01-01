@@ -245,6 +245,11 @@ class CancelDiscipline:
         strategy.cancel_order(order.client_order_id)
         return True
 
+    def gave_up(self, order_id: str) -> bool:
+        """Whether this order is still open after everything there was to ask for it."""
+        state = self._orders.get(order_id)
+        return state is not None and (state.abandoned or state.contradicted)
+
     def close(self, request: Callable[[], None]) -> bool:
         """Send one close request if the partition allows one now."""
         if not self._partition.take():

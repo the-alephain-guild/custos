@@ -141,8 +141,9 @@ trailing, no break-even and no exit on ticks.
 | `risk.trade.take_profit` | Not used |
 | the rest of `risk.trade.stop_loss` | Not used for a stop. `size_type: fixed_risk` still sizes an entry from it, and not from the price the strategy gives its stop |
 
-One order never reverses a position in this mode. An entry on the other side is refused
-while a position is open; the strategy exits first.
+An entry on the other side is refused in this mode while a position is open; the strategy
+exits first. In every other mode the toolkit closes the position with a reduce-only market
+order and sends the entry when that close has filled. One order never does both.
 
 ### Slots
 
@@ -190,8 +191,8 @@ registered in the toolkit, by connector, account kind, position mode and run env
 
 **`binance_perpetual` with a margin account in one-way mode is registered in two run
 environments today:** the backtest with reduce-only enforced, and testnet. The testnet entry
-rests on a measurement against Binance's USD-M futures demo venue, which accepts the same
-API key as the testnet and reports the same account state. **Live is not registered**,
+rests on a measurement against Binance's USD-M futures demo venue, over REST, which is where
+and how Custos's testnet mode trades. **Live is not registered**,
 because nothing has been measured against the production venue. Everywhere else, live
 included, a request that would move a resting stop is refused with
 `replacing a resting stop is not available on this venue`, and the stop stays at the price
@@ -232,8 +233,16 @@ Live is not registered.
 - `exchange`, `hybrid` and `native_trailing` start wherever they started before. At the
   start-up validation, on a testnet or live margin account (a futures connector) not
   listed, the strategy logs `venue_close_with_stops_unmeasured` at WARNING, with the key
-  and the mode. A close those modes see refused for a reason that is not a server error
-  cancels every order of the instrument until the stops are placed again.
+  and the mode. When a live strategy declares exchange protection, a rejected close
+  leaves tracked stops and working reduce-only stop orders in place, even on repeated
+  refusals. The next exit might never arrive. Non-protective orders can still be cancelled
+  to make room. Backoff and the rejection breaker remain active. A refused close does
+  not prove the position is flat. An explicit shutdown with `flatten` follows the
+  host's separate withdrawal and repair procedure.
+- Outside live trading, a second refusal of a distinct reduce-only close for the same
+  position can cancel all orders of the instrument to make room for a retry. The repair
+  timer restores missing protection. A generic rejection, a replay or a late response
+  from an earlier position cannot authorize that withdrawal.
 - A backtest, the sandbox, a cash account and a run nothing declared are not looked up.
 
 ### What is kept over a restart

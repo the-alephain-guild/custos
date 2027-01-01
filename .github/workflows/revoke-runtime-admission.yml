@@ -1,0 +1,106 @@
+name: Sign and publish the runtime revocation list
+
+# Do not rename this file. The number of a list is the run number of this workflow, and a
+# renamed workflow starts again at 1. Every reader would then refuse every new list.
+#
+# There is no input: only the entries that main holds are signed. A run by hand publishes a
+# change at once. The daily run renews the list, which is valid for 72 hours.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * *'
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+concurrency:
+  group: runtime-revocation-list
+  cancel-in-progress: false
+
+jobs:
+  revoke-runtime-admission:
+    if: github.repository == 'the-alephain-guild/custos' && github.ref == 'refs/heads/main'
+    # A hosted machine on purpose: readers accept a list from no other kind.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # This environment has no reviewers, because nobody is there to approve a daily run. It
+    # only admits main.
+    environment: v1-team-runtime-revocation
+    env:
+      ISSUER: https://token.actions.githubusercontent.com
+      REVOCATION_IDENTITY: https://github.com/the-alephain-guild/custos/.github/workflows/revoke-runtime-admission.yml@refs/heads/main
+    steps:
+      - name: Check out the authority commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install pinned uv
+        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          version: '0.11.16'
+          enable-cache: false
+
+      - name: Install the locked runner dependencies
+        run: uv sync --frozen --no-dev --python 3.12 --package custos-runner
+
+      - name: Install pinned Cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        with:
+          cosign-release: v3.1.3
+
+      - name: Fetch main again
+        run: git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+
+      - name: Write the list from the entries on main
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          uv run --no-sync python -m scripts.runtime_revocation_list write \
+            --output "$RUNNER_TEMP/runtime-revocations.json"
+
+      # The runner's library reads entries of the first Rekor log version only, so the
+      # default choice of services is not used.
+      - name: Sign the list and verify it twice
+        shell: bash
+        run: |
+          set -euo pipefail
+          list="$RUNNER_TEMP/runtime-revocations.json"
+          bundle="$RUNNER_TEMP/runtime-revocations.sigstore.json"
+          cosign sign-blob --yes --use-signing-config=false --bundle "$bundle" "$list"
+          cosign verify-blob \
+            --bundle "$bundle" \
+            --certificate-identity "$REVOCATION_IDENTITY" \
+            --certificate-oidc-issuer "$ISSUER" \
+            --certificate-github-workflow-repository "$GITHUB_REPOSITORY" \
+            --certificate-github-workflow-ref refs/heads/main \
+            --certificate-github-workflow-sha "$GITHUB_SHA" \
+            --certificate-github-workflow-trigger "$GITHUB_EVENT_NAME" \
+            "$list"
+          uv run --no-sync python -m scripts.runtime_revocation_list check \
+            --list "$list" --bundle "$bundle"
+
+      # Kept before publishing, so that a signed list exists even if the registry fails.
+      - name: Upload the signed list
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: runtime-revocations-${{ github.run_number }}
+          path: |
+            ${{ runner.temp }}/runtime-revocations.json
+            ${{ runner.temp }}/runtime-revocations.sigstore.json
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: false
+
+      - name: Publish the list and read it back by digest
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          uv run --no-sync python -m scripts.runtime_revocation_list publish \
+            --list "$RUNNER_TEMP/runtime-revocations.json" \
+            --bundle "$RUNNER_TEMP/runtime-revocations.sigstore.json"

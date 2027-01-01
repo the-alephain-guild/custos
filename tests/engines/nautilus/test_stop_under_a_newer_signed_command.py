@@ -38,6 +38,7 @@ from tests.engines.nautilus.test_protective_stops_through_the_host import (  # n
 from tests.engines.nautilus.test_runner_safety_execution_boundary import (  # noqa: E402
     DEPLOYMENT_INSTANCE_ID,
 )
+from tests.fixtures.leverage import account_at_the_signed_leverage  # noqa: E402, F401
 from tests.test_opening_release_ack_transaction import opening as opening  # noqa: E402
 from tests.toolkit.test_protective_slots_on_engine import _INSTRUMENT  # noqa: E402
 
@@ -358,6 +359,8 @@ async def test_a_preserve_stop_under_a_newer_command_waits_for_the_stop_it_place
     runs, opening
 ) -> None:
     strategy = await _entered(runs, policy=_policy("preserve"))
+    # The toolkit's own timer would place the stop first; here only the case does.
+    strategy._unprotected._look = lambda _ctx: None
     _uncovered(runs, strategy)
     store, _gate = _signed(runs, opening)
     await release(opening)

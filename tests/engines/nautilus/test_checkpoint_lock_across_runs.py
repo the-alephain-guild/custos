@@ -31,6 +31,7 @@ from custos.engines.nautilus.host import NtTradingNodeHost  # noqa: E402
 from custos.engines.nautilus.strategy_run_declaration import (  # noqa: E402
     PROTECTIVE_CHECKPOINTS,
 )
+from tests.fixtures.leverage import account_at_the_signed_leverage  # noqa: E402, F401
 from tests.test_nt_trading_node_host import _credential, _spec  # noqa: E402
 from tests.toolkit.test_protective_slots_on_engine import (  # noqa: E402
     _PRICES,

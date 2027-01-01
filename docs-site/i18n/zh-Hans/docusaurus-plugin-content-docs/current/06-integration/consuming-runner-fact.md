@@ -54,7 +54,11 @@ signed bytes = DOMAIN || canonical_json(header)
 
 有五种 kind 只在 runner 的能力清单声明了对应标志位时才出现：`RunnerInstanceTerminalValuationFact.v1` 对应 `settlement.terminal_valuation`，`RunnerValuationCheckpointFact.v1` 对应 `reconciliation.valuation_checkpoint`，`RunnerOrderEventFact.v1` 对应 `reconciliation.order_lineage`，`RunnerFillCorrectionFact.v1` 对应 `settlement.fill_correction`，`RunnerOpeningReleaseFact.v1` 对应 `risk.opening_release`。批次带了能力清单未声明的 kind 时应拒收。单看批次字节判断不了这一点：它需要批次 `capability_manifest_digest` 所指的那份能力记录，所以在解码之后、接收批次之前检查。一致性用例列出了五个标志位的全部组合及其结论，并为每一条拒收写明错误类别与判定它的阶段，类别与阶段的定义都在用例文件里。一致性序列给出了订单历史每一步之后折叠应得到的状态，以及每条成交作废更正从已结算成交及其手续费上冲减多少。
 
-开账回报绑定放行命令事件、放行ID和基准摘要。拒绝回报必须给出闭集原因；成功回报的原因为null，且必须具有完整、同一观测边界的现金清单，没有持仓和普通订单。回报的签名流序号必须先于交易事实，消费者仍须独立核对留存命令、基准、账户与生命周期。公开成功回报样例只证明解析合同，没有启用成功放行事务，也没有登记完整运行模型；当前消费者与运行就绪状态仍为false。
+开账回报绑定放行命令事件、放行ID和基准摘要。拒绝回报必须给出闭集原因；成功回报的原因为null，且必须具有完整、同一观测边界的现金清单，没有持仓和普通订单。回报的签名流序号必须先于交易事实，消费者仍须独立核对留存命令、基准、账户与生命周期。公开成功回报样例只证明解析合同，没有启用成功放行事务；当前消费者与运行就绪状态仍为false。
+
+契约修订 11 在这份清单里加入了 Binance U 本位合约账户。来源写作 `binance_usdm_account`，身份写作 `binance_account`，两者都带网络和账户 UID；采集写作 `binance_usdm_bracket`，即围绕同一个交易所时间、内容相同的两次账户读数。采集里不写进程，所以重启之后，对同一账户的新采集可以接续已有的放行。它的 `runtime_artifact_digest` 是同一批次的能力清单在 `runtime.image_digest` 里声明的镜像摘要，去掉 `sha256:` 前缀。消费方要比对这两个值；`runtime_artifact_digests` 列的是引擎安装包，不适用于这个模型。镜像摘要由部署方声明，runner 不自行测量。
+
+testnet 和 live 的 Binance 永续部署，会在记录启动的同一个事务里签出第一条权益，排在这次启动的所有其他事实之前。读不到权益时，这次启动失败并重试。所以消费方不会看到这样的实例已经在上报、却没有权益。
 
 只有部署的引擎已就绪且状态可靠时，`heartbeat` 才报告 `online`。仍在启动中的部署，包括因连不上交易所而在重试的部署，报告 `degraded`。
 

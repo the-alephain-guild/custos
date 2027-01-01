@@ -19,8 +19,11 @@ class CredentialVaultV1(Protocol):
 class VaultRunnerCredentialResolverV1:
     """Bind a signed scope UUID/digest to one local non-custodial vault record."""
 
-    def __init__(self, vault: CredentialVaultV1) -> None:
+    def __init__(
+        self, vault: CredentialVaultV1, *, managed_live: CredentialVaultV1 | None = None
+    ) -> None:
         self._vault = vault
+        self._managed_live = managed_live
 
     async def resolve(
         self,
@@ -32,7 +35,12 @@ class VaultRunnerCredentialResolverV1:
         if not scope_id or len(scope_digest) != 64:
             raise RunnerCredentialResolutionRejected("signed credential scope identity is invalid")
         try:
-            credential = await asyncio.to_thread(self._vault.decrypt, scope_id)
+            vault = (
+                self._managed_live
+                if verified.command.trading_mode == "live" and self._managed_live is not None
+                else self._vault
+            )
+            credential = await asyncio.to_thread(vault.decrypt, scope_id)
         except Exception as error:
             raise RunnerCredentialResolutionUnavailable(
                 "local credential vault is unavailable"

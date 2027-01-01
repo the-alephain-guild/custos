@@ -41,6 +41,8 @@ because a reader would otherwise take these fields for the evidence they used to
 
 from __future__ import annotations
 
+import asyncio
+from dataclasses import replace
 from decimal import Decimal
 from types import SimpleNamespace
 from uuid import uuid4
@@ -71,6 +73,7 @@ def _runtime(
     portfolio_initialized: bool = True,
     strategies_running: tuple[bool, ...] = (True,),
     task=None,
+    opens_under_release: bool = False,
 ) -> _NodeRuntime:
     """What the host captured at deploy, which is what readiness now reads.
 
@@ -83,9 +86,13 @@ def _runtime(
         task=task or _Task(),
         handle=SimpleNamespace(state=NodeState.RUNNING if node_running else NodeState.STARTING),
         cache=None,
-        portfolio=SimpleNamespace(is_initialized=portfolio_initialized),
-        strategies=tuple(SimpleNamespace(is_running=running) for running in strategies_running),
+        portfolio=SimpleNamespace(is_initialized=lambda: portfolio_initialized),
+        strategies=tuple(
+            SimpleNamespace(is_running=lambda status=running: status)
+            for running in strategies_running
+        ),
         reconciliation_enabled=reconciliation,
+        opens_under_release=opens_under_release,
     )
 
 
@@ -189,12 +196,98 @@ async def test_sandbox_is_ready_although_reconciliation_never_runs() -> None:
     """
     authority = _authority("sandbox")
 
-    assert await _ready(authority, _runtime(reconciliation=False))
+    runtime = _runtime(reconciliation=False, portfolio_initialized=False)
+    runtime.portfolio.account = lambda venue: object() if str(venue) == "BINANCE" else None
+    assert await _ready(authority, runtime)
 
 
 # ---------------------------------------------------------------------------
 # portfolio_initialized
 # ---------------------------------------------------------------------------
+
+
+async def test_native_sandbox_uses_the_funded_account_without_venue_reconciliation():
+    from nautilus_trader.adapters.sandbox import SandboxExecutionClientFactory
+    from nautilus_trader.common import Environment
+    from nautilus_trader.live import LiveNode
+    from nautilus_trader.model import TraderId, Venue
+    from nautilus_trader.trading import Strategy
+
+    from custos.engines.nautilus import venue_binance
+
+    class IdleStrategy(Strategy):
+        def on_start(self):
+            pass
+
+        def on_stop(self):
+            pass
+
+    builder = LiveNode.builder("ready", TraderId("READY-001"), Environment.SANDBOX)
+    builder = builder.with_reconciliation(False)
+    builder = builder.with_delay_post_stop_secs(0).with_delay_shutdown_secs(0)
+    config = venue_binance.build_exec_client_config_sandbox(
+        {"connector": "binance"}, {}, ["1000 USDT"]
+    )
+    node = builder.add_simulated_exec_client(
+        "BINANCE", SandboxExecutionClientFactory(), config
+    ).build()
+    strategy = IdleStrategy()
+    node.add_strategy(strategy)
+    handle, portfolio = node.handle(), node.portfolio
+    task = asyncio.create_task(node.run_async())
+    authority = _authority("sandbox")
+    runtime = replace(
+        _runtime(reconciliation=False),
+        task=task,
+        handle=handle,
+        portfolio=portfolio,
+        strategies=(strategy,),
+    )
+    host = _host_with(authority, runtime)
+    try:
+        for _ in range(120):
+            if handle.state == NodeState.RUNNING or task.done():
+                break
+            await asyncio.sleep(0.05)
+        assert handle.state == NodeState.RUNNING
+        assert strategy.is_running()
+        assert portfolio.account(Venue("BINANCE")) is not None
+        assert await host.deployment_ready(str(authority.deployment_instance_id))
+    finally:
+        handle.stop()
+        await asyncio.wait_for(asyncio.shield(task), timeout=20)
+        node.dispose()
+    assert not strategy.is_running()
+    assert not await host.deployment_ready(str(authority.deployment_instance_id))
+
+
+async def test_sandbox_without_a_simulated_account_cannot_be_ready():
+    runtime = _runtime(reconciliation=False)
+    runtime.portfolio.account = lambda venue: None
+    assert not await _ready(_authority("sandbox"), runtime)
+
+
+async def test_unstarted_native_components_cannot_report_ready() -> None:
+    from nautilus_trader.backtest import BacktestEngine
+    from nautilus_trader.config import BacktestEngineConfig, LoggerConfig
+    from nautilus_trader.trading import Strategy
+
+    engine = BacktestEngine(BacktestEngineConfig(logging=LoggerConfig(bypass_logging=True)))
+    try:
+        strategy = Strategy()
+        assert strategy.is_running() is False
+        assert engine.portfolio.is_initialized() is False
+        authority = _authority("live")
+        runtime = replace(
+            _runtime(opens_under_release=True), portfolio=engine.portfolio, strategies=(strategy,)
+        )
+        host = _host_with(authority, runtime)
+        checks = await host._readiness_checks(authority, runtime)
+        assert checks.portfolio_initialized is False
+        assert checks.strategy_accepting_lifecycle is False
+        assert not checks.ready
+    finally:
+        engine.dispose()
 
 
 async def test_an_uninitialised_portfolio_is_not_ready() -> None:
@@ -219,11 +312,11 @@ def test_the_stand_in_portfolio_names_the_attribute_the_real_one_has() -> None:
     from nautilus_trader.portfolio import Portfolio
 
     attribute = "is_initialized"
-    assert hasattr(Portfolio, attribute), (
+    assert callable(getattr(Portfolio, attribute, None)), (
         f"Nautilus no longer exposes Portfolio.{attribute}; the readiness check "
         "and the stand-in in this file both read it"
     )
-    assert hasattr(_runtime().portfolio, attribute), (
+    assert callable(getattr(_runtime().portfolio, attribute, None)), (
         "the stand-in portfolio must carry the attribute the real one has, or "
         "this suite cannot tell a working check from a misspelled one"
     )
@@ -397,3 +490,20 @@ async def test_the_receipt_carries_the_checks_that_passed() -> None:
     assert receipt.checks.reconciliation_initialized
     assert receipt.checks.portfolio_initialized
     assert receipt.checks.strategy_accepting_lifecycle
+
+
+async def test_live_is_ready_only_where_a_release_holds_its_orders_back() -> None:
+    authority = _authority("live")
+    instance = str(authority.deployment_instance_id)
+
+    async def wait(**options):
+        host = _host_with(authority, _runtime(**options))
+        host._runner_safety_boundaries[instance] = object()
+        host._runner_fact_contexts[instance] = object()
+        return await host.wait_ready(authority, timeout_secs=0.05)
+
+    with pytest.raises(RuntimeError, match="live is closed"):
+        await wait()
+    assert (await wait(opens_under_release=True)).checks.ready
+    with pytest.raises(TimeoutError):
+        await wait(opens_under_release=True, node_running=False)

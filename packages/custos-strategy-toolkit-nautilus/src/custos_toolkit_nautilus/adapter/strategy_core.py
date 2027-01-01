@@ -512,10 +512,22 @@ class NautilusStrategyCore(Strategy, ABC):
         super().__init__(config)
         self._block_reasons = BlockReasons()
         self._shutdown_position_policy: str | None = None
+        self._new_exposure_held = False
         self._ready: bool = False
         self._ready_file: str = os.environ.get("STRATEGY_READY_FILE", "/tmp/strategy_ready")
 
     # ---- Control: pause/resume/is_paused + ready ----
+
+    @property
+    def new_exposure_held(self) -> bool:
+        """Whether the runner currently refuses every order that adds exposure."""
+        return self._new_exposure_held
+
+    def hold_new_exposure(self, held: bool) -> None:
+        """The runner says whether it refuses what adds exposure, so that nothing which
+        protects a position is withdrawn for an order that would not go out. This is not a
+        pause: the strategy goes on deciding, and closes go out."""
+        self._new_exposure_held = held
 
     @property
     def is_paused(self) -> bool:
@@ -870,6 +882,8 @@ class NautilusStrategyCore(Strategy, ABC):
             return
         quantity = Decimal(str(position.quantity))
         if cash_account:
+            if self._spot_exit_waits(position, quantity):
+                return
             # spot_inventory reads the account through this module's read_cash_account.
             from custos_toolkit_nautilus.adapter.spot_inventory import size_spot_exit
 
@@ -899,6 +913,11 @@ class NautilusStrategyCore(Strategy, ABC):
             return
         if form.spends_hatch and tracker is not None:
             tracker.mark_plain_close_submitted()
+
+    def _spot_exit_waits(self, position: "Position", quantity: Decimal) -> bool:
+        """Whether this close of a cash account's position has to wait because own orders
+        hold the coins. A subclass that says so takes them down and closes again."""
+        return False
 
     def _close_order_built(self, order: "Order") -> None:
         """``order`` closes a position and is submitted next. A subclass that refuses

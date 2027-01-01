@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import json
 import time
-from decimal import Context, Decimal, localcontext
 from uuid import UUID
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -454,11 +453,10 @@ def commit_acknowledged(store, authenticator, release_id, lease, manifest, obser
         lease.require_observed_account(inventory)
         if utc_timestamp_key(sample.observed_at) < utc_timestamp_key(command.issued_at):
             raise RunnerStateAuthorityError("opening observation predates release")
-        with localcontext(Context(prec=64)):
-            if abs(sample.equity - Decimal(command.basis_amount)) > Decimal("0.00000001"):
-                raise RunnerStateAuthorityError(
-                    "opening observation does not match the frozen basis"
-                )
+        if not command.matches_opening_equity(sample.equity):
+            raise RunnerStateAuthorityError(
+                "opening observation does not match the frozen basis"
+            )
         if connection.execute(
             "SELECT 1 FROM runner_opening_trade_events WHERE stream_key=?", (authority.stream_key,)
         ).fetchone():
@@ -514,6 +512,7 @@ def commit_acknowledged(store, authenticator, release_id, lease, manifest, obser
 
 def inventory_identity(inventory):
     from custos.core.opening_inventory_contract import (
+        BinanceIdentity,
         NativeIdentity,
         PapertradeIdentity,
         ReportedIdentity,
@@ -525,6 +524,8 @@ def inventory_identity(inventory):
         return NativeIdentity.model_validate(identity)
     if kind == "papertrade_account":
         return PapertradeIdentity.model_validate(identity)
+    if kind == "binance_account":
+        return BinanceIdentity.model_validate(identity)
     return ReportedIdentity.model_validate(identity)
 
 
@@ -611,7 +612,34 @@ def node_permission_is_valid(identity, connection, authority, lease, fingerprint
     return True
 
 
+def _require_binance_continuity(prior, command, inventory, captures) -> None:
+    """The account is the exchange's own, so a later complete reading of it continues a release.
+
+    The capture names no process: a new one proves the account again instead of the
+    node. ``inventory_complete`` is not required, because a released account may hold a
+    position; every dimension must still be proven.
+    """
+    from custos.core.opening_inventory_contract import BinanceBracketCapture
+    from custos.core.runner_fact import RunnerStateAuthorityError
+    from custos.core.utc_time import utc_timestamp_key
+
+    capture = BinanceBracketCapture.model_validate(inventory["native_capture"])
+    if (
+        inventory["status"] != "observed"
+        or not all(value is True for value in inventory["completeness"].values())
+        or inventory["observations"]["identity"]["rows"] != [json.loads(prior["account_identity"])]
+        or utc_timestamp_key(capture.observed_at) < utc_timestamp_key(command.issued_at)
+        or any(
+            previous.get("kind") != "binance_usdm_bracket"
+            or capture.server_time_ms <= previous["server_time_ms"]
+            for previous in captures
+        )
+    ):
+        raise RunnerStateAuthorityError("opening account continuity is unproven or reset")
+
+
 def rebind(store, lease, manifest, observation, owner=None):
+    from custos.core.reduce_only import enter, takeover_id
     from custos.core.runner_fact import RunnerStateAuthorityError
     from custos.core.utc_time import render_utc_nanos, utc_timestamp_key
 
@@ -689,6 +717,21 @@ def rebind(store, lease, manifest, observation, owner=None):
             raise RunnerStateAuthorityError(
                 "Papertrade release continuity requires its own recovery proof"
             )
+        if isinstance(capture, dict) and capture.get("kind") == "binance_usdm_bracket":
+            _require_binance_continuity(prior, command, inventory, captures)
+            lease.require_observed_account(inventory)
+            _insert_permission(connection, lease, desired, prior["release_id"], inventory)
+            # With the permission or not at all: a position taken over may only be reduced
+            # until a person has looked at it.
+            enter(
+                connection,
+                lease.authority.deployment_instance_id,
+                lease.authority.generation,
+                takeover_id(lease),
+                "takeover",
+            )
+            require_permission(store._identity, connection, lease.authority, lease)
+            return prior["release_id"]
         if (
             inventory["status"] != "observed"
             or inventory["native_capture"] is None
@@ -714,13 +757,22 @@ def rebind(store, lease, manifest, observation, owner=None):
         return prior["release_id"]
 
 
-def has_acknowledgement(store, instance):
+def released_generation(store, instance):
+    """The generation whose opening release this runner acknowledged last, or None.
+
+    Taken from the acknowledgement: a permission also carries a later generation that only
+    continued the release.
+    """
     with store._outbox._connect() as connection:
         row = connection.execute(
             "SELECT * FROM runner_opening_acknowledgements WHERE instance_id=? ORDER BY generation DESC LIMIT 1",
             (str(instance),),
         ).fetchone()
         if row is None:
-            return False
+            return None
         _verified_ack(store._identity, row)
-        return True
+        return int(row["generation"])
+
+
+def has_acknowledgement(store, instance):
+    return released_generation(store, instance) is not None

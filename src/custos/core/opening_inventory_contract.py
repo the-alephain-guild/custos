@@ -18,6 +18,7 @@ from custos.core.runner_fact import (
     _canonical_json_bytes,
     _signed_decimal,
     _uuid,
+    declared_runtime_image_digest,
 )
 from custos.core.runtime_authority import PAPERTRADE_CHAIN_ID, PAPERTRADE_EXCHANGE
 
@@ -33,6 +34,14 @@ NATIVE_CAPTURE_MODEL = "sandbox-account-state-v1"
 PAPERTRADE_CAPTURE_API = "papertrade-account-observation-v1"
 PAPERTRADE_CAPTURE_MODEL = "papertrade-account-state-v1"
 PAPERTRADE_CASH_MAPPING = "papertrade_usdc_raw18_v1"
+BINANCE_CAPTURE_API = "binance-usdm-rest-bracket-v1"
+BINANCE_CAPTURE_MODEL = "binance-usdm-single-asset-one-way-v1"
+BINANCE_CASH_MAPPING = "binance_usdm_asset_codes_v1"
+BINANCE_BALANCE_NAMESPACE = "binance.usdm"
+BINANCE_SETTLEMENT_CURRENCY = "USDT"
+# Largest account id a consumer that reads JSON numbers as doubles still keeps exact.
+BINANCE_ACCOUNT_UID_MAX = 2**53 - 1
+BINANCE_READ_WINDOW_MAX_MS = 10_000
 NATIVE_CAPTURE_CHANNELS = (
     "time_events",
     "system_events",
@@ -194,7 +203,18 @@ class SandboxSource(_Closed):
         return self
 
 
-Source = Annotated[SodexSource | SandboxSource | PapertradeSource, Field(discriminator="kind")]
+BinanceAccountUid = Annotated[int, Field(ge=1, le=BINANCE_ACCOUNT_UID_MAX)]
+
+
+class BinanceSource(_Closed):
+    kind: Literal["binance_usdm_account"]
+    network: Literal["testnet", "mainnet"]
+    account_uid: BinanceAccountUid
+
+
+Source = Annotated[
+    SodexSource | SandboxSource | PapertradeSource | BinanceSource, Field(discriminator="kind")
+]
 
 
 class InventoryScope(_Closed):
@@ -228,6 +248,12 @@ class InventoryScope(_Closed):
                 raise ValueError("SoDEX inventory account type differs from connector")
         if isinstance(self.source, SandboxSource) and self.trading_mode != "sandbox":
             raise ValueError("sandbox inventory source requires sandbox mode")
+        if isinstance(self.source, BinanceSource) and (
+            self.connector != "binance_perpetual"
+            or (self.trading_mode, self.source.network)
+            not in {("testnet", "testnet"), ("live", "mainnet")}
+        ):
+            raise ValueError("Binance inventory source differs from mode or connector")
         return self
 
 
@@ -239,7 +265,17 @@ class CapabilityBinding(_Closed):
     capture_api_revision: Token | None
     model_revision: Token | None
     mapping_revision: Token | None
-    runtime_artifact_digest: Digest | None
+    runtime_artifact_digest: Annotated[
+        Digest | None,
+        Field(
+            description=(
+                "The model revision decides which artifact this names. Sandbox and Papertrade "
+                "models: the sha256 of the engine wheel. The Binance model: the image digest that "
+                "the capability declares in runtime.image_digest, without its sha256: prefix; the "
+                "deployment states it and the runner does not measure it."
+            )
+        ),
+    ]
 
 
 class ReportedIdentity(_Closed):
@@ -261,6 +297,12 @@ class NativeIdentity(_Closed):
     venue: Token
     account_type: Literal["CASH", "MARGIN", "BETTING", "WALLET"]
     configuration_sha256: Digest
+
+
+class BinanceIdentity(_Closed):
+    kind: Literal["binance_account"]
+    network: Literal["testnet", "mainnet"]
+    account_uid: BinanceAccountUid
 
 
 class NativeCurrency(_Closed):
@@ -356,8 +398,30 @@ class PapertradeCashCapture(_Closed):
             raise RunnerFactContractError("Papertrade opening cash evidence is stale")
 
 
+class BinanceBracketCapture(_Closed):
+    """Two equal reads of the account around one exchange time.
+
+    It names no process or node: another process of the same generation can take the
+    next one. An account in multi-assets or hedge mode has no such capture.
+    """
+
+    kind: Literal["binance_usdm_bracket"]
+    server_time_ms: Annotated[int, Field(ge=1, le=(2**64 - 1) // 10**6)]
+    read_window_ms: Annotated[int, Field(ge=0, le=BINANCE_READ_WINDOW_MAX_MS)]
+    state_digest: Digest
+    multi_assets_margin: Literal[False]
+    dual_side_position: Literal[False]
+
+    @property
+    def observed_at(self) -> str:
+        from custos.core.utc_time import render_utc_nanos
+
+        return render_utc_nanos(self.server_time_ms * 10**6)
+
+
 AccountIdentity = Annotated[
-    ReportedIdentity | NativeIdentity | PapertradeIdentity, Field(discriminator="kind")
+    ReportedIdentity | NativeIdentity | PapertradeIdentity | BinanceIdentity,
+    Field(discriminator="kind"),
 ]
 
 
@@ -507,7 +571,7 @@ class OpeningInventory(_Closed):
     status: Literal["observed", "unavailable"]
     scope: InventoryScope
     capability_binding: CapabilityBinding
-    native_capture: NativeCapture | PapertradeCashCapture | None
+    native_capture: NativeCapture | PapertradeCashCapture | BinanceBracketCapture | None
     observations: Observations
     completeness: Completeness
     equity_binding: EquityBinding
@@ -538,6 +602,10 @@ class OpeningInventory(_Closed):
                     raise ValueError("Papertrade inventory identity differs from its source")
             elif any(isinstance(identity, PapertradeIdentity) for identity in identities):
                 raise ValueError("Papertrade inventory identity requires its account source")
+            if isinstance(source, BinanceSource) != any(
+                isinstance(identity, BinanceIdentity) for identity in identities
+            ):
+                raise ValueError("Binance inventory identity requires its account source")
         for name in ("balances", "positions", "ordinary_orders"):
             rows = getattr(self.observations, name).rows
             if rows is None:
@@ -568,6 +636,9 @@ class OpeningInventory(_Closed):
                 )
         if isinstance(self.native_capture, PapertradeCashCapture):
             self._require_papertrade_cash_capture(observed)
+            return self
+        if isinstance(source, BinanceSource):
+            self._require_binance_capture(observed)
             return self
         self._require_native_capture(observed)
         coherent = self.equity_binding.status == "coherent"
@@ -620,6 +691,131 @@ class OpeningInventory(_Closed):
         ):
             raise ValueError("Papertrade opening equity differs from verified flat settlement cash")
 
+    def _require_binance_capture(self, observed) -> None:
+        source, capture = self.scope.source, self.native_capture
+        reads, complete = self.observations, self.completeness
+        capability, binding = self.capability_binding, self.equity_binding
+        proven = [name for name in COMPLETENESS_FIELDS if getattr(complete, name) is True]
+        coherent = binding.status == "coherent"
+        if capability.capture_api_revision != BINANCE_CAPTURE_API or (
+            capability.model_revision != BINANCE_CAPTURE_MODEL
+        ):
+            raise ValueError("Binance inventory source differs from the capability binding")
+        for read in observed:
+            if read.block_height is not None:
+                raise ValueError("Binance observation has no block height")
+        if capture is None or self.status != "observed":
+            if capture is not None:
+                raise ValueError("unavailable Binance inventory must not imply a capture")
+            if (
+                proven
+                or coherent
+                or self.inventory_complete
+                or any(read.capture_token is not None for read in observed)
+            ):
+                raise ValueError("Binance inventory without a bracketed read proves no dimension")
+        else:
+            if not isinstance(capture, BinanceBracketCapture):
+                raise ValueError("Binance inventory requires its bracketed read")
+            if (
+                capability.mapping_revision != BINANCE_CASH_MAPPING
+                or capability.runtime_artifact_digest is None
+            ):
+                raise ValueError("Binance capture lacks its asset mapping or runtime image")
+            at = capture.observed_at
+            token = native_capture_token(
+                source.model_dump(mode="json"), capture.model_dump(mode="json")
+            )
+            for read in observed:
+                if read.status == "observed" and (
+                    read.capture_token != token
+                    or read.source_time != at
+                    or read.pagination != "owner_full"
+                ):
+                    raise ValueError("Binance observation differs from its bracketed read")
+        self._require_binance_rows()
+        # The bracket covers one state, so a dimension it left out is never proven.
+        covered = {
+            "identity": reads.identity,
+            "balances": reads.balances,
+            "liabilities": reads.liabilities,
+            "positions": reads.positions,
+            "ordinary_orders": reads.ordinary_orders,
+            "order_kinds": reads.ordinary_orders,
+        }
+        for name in proven:
+            needed = [covered[name]] if name in covered else observed
+            if any(read.status != "observed" for read in needed):
+                raise ValueError("complete Binance dimension has no actual rows")
+        if complete.liabilities is True and (
+            reads.liabilities.rows != []
+            or any(Decimal(row.total) < 0 for row in reads.balances.rows or [])
+        ):
+            raise ValueError("a Binance account that owes an asset has unproven liabilities")
+        if coherent:
+            held = {
+                row.raw_asset_code: row.total
+                for row in reads.balances.rows or []
+                if Decimal(row.total) != 0
+            }
+            if (
+                len(proven) != len(COMPLETENESS_FIELDS)
+                or reads.positions.rows != []
+                or reads.ordinary_orders.rows != []
+                or set(held) - {BINANCE_SETTLEMENT_CURRENCY}
+                or binding.currency != BINANCE_SETTLEMENT_CURRENCY
+                or binding.amount != held.get(BINANCE_SETTLEMENT_CURRENCY, "0")
+                or binding.capture_token != reads.balances.capture_token
+                or binding.observed_at != reads.balances.source_time
+            ):
+                raise ValueError("Binance opening equity differs from its flat settlement cash")
+        if self.inventory_complete != coherent:
+            raise ValueError("opening inventory completeness differs from its evidence")
+
+    def _require_binance_rows(self) -> None:
+        source, reads = self.scope.source, self.observations
+        if reads.identity.rows not in (
+            None,
+            [
+                BinanceIdentity(
+                    kind="binance_account", network=source.network, account_uid=source.account_uid
+                )
+            ],
+        ):
+            raise ValueError("Binance inventory identity differs from its source")
+        for row in reads.balances.rows or []:
+            mapped = row.raw_asset_code == BINANCE_SETTLEMENT_CURRENCY
+            if (
+                row.raw_asset_id is not None
+                or row.native_currency is not None
+                or row.namespace != BINANCE_BALANCE_NAMESPACE
+                or row.denomination != (BINANCE_SETTLEMENT_CURRENCY if mapped else None)
+                or row.mapping_revision != (BINANCE_CASH_MAPPING if mapped else None)
+                or (row.locked, row.collateral, row.available) != (None, None, None)
+            ):
+                raise ValueError("Binance balance differs from its asset mapping")
+        for row in reads.liabilities.rows or []:
+            if row.raw_asset_id is not None or row.namespace != BINANCE_BALANCE_NAMESPACE:
+                raise ValueError("Binance liability differs from its asset namespace")
+        for row in reads.positions.rows or []:
+            if (
+                row.position_side != "BOTH"
+                or row.position_id != f"{row.instrument}:BOTH"
+                or not row.active
+                or Decimal(row.quantity) == 0
+                or row.average_entry_price is not None
+                or row.settlement_currency != BINANCE_SETTLEMENT_CURRENCY
+            ):
+                raise ValueError("Binance position is not an open one-way position")
+        for row in reads.ordinary_orders.rows or []:
+            if (
+                re.fullmatch(r"(?:order|algo):[1-9][0-9]*", row.order_id) is None
+                or row.venue_order_id != row.order_id.partition(":")[2]
+                or row.in_matching_engine is not None
+                or row.pending is not None
+            ):
+                raise ValueError("Binance order loses its exchange identity")
+
     def _require_native_capture(self, observed):
         source = self.scope.source
         capture = self.native_capture
@@ -629,7 +825,7 @@ class OpeningInventory(_Closed):
                     "non-native or unavailable inventory must not imply a native capture"
                 )
             return
-        if capture is None:
+        if not isinstance(capture, NativeCapture):
             raise ValueError(
                 "observed sandbox inventory requires its actual native capture boundary"
             )
@@ -1068,6 +1264,7 @@ def require_opening_inventory_support(
             or inventory["inventory_complete"]
             or any(value is True for value in inventory["completeness"].values())
         ),
+        image_digest=declared_runtime_image_digest(manifest),
     )
 
 
@@ -1082,8 +1279,18 @@ def require_papertrade_cash_support(
 
 
 def _require_opening_model_support(
-    support: Mapping[str, Any], binding: Mapping[str, Any], *, complete: bool
+    support: Mapping[str, Any],
+    binding: Mapping[str, Any],
+    *,
+    complete: bool,
+    image_digest: str | None = None,
 ) -> None:
+    artifact = binding["runtime_artifact_digest"]
+    binance = binding["model_revision"] == BINANCE_CAPTURE_MODEL
+    if binance and artifact is not None and artifact != image_digest:
+        raise RunnerFactContractError(
+            "opening inventory image is not the runtime registered by the capability"
+        )
     for field, supported in (
         ("capture_api_revision", "capture_apis"),
         ("model_revision", "source_models"),
@@ -1098,6 +1305,8 @@ def _require_opening_model_support(
             ("mapping_revision", "mapping_revisions"),
             ("runtime_artifact_digest", "runtime_artifact_digests"),
         ):
+            if binance and field == "runtime_artifact_digest" and artifact is not None:
+                continue
             if binding[field] not in support.get(supported, ()):
                 raise RunnerFactContractError(
                     "complete opening model is not registered by the capability"

@@ -14,7 +14,15 @@ from custos.core.local_cap import (
     LocalCapConfig,
     RunnerSafetyPolicyUnavailableError,
 )
-from custos.core.runner_fact import RunnerStateAuthorityError, RunnerStateStore
+from custos.core.log import get_logger
+from custos.core.runner_fact import (
+    RunnerPolicyCommitResult,
+    RunnerPolicyIdentityDecision,
+    RunnerStateAuthorityError,
+    RunnerStateStore,
+)
+
+_log = get_logger("custos.runner_safety_policy")
 
 
 def _utc_now_datetime() -> datetime:
@@ -88,10 +96,35 @@ async def resolve_runner_safety_limits(
     return await resolver.resolve(trading_mode)
 
 
+def log_runner_policy_decision(
+    policy: RunnerAggregateCapPolicyV1, result: RunnerPolicyCommitResult
+) -> None:
+    """Say what became of a policy, unless it simply followed the recorded one."""
+
+    fields = {
+        "trading_mode": policy.trading_mode,
+        "policy_id": str(policy.policy_id),
+        "revision": policy.revision,
+        "recorded_revision": result.recorded_revision,
+    }
+    if result.decision is RunnerPolicyIdentityDecision.CONFLICT:
+        _log.error(
+            "runner_safety_policy_conflict",
+            reason_code=result.reason_code,
+            effect="orders that add risk stop until a later revision is recorded",
+            **fields,
+        )
+    elif result.decision is RunnerPolicyIdentityDecision.SUPERSEDED:
+        _log.info("runner_safety_policy_superseded", **fields)
+    elif policy.revision > (result.recorded_revision or 0) + 1:
+        _log.warning("runner_safety_policy_revisions_missed", **fields)
+
+
 __all__ = [
     "DurableRunnerSafetyPolicyResolver",
     "RunnerSafetyLimits",
     "RunnerSafetyPolicyResolver",
     "RunnerSafetyPolicyUnavailableError",
+    "log_runner_policy_decision",
     "resolve_runner_safety_limits",
 ]

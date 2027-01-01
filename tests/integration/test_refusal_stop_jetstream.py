@@ -153,6 +153,8 @@ async def _resume(connection, scenario, conflict, pending):
     workers = []
 
     class LocalClient:
+        trading_mode = "sandbox"
+
         async def subscribe_control(self):
             workers.append(scenario.pending_task())
             return await _bind(js)

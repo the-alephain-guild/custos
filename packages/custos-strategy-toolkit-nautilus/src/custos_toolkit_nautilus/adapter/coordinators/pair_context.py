@@ -24,6 +24,7 @@ from custos_toolkit.position import PositionTracker
 from nautilus_trader.indicators import AverageTrueRange
 
 from custos_toolkit_nautilus.adapter.execution import ExecutionManager
+from custos_toolkit_nautilus.adapter.indicators.snapshot_atr import SnapshotAverageTrueRange
 from custos_toolkit_nautilus.adapter.orders import (
     NativeTrailingStopSubmitter,
     OrderTracker,
@@ -107,7 +108,12 @@ class PairContextCoordinator:
             if self._needs_atr_indicator():
                 # ATR period for per-pair ATR indicators (stored in ctx.indicators["atr"])
                 _atr_period = s.config.risk.trade.atr_period
-                atr = AverageTrueRange(_atr_period)
+                warmup = s.config.warmup
+                atr = (
+                    SnapshotAverageTrueRange(_atr_period, ctx.bar_type)
+                    if warmup is not None and warmup.mode == "snapshot"
+                    else AverageTrueRange(_atr_period)
+                )
                 ctx.indicators["atr"] = atr
                 s.register_indicator_for_bars(ctx.bar_type, atr)
 

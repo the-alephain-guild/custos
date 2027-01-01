@@ -33,9 +33,12 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 from uuid import UUID, uuid4, uuid5
 
 if TYPE_CHECKING:
+    from custos.core.ledger_progress import WalletTrail
     from custos.core.local_runtime_state import RuntimeStoreIdentity
     from custos.core.okx_ledger_binding import OkxLedgerAccountBinding, OkxLedgerObservationOwner
     from custos.core.platform_process_fence import PlatformProcessLease
+    from custos.core.reduce_only import ReduceOnly
+    from custos.core.takeover_state import TakeoverBooks
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -293,11 +296,17 @@ RUNNER_FACT_PROJECTOR_CONTRACTS: Final[Mapping[str, Mapping[str, object]]] = Map
                 "opening_release": "v1",
                 "opening_inventory": {
                     "schema_revision": 1,
-                    "source_models": ["unavailable", "sodex_public_account_v1"],
-                    "capture_apis": ["sodex_public_get_v1"],
-                    "mapping_revisions": [],
+                    "source_models": [
+                        "unavailable",
+                        "sodex_public_account_v1",
+                        "binance-usdm-single-asset-one-way-v1",
+                    ],
+                    "capture_apis": ["sodex_public_get_v1", "binance-usdm-rest-bracket-v1"],
+                    "mapping_revisions": ["binance_usdm_asset_codes_v1"],
+                    # Engine wheels of the native models. A Binance observation is
+                    # compared with the image of the manifest's own runtime instead.
                     "runtime_artifact_digests": [],
-                    "complete_models": [],
+                    "complete_models": ["binance-usdm-single-asset-one-way-v1"],
                 },
                 "position_snapshot": "v1",
                 "heartbeat": "v1",
@@ -629,6 +638,22 @@ QUALIFIED_PAPERTRADE_CASH_INVENTORY: Final[Mapping[str, object]] = {
 }
 
 
+def declared_runtime_image_digest(manifest: Mapping[str, Any]) -> str | None:
+    """The image a capability declares as its runtime, in lowercase hexadecimal.
+
+    The deployment states this digest and the runner compares the declaration with its
+    own at startup; the image cannot measure itself. A development runtime has none.
+    """
+
+    runtime = manifest.get("runtime")
+    if not isinstance(runtime, Mapping) or runtime.get("distribution") != "oci_image":
+        return None
+    image = runtime.get("image_digest")
+    if not isinstance(image, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", image) is None:
+        return None
+    return image.removeprefix("sha256:")
+
+
 def _known_qualified_opening_contract(manifest: Mapping[str, Any]) -> bool:
     runtime = manifest.get("runtime")
     if not isinstance(runtime, dict):
@@ -789,6 +814,24 @@ class RunnerStateDurabilityError(RunnerFactError):
 
 class RunnerStateSupersededError(RunnerStateDurabilityError):
     """A newer durable command has replaced the one being applied."""
+
+
+@dataclass(frozen=True, slots=True)
+class FillCapReading:
+    """What a cap is compared with now, and the cap in force."""
+
+    notional: Decimal
+    limit: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class RunnerFillCapLatch:
+    """What fills over a cap latched: the caps still over, or the last one that was."""
+
+    latched_at_ns: int
+    cleared_at_ns: int | None
+    order: FillCapReading | None
+    total: FillCapReading | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -3237,6 +3280,42 @@ class FrozenLedgerCapture:
         return value
 
 
+@dataclass(frozen=True, slots=True)
+class StartEquity:
+    """The first equity of a started instance, committed together with its start."""
+
+    authority: RunnerFactAuthority
+    plan: ObservabilityFactPlan
+
+
+def _require_binance_capture_emitted(facts: Sequence[Mapping[str, Any]], emitted_at: str) -> None:
+    """A batch cannot carry an exchange time later than its own emission."""
+
+    from custos.core.utc_time import utc_timestamp_key
+
+    for fact in facts:
+        inventory = fact.get("account_inventory")
+        capture = inventory.get("native_capture") if isinstance(inventory, Mapping) else None
+        if (
+            isinstance(capture, Mapping)
+            and capture.get("kind") == "binance_usdm_bracket"
+            and utc_timestamp_key(inventory["observations"]["identity"]["source_time"])
+            > utc_timestamp_key(emitted_at)
+        ):
+            raise RunnerFactContractError("the exchange time follows the batch emission")
+
+
+@dataclass(frozen=True, slots=True)
+class _HeldStartFacts:
+    authority: RunnerFactAuthority
+    identity: RunnerFactIdentity
+    facts: tuple[Mapping[str, Any], ...]
+
+
+# Writes the runner's own state next to a group of facts, inside the group's transaction.
+GroupRecord = Callable[[sqlite3.Connection], None]
+
+
 class RunnerFactOutbox:
     """SQLite-backed sequence allocator, event deduper, and durable outbox."""
 
@@ -3247,6 +3326,9 @@ class RunnerFactOutbox:
             raise PlatformFenceError("platform_storage_identity_invalid")
         self.path = path.expanduser().resolve()
         self._opening_control = _OpeningControlContext()
+        # stream_key -> facts signed for an instance whose start is not recorded yet.
+        # Read and changed only inside a write transaction, which serialises them.
+        self._start_held: dict[str, list[_HeldStartFacts]] = {}
         self.read_only = read_only
         if read_only:
             self.platform_storage_snapshot()
@@ -3258,7 +3340,9 @@ class RunnerFactOutbox:
 
     def _connect(self) -> sqlite3.Connection:
         if self.read_only:
-            connection = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=10)
+            from custos.core.offline_sqlite import store_uri
+
+            connection = sqlite3.connect(store_uri(self.path, read_only=True), uri=True, timeout=10)
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA query_only=ON")
             return connection
@@ -3949,8 +4033,9 @@ class RunnerFactOutbox:
             before = self.path.lstat()
             if not stat.S_ISREG(before.st_mode):
                 raise PlatformFenceError("platform_storage_identity_invalid")
-            mode = "ro" if self.read_only else "rw"
-            connection = sqlite3.connect(self.path.as_uri() + f"?mode={mode}", uri=True)
+            from custos.core.offline_sqlite import store_uri
+
+            connection = sqlite3.connect(store_uri(self.path, read_only=self.read_only), uri=True)
             connection.row_factory = sqlite3.Row
             try:
                 connection.execute("PRAGMA foreign_keys=ON")
@@ -4004,8 +4089,6 @@ class RunnerFactOutbox:
         if not isinstance(facts, ObservabilityFactPlan):
             raise RunnerFactContractError("observability requires complete primary/fallback plans")
         plan = facts
-        facts = plan.primary
-
         if not isinstance(command_fingerprint, str) or not _LOWER_HEX_64.fullmatch(
             command_fingerprint
         ):
@@ -4114,21 +4197,7 @@ class RunnerFactOutbox:
                             currency=fact["currency"],
                             observed_at=fact["observed_at"],
                         )
-            connection.execute("SAVEPOINT opening_observation_payload")
-            try:
-                batch_id = self._enqueue_in_transaction(connection, authority, identity, facts)
-            except RunnerFactPayloadTooLarge:
-                connection.execute("ROLLBACK TO opening_observation_payload")
-                if plan.fallback is None:
-                    raise
-                batch_id = self._enqueue_in_transaction(
-                    connection, authority, identity, plan.fallback
-                )
-                _log.warning(
-                    "runner_fact_opening_inventory_budget_exceeded",
-                    deployment_instance_id=str(authority.deployment_instance_id),
-                )
-            connection.execute("RELEASE opening_observation_payload")
+            batch_id = self._enqueue_plan_in_transaction(connection, authority, identity, plan)
             if opening_owner is not None:
                 opening_owner.assert_current()
             connection.commit()
@@ -4145,18 +4214,25 @@ class RunnerFactOutbox:
         authority: RunnerFactAuthority,
         identity: RunnerFactIdentity,
         batches: Sequence[Sequence[Mapping[str, Any]]],
+        record: GroupRecord | None = None,
     ) -> tuple[UUID, ...]:
-        """Persist a complete observation atomically, including its retry identity."""
-        return await asyncio.to_thread(self._enqueue_group, authority, identity, batches)
+        """Persist a complete observation atomically, including its retry identity.
+
+        ``record`` writes what the runner keeps of the observation, in the same transaction.
+        """
+        return await asyncio.to_thread(self._enqueue_group, authority, identity, batches, record)
 
     def _enqueue_group(
         self,
         authority: RunnerFactAuthority,
         identity: RunnerFactIdentity,
         batches: Sequence[Sequence[Mapping[str, Any]]],
+        record: GroupRecord | None = None,
     ) -> tuple[UUID, ...]:
         if not batches or any(not batch for batch in batches):
             raise RunnerFactContractError("atomic group requires nonempty batches")
+        if self.holds_start_facts(authority):
+            raise RunnerFactContractError("atomic group waits for the instance's recorded start")
         group_id = _uuid(batches[-1][-1].get("event_id"), "group_id")
         digest = _sha256_hex(_canonical_json_bytes(batches))
         connection = self._connect()
@@ -4166,6 +4242,8 @@ class RunnerFactOutbox:
                 connection, authority, identity, batches, group_id, digest
             )
             if ids:
+                if record is not None:
+                    record(connection)
                 connection.commit()
             else:
                 connection.rollback()
@@ -4218,14 +4296,18 @@ class RunnerFactOutbox:
         authority: RunnerFactAuthority,
         identity: RunnerFactIdentity,
         capture: FrozenLedgerCapture,
+        record: GroupRecord | None = None,
     ) -> tuple[UUID, ...]:
-        return await asyncio.to_thread(self._enqueue_ledger_group, authority, identity, capture)
+        return await asyncio.to_thread(
+            self._enqueue_ledger_group, authority, identity, capture, record
+        )
 
     def _enqueue_ledger_group(
         self,
         authority: RunnerFactAuthority,
         identity: RunnerFactIdentity,
         capture: FrozenLedgerCapture,
+        record: GroupRecord | None = None,
     ) -> tuple[UUID, ...]:
         if not isinstance(capture, FrozenLedgerCapture):
             raise RunnerFactContractError("ledger group requires a frozen owner capture")
@@ -4242,12 +4324,35 @@ class RunnerFactOutbox:
                 ids = self._enqueue_group_rows(
                     connection, capture.authority, identity, batches, group_id, capture.facts_digest
                 )
+                if ids and record is not None:
+                    record(connection)
                 final = owner._store.require_ledger_context_on(
                     connection, outbox=self, opened_storage=opened, authority=owner._authority
                 )
                 owner.require_capture_on(authority, capture, final)
             owner.acknowledge_ledger_commit(capture, final.storage.mutation_seq)
             return ids
+
+    def check_replayed_facts_sync(
+        self, authority: RunnerFactAuthority, facts: Sequence[Mapping[str, Any]]
+    ) -> None:
+        """Check previously captured observations before takeover changes exposure.
+
+        Replay skips observations with no original. The normal enqueue still checks
+        again under its own transaction, including events received in the meantime.
+        """
+        if not facts:
+            return
+        with self.scoped_connection(
+            instance=authority.deployment_instance_id, write=True
+        ) as connection:
+            capture_platform_history(
+                connection,
+                authority,
+                facts,
+                process_generation=self._history_generation,
+                replay_only=True,
+            )
 
     def enqueue_sync(
         self,
@@ -4306,6 +4411,74 @@ class RunnerFactOutbox:
                 "signed native callback differs from its current control scope"
             )
 
+    def hold_start_facts(self, authority: RunnerFactAuthority) -> None:
+        """Keep back everything signed for this instance until its start is recorded.
+
+        A consumer counts an instance as reporting from its first fact of any kind and
+        then requires a recent equity from it. The hold lets the start transaction put
+        that equity first. It lives in this process: a crash before the start is
+        recorded starts the instance over, and nothing held had been acknowledged.
+        """
+
+        self._start_held.setdefault(authority.stream_key, [])
+
+    def holds_start_facts(self, authority: RunnerFactAuthority) -> bool:
+        return authority.stream_key in self._start_held
+
+    def _release_start_facts(
+        self,
+        connection: sqlite3.Connection,
+        held: Sequence[_HeldStartFacts],
+    ) -> None:
+        """Sign what was held, in its order, inside the transaction that ends the hold."""
+
+        for batch in held:
+            connection.execute("SAVEPOINT held_start_facts")
+            try:
+                self._enqueue_in_transaction(
+                    connection, batch.authority, batch.identity, batch.facts, start=True
+                )
+            except RunnerFactContractError as error:
+                # One fact that cannot be signed must not cost the instance its outcome.
+                connection.execute("ROLLBACK TO held_start_facts")
+                _log.error(
+                    "runner_fact_held_batch_refused",
+                    deployment_instance_id=str(batch.authority.deployment_instance_id),
+                    kinds=sorted({str(fact.get("kind")) for fact in batch.facts}),
+                    error=str(error),
+                )
+            connection.execute("RELEASE held_start_facts")
+
+    def _enqueue_plan_in_transaction(
+        self,
+        connection: sqlite3.Connection,
+        authority: RunnerFactAuthority,
+        identity: RunnerFactIdentity,
+        plan: ObservabilityFactPlan,
+        *,
+        start: bool = False,
+    ) -> UUID | None:
+        """Enqueue a plan, or its complete alternative when the plan is too large."""
+
+        connection.execute("SAVEPOINT opening_observation_payload")
+        try:
+            batch_id = self._enqueue_in_transaction(
+                connection, authority, identity, plan.primary, start=start
+            )
+        except RunnerFactPayloadTooLarge:
+            connection.execute("ROLLBACK TO opening_observation_payload")
+            if plan.fallback is None:
+                raise
+            batch_id = self._enqueue_in_transaction(
+                connection, authority, identity, plan.fallback, start=start
+            )
+            _log.warning(
+                "runner_fact_opening_inventory_budget_exceeded",
+                deployment_instance_id=str(authority.deployment_instance_id),
+            )
+        connection.execute("RELEASE opening_observation_payload")
+        return batch_id
+
     def _enqueue_in_transaction(
         self,
         connection: sqlite3.Connection,
@@ -4314,6 +4487,7 @@ class RunnerFactOutbox:
         facts: Sequence[Mapping[str, Any]],
         *,
         opening_release_id: str | None = None,
+        start: bool = False,
     ) -> UUID | None:
         if not facts:
             return None
@@ -4377,6 +4551,10 @@ class RunnerFactOutbox:
             fact["event_id"] = event_id
             candidates.append(fact)
         _require_terminal_valuation_batch(authority, identity, candidates)
+        held = self._start_held.get(authority.stream_key)
+        if held is not None and not start:
+            held.append(_HeldStartFacts(authority, identity, tuple(candidates)))
+            return None
         placeholders = ",".join("?" for _ in event_ids)
         seen = {
             row[0]
@@ -4410,6 +4588,7 @@ class RunnerFactOutbox:
         source_seq_end = source_seq_start + len(sequenced) - 1
         batch_id = uuid4()
         emitted_at = _utc_now()
+        _require_binance_capture_emitted(sequenced, emitted_at)
         payload_digest = _sha256_hex(_canonical_json_bytes(sequenced))
         signing_header = runner_fact_signing_header(
             {
@@ -5689,9 +5868,22 @@ class _StopTerminalRequest:
     causes: frozenset[str]
 
 
+_POLICY_CONFLICT_LATCH = "runner_policy_conflict"
+_ORDER_FILL_LATCH = "per-order_fill_cap_exceeded"
+_TOTAL_FILL_LATCH = "aggregate_fill_cap_exceeded"
+# One row holds a scope's latch. Reasons that stand together are kept in it as one text, so
+# that lifting one leaves the other; an earlier release reads any text as latched.
+_LATCH_REASON_SEPARATOR = "+"
+
+
 class RunnerPolicyIdentityDecision(StrEnum):
     NEWER = "newer"
     IDEMPOTENT = "idempotent"
+    # Older than the recorded one, so it changes nothing. A late or repeated delivery.
+    SUPERSEDED = "superseded"
+    # It cannot be reconciled with the recorded one. Orders that add risk stop until a
+    # later revision is recorded.
+    CONFLICT = "conflict"
 
 
 @dataclass(frozen=True, slots=True)
@@ -5700,6 +5892,10 @@ class RunnerPolicyCommitResult:
     committed: bool
     policy_id: UUID
     policy_digest: str
+    # The revision that was current before this one arrived, or None for the first.
+    recorded_revision: int | None = None
+    # Why a conflicting policy cannot follow the recorded one.
+    reason_code: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -5925,7 +6121,9 @@ class RunnerStateStore:
                 remember_platform_history_grant(
                     connection, command, verification_receipt.verified_event_bytes_sha256
                 )
-            if decision is CommandIdentityDecision.IDEMPOTENT:
+            if decision is not CommandIdentityDecision.NEWER:
+                # A consumer that was made anew brings every command again that the stream holds.
+                # What was decided for one stands, and is not said a second time.
                 outcome = connection.execute(
                     """
                     SELECT durable_disposition FROM command_outcomes
@@ -5941,6 +6139,20 @@ class RunnerStateStore:
                 ).fetchone()
                 if outcome is not None:
                     replay_disposition = InboundCommandDisposition(outcome["durable_disposition"])
+                elif decision is CommandIdentityDecision.STALE and (
+                    connection.execute(
+                        "SELECT 1 FROM runner_opening_lifecycle WHERE instance_id = ? "
+                        "AND generation = ? AND command_fingerprint = ?",
+                        (
+                            str(command.deployment_instance_id),
+                            command.generation,
+                            command_fingerprint,
+                        ),
+                    ).fetchone()
+                    is not None
+                ):
+                    # It was the desired command once, and was replaced before it had an outcome.
+                    replay_disposition = InboundCommandDisposition.ACK
             connection.commit()
             return DesiredCommandRecord(
                 deployment_instance_id=command.deployment_instance_id,
@@ -6117,6 +6329,73 @@ class RunnerStateStore:
             observation_owner,
         )
 
+    async def load_reported_through(
+        self, deployment_instance_id: UUID, generation: int
+    ) -> datetime | None:
+        """The end of the last ledger period this generation reported, or None."""
+        from custos.core.ledger_progress import load_reported_through
+
+        def load() -> datetime | None:
+            with self._outbox.scoped_connection(instance=deployment_instance_id) as connection:
+                return load_reported_through(connection, deployment_instance_id, generation)
+
+        return await asyncio.to_thread(load)
+
+    def load_wallet_trail_sync(
+        self, deployment_instance_id: UUID, account: str
+    ) -> WalletTrail | None:
+        """Where this deployment's wallet balance was last matched, for the same account."""
+        from custos.core.ledger_progress import load_wallet_trail
+
+        with self._outbox.scoped_connection(instance=deployment_instance_id) as connection:
+            return load_wallet_trail(connection, deployment_instance_id, account)
+
+    def advance_wallet_trail_sync(self, deployment_instance_id: UUID, wallet: WalletTrail) -> bool:
+        """Keep a newly matched balance. A reading older than the kept one changes nothing."""
+        from custos.core.ledger_progress import advance_wallet_trail
+
+        with self._outbox.scoped_connection(
+            instance=deployment_instance_id, write=True
+        ) as connection:
+            return advance_wallet_trail(connection, deployment_instance_id, wallet)
+
+    def load_reduce_only_sync(self, deployment_instance_id: UUID) -> ReduceOnly | None:
+        """Why this deployment may only reduce its position now, or None."""
+        from custos.core.reduce_only import current
+
+        with self._outbox.scoped_connection(instance=deployment_instance_id) as connection:
+            return current(connection, deployment_instance_id)
+
+    async def load_released_generation(self, deployment_instance_id: UUID) -> int | None:
+        """The generation this deployment's opening was last released under, or None."""
+        from custos.core.opening_release_state import released_generation
+
+        return await asyncio.to_thread(released_generation, self, deployment_instance_id)
+
+    async def load_takeover_books(self, deployment_instance_id: UUID) -> TakeoverBooks:
+        """What this deployment last recorded of its orders and its position."""
+        from custos.core.takeover_state import load_books
+
+        return await asyncio.to_thread(load_books, self._outbox, deployment_instance_id)
+
+    def remember_engine_strategy_sync(self, deployment_instance_id: UUID, strategy_id: str) -> None:
+        """Keep the name the engine gave this deployment's strategy."""
+        from custos.core.takeover_state import remember_engine_strategy
+
+        remember_engine_strategy(self._outbox, deployment_instance_id, strategy_id)
+
+    def remember_kept_risk_state_sync(self, deployment_instance_id: UUID) -> None:
+        """Keep that a run of this deployment has written its strategy's risk state."""
+        from custos.core.takeover_state import remember_kept_risk_state
+
+        remember_kept_risk_state(self._outbox, deployment_instance_id)
+
+    def risk_state_was_kept_sync(self, deployment_instance_id: UUID) -> bool:
+        """Whether an earlier run did, so that finding none now means that it is lost."""
+        from custos.core.takeover_state import risk_state_was_kept
+
+        return risk_state_was_kept(self._outbox, deployment_instance_id)
+
     async def has_opening_release_history(self, deployment_instance_id):
         from custos.core.opening_release_state import has_acknowledgement
 
@@ -6268,9 +6547,7 @@ class RunnerStateStore:
             ]:
                 reason = "account_mismatch"
             else:
-                with localcontext(Context(prec=64)):
-                    difference = abs(Decimal(amount) - Decimal(command.basis_amount))
-                if difference <= Decimal("0.00000001"):
+                if command.matches_opening_equity(Decimal(amount)):
                     raise RunnerOpeningReleaseAwaitingAcknowledgement(
                         "opening release observation is not a refusal"
                     )
@@ -6711,7 +6988,7 @@ class RunnerStateStore:
             )
         )
         with self._outbox._connect() as connection:
-            cursor = connection.execute(
+            connection.execute(
                 """
                 INSERT OR IGNORE INTO command_outcomes (
                     outcome_id, delivery_id, tenant_id, runner_id, exact_subject,
@@ -6734,7 +7011,8 @@ class RunnerStateStore:
             outcome_id=outcome_id,
             outcome=CommandTerminalOutcome.UNTRUSTED_REJECTION,
             durable_disposition=InboundCommandDisposition.TERM,
-            committed=cursor.rowcount == 1,
+            # Also where the row was there already: the same bytes may come again.
+            committed=True,
         )
 
     async def commit_verified_terminal_outcome(
@@ -6779,8 +7057,9 @@ class RunnerStateStore:
         observed_status: str,
         artifact_activation_id: str | None = None,
         artifact_policy_id: str | None = None,
+        start_equity: StartEquity | None = None,
     ) -> CommandOutcomeCommitResult:
-        return await self.commit_verified_command_outcome_and_enqueue_fact(
+        return await self._commit_outcome(
             delivery_id=delivery_id,
             verified=verified,
             outcome="applied",
@@ -6790,7 +7069,15 @@ class RunnerStateStore:
             lifecycle_state=verified.command.lifecycle_state,
             artifact_activation_id=artifact_activation_id,
             artifact_policy_id=artifact_policy_id,
+            reject_if_applied=False,
+            stop_terminal=None,
+            start_equity=start_equity,
         )
+
+    def hold_start_facts(self, verified: VerifiedRunnerCommand) -> None:
+        """Keep back this instance's facts until its start, or its refusal, is recorded."""
+
+        self._outbox.hold_start_facts(self._authority_for_verified(verified))
 
     async def commit_recovered_engine_ready(
         self,
@@ -6992,6 +7279,7 @@ class RunnerStateStore:
         artifact_policy_id: str | None,
         reject_if_applied: bool,
         stop_terminal: _StopTerminalRequest | None,
+        start_equity: StartEquity | None = None,
     ) -> CommandOutcomeCommitResult:
         authority = self._authority_for_verified(verified)
         lifecycle_fact = _command_lifecycle_fact(
@@ -7014,6 +7302,7 @@ class RunnerStateStore:
             artifact_policy_id,
             reject_if_applied,
             stop_terminal,
+            start_equity,
         )
 
     def _commit_verified_command_outcome_and_enqueue_fact(
@@ -7030,6 +7319,7 @@ class RunnerStateStore:
         artifact_policy_id: str | None,
         reject_if_applied: bool,
         stop_terminal: _StopTerminalRequest | None = None,
+        start_equity: StartEquity | None = None,
     ) -> CommandOutcomeCommitResult:
         if outcome not in {"applied", "conflict", "stale", "retry_exhausted"}:
             raise RunnerStateDurabilityError("verified command outcome is invalid")
@@ -7075,6 +7365,7 @@ class RunnerStateStore:
             )
         )
         connection = self._outbox._connect()
+        held: list[_HeldStartFacts] | None = None
         try:
             connection.execute("BEGIN IMMEDIATE")
             if reject_if_applied and outcome == "retry_exhausted":
@@ -7300,12 +7591,23 @@ class RunnerStateStore:
                         time.time_ns(),
                     ),
                 )
+            # An outcome of an older command says nothing about the start still running.
+            if outcome != "stale":
+                held = self._outbox._start_held.pop(authority.stream_key, None)
+            if held is not None:
+                if outcome == "applied" and str(command.lifecycle_state) == "running":
+                    self._enqueue_start_equity(connection, authority, start_equity)
+                elif stop_terminal is not None:
+                    # A stop seals the stream behind its own fact.
+                    self._outbox._release_start_facts(connection, held)
             lifecycle_batch_id = self._outbox._enqueue_in_transaction(
                 connection,
                 authority,
                 self._identity,
                 batch_facts,
             )
+            if held is not None and stop_terminal is None:
+                self._outbox._release_start_facts(connection, held)
             connection.execute(
                 """
                 INSERT INTO command_outcomes (
@@ -7354,10 +7656,39 @@ class RunnerStateStore:
                 committed=True,
             )
         except Exception:
+            if held is not None:
+                # Still inside the write transaction: nobody else can have changed it.
+                self._outbox._start_held[authority.stream_key] = held
             connection.rollback()
             raise
         finally:
             connection.close()
+
+    def _enqueue_start_equity(
+        self,
+        connection: sqlite3.Connection,
+        authority: RunnerFactAuthority,
+        start_equity: StartEquity | None,
+    ) -> None:
+        """The instance's first equity, ahead of the outcome that says it started."""
+
+        if start_equity is None or start_equity.authority != authority:
+            raise RunnerStateDurabilityError("this start requires its own first equity")
+        for alternative in (start_equity.plan.primary, start_equity.plan.fallback or ()):
+            equities = [fact for fact in alternative if fact.get("kind") == "equity_snapshot"]
+            if alternative and (
+                len(equities) != 1 or equities[0].get("trading_gate") != "awaiting_release"
+            ):
+                raise RunnerStateDurabilityError(
+                    "a first equity is one amount observed before any release"
+                )
+        if (
+            self._outbox._enqueue_plan_in_transaction(
+                connection, authority, self._identity, start_equity.plan, start=True
+            )
+            is None
+        ):
+            raise RunnerStateDurabilityError("a first equity must be newly observed")
 
     @staticmethod
     def _claim_stop_outcome(
@@ -7790,13 +8121,20 @@ class RunnerStateStore:
         verified: VerifiedRunnerCommand,
         reason_code: str,
         lease_until_ns: int,
+        runner_restarted: bool = False,
     ) -> int:
+        """Record that the engine is started again, and return how often it has been.
+
+        ``runner_restarted``: because the runner itself was. Such a restart is not counted
+        where a person had announced it.
+        """
         return await asyncio.to_thread(
             self._record_engine_restart,
             delivery_id,
             verified,
             reason_code,
             lease_until_ns,
+            runner_restarted,
         )
 
     def _record_engine_restart(
@@ -7805,7 +8143,10 @@ class RunnerStateStore:
         verified: VerifiedRunnerCommand,
         reason_code: str,
         lease_until_ns: int,
+        runner_restarted: bool,
     ) -> int:
+        from custos.core.planned_restart import take
+
         if type(lease_until_ns) is not int or lease_until_ns <= time.time_ns():
             raise RunnerStateDurabilityError("engine restart lease must expire in the future")
         delivery = _non_empty(delivery_id, "delivery_id")
@@ -7840,7 +8181,15 @@ class RunnerStateStore:
                     verified.command_fingerprint,
                 ),
             ).fetchone()
-            next_count = (int(applied["restart_count"]) if applied is not None else 0) + 1
+            spent = 1
+            if runner_restarted and take(
+                self,
+                connection,
+                self._authority_resolver(verified),
+                verified.command_fingerprint,
+            ):
+                spent, reason = 0, f"planned:{reason}"
+            next_count = (int(applied["restart_count"]) if applied is not None else 0) + spent
             connection.execute(
                 """
                 INSERT INTO command_in_progress_lease (
@@ -7857,7 +8206,9 @@ class RunnerStateStore:
                         WHEN command_in_progress_lease.generation = excluded.generation
                           AND command_in_progress_lease.command_fingerprint
                               = excluded.command_fingerprint
-                        THEN MAX(command_in_progress_lease.restart_count + 1, excluded.restart_count)
+                        THEN MAX(
+                          command_in_progress_lease.restart_count + ?, excluded.restart_count
+                        )
                         ELSE excluded.restart_count END,
                     last_reason_code = excluded.last_reason_code,
                     updated_at_ns = excluded.updated_at_ns
@@ -7871,6 +8222,7 @@ class RunnerStateStore:
                     next_count,
                     reason,
                     time.time_ns(),
+                    spent,
                 ),
             )
             connection.execute(
@@ -7967,7 +8319,11 @@ class RunnerStateStore:
     async def record_verified_runner_safety_policy(
         self, verified: VerifiedRunnerSafetyPolicy
     ) -> RunnerPolicyCommitResult:
-        """Advance one verified runner-safety policy scope head or reject the policy fail closed."""
+        """Record one verified policy unless a later revision of it is already recorded.
+
+        A runner can miss revisions: it was off, or they arrived out of order. A later
+        revision states every limit in full, so it is recorded without the ones in between.
+        """
 
         return await asyncio.to_thread(self._record_verified_runner_safety_policy, verified)
 
@@ -7992,50 +8348,35 @@ class RunnerStateStore:
                 """,
                 (self._tenant_id, policy.trading_mode, str(self._runner_id)),
             ).fetchone()
-            if head is not None:
-                head_policy = connection.execute(
-                    "SELECT settlement_currency FROM runner_cap_policy WHERE policy_id = ?",
-                    (head["policy_id"],),
-                ).fetchone()
-                if (
-                    head_policy is None
-                    or head_policy["settlement_currency"] != policy.settlement_currency
-                ):
-                    raise RunnerStateAuthorityError(
-                        "runner policy settlement currency differs from its prior revision"
-                    )
-                head_revision = int(head["policy_revision"])
-                head_digest = str(head["policy_digest"])
-                if policy.revision < head_revision:
-                    raise RunnerStateAuthorityError("runner policy revision is stale")
-                if policy.revision == head_revision:
-                    if policy.policy_digest == head_digest:
-                        connection.rollback()
-                        return RunnerPolicyCommitResult(
-                            decision=RunnerPolicyIdentityDecision.IDEMPOTENT,
-                            committed=False,
-                            policy_id=policy.policy_id,
-                            policy_digest=policy.policy_digest,
-                        )
-                    raise RunnerStateAuthorityError("runner policy revision conflict")
-                previous = policy.previous
-                if (
-                    policy.revision != head_revision + 1
-                    or previous is None
-                    or str(previous.policy_id) != head["policy_id"]
-                    or previous.revision != head_revision
-                    or previous.policy_digest != head_digest
-                ):
-                    raise RunnerStateAuthorityError("runner policy prior fence differs")
-            elif policy.revision != 1 or policy.previous is not None:
-                raise RunnerStateAuthorityError("runner policy initial fence differs")
+            recorded_revision = int(head["policy_revision"]) if head is not None else None
 
-            existing_id = connection.execute(
-                "SELECT policy_digest FROM runner_cap_policy WHERE policy_id = ?",
-                (str(policy.policy_id),),
-            ).fetchone()
-            if existing_id is not None:
-                raise RunnerStateAuthorityError("runner policy id conflict")
+            def unchanged(
+                decision: RunnerPolicyIdentityDecision, reason_code: str | None = None
+            ) -> RunnerPolicyCommitResult:
+                return RunnerPolicyCommitResult(
+                    decision=decision,
+                    committed=False,
+                    policy_id=policy.policy_id,
+                    policy_digest=policy.policy_digest,
+                    recorded_revision=recorded_revision,
+                    reason_code=reason_code,
+                )
+
+            if head is not None:
+                if policy.revision < int(head["policy_revision"]):
+                    connection.rollback()
+                    return unchanged(RunnerPolicyIdentityDecision.SUPERSEDED)
+                if (
+                    policy.revision == int(head["policy_revision"])
+                    and policy.policy_digest == head["policy_digest"]
+                ):
+                    connection.rollback()
+                    return unchanged(RunnerPolicyIdentityDecision.IDEMPOTENT)
+                conflict = self._runner_policy_conflict(connection, head, policy)
+                if conflict is not None:
+                    self._latch_runner_policy_conflict(connection, head, policy)
+                    connection.commit()
+                    return unchanged(RunnerPolicyIdentityDecision.CONFLICT, conflict)
 
             previous = policy.previous
             effective_at_ns = int(policy.effective_at.timestamp() * 1_000_000_000)
@@ -8103,12 +8444,23 @@ class RunnerStateStore:
                     consumed_at_ns,
                 ),
             )
+            self._lift_runner_risk(
+                connection,
+                {
+                    "tenant_scope": self._tenant_id,
+                    "trading_mode": policy.trading_mode,
+                    "runner_id": str(self._runner_id),
+                },
+                {_POLICY_CONFLICT_LATCH},
+                consumed_at_ns,
+            )
             connection.commit()
             return RunnerPolicyCommitResult(
                 decision=RunnerPolicyIdentityDecision.NEWER,
                 committed=True,
                 policy_id=policy.policy_id,
                 policy_digest=policy.policy_digest,
+                recorded_revision=recorded_revision,
             )
         except RunnerFactError:
             connection.rollback()
@@ -8120,6 +8472,58 @@ class RunnerStateStore:
             ) from exc
         finally:
             connection.close()
+
+    @staticmethod
+    def _runner_policy_conflict(
+        connection: sqlite3.Connection,
+        head: Mapping[str, Any],
+        policy: RunnerAggregateCapPolicyV1,
+    ) -> str | None:
+        """Why a policy that is not older than the recorded one cannot follow it."""
+
+        head_revision = int(head["policy_revision"])
+        if policy.revision == head_revision:
+            return "same_revision_differs"
+        if (
+            connection.execute(
+                "SELECT 1 FROM runner_cap_policy WHERE policy_id = ?", (str(policy.policy_id),)
+            ).fetchone()
+            is not None
+        ):
+            return "policy_id_reused"
+        currency = connection.execute(
+            "SELECT settlement_currency FROM runner_cap_policy WHERE policy_id = ?",
+            (head["policy_id"],),
+        ).fetchone()
+        if currency is None or currency["settlement_currency"] != policy.settlement_currency:
+            return "settlement_currency_differs"
+        previous = policy.previous
+        if policy.revision == head_revision + 1 and (
+            previous is None
+            or str(previous.policy_id) != head["policy_id"]
+            or previous.policy_digest != head["policy_digest"]
+        ):
+            return "predecessor_differs"
+        return None
+
+    def _latch_runner_policy_conflict(
+        self,
+        connection: sqlite3.Connection,
+        head: Mapping[str, Any],
+        policy: RunnerAggregateCapPolicyV1,
+    ) -> None:
+        """Stop orders that add risk. Reducing, cancelling and stopping do not read this.
+
+        A latch taken for another reason stands beside it: a later policy lifts this one,
+        and must not lift that one.
+        """
+        self._latch_runner_risk(
+            connection,
+            head,
+            reason_code=_POLICY_CONFLICT_LATCH,
+            source_event_id=policy.policy_digest,
+            recorded_at_ns=time.time_ns(),
+        )
 
     async def load_effective_runner_safety_policy(
         self, trading_mode: str, *, now: datetime | None = None
@@ -8859,17 +9263,22 @@ class RunnerStateStore:
                 recorded_at_ns,
             )
             if breach is not None:
+                # An order over its own cap can take the total over as well; each lifts alone.
+                over = {_ORDER_FILL_LATCH} if breach == "per_order" else set()
+                if settled_total > exposure.max_total_notional:
+                    over.add(_TOTAL_FILL_LATCH)
+                for reason_code in sorted(over):
+                    self._latch_runner_risk(
+                        connection,
+                        policy_row,
+                        reason_code=reason_code,
+                        source_event_id=event_id,
+                        recorded_at_ns=recorded_at_ns,
+                    )
                 reason = (
                     "per-order fill cap exceeded"
                     if breach == "per_order"
                     else "aggregate fill cap exceeded"
-                )
-                self._latch_runner_risk(
-                    connection,
-                    policy_row,
-                    reason_code=reason.replace(" ", "_"),
-                    source_event_id=event_id,
-                    recorded_at_ns=recorded_at_ns,
                 )
                 raise RunnerPostTradeRiskBreach(reason)
             return snapshot
@@ -9289,6 +9698,54 @@ class RunnerStateStore:
                 recorded_at_ns,
             )
             return exposure
+
+    async def settle_fill_cap_latch(self, trading_mode: str) -> RunnerFillCapLatch | None:
+        """Lift what the books no longer bear out, and say what fills over a cap latched.
+
+        None where no fill of this mode ever went over a cap. Without this a latch lifts
+        only when the next order that adds exposure asks.
+        """
+        return await asyncio.to_thread(self.settle_fill_cap_latch_sync, trading_mode)
+
+    def settle_fill_cap_latch_sync(self, trading_mode: str) -> RunnerFillCapLatch | None:
+        scope = {
+            "tenant_scope": self._tenant_id,
+            "trading_mode": trading_mode,
+            "runner_id": str(self._runner_id),
+        }
+        fill_reasons = {_ORDER_FILL_LATCH, _TOTAL_FILL_LATCH}
+        with self._outbox.scoped_connection() as connection:
+            standing = bool(self._latched_reasons(connection, scope) & fill_reasons)
+        with self._outbox.scoped_connection(write=standing) as connection:
+            if standing:
+                policy_row = self._current_policy_for_scope(
+                    connection, scope, require_admission=False
+                )
+                self._settle_fill_latch(connection, policy_row, time.time_ns())
+            row = self._risk_latch(connection, scope)
+            named = {} if row is None else str(row["reason_code"]).split(_LATCH_REASON_SEPARATOR)
+            reasons = fill_reasons.intersection(named)
+            if not reasons:
+                return None
+            policy_row = self._current_policy_for_scope(connection, scope, require_admission=False)
+            total = self._runner_exposure(connection, policy_row)
+            return RunnerFillCapLatch(
+                latched_at_ns=int(row["latched_at_ns"]),
+                cleared_at_ns=None if row["cleared_at_ns"] is None else int(row["cleared_at_ns"]),
+                order=(
+                    FillCapReading(
+                        self._largest_open_order(connection, policy_row),
+                        Decimal(str(policy_row["max_order_notional"])),
+                    )
+                    if _ORDER_FILL_LATCH in reasons
+                    else None
+                ),
+                total=(
+                    FillCapReading(total.total_exposure, total.max_total_notional)
+                    if _TOTAL_FILL_LATCH in reasons
+                    else None
+                ),
+            )
 
     async def load_order_reservation(
         self,
@@ -9865,28 +10322,107 @@ class RunnerStateStore:
             )
         return row
 
-    @staticmethod
     def _require_runner_risk_unlatched(
+        self,
         connection: sqlite3.Connection,
         policy_row: Mapping[str, Any],
     ) -> None:
-        latch = connection.execute(
-            """
-            SELECT reason_code FROM runner_risk_latch
-            WHERE tenant_scope = ? AND trading_mode = ? AND runner_id = ?
-              AND cleared_at_ns IS NULL
-            """,
-            (
-                policy_row["tenant_scope"],
-                policy_row["trading_mode"],
-                policy_row["runner_id"],
-            ),
-        ).fetchone()
-        if latch is not None:
-            raise RunnerStateAuthorityError(f"runner risk latch is active: {latch['reason_code']}")
+        reasons = self._settle_fill_latch(connection, policy_row, time.time_ns())
+        if reasons:
+            raise RunnerStateAuthorityError(
+                f"runner risk latch is active: {_LATCH_REASON_SEPARATOR.join(sorted(reasons))}"
+            )
+
+    def _settle_fill_latch(
+        self,
+        connection: sqlite3.Connection,
+        policy_row: Mapping[str, Any],
+        settled_at_ns: int,
+    ) -> frozenset[str]:
+        """Lift what a fill over a cap latched once the books are back within that cap.
+
+        ``policy_row`` is the policy in force, whose caps decide. Returns what still stands.
+        """
+        reasons = self._latched_reasons(connection, policy_row)
+        lifted = set()
+        if (
+            _TOTAL_FILL_LATCH in reasons
+            and self._runner_exposure(connection, policy_row).within_policy
+        ):
+            lifted.add(_TOTAL_FILL_LATCH)
+        if _ORDER_FILL_LATCH in reasons and self._largest_open_order(
+            connection, policy_row
+        ) <= Decimal(str(policy_row["max_order_notional"])):
+            lifted.add(_ORDER_FILL_LATCH)
+        if lifted:
+            self._lift_runner_risk(connection, policy_row, lifted, settled_at_ns)
+        return reasons - lifted
 
     @staticmethod
+    def _largest_open_order(
+        connection: sqlite3.Connection, policy_row: Mapping[str, Any]
+    ) -> Decimal:
+        """The most that is still open of what any one order opened, at its entry cost."""
+        rows = connection.execute(
+            """
+            SELECT reservation.filled_exposure FROM order_reservation AS reservation
+            JOIN runner_cap_policy AS policy ON policy.policy_id = reservation.policy_id
+            WHERE policy.tenant_scope = ? AND policy.trading_mode = ? AND policy.runner_id = ?
+              AND reservation.state IN ('partially_filled', 'filled')
+            """,
+            (policy_row["tenant_scope"], policy_row["trading_mode"], policy_row["runner_id"]),
+        )
+        return max((Decimal(str(row["filled_exposure"])) for row in rows), default=Decimal(0))
+
+    @staticmethod
+    def _risk_latch(connection: sqlite3.Connection, scope: Mapping[str, Any]) -> sqlite3.Row | None:
+        return connection.execute(
+            """
+            SELECT * FROM runner_risk_latch
+            WHERE tenant_scope = ? AND trading_mode = ? AND runner_id = ?
+            """,
+            (scope["tenant_scope"], scope["trading_mode"], scope["runner_id"]),
+        ).fetchone()
+
+    @classmethod
+    def _latched_reasons(
+        cls, connection: sqlite3.Connection, scope: Mapping[str, Any]
+    ) -> frozenset[str]:
+        row = cls._risk_latch(connection, scope)
+        if row is None or row["cleared_at_ns"] is not None:
+            return frozenset()
+        return frozenset(str(row["reason_code"]).split(_LATCH_REASON_SEPARATOR))
+
+    @classmethod
+    def _lift_runner_risk(
+        cls,
+        connection: sqlite3.Connection,
+        scope: Mapping[str, Any],
+        lifted: Iterable[str],
+        lifted_at_ns: int,
+    ) -> None:
+        """Take reasons out of the latch. The last one stays in the row, as what was lifted."""
+        reasons = cls._latched_reasons(connection, scope)
+        remaining = reasons.difference(lifted)
+        if remaining == reasons:
+            return
+        connection.execute(
+            """
+            UPDATE runner_risk_latch SET reason_code = ?, cleared_at_ns = ?
+            WHERE tenant_scope = ? AND trading_mode = ? AND runner_id = ?
+            """,
+            (
+                _LATCH_REASON_SEPARATOR.join(sorted(remaining or reasons)),
+                None if remaining else lifted_at_ns,
+                scope["tenant_scope"],
+                scope["trading_mode"],
+                scope["runner_id"],
+            ),
+        )
+
+    @classmethod
     def _latch_runner_risk(
+        cls,
         connection: sqlite3.Connection,
         policy_row: Mapping[str, Any],
         *,
@@ -9894,6 +10430,8 @@ class RunnerStateStore:
         source_event_id: str,
         recorded_at_ns: int,
     ) -> None:
+        """Add a reason. A latch that already stands keeps the time it was first taken."""
+        reasons = cls._latched_reasons(connection, policy_row)
         connection.execute(
             """
             INSERT INTO runner_risk_latch (
@@ -9904,7 +10442,11 @@ class RunnerStateStore:
                 policy_id = excluded.policy_id,
                 reason_code = excluded.reason_code,
                 source_event_id = excluded.source_event_id,
-                latched_at_ns = excluded.latched_at_ns,
+                latched_at_ns = CASE
+                    WHEN runner_risk_latch.cleared_at_ns IS NULL
+                    THEN runner_risk_latch.latched_at_ns
+                    ELSE excluded.latched_at_ns
+                END,
                 cleared_at_ns = NULL
             """,
             (
@@ -9912,7 +10454,7 @@ class RunnerStateStore:
                 policy_row["trading_mode"],
                 policy_row["runner_id"],
                 policy_row["policy_id"],
-                reason_code,
+                _LATCH_REASON_SEPARATOR.join(sorted(reasons | {reason_code})),
                 _non_empty(source_event_id, "source_event_id"),
                 recorded_at_ns,
             ),
@@ -9989,14 +10531,19 @@ class RunnerStateStore:
             """
             SELECT reservation.reserved_notional FROM order_reservation AS reservation
             JOIN runner_cap_policy AS policy ON policy.policy_id = reservation.policy_id
-            WHERE policy.tenant_scope = ? AND policy.trading_mode = ? AND policy.runner_id = ?
+            WHERE policy.tenant_scope = :team AND policy.trading_mode = :mode AND policy.runner_id = :runner
               AND reservation.state IN ('reserved', 'partially_filled', 'filled')
+            UNION ALL
+            SELECT probe.reserved_notional FROM runner_probe_reservation AS probe
+            JOIN runner_cap_policy AS policy ON policy.policy_id = probe.policy_id
+            WHERE policy.tenant_scope = :team AND policy.trading_mode = :mode AND policy.runner_id = :runner
+              AND probe.released = 0
             """,
-            (
-                policy_row["tenant_scope"],
-                policy_row["trading_mode"],
-                policy_row["runner_id"],
-            ),
+            {
+                "team": policy_row["tenant_scope"],
+                "mode": policy_row["trading_mode"],
+                "runner": policy_row["runner_id"],
+            },
         ).fetchall()
         reserved = sum(
             (Decimal(str(row["reserved_notional"])) for row in rows),
@@ -11816,6 +12363,11 @@ class RunnerFactEmitter:
             released_before_ns=released_before_ns,
         )
 
+    def awaits_start(self, authority: RunnerFactAuthority) -> bool:
+        """This instance's start is not recorded yet, so its facts are still held."""
+
+        return self._outbox.holds_start_facts(authority)
+
     async def emit(
         self,
         authority: RunnerFactAuthority,
@@ -11837,18 +12389,28 @@ class RunnerFactEmitter:
         )
 
     async def emit_ledger_group(
-        self, authority: RunnerFactAuthority, capture: FrozenLedgerCapture
+        self,
+        authority: RunnerFactAuthority,
+        capture: FrozenLedgerCapture,
+        record: GroupRecord | None = None,
     ) -> tuple[UUID, ...]:
         self._authority_guard()
-        return await self._outbox.enqueue_ledger_group(authority, self._identity, capture)
+        return await self._outbox.enqueue_ledger_group(authority, self._identity, capture, record)
 
     async def emit_group(
         self,
         authority: RunnerFactAuthority,
         batches: Sequence[Sequence[Mapping[str, Any]]],
+        record: GroupRecord | None = None,
     ) -> tuple[UUID, ...]:
         self._authority_guard()
-        return await self._outbox.enqueue_group(authority, self._identity, batches)
+        return await self._outbox.enqueue_group(authority, self._identity, batches, record)
+
+    def check_replayed_facts_sync(
+        self, authority: RunnerFactAuthority, facts: Sequence[Mapping[str, Any]]
+    ) -> None:
+        self._authority_guard()
+        self._outbox.check_replayed_facts_sync(authority, facts)
 
     def emit_sync(
         self,
@@ -12208,6 +12770,10 @@ class RunnerCapabilityReceipt:
             document = json.loads(Path(path).read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise RunnerFactContractError("Runner capability receipt is unreadable") from exc
+        return cls.from_document(document)
+
+    @classmethod
+    def from_document(cls, document: object) -> RunnerCapabilityReceipt:
         if not isinstance(document, dict):
             raise RunnerFactContractError("Runner capability receipt must be a JSON object")
         required = {

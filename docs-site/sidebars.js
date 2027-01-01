@@ -79,6 +79,7 @@ const sidebars = {
       label: 'VII · Engines',
       items: [
         'engines/nautilus-trader',
+        'engines/binance',
         'engines/sodex',
         'engines/sandbox-simulation-host',
         'engines/engine-roadmap',
@@ -89,6 +90,7 @@ const sidebars = {
       label: 'VIII · Strategy Toolkit',
       items: [
         'toolkit/overview',
+        'toolkit/stops-and-limits',
         'toolkit/strategy-priced-stops',
         'toolkit/artifact-signing',
         'toolkit/artifact-materialization',

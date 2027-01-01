@@ -40,14 +40,20 @@
           "schema_revision": 1,
           "source_models": [
             "unavailable",
-            "sodex_public_account_v1"
+            "sodex_public_account_v1",
+            "binance-usdm-single-asset-one-way-v1"
           ],
           "capture_apis": [
-            "sodex_public_get_v1"
+            "sodex_public_get_v1",
+            "binance-usdm-rest-bracket-v1"
           ],
-          "mapping_revisions": [],
+          "mapping_revisions": [
+            "binance_usdm_asset_codes_v1"
+          ],
           "runtime_artifact_digests": [],
-          "complete_models": []
+          "complete_models": [
+            "binance-usdm-single-asset-one-way-v1"
+          ]
         },
         "position_snapshot": "v1",
         "heartbeat": "v1"
@@ -148,12 +154,12 @@
       "strategy_id": "40000000-0000-4000-8000-000000000004",
       "capability_version_id": "50000000-0000-4000-8000-000000000005",
       "capability_version": 1,
-      "capability_manifest_digest": "9dec5f7c103c62711162c276b7266487523a331dbc621fa63d02f1fee91e4e91",
+      "capability_manifest_digest": "0cee1d409bc539644a34bcfeb2a46833a959d312ce4cfee4b0b4c0a1d14ee177",
       "key_id": "ed25519-65b60673d6ed884bf01c2c222d82ada0",
       "emitted_at": "2026-07-15T08:00:00Z",
       "source_seq_start": 1,
       "source_seq_end": 1,
-      "payload_digest": "6355975ac031d70756d07b11a13c508b20a7d255e6755d0d3b36e3c468b1e731",
+      "payload_digest": "d3a637f625c6242852c1de830a1ec41e2b85fddc7896085b5f83e514b71fbefa",
       "facts": [
         {
           "kind": "RunnerOpeningReleaseFact.v1",
@@ -182,7 +188,7 @@
             "capability_binding": {
               "capability_version_id": "50000000-0000-4000-8000-000000000005",
               "capability_version": 1,
-              "capability_manifest_digest": "9dec5f7c103c62711162c276b7266487523a331dbc621fa63d02f1fee91e4e91",
+              "capability_manifest_digest": "0cee1d409bc539644a34bcfeb2a46833a959d312ce4cfee4b0b4c0a1d14ee177",
               "inventory_schema_revision": 1,
               "capture_api_revision": null,
               "model_revision": null,
@@ -279,7 +285,7 @@
           "seq": 1
         }
       ],
-      "signature": "ozPe1wKnfd6FP8Sy4TNYg2pIz2DNWDbqjccNJ-goL5jU6nB4dwAyRK5L2zV5sS-w83T4vaa22LXjDXZQzSE8Dg"
+      "signature": "v_bNF-kMgjbrnewHfsTJ7OpXEHftra1hF3Ij7664EU1foaxs3UD14QkVwzOa-i8LYtUiNxrzkmizQKyPC4S8BQ"
     }
   ]
 }

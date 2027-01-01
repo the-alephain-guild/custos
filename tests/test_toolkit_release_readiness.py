@@ -352,3 +352,39 @@ def test_dedicated_production_workflow_is_manual_oidc_and_fail_closed() -> None:
     assert "skip-existing" not in source
     assert "release.yml" not in source
     assert "READY_TOOLKIT_RC" not in source
+
+
+@pytest.mark.parametrize("damage", ["none", "source", "sbom", "lock", "provenance", "published"])
+def test_local_rehearsal_requires_unchanged_pending_inputs(
+    build_candidate: BuildCandidateFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    damage: str,
+) -> None:
+    from tests.integration import unsigned_runtime_build as trial
+
+    cache = build_candidate.manifest_input_path.parent
+    target = tmp_path / "ready"
+    _prepare(cache, target)
+    head = SOURCE_COMMIT if damage != "source" else "b" * 40
+    monkeypatch.setattr(trial.subprocess, "check_output", lambda *args, **kwargs: head)
+    if damage == "none":
+        assert trial.verify_pending(cache, target) == "0.1.0rc1"
+        return
+    if damage == "published":
+        path = target / "toolkit-rc-pending.json"
+        doc = json.loads(path.read_bytes())
+        doc["ready"] = True
+        path.write_text(json.dumps(doc))
+    elif damage != "source":
+        path = (
+            target
+            / {
+                "sbom": "custos-strategy-toolkit.cdx.json",
+                "lock": "toolkit-rc-dependency-locks.json",
+                "provenance": "toolkit-rc.intoto.json",
+            }[damage]
+        )
+        path.write_bytes(path.read_bytes() + b" ")
+    with pytest.raises(ValueError):
+        trial.verify_pending(cache, target)

@@ -80,6 +80,74 @@ def _production_state_arguments(root: Path) -> list[str]:
     ]
 
 
+@pytest.mark.parametrize(
+    ("selector", "expected"),
+    [
+        ([], False),
+        (["--reconcile"], True),
+        (["--deployment-subscription=transport"], False),
+        (["--deployment-subscription=signed"], True),
+    ],
+)
+def test_production_subscription_selects_the_existing_command_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selector: list[str], expected: bool
+) -> None:
+    root = tmp_path / "state"
+    _seed_runner_toml(root / "runner.toml")
+    status, daemon, credential = _run_start(
+        [*_production_state_arguments(root), *selector], monkeypatch=monkeypatch
+    )
+    assert status == 0
+    credential.assert_binding.assert_called_once()
+    assert daemon.call_args.args[0].reconcile is expected
+    assert daemon.call_args.args[0].enabled_modes == ("sandbox",)
+
+
+@pytest.mark.parametrize(
+    "conflict",
+    [
+        ["--enabled-mode", "testnet"],
+        ["--deployment-subscription=transport"],
+        ["--engine", "sandbox-sim"],
+        ["--reconcile-strategy-id", "offline"],
+        ["--development-local-nats-url", "nats://127.0.0.1:4222"],
+    ],
+)
+def test_production_subscription_refuses_mixed_inputs_before_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, conflict: list[str]
+) -> None:
+    root = tmp_path / "state"
+    _seed_runner_toml(root / "runner.toml")
+    status, daemon, credential = _run_start(
+        [*_production_state_arguments(root), "--deployment-subscription=signed", *conflict],
+        monkeypatch=monkeypatch,
+    )
+    assert status != 0
+    daemon.assert_not_called()
+    credential.assert_binding.assert_not_called()
+
+
+def test_production_subscription_requires_the_production_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record = tmp_path / "state" / "runner.toml"
+    _seed_runner_toml(record)
+    status, daemon, credential = _run_start(
+        ["--runner-toml", str(record), "--deployment-subscription=signed"],
+        monkeypatch=monkeypatch,
+    )
+    assert status != 0
+    daemon.assert_not_called()
+    credential.assert_binding.assert_not_called()
+
+
+@pytest.mark.parametrize("extra", [["--reconcile"], ["--deployment-subscription=invalid"]])
+def test_subscription_switches_cannot_be_mixed_or_misspelled(extra: list[str]) -> None:
+    with pytest.raises(SystemExit) as caught:
+        main(["start", "--deployment-subscription=transport", *extra])
+    assert caught.value.code == 2
+
+
 def test_start_loads_bound_machine_authority(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -363,3 +431,31 @@ def test_start_rejects_split_production_state(
 
     assert exit_code == 1
     run_daemon.assert_not_called()
+
+
+def test_account_review_never_starts_a_trading_daemon(tmp_path, monkeypatch):
+    from custos.core.execution_fence import execution_fence
+
+    root = tmp_path / "runner"
+    _seed_runner_toml(root / "runner.toml")
+    (root / "state").mkdir()
+    daemon = mock.AsyncMock()
+    review = mock.AsyncMock(return_value=0)
+    monkeypatch.setattr("custos.cli._daemon.run_daemon", daemon)
+    monkeypatch.setattr("custos.cli._daemon._review_accounts", review)
+    monkeypatch.setattr(
+        start_command.MachineCredentialVault,
+        "load",
+        mock.MagicMock(return_value=mock.MagicMock(spec=["assert_binding"])),
+    )
+    base = ["start", "--enabled-mode", "live"]
+    assert main(base) == 1
+    args = [*base, *_production_state_arguments(root)]
+    with execution_fence(root, review=True):
+        assert main(args) == 1
+    with execution_fence(root, review=False):
+        assert main([*args, "--account-review-only"]) == 1
+    review.assert_not_awaited()
+    assert main([*args, "--account-review-only"]) == 0
+    review.assert_awaited_once()
+    daemon.assert_not_awaited()

@@ -37,7 +37,7 @@ The signed simulation composition adds fact publication around the simulator. Th
 
 <!-- /generated:venues -->
 
-These are host declarations, not production acceptance. Live is disabled by default. See [production preparation](/operator-guide/production-preparation) for runtime approval and [SoDEX](/engines/sodex) for account configuration.
+These are host declarations, not production acceptance. Live is disabled by default. See [production preparation](/operator-guide/production-preparation) for runtime approval, and [Binance](/engines/binance) and [SoDEX](/engines/sodex) for account configuration.
 
 ## Concurrency and readiness
 

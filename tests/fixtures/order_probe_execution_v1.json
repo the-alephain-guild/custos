@@ -1,0 +1,123 @@
+{
+  "closed": {
+    "case": {
+      "approval": {
+        "approval_digest": "28f788107abff2aee21760475995ea8870a92f4ed9111a5b863eab3fbfec7225",
+        "approval_id": "c0c0c0c0-c0c0-4c0c-8c0c-c0c0c0c0c0c0",
+        "approved_at": "2026-12-28T09:00:00Z",
+        "client_order_id": "op1-c0c0c0c0c0c04c0c8c0cc0c0c0c0c0c0",
+        "delivered_at": "2026-12-28T09:06:00Z",
+        "expires_at": "2026-12-28T11:00:00Z"
+      },
+      "conclusion": "passed",
+      "credential_scope_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "credential_scope_id": "12121212-1212-4212-8212-121212121212",
+      "decision": {
+        "decided_acting_role": "admin",
+        "decided_at": "2026-12-28T09:00:00Z",
+        "decided_by": "66666666-6666-4666-8666-666666666666",
+        "decision": "approve",
+        "reason": "Second account of the same natural person; summary checked against the venue rules."
+      },
+      "execution": {
+        "execution_id": "e1e1e1e1-e1e1-4e1e-8e1e-e1e1e1e1e1e1",
+        "start_confirmed_at": "2026-12-28T09:10:00.400Z",
+        "stopped_at": "2026-12-28T09:11:03.100Z",
+        "stopped_result": "passed"
+      },
+      "execution_confirmation": {
+        "confirmed_at": "2026-12-28T09:05:00Z",
+        "confirmed_by": "55555555-5555-4555-8555-555555555555"
+      },
+      "expiry_check": null,
+      "instrument_id": "XRPUSDT-PERP.BINANCE",
+      "max_notional": "12",
+      "max_resting_seconds": 60,
+      "maximum_loss": {
+        "basis": "notional_plus_price_move_until_manual_flatten",
+        "bounded": false,
+        "escalation_threshold": "1"
+      },
+      "notional_currency": "USDT",
+      "order_type": "limit",
+      "payload_digest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "pending_expires_at": "2026-12-29T08:00:00Z",
+      "price_bounds": {
+        "max_price": "3",
+        "min_price": "0.5"
+      },
+      "real_money_authorization_reference": "per-probe real-money approval record 2026-12-28-01",
+      "receipt": {
+        "receipt_id": "d1d1d1d1-d1d1-4d1d-8d1d-d1d1d1d1d1d1",
+        "received_at": "2026-12-28T09:20:00Z",
+        "result": "passed"
+      },
+      "request_id": "a1a1a1a1-a1a1-4a1a-8a1a-a1a1a1a1a1a1",
+      "request_reason": "First live order probe for the reviewed credential scope.",
+      "requested_acting_role": "operator",
+      "requested_at": "2026-12-28T08:00:00Z",
+      "requested_by": "55555555-5555-4555-8555-555555555555",
+      "result_unknown": false,
+      "review": null,
+      "runner_id": "44444444-4444-4444-8444-444444444444",
+      "side": "buy",
+      "status": "closed",
+      "tenant_id": "tenant-alpha",
+      "time_in_force": "GTX",
+      "trading_mode": "live",
+      "unexpected_fill_disposition": "stop_without_auto_flatten_manual_review",
+      "updated_at": "2026-12-28T09:20:00Z",
+      "venue_account_key": {
+        "kind": "venue_binance_uid",
+        "value": "binance:123456789"
+      },
+      "version": 6
+    },
+    "disposition": "closed_passed",
+    "receipt_id": "d1d1d1d1-d1d1-4d1d-8d1d-d1d1d1d1d1d1"
+  },
+  "started": {
+    "request": {
+      "approval_digest": "28f788107abff2aee21760475995ea8870a92f4ed9111a5b863eab3fbfec7225",
+      "approval_id": "c0c0c0c0-c0c0-4c0c-8c0c-c0c0c0c0c0c0",
+      "client_order_id": "op1-c0c0c0c0c0c04c0c8c0cc0c0c0c0c0c0",
+      "execution_id": "e1e1e1e1-e1e1-4e1e-8e1e-e1e1e1e1e1e1",
+      "schema_version": 1,
+      "started_at": "2026-12-28T09:10:00.250Z"
+    },
+    "response": {
+      "confirmation": {
+        "approval_expires_at": "2026-12-28T11:00:00Z",
+        "approval_id": "c0c0c0c0-c0c0-4c0c-8c0c-c0c0c0c0c0c0",
+        "confirmation_id": "75757575-7575-4757-8757-757575757575",
+        "confirmed_at": "2026-12-28T09:10:00.400Z",
+        "execution_id": "e1e1e1e1-e1e1-4e1e-8e1e-e1e1e1e1e1e1",
+        "local_deadline_at": "2026-12-28T10:59:30Z",
+        "request_id": "a1a1a1a1-a1a1-4a1a-8a1a-a1a1a1a1a1a1",
+        "schema_version": 1
+      },
+      "outcome": "confirmed",
+      "replayed": false
+    }
+  },
+  "stopped": {
+    "request": {
+      "approval_id": "c0c0c0c0-c0c0-4c0c-8c0c-c0c0c0c0c0c0",
+      "execution_id": "e1e1e1e1-e1e1-4e1e-8e1e-e1e1e1e1e1e1",
+      "filled_quantity": "0",
+      "local_reject_reason": null,
+      "result": "passed",
+      "schema_version": 1,
+      "stopped_at": "2026-12-28T09:11:02.600Z"
+    },
+    "response": {
+      "alerted": false,
+      "approval_id": "c0c0c0c0-c0c0-4c0c-8c0c-c0c0c0c0c0c0",
+      "effect": "matched_confirmed_execution",
+      "execution_id": "e1e1e1e1-e1e1-4e1e-8e1e-e1e1e1e1e1e1",
+      "notice_id": "77177177-7177-4717-8717-717717717717",
+      "received_at": "2026-12-28T09:11:03.100Z",
+      "schema_version": 1
+    }
+  }
+}

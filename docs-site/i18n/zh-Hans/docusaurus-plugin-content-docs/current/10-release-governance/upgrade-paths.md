@@ -35,6 +35,15 @@ sidebar_position: 2
 
 runner 镜像每次更换引擎版本都有同样的代价：升级前，所有 live 策略都要用新引擎重新发布。
 
+## 没有写明账户的 Binance 部署 {#binance-deployments-that-name-no-account}
+
+Binance 上每个签名的 testnet 和 live 部署，现货和永续都一样，都必须在 `nautilus_config.venue.binance_uid` 里写明账户（见 [Binance 连接器](/engines/binance#name-the-account)）。0.8.0 及更早的版本不检查这一项。之后的 runner 在升级后重新启动部署时，会拒绝没有写明的部署。这次拒绝是终局的，不会重试；退回旧版 runner 也不会再启动这个部署。它如果还有持仓，持仓会留在 Binance 上，没有任何程序看着。升级之前，对每个没有写 UID 的部署：
+
+1. 停止它。`shutdown_position_policy` 为 `flatten` 时，停止会平掉持仓；为默认的 `preserve` 时，要自己平仓。
+2. 在 Binance 确认账户没有持仓，也没有残留的挂单，止损单也算。
+3. 升级 runner。
+4. 写明 UID，重新签发部署。
+
 ## 签名与离线输入
 
 签名部署仍由 ARX 提供。本地 `deployment validate/publish` 处理独立的 `OfflineDeploymentSpec`，仅支持 sandbox/testnet，不能校验或发布正式签名部署指令。

@@ -80,12 +80,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            version="${GITHUB_REF_NAME#v}"
-          else
-            version="$(awk -F ' *= *' '/^version = / {gsub(/"/, "", $2); print $2; exit}' pyproject.toml)"
-          fi
-          test -n "$version"
+          version="$(python3 scripts/check_release_version.py --ref "$GITHUB_REF" --image-tag "$IMAGE_TAG")"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Verify the complete production runtime contract
@@ -134,6 +129,7 @@ jobs:
           # A runner ships only while its toolkit is the authorized rc's source.
           python3 scripts/check-toolkit-release-pin.py --release
           make dist-release
+          python3 scripts/check_release_version.py --ref "$GITHUB_REF" --image-tag "$IMAGE_TAG" --dist dist
           for file in dist/*.whl dist/*.tar.gz; do
             sha256sum "$file"
           done | tee dist/SHA256SUMS
@@ -212,7 +208,7 @@ jobs:
           docker run --rm --platform linux/arm64 --entrypoint cat "${CUSTOS_TEST_IMAGE}" \
             /usr/local/share/custos/toolkit-identity.json | cmp - toolkit-identity-amd64.json
           docker run --rm --platform linux/arm64 "${CUSTOS_TEST_IMAGE}" --help
-          for command in breaker credential deployment enroll health identity local nats nats-transport publish-capability release-policy start toolkit-identity vault; do
+          for command in breaker control credential deployment enroll health identity local nats nats-transport publish-capability release-policy restart revocation-list start toolkit-identity vault; do
             docker run --rm --platform linux/arm64 "${CUSTOS_TEST_IMAGE}" "$command" --help
           done
           docker run --rm --platform linux/arm64 "${CUSTOS_TEST_IMAGE}" local prepare --help
@@ -384,7 +380,7 @@ jobs:
             test "$(docker image inspect "$IMAGE_REF" --format '{{json .Config.Cmd}}')" = \
               '["start","--production-state-root","/home/custos/.arx"]'
             docker run --rm --platform "$platform" "$IMAGE_REF" --help
-            for command in breaker credential deployment enroll health identity local nats nats-transport publish-capability release-policy start toolkit-identity vault; do
+            for command in breaker control credential deployment enroll health identity local nats nats-transport publish-capability release-policy restart revocation-list start toolkit-identity vault; do
               docker run --rm --platform "$platform" "$IMAGE_REF" "$command" --help
             done
             docker run --rm --platform "$platform" "$IMAGE_REF" local prepare --help

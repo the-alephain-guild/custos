@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://schemas.alephain.org/crucible/runner-opening-release-command-v1.schema.json",
   "x-contract-id": "alephain.crucible.runner_opening_release_command.v1",
-  "x-contract-revision": 2,
+  "x-contract-revision": 3,
   "title": "Independent Runner Opening Release Command V1",
   "$ref": "#/$defs/signed_envelope",
   "$defs": {
@@ -92,6 +92,9 @@
             },
             {
               "$ref": "#/$defs/PapertradeIdentity"
+            },
+            {
+              "$ref": "#/$defs/BinanceIdentity"
             }
           ]
         },
@@ -144,6 +147,9 @@
                   },
                   {
                     "$ref": "#/$defs/PapertradeIdentity"
+                  },
+                  {
+                    "$ref": "#/$defs/BinanceIdentity"
                   }
                 ]
               }
@@ -165,6 +171,68 @@
               },
               "currency": {
                 "const": "USDC"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "account_identity": {
+                "$ref": "#/$defs/BinanceIdentity"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "currency": {
+                "const": "USDT"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "account_identity": {
+                "$ref": "#/$defs/BinanceIdentity"
+              },
+              "trading_mode": {
+                "const": "testnet"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "account_identity": {
+                "properties": {
+                  "network": {
+                    "const": "testnet"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "account_identity": {
+                "$ref": "#/$defs/BinanceIdentity"
+              },
+              "trading_mode": {
+                "const": "live"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "account_identity": {
+                "properties": {
+                  "network": {
+                    "const": "mainnet"
+                  }
+                }
               }
             }
           }
@@ -438,6 +506,37 @@
         "wallet_address"
       ],
       "title": "PapertradePhysicalAccount",
+      "type": "object"
+    },
+    "BinanceIdentity": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "binance_account",
+          "title": "Kind",
+          "type": "string"
+        },
+        "network": {
+          "enum": [
+            "testnet",
+            "mainnet"
+          ],
+          "title": "Network",
+          "type": "string"
+        },
+        "account_uid": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "title": "Account Uid",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "network",
+        "account_uid"
+      ],
+      "title": "BinanceIdentity",
       "type": "object"
     }
   },

@@ -6,13 +6,30 @@ import json
 import os
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from custos.core.utc_time import normalize_utc_timestamp
+
+HEALTH_GRACE_SECS = 180.0
 _FILE_MODE = 0o600
 _DIR_MODE = 0o700
+
+
+class _LivePublication:
+    """Keep the lock on the published inode until the next atomic replacement."""
+
+    descriptor: int | None = None
+
+    def replace(self, descriptor: int | None) -> None:
+        previous, self.descriptor = self.descriptor, descriptor
+        if previous is not None:
+            os.close(previous)
+
+    def __del__(self) -> None:
+        self.replace(None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,6 +41,9 @@ class ReadinessFile:
     credential_version: int
     credential_valid_until: str
     machine_key_id: str
+    _publication: _LivePublication = field(
+        default_factory=_LivePublication, init=False, repr=False, compare=False
+    )
 
     def mark_ready(
         self,
@@ -33,6 +53,11 @@ class ReadinessFile:
         deployment_subscription: bool,
         transport_modes: Mapping[str, bool],
         runtime_metrics: Mapping[str, object],
+        commands: Mapping[str, str | None] | None = None,
+        wallet_readings: Mapping[str, Mapping[str, str | None]] | None = None,
+        live_admission: str = "absent",
+        promotion_expires_at: str | None = None,
+        runtime_admission: Mapping[str, object] | None = None,
     ) -> None:
         if _expired(self.credential_valid_until):
             self.clear()
@@ -45,6 +70,7 @@ class ReadinessFile:
             and all(mode_state.values())
             and metrics.get("sqlite_quick_check") == "ok"
             and metrics.get("invalid_transport_authorities") == 0
+            and _live_can_run(mode_state, live_admission)
         )
         state = {
             "ready": ready,
@@ -61,26 +87,52 @@ class ReadinessFile:
             "deployment_subscription": deployment_subscription,
             "transport_modes": mode_state,
             "runtime_metrics": metrics,
+            "live_admission": live_admission,
+            "promotion_expires_at": promotion_expires_at,
+            "runtime_admission": None if runtime_admission is None else dict(runtime_admission),
         }
-        self._atomic_write(json.dumps(state, separators=(",", ":")).encode("utf-8"))
+        if wallet_readings is not None:
+            state["wallet_readings"] = {key: dict(row) for key, row in wallet_readings.items()}
+            if not _are_wallet_readings(state["wallet_readings"]):
+                raise ValueError("invalid wallet health projection")
+        if commands is not None:
+            state["commands"] = dict(commands)
+            if commands_overdue(state):
+                state["ready"] = False
+        self._atomic_write(
+            json.dumps(state, separators=(",", ":")).encode("utf-8"), live="live" in mode_state
+        )
 
     def clear(self) -> None:
-        self.path.unlink(missing_ok=True)
+        try:
+            self.path.unlink(missing_ok=True)
+        finally:
+            self._publication.replace(None)
 
-    def _atomic_write(self, payload: bytes) -> None:
+    def _atomic_write(self, payload: bytes, *, live: bool) -> None:
         self.path.parent.mkdir(mode=_DIR_MODE, parents=True, exist_ok=True)
         os.chmod(self.path.parent, _DIR_MODE)
         temporary = self.path.with_name(f".{self.path.name}.{uuid.uuid4().hex}.tmp")
+        descriptor: int | None = None
         try:
             descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, _FILE_MODE)
-            try:
-                os.write(descriptor, payload)
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
+            if live:
+                import fcntl
+
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if os.write(descriptor, payload) != len(payload):
+                raise OSError("incomplete readiness write")
+            os.fchmod(descriptor, _FILE_MODE)
+            os.fsync(descriptor)
             os.replace(temporary, self.path)
-            os.chmod(self.path, _FILE_MODE)
+            if live:
+                published, descriptor = descriptor, None
+                self._publication.replace(published)
+            else:
+                self._publication.replace(None)
         finally:
+            if descriptor is not None:
+                os.close(descriptor)
             temporary.unlink(missing_ok=True)
 
 
@@ -89,12 +141,40 @@ def is_ready_file(path: Path) -> bool:
     return state is not None and is_ready_state(state)
 
 
+def _read_publication(path: Path) -> dict[str, Any] | None:
+    # A crash leaves the last JSON on persistent storage. Only its writer
+    # holds an exclusive lock. Concurrent readers can never block each other.
+    for _ in range(2):
+        with path.open(encoding="utf-8") as stream:
+            state = json.load(stream)
+            if not isinstance(state, dict):
+                return None
+            modes = state.get("transport_modes")
+            if not isinstance(modes, dict) or "live" not in modes:
+                return state
+            import fcntl
+
+            published = False
+            try:
+                fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                published = True
+            if os.path.samestat(os.fstat(stream.fileno()), path.stat()):
+                return state if published else None
+            # The publisher replaced the marker between open and probe.
+    return None
+
+
 def read_health_file(path: Path) -> dict[str, Any] | None:
     try:
-        state = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        state = _read_publication(path)
+    except (OSError, UnicodeError, json.JSONDecodeError):
         return None
-    if not isinstance(state, dict) or set(state) != set(_FIELDS):
+    if not isinstance(state, dict) or set(state) - {"commands", "wallet_readings"} != set(_FIELDS):
+        return None
+    if "wallet_readings" in state and not _are_wallet_readings(state["wallet_readings"]):
+        return None
+    if "commands" in state and not _are_commands(state["commands"]):
         return None
     if not isinstance(state.get("ready"), bool) or not isinstance(
         state.get("nats_connected"), bool
@@ -106,8 +186,8 @@ def read_health_file(path: Path) -> dict[str, Any] | None:
         return None
     if not isinstance(state.get("credential_version"), int) or state["credential_version"] < 1:
         return None
-    for field in ("tenant_id", "runner_id", "credential_id", "machine_key_id"):
-        if not isinstance(state.get(field), str) or not state[field]:
+    for name in ("tenant_id", "runner_id", "credential_id", "machine_key_id"):
+        if not isinstance(state.get(name), str) or not state[name]:
             return None
     if not isinstance(state.get("credential_valid_until"), str):
         return None
@@ -137,6 +217,13 @@ def read_health_file(path: Path) -> dict[str, Any] | None:
         or not isinstance(metrics.get("sqlite_quick_check"), str)
     ):
         return None
+    if (
+        not isinstance(state["live_admission"], str)
+        or not state["live_admission"]
+        or not isinstance(state["promotion_expires_at"], str | None)
+        or not isinstance(state["runtime_admission"], dict | None)
+    ):
+        return None
     return state
 
 
@@ -145,6 +232,7 @@ def is_ready_state(state: Mapping[str, Any]) -> bool:
     metrics = state["runtime_metrics"]
     return bool(
         state["ready"] is True
+        and not commands_overdue(state)
         and state["nats_connected"] is True
         and state["credential_state"] == "active"
         and state["credential_binding_valid"] is True
@@ -152,7 +240,71 @@ def is_ready_state(state: Mapping[str, Any]) -> bool:
         and all(transport_modes.values())
         and metrics["sqlite_quick_check"] == "ok"
         and metrics["invalid_transport_authorities"] == 0
+        and _live_can_run(transport_modes, str(state["live_admission"]))
     )
+
+
+def _are_wallet_readings(value: object) -> bool:
+    """The local monitor needs neither balances nor account or credential identifiers."""
+    if not isinstance(value, dict):
+        return False
+    for instance, row in value.items():
+        if not isinstance(instance, str) or not isinstance(row, dict):
+            return False
+        if set(row) != {"last_read_at", "reason"}:
+            return False
+        reason, at = row["reason"], row["last_read_at"]
+        if reason not in (
+            None,
+            "not_followed",
+            "account_not_named",
+            "not_read_yet",
+            "read_failed",
+            "venue_refused",
+            "credential_refused",
+        ):
+            return False
+        if at is None and reason is None:
+            return False
+        try:
+            if str(uuid.UUID(instance)) != instance:
+                return False
+            if at is not None:
+                if (
+                    not isinstance(at, str)
+                    or not at.endswith("Z")
+                    or normalize_utc_timestamp(at) != at
+                ):
+                    return False
+        except (ValueError, OverflowError):
+            return False
+    return True
+
+
+def _are_commands(value: object) -> bool:
+    return (
+        isinstance(value, dict)
+        and set(value) == {"unheard_since", "unhealthy_from", "reason"}
+        and (
+            all(v is None for v in value.values())
+            or all(isinstance(v, str) and v for v in value.values())
+        )
+    )
+
+
+def commands_overdue(state: Mapping[str, Any]) -> bool:
+    commands = state.get("commands")
+    if commands is None:
+        return False
+    if not _are_commands(commands):
+        return True
+    deadline = commands["unhealthy_from"]
+    return deadline is not None and _expired(deadline)
+
+
+def _live_can_run(modes: Mapping[str, bool], live_admission: str) -> bool:
+    """A runner for live only is of no use while live is closed. Other modes still are."""
+    return set(modes) != {"live"} or live_admission == "accepted"
 
 
 _FIELDS = (
@@ -170,6 +322,9 @@ _FIELDS = (
     "deployment_subscription",
     "transport_modes",
     "runtime_metrics",
+    "live_admission",
+    "promotion_expires_at",
+    "runtime_admission",
 )
 
 _RUNTIME_METRIC_FIELDS = (

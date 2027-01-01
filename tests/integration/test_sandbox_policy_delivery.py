@@ -9,7 +9,6 @@ import os
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 from uuid import UUID, uuid4
@@ -42,6 +41,7 @@ from custos.core.runner_fact import (
     runner_command_binding_gap,
 )
 from custos.core.runner_safety_policy_authority import parse_runner_safety_policy_resolution
+from tests._signed_lane import PlayedDeliveries
 
 
 class _NoActivation:
@@ -250,10 +250,11 @@ async def test_sandbox_policy_survives_activation_and_reopen(tmp_path: Path) -> 
     await asyncio.wait_for(client.connect(), timeout=10)
     try:
         subscription = await asyncio.wait_for(client.subscribe_control(), timeout=10)
+        stop = asyncio.Event()
         await consumer.run(
             client=client,
-            subscription=SimpleNamespace(messages=deliveries(subscription)),
-            stop=asyncio.Event(),
+            subscription=PlayedDeliveries(deliveries(subscription), stop),
+            stop=stop,
         )
     finally:
         await client.close()
