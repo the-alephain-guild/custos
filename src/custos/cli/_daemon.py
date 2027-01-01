@@ -96,7 +96,7 @@ from custos.core.order_reservation_boundary import RunnerReservationBoundary
 from custos.core.per_key_vault import PerKeyVault
 from custos.core.platform_process_fence import PlatformProcessRegistry
 from custos.core.platform_process_identity import PlatformFenceError
-from custos.core.readiness import ReadinessFile, commands_overdue
+from custos.core.readiness import AccountVerificationHealth, ReadinessFile, commands_overdue
 from custos.core.runner_command_intake import (
     CommandDeliveryPolicy,
     CommandIntakeCoordinator,
@@ -1465,6 +1465,7 @@ async def _publish_runtime_readiness(
     artifact_activation_dir: Path,
     artifact_quarantine_dir: Path,
     interval_seconds: float = 10.0,
+    account_health: AccountVerificationHealth | None = None,
     fact_production: RunnerFactProductionLoop | None = None,
 ) -> None:
     """Refresh one fail-closed operational projection from owner state."""
@@ -1489,6 +1490,7 @@ async def _publish_runtime_readiness(
             nats_connected=bool(transport_modes) and all(transport_modes.values()),
             deployment_subscription=control is not None and control.bound,
             commands=commands,
+            account_verification=account_health.report() if account_health else None,
             wallet_readings=fact_production.wallet_readings() if fact_production else None,
             transport_modes=transport_modes,
             runtime_metrics=metrics.to_dict(),
@@ -2268,6 +2270,7 @@ async def _run_session(
                     transport_profiles=transport_profiles,
                     fact_publisher=fact_publisher,
                     control=control_consumer,
+                    account_health=verifier.health if verifier is not None else None,
                     fact_production=fact_production,
                     artifact_cache_dir=args.artifact_cache_dir.expanduser().resolve(),
                     artifact_activation_dir=args.artifact_activation_dir.expanduser().resolve(),

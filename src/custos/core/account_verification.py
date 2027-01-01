@@ -13,7 +13,7 @@ import json
 import os
 import sqlite3
 from contextlib import closing
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -32,6 +32,7 @@ from custos.core.credential_resolver import CredentialVaultV1
 from custos.core.machine_credential_vault import MachineCredentialHttpClient
 from custos.core.managed_venue_key import ManagedVenueKey
 from custos.core.order_probe_evidence import ConfirmedProbe, ProbeKey, _time, verify_probe_pair
+from custos.core.readiness import AccountVerificationHealth
 from custos.core.utc_time import render_utc
 from custos.core.venue_proxy import venue_proxy_from_environment
 from custos.engines.nautilus.binance_account_reader import BinanceAccountReader
@@ -79,6 +80,10 @@ def _still_latest(db: sqlite3.Connection, expected: ConfirmedProbe) -> bool:
     )
 
 
+class _ExpiredProbe(ValueError):
+    """An authenticated probe has reached its normal renewal deadline."""
+
+
 def _require(ok: bool) -> None:
     if not ok:
         raise ValueError("account verification unavailable")
@@ -93,6 +98,9 @@ class AccountVerifier:
     vault: CredentialVaultV1
     scope_id: UUID
     symbol: str
+    health: AccountVerificationHealth = field(
+        default_factory=AccountVerificationHealth, init=False, compare=False, repr=False
+    )
 
     def require_control_key(self, key_id: str, public_key: bytes) -> None:
         """An approval and the resulting deployment use the same platform signer."""
@@ -120,7 +128,8 @@ class AccountVerifier:
             now=now,
             expected_instrument=f"{self.symbol}-PERP.BINANCE",
         )
-        _require(now < signed_at + timedelta(days=7))
+        if now >= signed_at + timedelta(days=7):
+            raise _ExpiredProbe("account verification unavailable")
         return signed_at
 
     def record_completed_probe(self, probe: CompletedProbe, *, now: datetime) -> None:
@@ -363,9 +372,13 @@ class AccountVerifier:
     async def run(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
             try:
-                await asyncio.to_thread(self.refresh, now=datetime.now(UTC))
+                result = await asyncio.to_thread(self.refresh, now=datetime.now(UTC))
+                self.health.record("current" if result == "published" else result)
+            except _ExpiredProbe:
+                self.health.record("probe_expired")
             except Exception:
                 # A venue error can include private request parameters.
+                self.health.failed()
                 _log.warning("account_verification_unavailable")
             try:
                 await asyncio.wait_for(stop.wait(), timeout=60)

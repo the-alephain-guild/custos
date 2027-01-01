@@ -517,6 +517,52 @@ async def test_live_health_does_not_survive_a_crashed_publisher(
 
 
 @pytest.mark.asyncio
+async def test_account_verification_status_is_private_and_advisory(tmp_path, capsys, monkeypatch):
+    from custos.core import readiness
+
+    now = [10.0]
+    monkeypatch.setattr(readiness, "monotonic", lambda: now[0])
+    check = readiness.AccountVerificationHealth()
+    assert check.report() is None
+    now[0] += 181
+    assert check.report() == "unavailable"
+    check.record("awaiting_probe")
+    assert check.report() == "awaiting_probe"
+    path = tmp_path / "ready.json"
+    metrics = await RunnerFactOutbox(tmp_path / "state.sqlite3").runtime_metrics()
+    marker = ReadinessFile(path, "tenant", "runner", "cred", 1, "2099-01-01T00:00:00Z", "key")
+
+    def publish(status, admission="accepted"):
+        marker.mark_ready(
+            strategy_id=None,
+            nats_connected=True,
+            deployment_subscription=True,
+            transport_modes={"live": True},
+            runtime_metrics=metrics.to_dict(),
+            live_admission=admission,
+            account_verification=status,
+        )
+
+    check.record("current")
+    assert check.report() == "current"
+    now[0] += 181
+    publish(check.report())
+    assert _health(argparse.Namespace(ready_file=path, json=True)) == 0
+    assert json.loads(capsys.readouterr().out)["account_verification"] == "unavailable"
+    publish("current", "absent")
+    assert not is_ready_file(path)
+    raw = path.read_bytes()
+    for invalid in ("private", {"id": 123}, False):
+        with pytest.raises(ValueError):
+            publish(invalid)
+        assert path.read_bytes() == raw
+        path.write_text(json.dumps(json.loads(raw) | {"account_verification": invalid}))
+        assert read_health_file(path) is None
+        path.write_bytes(raw)
+    marker.clear()
+
+
+@pytest.mark.asyncio
 async def test_wallet_diagnostics_are_optional_and_never_open_or_close_live(tmp_path, capsys):
     path = tmp_path / "ready.json"
     metrics = await RunnerFactOutbox(tmp_path / "state.sqlite3").runtime_metrics()
@@ -640,6 +686,7 @@ async def test_command_health_reports_loss_and_recovery_once(tmp_path: Path) -> 
     published = []
 
     def publish(**fields):
+        assert fields["account_verification"] == "unavailable"
         published.append(fields["commands"])
         if len(published) == 8:
             stop.set()
@@ -654,6 +701,7 @@ async def test_command_health_reports_loss_and_recovery_once(tmp_path: Path) -> 
             transport_profiles={},
             fact_publisher=SimpleNamespace(),
             control=SimpleNamespace(bound=True, commands=lambda: next(readings)),
+            account_health=SimpleNamespace(report=lambda: "unavailable"),
             artifact_cache_dir=tmp_path,
             artifact_activation_dir=tmp_path,
             artifact_quarantine_dir=tmp_path,

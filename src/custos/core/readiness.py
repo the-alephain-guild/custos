@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 from custos.core.utc_time import normalize_utc_timestamp
@@ -16,6 +17,32 @@ from custos.core.utc_time import normalize_utc_timestamp
 HEALTH_GRACE_SECS = 180.0
 _FILE_MODE = 0o600
 _DIR_MODE = 0o700
+
+
+_ACCOUNT_STATES = ("current", "awaiting_probe", "probe_expired", "retrying", "unavailable")
+
+
+class AccountVerificationHealth:
+    """Process-local diagnostics only. A stuck worker cannot report success forever."""
+
+    def __init__(self) -> None:
+        self._last = monotonic()
+        self._status: str | None = None
+
+    def record(self, status: str) -> None:
+        if status not in _ACCOUNT_STATES:
+            raise ValueError("invalid account verification status")
+        self._last = monotonic()
+        self._status = status
+
+    def failed(self) -> None:
+        repeated = self.report() in ("retrying", "unavailable")
+        self.record("unavailable" if repeated else "retrying")
+
+    def report(self) -> str | None:
+        if monotonic() - self._last >= HEALTH_GRACE_SECS:
+            return "unavailable"
+        return self._status
 
 
 class _LivePublication:
@@ -55,6 +82,7 @@ class ReadinessFile:
         runtime_metrics: Mapping[str, object],
         commands: Mapping[str, str | None] | None = None,
         wallet_readings: Mapping[str, Mapping[str, str | None]] | None = None,
+        account_verification: str | None = None,
         live_admission: str = "absent",
         promotion_expires_at: str | None = None,
         runtime_admission: Mapping[str, object] | None = None,
@@ -91,6 +119,10 @@ class ReadinessFile:
             "promotion_expires_at": promotion_expires_at,
             "runtime_admission": None if runtime_admission is None else dict(runtime_admission),
         }
+        if account_verification is not None:
+            if account_verification not in _ACCOUNT_STATES:
+                raise ValueError("invalid account verification status")
+            state["account_verification"] = account_verification
         if wallet_readings is not None:
             state["wallet_readings"] = {key: dict(row) for key, row in wallet_readings.items()}
             if not _are_wallet_readings(state["wallet_readings"]):
@@ -170,7 +202,10 @@ def read_health_file(path: Path) -> dict[str, Any] | None:
         state = _read_publication(path)
     except (OSError, UnicodeError, json.JSONDecodeError):
         return None
-    if not isinstance(state, dict) or set(state) - {"commands", "wallet_readings"} != set(_FIELDS):
+    optional = {"commands", "wallet_readings", "account_verification"}
+    if not isinstance(state, dict) or set(state) - optional != set(_FIELDS):
+        return None
+    if "account_verification" in state and state["account_verification"] not in _ACCOUNT_STATES:
         return None
     if "wallet_readings" in state and not _are_wallet_readings(state["wallet_readings"]):
         return None

@@ -529,6 +529,38 @@ def test_active_verification_uses_hourly_read_and_replays_one_violation_after_re
     assert b"private" not in worker.database.read_bytes()
 
 
+@pytest.mark.asyncio
+async def test_verification_monitor_distinguishes_outages_from_expired_probes(job, monkeypatch):
+    import asyncio
+
+    from structlog.testing import capture_logs
+
+    worker, _, restrictions = job
+    worker.record_completed_probe(PROBE, now=NOW)
+    stop = asyncio.Event()
+    states = []
+    now = [NOW]
+    monkeypatch.setattr(checks, "datetime", SimpleNamespace(now=lambda _: now[0]))
+    restrictions.read.side_effect = [TimeoutError("private"), TimeoutError("private"), _accepted()]
+
+    async def tick(wait, timeout):
+        wait.close()
+        assert timeout == 60
+        states.append(worker.health.report())
+        if len(states) == 3:
+            now[0] += timedelta(days=7)
+        if len(states) == 4:
+            stop.set()
+
+    monkeypatch.setattr(asyncio, "wait_for", tick)
+    with capture_logs() as logs:
+        await worker.run(stop)
+    assert states == ["retrying", "unavailable", "current", "probe_expired"]
+    assert restrictions.read.call_count == 3 and worker.client.post.call_count == 1
+    assert [row["event"] for row in logs].count("account_verification_unavailable") == 2
+    assert "private" not in str(logs)
+
+
 def test_pending_violation_precedes_expired_probe_and_wrong_ack_cannot_clear_it(job):
     worker, _, restrictions = job
     worker.record_completed_probe(PROBE, now=NOW)

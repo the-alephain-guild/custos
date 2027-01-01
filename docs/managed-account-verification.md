@@ -172,9 +172,15 @@ A renewal does not change a previously approved profile.
 
 A failed read prevents issuance. It does not revoke a prior publication or
 stop a running position. Runtime enforcement and emergency revocation remain
-independent responsibilities. Monitoring must investigate persistent
-`account_verification_unavailable` events. This local implementation does
-not establish production connectivity or authority to trade.
+independent responsibilities. The optional `account_verification` field in
+`arx-runner health --json` summarizes only the background worker. The first
+failed pass reports `retrying`. Consecutive failures or 180 seconds without
+a completed pass report `unavailable`. Investigate persistent failures.
+A successful check or a still-current publication reports `current`.
+Waiting for an eligible probe reports `awaiting_probe`. Normal expiry of a
+verified probe reports `probe_expired` without triggering a new order or a
+transport warning. No status changes readiness or grants authority to trade.
+An omitted field does not confirm recovery.
 
 ## First installation on a dedicated production host
 
