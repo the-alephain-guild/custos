@@ -6360,6 +6360,20 @@ class RunnerStateStore:
         with self._outbox.scoped_connection(instance=deployment_instance_id) as connection:
             return load_wallet_trail(connection, deployment_instance_id, account)
 
+    async def remember_first_period_end(
+        self, deployment_instance_id: UUID, generation: int, through: datetime
+    ) -> None:
+        """Keep the first close due until a signed period covers it, even without transfers."""
+        from custos.core.ledger_progress import request_wallet_close
+
+        def remember() -> None:
+            with self._outbox.scoped_connection(
+                instance=deployment_instance_id, write=True
+            ) as connection:
+                request_wallet_close(connection, deployment_instance_id, generation, through)
+
+        await asyncio.to_thread(remember)
+
     async def pending_wallet_closes(
         self, deployment_instance_id: UUID, generation: int
     ) -> list[datetime]:

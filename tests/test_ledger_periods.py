@@ -77,6 +77,7 @@ class Runner:
         self.progress = SimpleNamespace(
             load_reported_through=partial(RunnerStateStore.load_reported_through, store),
             pending_wallet_closes=partial(RunnerStateStore.pending_wallet_closes, store),
+            remember_first_period_end=partial(RunnerStateStore.remember_first_period_end, store),
             advance_wallet_trail_sync=partial(RunnerStateStore.advance_wallet_trail_sync, store),
         )
         self.kept = partial(RunnerStateStore.load_wallet_trail_sync, store, self.instance)
@@ -184,6 +185,117 @@ def named(*moments: datetime) -> list[tuple[str, str]]:
     return list(zip(names, names[1:], strict=False))
 
 
+@pytest.mark.parametrize("mode", ["live", "testnet"])
+def test_first_midnight_is_not_lost_after_a_restart(runner, mode, tmp_path, monkeypatch):
+    import base64
+
+    from custos.core.runner_fact import runner_fact_signing_preimage
+
+    authority = replace(runner.deployment.authority, trading_mode=mode)
+    runner.deployment = replace(runner.deployment, authority=authority)
+    runner.run(day(0, 23, 59, 58), day(0, 23, 59, 59))
+    assert not runner.facts()
+    assert (
+        asyncio.run(runner.progress.load_reported_through(runner.instance, authority.generation))
+        is None
+    )
+    # No previous close or transfer. Reopen the actual SQLite file after midnight.
+    restarted = Runner(tmp_path / "state.sqlite3", monkeypatch)
+    restarted.key = runner.key
+    restarted.deployment = runner.deployment
+    runner = restarted
+    runner.run(day(1, 0, 0, 1), day(1, 0, 0, 2))
+    runner.run(day(1, 0, 1))
+    assert runner.asked == [(day(0), day(1))]
+    assert runner.periods() == named(day(0), day(1))
+    assert asyncio.run(
+        runner.progress.load_reported_through(runner.instance, authority.generation)
+    ) == day(1)
+    assert not asyncio.run(
+        runner.progress.pending_wallet_closes(runner.instance, authority.generation)
+    )
+    for row in asyncio.run(runner.outbox.pending()):
+        batch = json.loads(row.payload)
+        signature = batch["signature"]
+        runner.key.public_key().verify(
+            base64.urlsafe_b64decode(signature + "=" * (-len(signature) % 4)),
+            runner_fact_signing_preimage(batch),
+        )
+
+
+def test_first_midnight_retries_after_an_unanswered_venue_and_restart(runner):
+    runner.fails = True
+    runner.run(day(0, 23, 59), day(1))
+    assert not runner.facts()
+    runner.fails = False
+    runner.run(day(1, 0, 3))
+    assert runner.asked == [(day(0), day(1)), (day(0), day(1))]
+    assert runner.periods() == named(day(0), day(1))
+
+
+def test_first_midnight_of_a_replacement_generation_after_restart_is_its_own(runner):
+    runner.run(day(0, 23, 59))
+    current = runner.deployment
+    runner.deployment = replace(
+        current, authority=replace(current.authority, generation=current.authority.generation + 1)
+    )
+    runner.run(day(1, 1))
+    assert not runner.facts()
+    runner.run(day(2, 0, 2))
+    assert runner.periods() == named(day(1), day(2))
+
+
+def test_continuous_takeover_finishes_the_instance_period_only_once(runner):
+    loop = runner.run(day(0, 23, 59))
+    current = runner.deployment
+    runner.deployment = replace(
+        current, authority=replace(current.authority, generation=current.authority.generation + 1)
+    )
+    runner.run(day(1, 0, 1), loop=loop)
+    runner.run(day(1, 1))
+    assert runner.periods() == named(day(0), day(1))
+    assert not asyncio.run(
+        runner.progress.pending_wallet_closes(runner.instance, current.authority.generation)
+    )
+
+
+def test_first_midnight_survives_transient_failure_to_save_the_deadline(runner):
+    remember = runner.progress.remember_first_period_end
+    attempts = []
+
+    async def busy_once(*args):
+        attempts.append(args[-1])
+        if len(attempts) == 1:
+            raise RuntimeError("storage busy")
+        await remember(*args)
+
+    runner.progress.remember_first_period_end = busy_once
+    runner.run(day(0, 23, 59, 59), day(1, 0, 0, 1))
+    assert attempts == [day(1), day(1)]
+    assert runner.periods() == named(day(0), day(1))
+
+
+def test_first_midnight_keeps_the_earlier_wallet_close_on_restart(runner):
+    runner.run(day(0, 8))
+    request = (runner.deployment.authority.generation, day(0, 8, 10))
+    runner.progress.advance_wallet_trail_sync(
+        runner.instance, trail("1", 500), close_request=request
+    )
+    runner.run(day(0, 8, 13))
+    runner.run(day(1, 0, 1))
+    assert runner.periods() == named(day(0), day(0, 8, 10), day(1))
+
+
+def test_first_midnight_at_month_end_is_signed_once_across_two_restarts(runner):
+    month = datetime(2026, 11, 1, tzinfo=UTC)
+    runner.run(month - timedelta(seconds=1))
+    runner.run(month)
+    runner.run(month + timedelta(seconds=1))
+    assert runner.periods() == named(month - DAY, month)
+    closes = [f for f in runner.facts() if f["kind"] == "period_closed"]
+    assert [(f["period"], f["closed_at"]) for f in closes] == [("2026-10", "2026-11-01T00:00:00Z")]
+
+
 def test_a_restart_goes_on_where_the_last_run_stopped(runner) -> None:
     """The process stopped on day 1 and is back on day 2: day 1 is not left out."""
     runner.run(day(0, 10), day(1, 0, 1))
@@ -260,10 +372,15 @@ def test_a_period_that_was_not_stored_is_not_counted_as_reported(runner, monkeyp
     monkeypatch.setattr(producer, "record_reported_through", broken)
     runner.run(day(0, 10), day(1, 0, 1))
     assert runner.facts() == []
+    generation = runner.deployment.authority.generation
+    assert asyncio.run(runner.progress.load_reported_through(runner.instance, generation)) is None
+    assert asyncio.run(runner.progress.pending_wallet_closes(runner.instance, generation)) == [
+        day(1)
+    ]
     monkeypatch.setattr(producer, "record_reported_through", before)
     runner.run(day(1, 2), day(1, 3))
-    # Nothing was kept, so this run starts at its own day, as a first run does.
-    assert runner.periods() == []
+    # The failed transaction did not report the day. Its deadline survived.
+    assert runner.periods() == named(day(0), day(1))
 
 
 def test_unreadable_state_reports_nothing_rather_than_a_guess(runner) -> None:

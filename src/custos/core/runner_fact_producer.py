@@ -1415,6 +1415,10 @@ class LedgerProgressStore(Protocol):
         self, deployment_instance_id: UUID, generation: int
     ) -> datetime | None: ...
 
+    async def remember_first_period_end(
+        self, deployment_instance_id: UUID, generation: int, through: datetime
+    ) -> None: ...
+
     async def pending_wallet_closes(
         self, deployment_instance_id: UUID, generation: int
     ) -> list[datetime]: ...
@@ -1483,6 +1487,8 @@ class RunnerFactProductionLoop:
         self._progress = progress
         # The generation whose period each start belongs to.
         self._period_generations: dict[str, int] = {}
+        # Keep the first tick across a transient storage failure at the boundary.
+        self._first_ticks: dict[tuple[str, int], datetime] = {}
         # When a deployment's running period is to end, where that is before its boundary.
         # One that is not after the start of the period belongs to an earlier one.
         self._early_closes: dict[str, datetime] = {}
@@ -1754,6 +1760,9 @@ class RunnerFactProductionLoop:
                 (deployment.authority.stream_key, deployment.authority.generation)
                 for deployment in active
             }
+            self._first_ticks = {
+                key: value for key, value in self._first_ticks.items() if key in active_wallet_keys
+            }
             self._wallet_closes = {
                 key: value
                 for key, value in self._wallet_closes.items()
@@ -1945,6 +1954,7 @@ class RunnerFactProductionLoop:
         generation = deployment.authority.generation
         pending = self._wallet_closes.setdefault((key, generation), set())
         if key not in self._period_starts:
+            first_tick = self._first_ticks.setdefault((key, generation), now)
             reported = None
             if self._progress is not None:
                 try:
@@ -1956,6 +1966,14 @@ class RunnerFactProductionLoop:
                             deployment.authority.deployment_instance_id, generation
                         )
                     )
+                    if reported is None and not pending and deployment.reconciliation_available:
+                        # A request names work owed, never a successful observation.
+                        # The ledger transaction retires it with the signed close.
+                        await self._progress.remember_first_period_end(
+                            deployment.authority.deployment_instance_id,
+                            generation,
+                            self._floor_period(first_tick) + timedelta(seconds=self._period_secs),
+                        )
                 except Exception as exc:
                     # Starting anywhere else would leave a hole or report a span twice.
                     _log.error(
@@ -1964,9 +1982,10 @@ class RunnerFactProductionLoop:
                         error_type=type(exc).__name__,
                     )
                     return
-            # A first transfer just before a boundary can survive a restart
-            # without any previous period having been committed yet.
-            first = min(now, min(pending) - timedelta(seconds=1)) if pending else now
+            self._first_ticks.pop((key, generation), None)
+            # Either the first deadline or an earlier wallet request can survive
+            # a restart before the first successful period.
+            first = min(first_tick, min(pending) - timedelta(seconds=1)) if pending else first_tick
             start = self._floor_period(first) if reported is None else reported
             self._period_starts[key] = start
             self._period_coverage_starts[key] = (
