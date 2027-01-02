@@ -162,7 +162,8 @@ def test_the_offline_lane_takes_none_of_them(monkeypatch, capsys, seen, name: st
 def test_an_admitted_start_says_so_before_it_reads_a_key(host: Host, monkeypatch, seen) -> None:
     set_environment(monkeypatch, host)
     assert start(host) == 0
-    assert [name for name, _ in seen] == ["runner.toml", "vault", "daemon"]
+    # The second read under the identity lock checks for rotation before vault access.
+    assert [name for name, _ in seen] == ["runner.toml", "runner.toml", "vault", "daemon"]
     said = the_line(seen[0][1])
     assert (said["stage"], said["outcome"], said["reason_code"]) == ("receipts", "accepted", None)
     assert said["candidate_digest"] == host.inputs.image_digest

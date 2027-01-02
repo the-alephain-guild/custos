@@ -170,6 +170,11 @@ def test_a_standalone_identity_has_no_route_to_live(
     )
 
     assert signed == 1
+    assert "live execution requires --production-state-root" in capsys.readouterr().err
+    # Even with a valid storage root, the standalone identity has no backend.
+    root = tmp_path / "arx"
+    root.chmod(0o700)
+    assert main(["start", "--production-state-root", str(root), "--enabled-mode", "live"]) == 1
     assert "backend_url" in capsys.readouterr().err
     with pytest.raises(OfflineModeRefused):
         refuse_live("live", source="deployment spec")

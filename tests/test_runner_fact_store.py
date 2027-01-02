@@ -749,7 +749,14 @@ async def test_untrusted_rejection_is_durable_before_terminal_disposition(
 
 
 @pytest.mark.asyncio
-async def test_local_reservation_exposure_and_cross_tenant_guards(tmp_path: Path) -> None:
+async def test_local_reservation_exposure_and_cross_tenant_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    # Fix this store's clock inside the signed policy window, independent of the test date.
+    instant = int(datetime(2026, 7, 1, tzinfo=UTC).timestamp()) * 1_000_000_000
+    monkeypatch.setattr("custos.core.runner_fact.time", SimpleNamespace(time_ns=lambda: instant))
     database = tmp_path / "runner-state.sqlite3"
     _, store = _runner_fact_store(database)
     _, _, verified = _verified_command()
