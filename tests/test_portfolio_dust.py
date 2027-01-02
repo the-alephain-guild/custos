@@ -182,7 +182,9 @@ class _Portfolio:
         self._cache = cache
         self._balances = balances
         self.initialized = True
-        self.is_initialized = True
+
+    def is_initialized(self) -> bool:
+        return self.initialized
 
     def equity(self, venue) -> dict[str, _Value]:
         return {currency: _Value(amount) for currency, amount in self._balances.items()}
@@ -458,7 +460,7 @@ async def test_readiness_finds_the_valuation_ready_beside_unpriced_dust() -> Non
         handle=SimpleNamespace(state=NodeState.RUNNING),
         cache=dusty.cache,
         portfolio=dusty.portfolio,
-        strategies=(SimpleNamespace(is_running=True),),
+        strategies=(SimpleNamespace(is_running=lambda: True),),
         reconciliation_enabled=True,
     )
     host._active_nodes[instance] = runtime  # noqa: SLF001

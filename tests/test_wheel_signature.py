@@ -21,8 +21,6 @@ Two layers cover FM1:
 
 from __future__ import annotations
 
-import hashlib
-import json
 import os
 import shutil
 import subprocess
@@ -30,21 +28,19 @@ from pathlib import Path
 
 import pytest
 
+from scripts.release_dist import verify_staged_toolkit
+
 DIST = Path(__file__).resolve().parent.parent / "dist"
 SIGN_SCRIPT = Path(__file__).resolve().parent.parent / ".github/workflows/scripts/sign-wheel.sh"
 RUNNER_WHEELS = "custos_runner-*.whl"
-TOOLKIT_AUTHORITY = DIST / "toolkit-authority.json"
 
 
-def _is_ci_with_oidc() -> bool:
-    """Return True iff we're running in a GitHub Actions job with the OIDC
-    token available for sigstore keyless signing.
-
-    ``ACTIONS_ID_TOKEN_REQUEST_URL`` is exported by the runner when a job
-    grants ``id-token: write`` — the exact permission Plan 12 T4 sets on
-    the release workflow.
-    """
-    return bool(os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL"))
+def _require_release_identity() -> None:
+    if os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL"):
+        return
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        pytest.fail("release verification requires GitHub Actions OIDC")
+    pytest.skip("sigstore keyless requires GitHub Actions OIDC")
 
 
 def _release_certificate_ref(event_name: str, ref: str) -> str:
@@ -90,26 +86,43 @@ def test_signing_script_signs_only_the_runner_wheel() -> None:
 
 @pytest.mark.ci_only
 def test_every_wheel_has_sigstore_bundle():
-    if not _is_ci_with_oidc():
-        pytest.skip("sigstore keyless requires GitHub Actions OIDC (ACTIONS_ID_TOKEN_REQUEST_URL)")
+    _require_release_identity()
     if not DIST.exists():
         pytest.fail("dist/ directory missing; run `make dist` (or `uv build`) first")
     wheels = sorted(DIST.glob(RUNNER_WHEELS))
     assert len(wheels) == 1, f"expected one runner wheel under {DIST}; run `make dist-release`"
     for whl in wheels:
         bundle = whl.with_suffix(whl.suffix + ".sigstore")
-        assert bundle.exists(), (
-            f"missing sigstore bundle for {whl.name}; "
+        assert bundle.is_file() and not bundle.is_symlink() and bundle.stat().st_size > 0, (
+            f"missing or invalid sigstore bundle for {whl.name}; "
             f"run `bash .github/workflows/scripts/sign-wheel.sh`"
         )
 
 
+@pytest.mark.parametrize("damage", ["missing", "empty", "link", "directory"])
+def test_rejects_invalid_signature_bundle(tmp_path, monkeypatch, damage):
+    monkeypatch.setenv("ACTIONS_ID_TOKEN_REQUEST_URL", "https://example.invalid/")
+    monkeypatch.setitem(globals(), "DIST", tmp_path)
+    wheel = tmp_path / "custos_runner-example.whl"
+    wheel.touch()
+    bundle = wheel.with_suffix(".whl.sigstore")
+    if damage == "empty":
+        bundle.touch()
+    elif damage == "link":
+        target = tmp_path / "other"
+        target.write_bytes(b"not a local bundle")
+        bundle.symlink_to(target)
+    elif damage == "directory":
+        bundle.mkdir()
+    with pytest.raises(AssertionError, match="invalid sigstore bundle"):
+        test_every_wheel_has_sigstore_bundle()
+
+
 @pytest.mark.ci_only
 def test_sigstore_verify_passes_for_every_wheel():
-    if not _is_ci_with_oidc():
-        pytest.skip("sigstore keyless requires GitHub Actions OIDC")
+    _require_release_identity()
     if shutil.which("sigstore") is None:
-        pytest.skip("sigstore CLI not on PATH (install with `uv sync`)")
+        pytest.fail("sigstore CLI not on PATH (install with `uv sync`)")
     wheels = sorted(DIST.glob(RUNNER_WHEELS))
     assert len(wheels) == 1, f"expected one runner wheel under {DIST}"
     # sigstore-python 3.x default: bundle written as `<artifact>.sigstore`; the
@@ -149,12 +162,34 @@ def test_sigstore_verify_passes_for_every_wheel():
 
 @pytest.mark.ci_only
 def test_the_toolkit_wheels_are_the_authorized_rc_bytes():
-    if not _is_ci_with_oidc():
-        pytest.skip("runs in the release job, after make dist-release")
-    authority = json.loads(TOOLKIT_AUTHORITY.read_text(encoding="utf-8"))
-    for key, wheel in authority["wheels"].items():
-        path = DIST / wheel["filename"]
-        assert path.is_file(), f"the {key} {wheel['filename']} is missing from dist/"
-        assert hashlib.sha256(path.read_bytes()).hexdigest() == wheel["sha256"], (
-            f"the {key} in dist/ is not the authorized rc's bytes"
-        )
+    _require_release_identity()
+    verify_staged_toolkit(Path(__file__).resolve().parents[1], DIST)
+
+
+@pytest.mark.parametrize(
+    "verify",
+    [
+        test_every_wheel_has_sigstore_bundle,
+        test_sigstore_verify_passes_for_every_wheel,
+        test_the_toolkit_wheels_are_the_authorized_rc_bytes,
+    ],
+)
+def test_release_job_missing_identity_fails_instead_of_skipping(monkeypatch, verify):
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.delenv("ACTIONS_ID_TOKEN_REQUEST_URL", raising=False)
+    try:
+        with pytest.raises(pytest.fail.Exception, match="OIDC"):
+            verify()
+    except pytest.skip.Exception:
+        pytest.fail("a release verifier was skipped")
+
+
+def test_missing_verifier_fails_the_release_job(monkeypatch):
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("ACTIONS_ID_TOKEN_REQUEST_URL", "https://example.invalid/")
+    monkeypatch.setattr(shutil, "which", lambda _: None)
+    try:
+        with pytest.raises(pytest.fail.Exception, match="sigstore"):
+            test_sigstore_verify_passes_for_every_wheel()
+    except pytest.skip.Exception:
+        pytest.fail("a missing verifier was skipped")

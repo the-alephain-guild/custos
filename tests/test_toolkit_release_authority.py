@@ -552,3 +552,24 @@ def test_promotion_revalidates_build_policy_instead_of_trusting_publication(
 ) -> None:
     with pytest.raises(ToolkitRcPromotionError, match="build evidence"):
         _run_promotion(tmp_path, monkeypatch, drift_build_policy=True)
+
+
+@pytest.mark.parametrize("version", ["11", "12", "100"])
+def test_promotion_cannot_write_to_the_registration_directory(tmp_path: Path, version: str) -> None:
+    directory = tmp_path / "docs/authority/receipts"
+    directory.mkdir(parents=True)
+    alias = tmp_path / "alias"
+    alias.symlink_to(directory, target_is_directory=True)
+    out = alias / f"custos-toolkit-rc{version}-authority-v1.json"
+    with pytest.raises(ToolkitRcPromotionError, match="never the authority path"):
+        promote_toolkit_rc(
+            repository_root=tmp_path,
+            registry="example.invalid",
+            repository="example/test",
+            manifest_digest="sha256:" + "a" * 64,
+            expected_candidate_version="0.1.0rc" + version,
+            expected_source_commit=SOURCE_COMMIT,
+            output_path=out,
+            registry_client=SimpleNamespace(registry="unavailable", repository="unavailable"),
+        )
+    assert not out.exists()

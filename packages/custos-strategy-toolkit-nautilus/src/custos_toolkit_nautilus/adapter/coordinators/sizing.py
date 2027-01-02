@@ -56,6 +56,8 @@ class SizingCoordinator:
             return self._fixed_risk_position_size(ctx, signal)
 
         equity = s._get_effective_capital()
+        if not equity.is_finite() or equity <= 0:
+            return Decimal(0)
         base_size = s._position_sizer.calculate_base_size(equity)
         # Signal strength is still float from Signal class, convert at boundary
         adjusted_size = s._position_sizer.apply_signal_strength(
@@ -109,6 +111,8 @@ class SizingCoordinator:
             return Decimal(0)
 
         equity = s._get_effective_capital()
+        if not equity.is_finite() or equity <= 0:
+            return Decimal(0)
         pos_config = s.config.position
         risk_pct = pos_config.fixed_risk.risk_pct
         qty = compute_fixed_risk_qty(instrument, entry_price, sl_price, equity, risk_pct)

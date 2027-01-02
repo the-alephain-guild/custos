@@ -50,10 +50,13 @@ class ScaledExitLevel:
     state: TakeProfitLevelState = TakeProfitLevelState.ARMED
     dispatched: Decimal = _ZERO
     filled: Decimal = _ZERO
+    # Quantity of the current order still capable of filling, not a fill.
+    reserved: Decimal = _ZERO
 
     def rearm(self) -> None:
         self.state = TakeProfitLevelState.ARMED
         self.dispatched = _ZERO
+        self.reserved = _ZERO
 
 
 @dataclass
@@ -107,6 +110,7 @@ class ScaledExitLadder:
             entry.state = TakeProfitLevelState.ARMED
             entry.dispatched = _ZERO
             entry.filled = _ZERO
+            entry.reserved = _ZERO
         self._orders.clear()
         self.base = None
 
@@ -136,7 +140,11 @@ class ScaledExitLadder:
             # No base: the only target on record is what was actually dispatched.
             return max(entry.dispatched - entry.filled, _ZERO)
         if self.is_final(level):
-            planned_total = base * sum((one.exit_pct for one in self.levels), _ZERO)
+            # Even a final tier configured to take 100% can take only what
+            # remains after the earlier tiers of this same position.
+            planned_total = base * min(
+                Decimal(1), sum((one.exit_pct for one in self.levels), _ZERO)
+            )
             filled_total = sum((one.filled for one in self.levels), _ZERO)
             return max(planned_total - filled_total, _ZERO)
         return max(base * entry.exit_pct - entry.filled, _ZERO)
@@ -154,12 +162,19 @@ class ScaledExitLadder:
         if self.base is None or self.base <= 0:
             outstanding = self.outstanding(level)
             return outstanding if outstanding > 0 else remaining * entry.exit_pct
-        return self.outstanding(level)
+        # The final tier absorbs rounding left by earlier tiers. An order
+        # awaiting a fill still owns its quantity, even on the very same tick.
+        budget = self.outstanding(len(self.levels)) - self.reserved_quantity()
+        return min(self.outstanding(level), max(budget, _ZERO))
+
+    def reserved_quantity(self) -> Decimal:
+        return sum((entry.reserved for entry in self.levels), _ZERO)
 
     def record_dispatch(self, level: int, quantity: Decimal) -> None:
         entry = self.at(level)
         if entry is not None:
             entry.dispatched = quantity
+            entry.reserved = quantity
 
     def bind_order(self, level: int, order_id: object) -> None:
         """Record which order carries a 1-based level's quantity."""
@@ -182,17 +197,33 @@ class ScaledExitLadder:
             return False
         entry = self.levels[index]
         entry.filled += filled_quantity
-        if self.outstanding(index + 1) <= 0:
-            entry.state = TakeProfitLevelState.COMPLETED
-            self._orders.pop(key, None)
+        entry.reserved = max(_ZERO, entry.reserved - filled_quantity)
+        if self.outstanding(index + 1) <= 0 or (entry.dispatched > 0 and entry.reserved == 0):
+            # A final-tier order can fill before an earlier one. Release its
+            # id even when another tier still owes part of the planned total.
+            self.release_order(order_id)
+        final = self.levels[-1]
+        if (
+            self.base
+            and final.filled > 0
+            and not final.reserved
+            and self.outstanding(len(self.levels)) == 0
+        ):
+            final.state = TakeProfitLevelState.COMPLETED
         return True
 
-    def release_order(self, order_id: object) -> bool:
+    def release_order(self, order_id: object, *, cumulative_fill: Decimal = _ZERO) -> bool:
         """The order is done at the venue: settle its level by what it still owes."""
         index = self._orders.pop(str(order_id), None)
         if index is None:
             return False
         entry = self.levels[index]
+        # A terminal event may overtake the last fill callback. Credit only
+        # the difference between the order's cumulative fill and this attempt's
+        # reported lots. Later callbacks for this retired id do not count twice.
+        credited = entry.dispatched - entry.reserved
+        entry.filled += max(_ZERO, cumulative_fill - credited)
+        entry.reserved = _ZERO
         if entry.state is TakeProfitLevelState.PENDING:
             if self.outstanding(index + 1) > 0:
                 entry.rearm()
@@ -207,7 +238,9 @@ class ScaledExitLadder:
         if entry is not None and entry.state is TakeProfitLevelState.PENDING:
             entry.rearm()
 
-    def claim_next_reached(self, pnl_pct: Decimal) -> tuple[int, ScaledExitLevel] | None:
+    def claim_next_reached(
+        self, pnl_pct: Decimal, *, quantity_step: Decimal = _ZERO
+    ) -> tuple[int, ScaledExitLevel] | None:
         """The lowest armed level this profit has reached, marked pending.
 
         Marking is the point: the caller is about to try to sell it, and a second
@@ -218,6 +251,10 @@ class ScaledExitLadder:
             if entry.state is not TakeProfitLevelState.ARMED:
                 continue
             if pnl_pct >= entry.target_pct:
+                # An early tier may owe less than one tradable lot. Leave it
+                # armed and let the final tier collect the rounding remainder.
+                if self.base and self.planned_exit_quantity(index + 1, self.base) < quantity_step:
+                    continue
                 entry.state = TakeProfitLevelState.PENDING
                 return index + 1, entry
         return None

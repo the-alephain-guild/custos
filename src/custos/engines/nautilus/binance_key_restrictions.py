@@ -46,6 +46,7 @@ from custos.core.engine_lifecycle import (
 )
 from custos.core.log import get_logger
 from custos.core.venue_proxy import VenueProxy
+from custos.engines.nautilus.binance_answers import error_code
 from custos.engines.nautilus.ledger_http import USER_AGENT, VenueLedgerError, venue_opener
 
 _log = get_logger("custos.binance-key-restrictions")
@@ -366,11 +367,13 @@ def _decode(payload: bytes) -> object:
 
 def _http_failure(error: urllib.error.HTTPError) -> BinanceKeyRestrictionsError:
     status = error.code
-    venue_code = _venue_error_code(error)
+    venue_code = error_code(error, limit=_ERROR_BODY_BYTES)
     if status == 418:
         code, violation = KeyRestrictionsCode.IP_BANNED, False
     elif status == 429:
         code, violation = KeyRestrictionsCode.RATE_LIMITED, False
+    elif status >= 500 or status == 408:
+        code, violation = KeyRestrictionsCode.HTTP_ERROR, False
     elif venue_code in _KEY_REJECTED_VENUE_CODES:
         code, violation = KeyRestrictionsCode.KEY_REJECTED, True
     elif venue_code == _SIGNATURE_REJECTED_VENUE_CODE:
@@ -382,16 +385,6 @@ def _http_failure(error: urllib.error.HTTPError) -> BinanceKeyRestrictionsError:
     return BinanceKeyRestrictionsError(
         code, violation=violation, http_status=status, venue_code=venue_code
     )
-
-
-def _venue_error_code(error: urllib.error.HTTPError) -> int | None:
-    # Only the numeric code is kept: the message text can carry the caller's IP.
-    try:
-        body = json.loads(error.read(_ERROR_BODY_BYTES))
-    except (OSError, ValueError, UnicodeError, RecursionError, AttributeError):
-        return None
-    code = body.get("code") if isinstance(body, dict) else None
-    return code if type(code) is int else None
 
 
 async def verify_live_key_restrictions(

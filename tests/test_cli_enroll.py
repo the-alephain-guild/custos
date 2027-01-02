@@ -173,8 +173,28 @@ def test_enroll_rejects_insecure_non_loopback_http(
     argv = _base_argv(tmp_path)
     argv[argv.index(_BACKEND)] = "http://crucible.internal:8000"
 
-    assert main(argv) == 1
+    with mock.patch.object(enroll_command, "_read_enrollment_token") as read:
+        assert main(argv) == 1
+        read.assert_not_called()
     post.assert_not_called()
+
+
+def test_invalid_recipient_stops_before_opening_the_enrollment_file(tmp_path, monkeypatch):
+    post, _ = _wire_enrollment(monkeypatch)
+    argv = _base_argv(tmp_path)
+    argv[argv.index("--age-recipient") + 1] = "invalid"
+    with mock.patch.object(enroll_command, "_read_enrollment_token") as read:
+        assert main(argv) == 1
+        read.assert_not_called()
+    post.assert_not_called()
+
+
+def test_https_service_name_reaches_the_local_test_authority(tmp_path, monkeypatch):
+    post, _ = _wire_enrollment(monkeypatch)
+    argv = _base_argv(tmp_path)
+    argv[argv.index(_BACKEND)] = "https://runner-api.example.test:8443"
+    assert main(argv) == 0
+    post.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -214,9 +234,13 @@ def test_enroll_never_prints_raw_token(
     assert token not in captured.err
 
 
-def test_enroll_rejects_token_argv() -> None:
+def test_enroll_requires_the_full_file_option(tmp_path, monkeypatch) -> None:
+    post, _ = _wire_enrollment(monkeypatch)
+    argv = _base_argv(tmp_path)
+    argv[argv.index("--token-file")] = "--token"
     with pytest.raises(SystemExit):
-        main(["enroll", "--token", "secret"])
+        main(argv)
+    post.assert_not_called()
 
 
 def test_enroll_rejects_overexposed_token_file(
@@ -259,3 +283,43 @@ def test_enroll_rejects_multiline_token_file(
 
     assert main(argv) == 1
     post.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("mode", "paper", "scope", "accepted"),
+    [
+        ("live", False, 3, True),
+        ("testnet", True, 3, True),
+        ("testnet", False, 3, False),
+        ("live", True, 3, False),
+        ("live", 0, 3, False),
+        ("live", False, 63, False),
+        ("live", False, True, False),
+    ],
+)
+def test_host_enrollment_requires_the_requested_authority(
+    tmp_path, monkeypatch, capsys, mode, paper, scope, accepted
+):
+    post = mock.MagicMock(
+        side_effect=lambda _, body: {
+            **_authority_response(body),
+            "paper_only": paper,
+            "scope": scope,
+        }
+    )
+    _, saved = _wire_enrollment(monkeypatch, post=post)
+    argv = _base_argv(tmp_path) + ["--trading-mode", mode]
+    argv[argv.index("--backend") + 1] = "https://control.invalid"
+    assert main(argv) == (0 if accepted else 1)
+    assert bool(saved) is accepted
+    assert (tmp_path / "arx" / "runner.toml").exists() is accepted
+    out = capsys.readouterr()
+    assert "one-shot-token" not in out.out + out.err
+    assert "rkc1." not in out.out + out.err
+
+
+def test_live_enrollment_rejects_loopback_http_before_exposing_token(tmp_path, monkeypatch):
+    post, saved = _wire_enrollment(monkeypatch)
+    assert main(_base_argv(tmp_path) + ["--trading-mode", "live"]) == 1
+    post.assert_not_called()
+    assert not saved

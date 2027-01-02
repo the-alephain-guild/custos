@@ -17,12 +17,19 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import TYPE_CHECKING, cast
 
+from custos_toolkit.position.dust import floor_to_step
 from nautilus_trader.common import LogColor
-from nautilus_trader.model import OrderSide, QuoteTick, TimeInForce, TradeTick
+from nautilus_trader.model import OrderSide, OrderType, QuoteTick, TimeInForce, TradeTick
 
-from custos_toolkit_nautilus.adapter.orders import _CLOSE_INFLIGHT_TIMEOUT_NS
-from custos_toolkit_nautilus.adapter.strategy_core import build_close_order, read_order_form
+from custos_toolkit_nautilus.adapter.coordinators.trade_event_handler import protection_atr
+from custos_toolkit_nautilus.adapter.orders import (
+    _CLOSE_INFLIGHT_TIMEOUT_NS,
+    is_reduce_only_stop,
+    minimum_scaled_quantity,
+)
+from custos_toolkit_nautilus.adapter.protective_replacement import RunEnvironment
 from custos_toolkit_nautilus.adapter.spot_inventory import size_spot_exit
+from custos_toolkit_nautilus.adapter.strategy_core import build_close_order, read_order_form
 
 if TYPE_CHECKING:
     from custos_toolkit_nautilus.adapter.pair_context import PairContext
@@ -30,6 +37,76 @@ if TYPE_CHECKING:
     from custos_toolkit_nautilus.adapter.trading_strategy import NautilusTradingStrategy
 
     from ..runtime_types import Position
+
+
+def live_exit_pending(
+    strategy: NautilusTradingStrategy,
+    ctx: PairContext,
+    position: Position | None,
+    *,
+    cancel_take_profit: bool = False,
+    scaled: bool = False,
+) -> bool:
+    """An outstanding market exit can outlive the clock gate or a restart.
+
+    A bar signal leaves resting profit targets to their normal lifecycle. A
+    full tick exit can request cancellation of its own limits. Neither path
+    withdraws a protective stop or assumes a missing close has finished.
+    """
+    tracker = ctx.order_tracker
+    tracked = set(tracker.close_order_ids)
+    targets = set(tracker.tp_order_ids)
+    pending = False
+    seen = set()
+    for orders in (
+        strategy.cache.orders_open(instrument_id=ctx.instrument_id),
+        strategy.cache.orders_inflight(instrument_id=ctx.instrument_id),
+        strategy.cache.orders_emulated(instrument_id=ctx.instrument_id),
+    ):
+        for order in orders:
+            oid = order.client_order_id
+            if oid in seen or order.is_closed:
+                continue
+            seen.add(oid)
+            if is_reduce_only_stop(order):
+                continue
+            # Other levels of this ladder reserve their own shares.
+            if (
+                scaled
+                and ctx.tick_monitor is not None
+                and ctx.tick_monitor.carries_level_order(oid)
+            ):
+                continue
+            if order.order_type == OrderType.LIMIT and oid in targets:
+                if cancel_take_profit:
+                    pending = True
+                    if (
+                        order.strategy_id == strategy.strategy_id
+                        and order.is_open
+                        and not order.is_pending_cancel
+                    ):
+                        strategy.cancel_order(order)
+                continue
+            # A recovered plain market close no longer has a tracker entry.
+            # A flat cache cannot assign the order to a side of the old position.
+            reducing_side = position is None or order.side == (
+                OrderSide.SELL if position.is_long else OrderSide.BUY
+            )
+            if (
+                oid in tracked
+                or oid in targets
+                or (order.order_type == OrderType.MARKET and reducing_side)
+                or (
+                    order.is_reduce_only
+                    and (cancel_take_profit or order.order_type != OrderType.LIMIT)
+                )
+            ):
+                pending = True
+    for oid in tracked - seen:
+        cached = strategy.cache.order(oid)
+        if cached is None or not cached.is_closed:
+            return True
+    return pending
 
 
 class ExecutionCoordinator:
@@ -113,12 +190,40 @@ class ExecutionCoordinator:
         monitor = ctx.tick_monitor
         if monitor is None:
             return
+        if monitor.lacks_atr:
+            atr = protection_atr(ctx)
+            if atr is not None:
+                monitor.give_atr(atr)
+                s.log.info(
+                    f"[{ctx.pair}] take_profit_atr={atr}: taken now, the position had none",
+                    color=LogColor.CYAN,
+                )
+        minimum = Decimal(0)
+        if monitor.uses_scaled_exits:
+            # If both submit and the cache read failed, the lot may have
+            # reached the venue. Keep its reservation until the cache answers.
+            tracker = ctx.order_tracker
+            for oid in tracker.tp_order_ids:
+                if not tracker.submission_unknown(oid) or not monitor.carries_level_order(oid):
+                    continue
+                try:
+                    cached = s.cache.order(oid)
+                except Exception:  # noqa: BLE001 - still not safe to resubmit
+                    return
+                tracker.submission_judged(oid)
+                if cached is None:
+                    tracker.remove_order(oid)
+                    monitor.release_level_order(oid)
+            instrument = s.cache.instrument(ctx.instrument_id)
+            if instrument is None:
+                return
+            minimum = minimum_scaled_quantity(instrument)
         offered: set[int] = set()
         while True:
-            positions = s.cache.positions_open(instrument_id=ctx.instrument_id)
-            if not positions:
+            positions = s._signal_execution_coordinator.positions_for_pair(ctx)
+            if len(positions) != 1 or positions[0].is_closed:
                 return
-            action = monitor.check(price)
+            action = monitor.check(price, quantity_step=minimum)
             if action is None:
                 return
             if action.level is not None:
@@ -184,18 +289,43 @@ class ExecutionCoordinator:
             abandon_level()
             return
         form = read_order_form(s.cache, ctx.instrument_id, s.log.warning)
+        if (
+            form.reduce_only
+            and s.run_declaration is not None
+            and s.run_declaration.environment is RunEnvironment.LIVE
+        ):
+            if not ctx.order_tracker.can_submit_close(s.clock.timestamp_ns()) or live_exit_pending(
+                s, ctx, position, scaled=True
+            ):
+                abandon_level()
+                return
+            if ctx.tick_monitor is not None:
+                free = remaining - ctx.tick_monitor.reserved_exit_quantity()
+                if free <= 0:
+                    abandon_level()
+                    return
+                raw_exit_qty = min(raw_exit_qty, free)
         if form.submitted:
+            if s._spot_release.begin(
+                ctx,
+                min(raw_exit_qty, remaining),
+                lambda: self._execute_partial_exit_for_pair(
+                    ctx, position, exit_pct, reason, level, price
+                ),
+                abandon_level,
+            ):
+                return
             # A cash account: sell no more than is free above the starting remainder.
             sized = size_spot_exit(
                 s.cache, ctx.instrument_id, raw_exit_qty, ctx.spot_reserved_remainder, price
             )
             sized.announce(ctx.pair, warning=s.log.warning, info=s.log.info)
             raw_exit_qty = sized.quantity
-        exit_qty = instrument.make_qty(raw_exit_qty)
-
-        if exit_qty <= 0:
+        size = floor_to_step(raw_exit_qty, instrument.size_increment.as_decimal())
+        if size < minimum_scaled_quantity(instrument):
             abandon_level()
             return
+        exit_qty = instrument.make_qty(size)
 
         order = s.order_factory.market(
             instrument_id=ctx.instrument_id,
@@ -205,22 +335,14 @@ class ExecutionCoordinator:
             reduce_only=form.reduce_only,
         )
 
-        dispatched = cast(bool | None, s.submit_order(order))
-        if dispatched is False:
-            s.log.warning(
-                f"[{ctx.pair}] PARTIAL EXIT was refused locally before dispatch; "
-                "the level remains available",
-            )
-            abandon_level()
-            return
-
-        # Own the order. A partial take-profit that no tracker claims is read as a
-        # failed full close when the venue rejects it, and that path cancels every
-        # order for the instrument -- including a stop that is doing its job.
+        # The engine may deliver a fill or refusal inside submit_order.
         ctx.order_tracker.add_tp_order(order.client_order_id)
         if level is not None and ctx.tick_monitor is not None:
             ctx.tick_monitor.bind_level_order(level, order.client_order_id)
             ctx.tick_monitor.record_dispatch(level, Decimal(str(exit_qty)))
+
+        if not s._sltp_coordinator.dispatch_take_profit(ctx, order):
+            return
 
         s.log.info(
             f"[{ctx.pair}] PARTIAL EXIT: {reason} | qty={exit_qty} ({exit_pct * 100:.0f}%)",
@@ -235,17 +357,13 @@ class ExecutionCoordinator:
         Roots out reduce-only close flooding (-2022). Three layers of protection:
         1. In-flight / cooldown gate -- while a close is in flight or within the
            post-rejection backoff, do not re-send every tick.
-        2. Cancel serialization -- if this strategy still has protective lots
-           resting (hybrid safety SL / exchange SL/TP / scaled take-profit), cancel
-           them first and **skip the close this tick** (close on the next tick once
-           the cancel is confirmed), so a new close order and the resting orders
-           don't add up past the position size and get rejected.
-        3. With nothing resting, submit a **single** full-close order and arm the
-           in-flight gate.
+        2. Leave live margin stops in place and wait for any competing exit.
+           Other environments retain their cancel-before-close behavior.
+        3. Submit one close and arm the in-flight gate.
         """
         s = self._strategy
-        positions = s.cache.positions_open(instrument_id=ctx.instrument_id)
-        if not positions:
+        positions = s._signal_execution_coordinator.positions_for_pair(ctx)
+        if len(positions) != 1 or positions[0].is_closed:
             return
 
         # Protection 1: in-flight / cooldown gate
@@ -255,35 +373,50 @@ class ExecutionCoordinator:
 
         position = positions[0]
 
-        # Protection 2: decide from the venue's actual open-order state whether
-        # protection is still resting. If so, cancel first, skip the close this tick,
-        # and close on the next tick once the cancel takes effect. A protective lot is
-        # recognised by the tracker's record -- a cash account's lots carry no
-        # reduce-only flag -- or by that flag, which on a margin account also covers a
-        # lot the tracker does not hold.
-        protection = ctx.order_tracker.protection_order_ids
-        resting_protection = [
-            o
-            for o in s.cache.orders_open(instrument_id=ctx.instrument_id)
-            if o.client_order_id in protection or o.is_reduce_only
-        ]
-        if resting_protection:
-            s._sltp_coordinator.cancel_sl_tp_orders(ctx)
-            s.log.info(
-                f"[{ctx.pair}] TICK EXIT pending: cancelling "
-                f"{len(resting_protection)} resting protective order(s) before close",
-                color=LogColor.MAGENTA,
-            )
+        # A cash account sells nothing its stops hold: they come down first, and this is
+        # called again once their coins are free.
+        if s._spot_release.begin(
+            ctx,
+            Decimal(str(position.quantity)),
+            lambda: self._execute_trailing_stop_exit_for_pair(ctx, current_price, reason),
+        ):
             return
 
-        # Protection 3: no contention -> submit a single full-close order and arm the
+        form = read_order_form(s.cache, ctx.instrument_id, s.log.warning)
+        live_margin = (
+            form.reduce_only
+            and s.run_declaration is not None
+            and s.run_declaration.environment is RunEnvironment.LIVE
+        )
+        if live_margin:
+            # Neither another tick nor a successful close is guaranteed. Keep
+            # the guard until flat, including when the close is refused or partial.
+            if live_exit_pending(s, ctx, position, cancel_take_profit=True):
+                return
+        else:
+            protection = ctx.order_tracker.protection_order_ids
+            resting = [
+                o
+                for o in s.cache.orders_open(instrument_id=ctx.instrument_id)
+                if o.client_order_id in protection or o.is_reduce_only
+            ]
+            if resting:
+                ctx.exit_expected_until_ns = now_ns + _CLOSE_INFLIGHT_TIMEOUT_NS
+                s._sltp_coordinator.cancel_sl_tp_orders(ctx)
+                s.log.info(
+                    f"[{ctx.pair}] TICK EXIT pending: cancelling "
+                    f"{len(resting)} resting protective order(s) before close",
+                    color=LogColor.MAGENTA,
+                )
+                return
+
+        # Protection 3: submit a single full-close order and arm the
         # in-flight gate. On a margin account that is the native close_position(),
         # which auto-reverses side, closes the full position.quantity, and is
         # idempotent for an already-closed position (is_closed_c); IOC is passed
         # explicitly (default GTC). A cash account's close carries no reduce-only flag,
         # and the runner's safety gate refuses a plain close_position, so it is built
         # and submitted as an order instead.
-        form = read_order_form(s.cache, ctx.instrument_id, s.log.warning)
         if form.submitted:
             instrument = s.cache.instrument(ctx.instrument_id)
             if instrument is None:
@@ -313,13 +446,11 @@ class ExecutionCoordinator:
                     "the close attempt remains available",
                 )
                 return
+            ctx.order_tracker.mark_closing(now_ns, _CLOSE_INFLIGHT_TIMEOUT_NS)
         else:
-            s.close_position(
-                position,
-                time_in_force=TimeInForce.IOC,
-                reduce_only=form.reduce_only,
-            )
-        ctx.order_tracker.mark_closing(now_ns, _CLOSE_INFLIGHT_TIMEOUT_NS)
+            # A synchronous refusal may install a longer cooldown during dispatch.
+            ctx.order_tracker.mark_closing(now_ns, _CLOSE_INFLIGHT_TIMEOUT_NS)
+            s.close_position(position, time_in_force=TimeInForce.IOC, reduce_only=form.reduce_only)
         s.log.info(
             f"[{ctx.pair}] TICK EXIT: {reason} at {current_price}",
             color=LogColor.MAGENTA,

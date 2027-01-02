@@ -112,6 +112,30 @@ def read_starting_remainder(
     return starting_remainder(held, size_increment=instrument.size_increment.as_decimal())
 
 
+def read_sellable(
+    cache: Cache, instrument_id: InstrumentId, reserved: Decimal | None, *, total: bool = False
+) -> Decimal | None:
+    """What a cash account may sell now, above the starting remainder and floored to the
+    step; with ``total`` also what resting orders hold. None anywhere but on a readable cash
+    account."""
+    instrument = cache.instrument(instrument_id)
+    account = _cash_account(cache, instrument_id, _already_said)
+    if instrument is None or account is None:
+        return None
+    read = account.balance_total if total else account.balance_free
+    money = read(instrument.base_currency)
+    held = Decimal("0") if money is None else money.as_decimal()
+    return max(
+        sellable_quantity(
+            wanted=held,
+            free_balance=held,
+            reserved=Decimal("0") if reserved is None else reserved,
+            size_increment=instrument.size_increment.as_decimal(),
+        ),
+        Decimal("0"),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class SpotExit:
     """How much an exit sells, and why it sells less than asked when it does."""

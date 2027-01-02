@@ -1,0 +1,302 @@
+name: Accept runtime candidate
+
+# Tests one published runner image by digest on both platforms and signs the runtime's
+# own acceptance. It builds nothing and publishes nothing: the signed receipt is an
+# artifact of the run, and it reaches main through a reviewed pull request.
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Image digest of a declared candidate, as 64 hexadecimal digits
+        required: true
+        type: string
+
+permissions: {}
+
+env:
+  PYTHON_VERSION: "3.12"
+  COSIGN_VERSION: "v3.1.3"
+  BROKER_IMAGE: nats@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927
+
+concurrency:
+  group: accept-runtime-candidate-${{ inputs.candidate }}
+  cancel-in-progress: false
+
+jobs:
+  candidate:
+    name: Identify the candidate
+    if: github.repository == 'the-alephain-guild/custos' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      declaration: ${{ steps.inputs.outputs.declaration }}
+      digest: ${{ steps.inputs.outputs.digest }}
+      reference: ${{ steps.inputs.outputs.reference }}
+      source_revision: ${{ steps.inputs.outputs.source_revision }}
+      source_ref: ${{ steps.inputs.outputs.source_ref }}
+      build_identity: ${{ steps.inputs.outputs.build_identity }}
+      build_trigger: ${{ steps.inputs.outputs.build_trigger }}
+      acceptance_run_id: ${{ steps.fixtures.outputs.acceptance_run_id }}
+      fixture_digest: ${{ steps.fixtures.outputs.digest }}
+      fixture_reference: ${{ steps.fixtures.outputs.reference }}
+    steps:
+      - name: Check out main
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install pinned uv action
+        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          version: '0.11.16'
+          enable-cache: false
+
+      - name: Install pinned Cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      - name: Install the locked runner
+        run: uv sync --frozen --no-dev --python "$PYTHON_VERSION" --package custos-runner
+
+      - name: Read the reviewed declaration
+        id: inputs
+        env:
+          CANDIDATE: ${{ inputs.candidate }}
+        run: uv run --no-sync python -m scripts.runtime_candidate_inputs --candidate "$CANDIDATE"
+
+      - name: Verify the source commit and the build signature
+        env:
+          SOURCE_REVISION: ${{ steps.inputs.outputs.source_revision }}
+          SOURCE_REF: ${{ steps.inputs.outputs.source_ref }}
+          REFERENCE: ${{ steps.inputs.outputs.reference }}
+          BUILD_IDENTITY: ${{ steps.inputs.outputs.build_identity }}
+          BUILD_TRIGGER: ${{ steps.inputs.outputs.build_trigger }}
+        run: scripts/verify_runtime_candidate_source.sh
+
+      - name: Hash every layer of both platforms
+        env:
+          SOURCE_REVISION: ${{ steps.inputs.outputs.source_revision }}
+          REFERENCE: ${{ steps.inputs.outputs.reference }}
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/observed"
+          python3 scripts/runtime_candidate_observe.py image \
+            --reference "$REFERENCE" \
+            --source-revision "$SOURCE_REVISION" \
+            --output "$RUNNER_TEMP/observed/observed.json"
+
+      - name: Fetch the signed fixture set
+        id: fixtures
+        env:
+          DECLARATION: ${{ steps.inputs.outputs.declaration }}
+          FIXTURE_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          digest="$(jq -er .fixture_set.digest "$DECLARATION")"
+          reference="$(jq -er .fixture_set.reference "$DECLARATION")"
+          python3 scripts/runtime_candidate_observe.py fixtures \
+            --reference "$reference" \
+            --credential-env FIXTURE_TOKEN \
+            --layout "$RUNNER_TEMP/fixtures"
+          cosign verify-blob \
+            --bundle "docs/authority/runtime-acceptance/fixture-sets/${digest#sha256:}.sigstore.json" \
+            --certificate-identity https://github.com/tesseract-trading-ltd/crucible-rust/.github/workflows/publish-runtime-acceptance-fixtures.yml@refs/heads/main \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "$RUNNER_TEMP/fixtures/blobs/sha256/${digest#sha256:}"
+          {
+            echo "digest=$digest"
+            echo "reference=$reference"
+            echo "acceptance_run_id=$(jq -er .acceptance_run_id "$DECLARATION")"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Keep what was observed
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: observed
+          path: ${{ runner.temp }}/observed/observed.json
+          if-no-files-found: error
+          retention-days: 90
+
+  accept:
+    name: Run the matrix on ${{ matrix.platform }}
+    needs: candidate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-amd64
+            runner: ubuntu-24.04
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Check out the candidate's own test program
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.candidate.outputs.source_revision }}
+          persist-credentials: false
+
+      - name: Install pinned uv action
+        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          version: '0.11.16'
+          enable-cache: false
+
+      - name: Install the locked libraries without the runner
+        run: uv sync --frozen --no-dev --no-install-workspace --python "$PYTHON_VERSION" --package custos-runner
+
+      # The set may hold files that are not public, and this run's artifacts are: it is
+      # fetched here again, by the digest whose signature was verified, and never kept.
+      - name: Fetch the fixture set
+        env:
+          FIXTURE_REFERENCE: ${{ needs.candidate.outputs.fixture_reference }}
+          FIXTURE_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 scripts/runtime_candidate_observe.py fixtures \
+            --reference "$FIXTURE_REFERENCE" \
+            --credential-env FIXTURE_TOKEN \
+            --layout "$RUNNER_TEMP/fixtures"
+
+      - name: Pull both images by digest
+        env:
+          REFERENCE: ${{ needs.candidate.outputs.reference }}
+        run: |
+          set -euo pipefail
+          docker pull "$REFERENCE"
+          docker pull "$BROKER_IMAGE"
+
+      - name: Run every scenario against the image
+        env:
+          REFERENCE: ${{ needs.candidate.outputs.reference }}
+          DIGEST: ${{ needs.candidate.outputs.digest }}
+          SOURCE_REVISION: ${{ needs.candidate.outputs.source_revision }}
+          FIXTURE_DIGEST: ${{ needs.candidate.outputs.fixture_digest }}
+          ACCEPTANCE_RUN_ID: ${{ needs.candidate.outputs.acceptance_run_id }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          uv run --no-sync python -m acceptance.runtime \
+            --image "$REFERENCE" \
+            --index-digest "$DIGEST" \
+            --source-revision "$SOURCE_REVISION" \
+            --fixture-layout "$RUNNER_TEMP/fixtures" \
+            --fixture-digest "$FIXTURE_DIGEST" \
+            --broker-image "$BROKER_IMAGE" \
+            --run-id "$ACCEPTANCE_RUN_ID" \
+            --output "$RUNNER_TEMP/result-$PLATFORM.json"
+
+      - name: Keep the result, whatever it says
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: result-${{ matrix.platform }}
+          path: ${{ runner.temp }}/result-${{ matrix.platform }}.json
+          if-no-files-found: error
+          retention-days: 90
+
+  sign:
+    name: Sign the self-acceptance
+    needs: [candidate, accept]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: v1-team-runtime-self-acceptance
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+      id-token: write
+    steps:
+      - name: Check out main
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install pinned uv action
+        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          version: '0.11.16'
+          enable-cache: false
+
+      - name: Install pinned Cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      - name: Install the locked runner
+        run: uv sync --frozen --no-dev --python "$PYTHON_VERSION" --package custos-runner
+
+      - name: Fetch what the earlier jobs left
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: ${{ runner.temp }}/evidence
+
+      # The approval may come days after the first check.
+      - name: Verify the source commit and the build signature again
+        env:
+          SOURCE_REVISION: ${{ needs.candidate.outputs.source_revision }}
+          SOURCE_REF: ${{ needs.candidate.outputs.source_ref }}
+          REFERENCE: ${{ needs.candidate.outputs.reference }}
+          BUILD_IDENTITY: ${{ needs.candidate.outputs.build_identity }}
+          BUILD_TRIGGER: ${{ needs.candidate.outputs.build_trigger }}
+        run: scripts/verify_runtime_candidate_source.sh
+
+      - name: Read the recorded approval of this run
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DECLARATION: ${{ needs.candidate.outputs.declaration }}
+        run: |
+          set -euo pipefail
+          uv run --no-sync python -m scripts.runtime_acceptance_approval \
+            --environment v1-team-runtime-self-acceptance \
+            --declaration "$DECLARATION" \
+            --output "$RUNNER_TEMP/approval.json"
+
+      - name: Write the receipt from the evidence
+        env:
+          DECLARATION: ${{ needs.candidate.outputs.declaration }}
+        run: |
+          set -euo pipefail
+          # The files that the receipt names by digest stay next to it, under those names.
+          receipt="$RUNNER_TEMP/receipt"
+          mkdir "$receipt"
+          cp "$RUNNER_TEMP"/evidence/observed/observed.json \
+            "$RUNNER_TEMP"/evidence/result-linux-amd64/result-linux-amd64.json \
+            "$RUNNER_TEMP"/evidence/result-linux-arm64/result-linux-arm64.json \
+            "$receipt/"
+          uv run --no-sync python -m scripts.runtime_acceptance_receipt write \
+            --declaration "$DECLARATION" \
+            --observed "$receipt/observed.json" \
+            --result "$receipt/result-linux-amd64.json" \
+            --result "$receipt/result-linux-arm64.json" \
+            --approval "$RUNNER_TEMP/approval.json" \
+            --receipt "$receipt/custos-acceptance.json"
+
+      - name: Sign the receipt and check the signature
+        run: |
+          set -euo pipefail
+          cosign sign-blob --yes --use-signing-config=false \
+            --bundle "$RUNNER_TEMP/receipt/custos-acceptance.sigstore.json" \
+            "$RUNNER_TEMP/receipt/custos-acceptance.json"
+          uv run --no-sync python -m scripts.runtime_acceptance_receipt check \
+            --receipt "$RUNNER_TEMP/receipt/custos-acceptance.json" \
+            --bundle "$RUNNER_TEMP/receipt/custos-acceptance.sigstore.json"
+
+      - name: Keep the signed receipt
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: custos-acceptance
+          path: ${{ runner.temp }}/receipt
+          if-no-files-found: error
+          retention-days: 90

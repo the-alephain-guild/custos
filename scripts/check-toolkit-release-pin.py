@@ -21,6 +21,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -62,7 +63,13 @@ def authorized_rc(root: Path) -> dict[str, Any]:
     receipt_sha256 = release.get("receipt_sha256")
     if not isinstance(receipt_path, str) or not isinstance(receipt_sha256, str):
         raise ReleasePinError("the registered toolkit rc names no receipt")
+    if not re.fullmatch(
+        r"docs/authority/receipts/custos-toolkit-rc[1-9][0-9]*-authority-v1\.json", receipt_path
+    ):
+        raise ReleasePinError("invalid toolkit release registration path")
     receipt_file = root / receipt_path
+    if receipt_file.resolve() != root.resolve() / receipt_path:
+        raise ReleasePinError("linked toolkit release receipt")
     if not receipt_file.is_file():
         raise ReleasePinError(f"the toolkit rc receipt {receipt_path} is missing")
     receipt_bytes = receipt_file.read_bytes()
@@ -87,6 +94,53 @@ def authorized_rc(root: Path) -> dict[str, Any]:
                 f"the registered toolkit rc {field} {release.get(field)!r} "
                 f"differs from its receipt {value!r}"
             )
+    version = re.fullmatch(r"0\.1\.0(rc[1-9][0-9]*)", identity["candidate_version"])
+    if (
+        not version
+        or receipt_file.name != f"custos-toolkit-{version[1]}-authority-v1.json"
+        or not re.fullmatch(r"sha256:[0-9a-f]{64}", identity["manifest_digest"])
+        or not re.fullmatch(r"[0-9a-f]{40}", identity["source_commit"])
+    ):
+        raise ReleasePinError("invalid toolkit release identity")
+    # A matching file digest does not establish that publication completed.
+    # The independent promotion verifier owns signature checking.
+    if (
+        release.get("handoff_ready") is not True
+        or receipt.get("status") != READY_STATUS
+        or receipt.get("final_blockers") != []
+        or not all(
+            receipt.get(key) is True
+            for key in (
+                "ready",
+                "authority_registered",
+                "handoff_ready",
+                "remote_publication_verified",
+                "production_credentials_used",
+                "production_signature_verified",
+            )
+        )
+    ):
+        raise ReleasePinError("toolkit release is not ready for handoff")
+    run_id = publication.get("workflow_run_id")
+    if (
+        type(run_id) is not int
+        or run_id < 1
+        or type(release.get("release_run_id")) is not int
+        or release["release_run_id"] != run_id
+        or release.get("release_environment") != "toolkit-rc-release"
+        or publication.get("release_environment") != release["release_environment"]
+        or publication.get("source_commit") != identity["source_commit"]
+        or publication.get("candidate_version") != identity["candidate_version"]
+        or not all(
+            publication.get(key) is True
+            for key in (
+                "tag_readback_verified",
+                "manifest_commit_verified",
+                "descriptor_readback_verified",
+            )
+        )
+    ):
+        raise ReleasePinError("toolkit publication is incomplete or belongs to a different release")
     return {
         **identity,
         "receipt_path": receipt_path,
@@ -100,6 +154,8 @@ def differing_files(root: Path, source_commit: str) -> list[str]:
     known = _git(root, "cat-file", "-e", f"{source_commit}^{{commit}}")
     if known.returncode != 0:
         raise ReleasePinError(f"the rc source commit {source_commit} is not in this history")
+    if _git(root, "merge-base", "--is-ancestor", source_commit, "HEAD").returncode:
+        raise ReleasePinError(f"the toolkit source {source_commit} must be an ancestor of HEAD")
     diff = _git(root, "diff", "--name-only", source_commit, "HEAD", "--", *TOOLKIT_DIRECTORIES)
     if diff.returncode != 0:
         raise ReleasePinError(f"git diff failed: {diff.stderr.strip()}")
@@ -108,6 +164,12 @@ def differing_files(root: Path, source_commit: str) -> list[str]:
 
 def check(root: Path) -> dict[str, Any]:
     rc = authorized_rc(root)
+    paths = [str(ECOSYSTEM_AUTHORITY), rc["receipt_path"]]
+    if (
+        _git(root, "ls-files", "--error-unmatch", "--", *paths).returncode
+        or _git(root, "diff", "--quiet", "HEAD", "--", *paths).returncode
+    ):
+        raise ReleasePinError("release registration must match the checked-out commit")
     files = differing_files(root, rc["source_commit"])
     return {**rc, "toolkit_matches_rc": not files, "differing_files": files}
 

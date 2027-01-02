@@ -631,6 +631,7 @@ async def test_control_consumer_binds_release_and_acks_only_after_commit(
     from custos.core.engine_protocol import EngineLifecycleAuthority
     from custos.core.nats_client import CrucibleNatsClient
     from custos.core.runner_control_consumer import RunnerControlConsumerV1
+    from tests._signed_lane import PlayedDeliveries
     from tests.test_runner_fact_store import _runner_fact_store, _verified_command
 
     database = tmp_path / "runner.sqlite3"
@@ -694,6 +695,7 @@ async def test_control_consumer_binds_release_and_acks_only_after_commit(
 
     delivery = SimpleNamespace(
         subject=delivery_subject,
+        metadata=SimpleNamespace(sequence=SimpleNamespace(stream=1)),
         data=wire,
         ack=AsyncMock(side_effect=require_durable_before_ack),
         term=AsyncMock(),
@@ -703,9 +705,8 @@ async def test_control_consumer_binds_release_and_acks_only_after_commit(
     async def messages():
         yield delivery
 
-    await consumer.run(
-        client=client, subscription=SimpleNamespace(messages=messages()), stop=asyncio.Event()
-    )
+    stop = asyncio.Event()
+    await consumer.run(client=client, subscription=PlayedDeliveries(messages(), stop), stop=stop)
     assert (delivery.ack.await_count, delivery.term.await_count, delivery.nak.await_count) == (
         int(disposition == "ack"),
         int(disposition == "term"),

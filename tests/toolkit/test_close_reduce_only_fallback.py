@@ -9,9 +9,8 @@ The owner's instruction (2026-07-30) is therefore: try reduce_only once; if that
 refused, place one plain opposite-direction order of the same size -- not a reduce-only
 retry loop.
 
-The arming signal is the tracker's consecutive logical-reject count, which
-``handle_order_rejected`` increments only on the logic tier (so a 5xx / rate-limit
-rejection does not arm it) and ``reset_close_rejects`` clears on a confirmed close.
+Only evidence that the venue refused this position's reduce-only close arms the
+fallback. The breaker counts other logical rejections independently.
 """
 
 from __future__ import annotations

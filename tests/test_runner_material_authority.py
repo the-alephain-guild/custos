@@ -187,6 +187,7 @@ def _strategy_material_fixture() -> tuple[
         "entry_point": "strategy.runtime:build",
         "engine": "nautilus",
         "engine_version": "2.0.0rc5+sodex.3",
+        "trading_scope": {"connector": "binance_perpetual", "pairs": ["BTC-USDT"], "leverage": 1},
         "requires_python": ">=3.12,<3.13",
         "base_contracts_version": "1.0.0rc1",
         "engine_toolkit_version": "1.0.0rc1",
@@ -232,9 +233,9 @@ def _strategy_material_fixture() -> tuple[
     bundle_digest = hashlib.sha256(b"sigstore-bundle").hexdigest()
     detached_attestation_ref = {
         "schema_version": 1,
-        "statement_coordinate": f"oci://statement@sha256:{statement_digest}",
+        "statement_coordinate": f"oci://ghcr.io/alephain/strategy/statement.json@sha256:{statement_digest}",
         "statement_sha256": statement_digest,
-        "bundle_coordinate": f"oci://bundle@sha256:{bundle_digest}",
+        "bundle_coordinate": f"oci://ghcr.io/alephain/strategy/bundle.json@sha256:{bundle_digest}",
         "bundle_sha256": bundle_digest,
         "payload_type": "application/vnd.in-toto+json",
         "predicate_type": "https://alephain.guild/strategy-release/v1",

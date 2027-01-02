@@ -13,7 +13,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "check-toolkit-release-pin.py"
-RECEIPT = "docs/authority/receipts/custos-toolkit-rcX-authority-v1.json"
+RECEIPT = "docs/authority/receipts/custos-toolkit-rc99-authority-v1.json"
 MANIFEST_DIGEST = "sha256:" + "a" * 64
 
 
@@ -63,9 +63,26 @@ def _repository(tmp_path: Path, *, receipt_digest_ok: bool = True) -> tuple[Path
     _git(root, "commit", "-q", "-m", "rc source")
     source = _git(root, "rev-parse", "HEAD")
     receipt = {
-        "candidate_version": "0.1.0rcX",
+        "candidate_version": "0.1.0rc99",
         "source_commit": source,
-        "publication_receipt": {"manifest_digest": MANIFEST_DIGEST},
+        "status": "READY_TOOLKIT_RC",
+        "ready": True,
+        "handoff_ready": True,
+        "authority_registered": True,
+        "remote_publication_verified": True,
+        "production_signature_verified": True,
+        "production_credentials_used": True,
+        "final_blockers": [],
+        "publication_receipt": {
+            "manifest_digest": MANIFEST_DIGEST,
+            "source_commit": source,
+            "candidate_version": "0.1.0rc99",
+            "workflow_run_id": 456,
+            "release_environment": "toolkit-rc-release",
+            "tag_readback_verified": True,
+            "manifest_commit_verified": True,
+            "descriptor_readback_verified": True,
+        },
     }
     _write(root, RECEIPT, json.dumps(receipt) + "\n")
     digest = hashlib.sha256((root / RECEIPT).read_bytes()).hexdigest()
@@ -73,9 +90,12 @@ def _repository(tmp_path: Path, *, receipt_digest_ok: bool = True) -> tuple[Path
         "toolkit_rc_release": {
             "receipt_status": "READY_TOOLKIT_RC",
             "receipt_present": True,
+            "handoff_ready": True,
+            "release_run_id": 456,
+            "release_environment": "toolkit-rc-release",
             "receipt_path": RECEIPT,
             "receipt_sha256": digest if receipt_digest_ok else "0" * 64,
-            "candidate_version": "0.1.0rcX",
+            "candidate_version": "0.1.0rc99",
             "source_commit": source,
             "manifest_digest": MANIFEST_DIGEST,
         }
@@ -178,3 +198,70 @@ def test_a_record_that_disagrees_with_its_receipt_is_refused(
 
     with pytest.raises(pin.ReleasePinError, match=f"{field} .* differs from its receipt"):
         pin.check(root)
+
+
+def _replace_record(root: Path, change) -> None:
+    path = root / RECEIPT
+    receipt = json.loads(path.read_bytes())
+    registry = root / "docs/authority/ecosystem-authority.json"
+    doc = json.loads(registry.read_bytes())
+    release = doc["toolkit_rc_release"]
+    change(receipt, release)
+    path.write_text(json.dumps(receipt) + "\n")
+    release["receipt_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    registry.write_text(json.dumps(doc))
+    _git(root, "commit", "-qam", "change both records")
+
+
+def test_a_source_with_identical_files_on_unrelated_history_is_refused(tmp_path: Path) -> None:
+    root, source = _repository(tmp_path)
+    unrelated = _git(root, "commit-tree", f"{source}^{{tree}}", "-m", "another root")
+
+    def retarget(receipt, release):
+        for doc in (receipt, release, receipt["publication_receipt"]):
+            doc["source_commit"] = unrelated
+
+    _replace_record(root, retarget)
+    with pytest.raises(pin.ReleasePinError, match="ancestor"):
+        pin.check(root)
+
+
+@pytest.mark.parametrize(
+    ("where", "key", "bad"),
+    [
+        ("receipt", "ready", False),
+        ("receipt", "remote_publication_verified", False),
+        ("receipt", "authority_registered", False),
+        ("receipt", "production_signature_verified", False),
+        ("receipt", "final_blockers", ["not issued"]),
+        ("publication", "candidate_version", "0.1.0rc1"),
+        ("publication", "source_commit", "0" * 40),
+        ("publication", "tag_readback_verified", False),
+        ("publication", "workflow_run_id", 123),
+        ("publication", "manifest_commit_verified", False),
+        ("publication", "descriptor_readback_verified", False),
+        ("registry", "release_environment", "development"),
+        ("registry", "release_run_id", True),
+    ],
+)
+def test_matching_digests_do_not_prove_a_completed_release(tmp_path, where, key, bad):
+    root, _ = _repository(tmp_path)
+
+    def alter(receipt, release):
+        record = {
+            "receipt": receipt,
+            "publication": receipt["publication_receipt"],
+            "registry": release,
+        }[where]
+        record[key] = bad
+
+    _replace_record(root, alter)
+    with pytest.raises(pin.ReleasePinError, match="release|publication"):
+        pin.check(root)
+
+
+def test_release_refuses_an_uncommitted_registration(tmp_path: Path) -> None:
+    root, _ = _repository(tmp_path)
+    path = root / "docs/authority/ecosystem-authority.json"
+    path.write_bytes(path.read_bytes() + b"\n")
+    assert pin.main(["--root", str(root), "--release"]) == 2

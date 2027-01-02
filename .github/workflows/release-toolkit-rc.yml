@@ -23,16 +23,22 @@ jobs:
     runs-on: ubuntu-24.04
     environment: toolkit-rc-release
     env:
+      CANDIDATE_VERSION: ${{ inputs.candidate_version }}
       SOURCE_DATE_EPOCH: '1704067200'
       CUSTOS_TOOLKIT_RELEASE_ENVIRONMENT: toolkit-rc-release
       CUSTOS_TOOLKIT_OCI_REGISTRY: ghcr.io
       CUSTOS_TOOLKIT_OCI_REPOSITORY: the-alephain-guild/custos-strategy-toolkit
       CUSTOS_TOOLKIT_OCI_USERNAME: ${{ github.actor }}
-      CUSTOS_TOOLKIT_OCI_TOKEN: ${{ github.token }}
       EXPECTED_SIGSTORE_IDENTITY: >-
         https://github.com/the-alephain-guild/custos/.github/workflows/release-toolkit-rc.yml@refs/heads/main
       EXPECTED_SIGSTORE_ISSUER: https://token.actions.githubusercontent.com
     steps:
+      - name: Validate the candidate version
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE_VERSION" =~ ^0\.1\.0rc[1-9][0-9]*$ ]]
+
       - name: Check out the exact protected-main commit
         uses: actions/checkout@v4
         with:
@@ -54,17 +60,15 @@ jobs:
           uv run --frozen --extra lts python --version
           uv run --frozen --extra lts sigstore --version
 
-      - name: Validate immutable operator input and release tools
+      - name: Validate release context and tools
         shell: bash
         run: |
           set -euo pipefail
-          [[ "${{ inputs.candidate_version }}" =~ ^0\.1\.0rc[1-9][0-9]*$ ]]
           test "$GITHUB_REPOSITORY" = "the-alephain-guild/custos"
           test "$GITHUB_REF" = "refs/heads/main"
           test "$CUSTOS_TOOLKIT_OCI_REGISTRY" = "ghcr.io"
           test "$CUSTOS_TOOLKIT_OCI_REPOSITORY" = "the-alephain-guild/custos-strategy-toolkit"
           test -n "$CUSTOS_TOOLKIT_OCI_USERNAME"
-          test -n "$CUSTOS_TOOLKIT_OCI_TOKEN"
           command -v uv
           uv --version
           uv run --frozen --extra lts sigstore --version
@@ -77,7 +81,7 @@ jobs:
             --repository-root "$GITHUB_WORKSPACE" \
             --source-commit "$GITHUB_SHA" \
             --source-date-epoch "$SOURCE_DATE_EPOCH" \
-            --candidate-version "${{ inputs.candidate_version }}" \
+            --candidate-version "$CANDIDATE_VERSION" \
             --output-root "$RUNNER_TEMP/toolkit-rc-build"
 
       - name: Generate formal SBOM lock and provenance inputs
@@ -115,9 +119,12 @@ jobs:
 
       - name: Commit one OCI manifest and verify digest readback
         id: publish
+        env:
+          CUSTOS_TOOLKIT_OCI_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
+          test -n "$CUSTOS_TOOLKIT_OCI_TOKEN"
           uv run --frozen --extra lts python -m scripts.toolkit_rc_publish \
             --manifest "$RUNNER_TEMP/toolkit-rc-publication-inputs/toolkit-rc-manifest.json" \
             --build-manifest "$RUNNER_TEMP/toolkit-rc-build/toolkit-rc-build-manifest-input.json" \

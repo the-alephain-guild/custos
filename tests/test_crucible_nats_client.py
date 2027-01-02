@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID
@@ -95,7 +96,14 @@ async def test_subscribe_binds_existing_exact_tenant_runner_durable() -> None:
     )
     subscription = object()
     client._jsm = MagicMock(  # noqa: SLF001 - isolated broker management seam
-        consumer_info=AsyncMock(return_value=SimpleNamespace(config=config))
+        consumer_info=AsyncMock(
+            return_value=SimpleNamespace(
+                config=config,
+                created=datetime(2026, 1, 1, tzinfo=UTC),
+                num_pending=2,
+                num_ack_pending=1,
+            )
+        )
     )
     client._js = MagicMock(  # noqa: SLF001 - isolated JetStream binding seam
         subscribe_bind=AsyncMock(return_value=subscription)
@@ -104,6 +112,7 @@ async def test_subscribe_binds_existing_exact_tenant_runner_durable() -> None:
     result = await client.subscribe_control()
 
     assert result is subscription
+    assert client.startup_backlog is not None and client.startup_backlog.messages == 3
     client._jsm.consumer_info.assert_awaited_once_with(  # noqa: SLF001
         "CRUCIBLE_RUNNER_CONTROL_SIM_V1",
         f"custos-control-v1-acme-{_RUNNER_ID}-sandbox",

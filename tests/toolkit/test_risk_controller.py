@@ -212,3 +212,47 @@ class TestRiskController:
         day2_morning = _ns(datetime(2026, 6, 23, 1, 0, tzinfo=UTC))
         allowed, _ = controller.check_limits(9700, day2_morning)
         assert allowed is True
+
+
+class TestTheDrawdownStop:
+    """At the maximum drawdown no new risk is taken until the peak is reset."""
+
+    @staticmethod
+    def _controller(mode: str = "compound") -> RiskController:
+        return RiskController({"max_drawdown": 0.1}, Decimal("1000"), mode)
+
+    def test_it_holds_over_a_recovery_and_a_new_day(self):
+        for mode in ("compound", "fixed_capital"):
+            controller = self._controller(mode)
+            controller.observe_equity(Decimal("901"), 1)
+            assert controller.drawdown_stop is None
+            controller.observe_equity(Decimal("900"), 2)
+            controller.observe_equity(Decimal("999"), 3)
+
+            next_week = _ns(datetime(2026, 6, 29, tzinfo=UTC))
+            assert controller.check_limits(Decimal("999"), next_week)[0] is False
+            stop = controller.drawdown_stop
+            assert (stop.reason, stop.at_ns, stop.equity) == ("max_drawdown", 2, Decimal("900"))
+
+    def test_the_entry_check_begins_it_too(self):
+        controller = self._controller()
+        assert controller.check_limits(Decimal("900"), 1)[0] is False
+        assert controller.check_limits(Decimal("1000"), 2)[0] is False
+
+    def test_a_state_from_before_it_existed_restores_without_one(self):
+        controller = self._controller()
+        state = controller.export_state()
+        for key in ("stop_reason", "stopped_at_ns", "stopped_equity"):
+            del state[key]
+        controller.restore_state(state)
+        assert controller.drawdown_stop is None
+
+    def test_the_first_reliable_reading_is_the_peak_once_the_assumed_one_is_dropped(self):
+        """The assumed capital was ten times what the account held."""
+        controller = self._controller()
+        controller.forget_peak()
+        controller.observe_equity(Decimal("100"), 1)
+        assert controller.peak_equity == Decimal("100")
+        assert controller.drawdown_stop is None
+        controller.observe_equity(Decimal("90"), 2)
+        assert controller.drawdown_stop is not None

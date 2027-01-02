@@ -5,14 +5,21 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from functools import partial
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 from uuid import UUID
 
+from custos.core.ledger_progress import (
+    WalletTrail,
+    advance_wallet_trail,
+    record_reported_through,
+)
 from custos.core.log import get_logger
 from custos.core.opening_observation import (
     IndependentRiskSample,
@@ -20,6 +27,8 @@ from custos.core.opening_observation import (
     OpeningObservationBundle,
     RiskSampleUnavailable,
 )
+from custos.core.period_transfer import period_transfer
+from custos.core.recovered_position import recovered_cycle
 from custos.core.runner_command_intake import CrucibleRunnerCommandAuthenticator
 from custos.core.runner_fact import (
     RunnerFactAuthority,
@@ -41,7 +50,14 @@ from custos.core.runner_fact import (
     valuation_checkpoint,
     venue_ledger_snapshot_facts,
 )
+from custos.core.takeover_state import TakeoverBooks
 from custos.core.utc_time import render_utc, render_utc_nanos
+from custos.core.wallet_watch import (
+    UnexplainedRow,
+    WalletObservation,
+    WalletReadRefused,
+    WalletReports,
+)
 
 if TYPE_CHECKING:
     from custos.core.okx_ledger_binding import OkxLedgerAccountBinding, OkxLedgerObservationOwner
@@ -76,6 +92,7 @@ class RunnerFactDeployment:
     timeframe: str
     reconciliation_coverage_started_at: datetime | None = None
     valuation_checkpoint_available: bool = False
+    wallet_account_missing: bool = False
 
     def __post_init__(self) -> None:
         if (
@@ -129,6 +146,14 @@ class VenueLedgerEvidence:
     valuation_wallet_type: str | None = None
     valuation_sub_account: str | None = None
     wallet_ledger: VenueWalletLedgerWindow | None = None
+    # The wallet balance after this read, when the account's income explains it; kept
+    # together with the period.
+    wallet_trail: WalletTrail | None = None
+    # The cash flows are incomplete, but nothing in the way needs a person: rows or records
+    # the venue posts late may still complete them.
+    cash_flows_may_settle: bool = False
+    # Transfers and other rows the period could not account for, said to a person.
+    unexplained_rows: tuple[UnexplainedRow, ...] = ()
 
     def __post_init__(self) -> None:
         if self.venue_wallet_balances is not None and self.valuation_wallet_type is None:
@@ -151,8 +176,8 @@ class RunnerCapitalBasisSnapshot:
     """Non-secret execution-capital inputs observed by the running strategy."""
 
     currency: str
-    venue_available: str
-    strategy_sizing_basis: str
+    venue_available: str | None
+    strategy_sizing_basis: str | None
     configured_initial_capital: str
     capital_mode: str
     reserved_notional: str
@@ -229,6 +254,14 @@ class RunnerFactHost(Protocol):
     ) -> VenueLedgerEvidence | OwnedOkxLedgerEvidence: ...
 
 
+class WalletWatchHost(Protocol):
+    """What following a wallet between period closes takes beyond ``RunnerFactHost``."""
+
+    async def runner_fact_wallet(self, deployment_instance_id: str) -> WalletObservation | None: ...
+
+    def sign_runner_report(self, deployment_instance_id: str, **report: Any) -> None: ...
+
+
 class RunnerRuntimeLogPort(Protocol):
     def emit_sync(self, authority: RunnerFactAuthority, **event: Any) -> object: ...
 
@@ -290,7 +323,13 @@ def _capital_basis_fact(
     }
     normalized = {}
     for field, value in decimal_fields.items():
+        # Send the current partial observation instead of leaving a stale,
+        # complete observation on screen. Missing fields differ from real zeros.
+        if value is None and field in {"venue_available", "strategy_sizing_basis"}:
+            continue
         amount = Decimal(str(value))
+        if not amount.is_finite():
+            raise RunnerFactContractError("capital basis amounts must be finite")
         text = format(amount, "f")
         if "." in text:
             text = text.rstrip("0").rstrip(".")
@@ -396,6 +435,70 @@ def strategy_signal_metadata(
     return strategy_version, timeframe
 
 
+def execution_fill_event_id(
+    authority: RunnerFactAuthority, venue: str, instrument: str, trade_id: str
+) -> UUID:
+    """The identity of a trade's fact. It keeps the trade from being signed twice."""
+    return _scoped_event_id(authority, "execution_fill", venue, instrument, trade_id)
+
+
+def order_fill_facts(
+    authority: RunnerFactAuthority,
+    *,
+    venue: str,
+    currency: str,
+    trade_id: str,
+    client_order_id: str | None,
+    venue_order_id: str,
+    instrument: str,
+    side: str,
+    quantity: str,
+    price: str,
+    average_price: str,
+    fee: str,
+    fee_currency: str,
+    order_type: str,
+    liquidity: str,
+    occurred_at: str,
+) -> tuple[dict[str, Any], ...]:
+    """The three facts of one trade, whichever way the runner learned of it."""
+    fill_id = _scoped_event_id(authority, "fill_identity", venue, instrument, trade_id)
+    return (
+        execution_fill(
+            event_id=execution_fill_event_id(authority, venue, instrument, trade_id),
+            venue=venue,
+            venue_trade_id=trade_id,
+            client_order_id=client_order_id,
+            venue_order_id=venue_order_id,
+            instrument=instrument,
+            side=side,
+            quantity=quantity,
+            price=price,
+            fee=fee,
+            fee_currency=fee_currency,
+            currency=currency,
+            occurred_at=occurred_at,
+        ),
+        settlement_fill(
+            event_id=_scoped_event_id(authority, "settlement_fill", venue, instrument, trade_id),
+            fill_id=fill_id,
+            order_type=order_type,
+            category=liquidity,
+            price=price,
+            avg_fill_price=average_price,
+            currency=currency,
+            filled_at=occurred_at,
+        ),
+        settlement_fee(
+            event_id=_scoped_event_id(authority, "settlement_fee", venue, instrument, trade_id),
+            fill_id=fill_id,
+            amount=fee,
+            currency=fee_currency,
+            assessed_at=occurred_at,
+        ),
+    )
+
+
 class RunnerFactEventBridge:
     """Synchronously commits execution events to SQLite before returning."""
 
@@ -407,6 +510,7 @@ class RunnerFactEventBridge:
         runtime_log_emitter: RunnerRuntimeLogPort | None = None,
         quantity_to_base: Callable[[str, str], str] | None = None,
         order_reduces_exposure: Callable[[str], bool | None] | None = None,
+        order_is_closed: Callable[[str], bool] | None = None,
     ) -> None:
         self._emitter = emitter
         self._deployment = deployment
@@ -414,10 +518,18 @@ class RunnerFactEventBridge:
         # The submission gate's verdict on each order it let out. Without it the
         # reduce-only flag is the only evidence, and a spot venue refuses that flag.
         self._order_reduces_exposure = order_reduces_exposure
+        self._order_is_closed = order_is_closed
         self._runtime_log_emitter = runtime_log_emitter
         self._order_directions: dict[str, str] = {}
         self._order_roles: dict[str, str] = {}
         self._owned_order_ids: set[str] = set()
+        self._recovered_position: TakeoverBooks | None = None
+        self._recovered_close: tuple[tuple[str, ...], dict[str, Any]] | None = None
+
+    def bind_recovered_position(self, books: TakeoverBooks) -> None:
+        """Only the first close after a non-flat Binance takeover spans two engines."""
+        if books.lots:
+            self._recovered_position = books
 
     @property
     def authority(self) -> RunnerFactAuthority:
@@ -477,6 +589,25 @@ class RunnerFactEventBridge:
         if event_name != "OrderFilled":
             return
         self._emit_order_fill(event)
+        self._release_if_filled(client_order_id)
+
+    def _release_if_filled(self, client_order_id: str) -> None:
+        """Let go of an order whose last unit traded, as of one that was cancelled.
+
+        A restart asks the venue about every order that is still held, and the venue does not
+        keep old ones for ever.
+        """
+        if not client_order_id or self._order_is_closed is None:
+            return
+        try:
+            if self._order_is_closed(client_order_id):
+                self._release_order(client_order_id)
+        except Exception as exc:  # noqa: BLE001 - the fill is signed; holding on is harmless
+            _log.warning(
+                "runner_fact_filled_order_not_released",
+                client_order_id=client_order_id,
+                error_type=type(exc).__name__,
+            )
 
     def recovered_opening_facts(self, event: Any) -> tuple[dict[str, Any], ...]:
         """Build facts for a fill matched to the original reservation and Native journal."""
@@ -521,46 +652,23 @@ class RunnerFactEventBridge:
         quantity = str(data.get("last_qty") or "")
         if self._quantity_to_base is not None:
             quantity = self._quantity_to_base(instrument, quantity)
-        fill_id = _scoped_event_id(authority, "fill_identity", venue, instrument, stable_trade_id)
-        return (
-            execution_fill(
-                event_id=_scoped_event_id(
-                    authority, "execution_fill", venue, instrument, stable_trade_id
-                ),
-                venue=venue,
-                venue_trade_id=stable_trade_id,
-                client_order_id=client_order_id,
-                venue_order_id=venue_order_id,
-                instrument=instrument,
-                side=str(data.get("order_side") or ""),
-                quantity=quantity,
-                price=str(data.get("last_px") or ""),
-                fee=fee_amount,
-                fee_currency=fee_currency,
-                currency=currency,
-                occurred_at=occurred_at,
-            ),
-            settlement_fill(
-                event_id=_scoped_event_id(
-                    authority, "settlement_fill", venue, instrument, stable_trade_id
-                ),
-                fill_id=fill_id,
-                order_type=str(data.get("order_type") or "unknown"),
-                category=str(data.get("liquidity_side") or "execution"),
-                price=str(data.get("last_px") or ""),
-                avg_fill_price=str(data.get("avg_px") or data.get("last_px") or ""),
-                currency=currency,
-                filled_at=occurred_at,
-            ),
-            settlement_fee(
-                event_id=_scoped_event_id(
-                    authority, "settlement_fee", venue, instrument, stable_trade_id
-                ),
-                fill_id=fill_id,
-                amount=fee_amount,
-                currency=fee_currency,
-                assessed_at=occurred_at,
-            ),
+        return order_fill_facts(
+            authority,
+            venue=venue,
+            currency=currency,
+            trade_id=stable_trade_id,
+            client_order_id=client_order_id,
+            venue_order_id=venue_order_id,
+            instrument=instrument,
+            side=str(data.get("order_side") or ""),
+            quantity=quantity,
+            price=str(data.get("last_px") or ""),
+            average_price=str(data.get("avg_px") or data.get("last_px") or ""),
+            fee=fee_amount,
+            fee_currency=fee_currency,
+            order_type=str(data.get("order_type") or "unknown"),
+            liquidity=str(data.get("liquidity_side") or "execution"),
+            occurred_at=occurred_at,
         )
 
     def _on_order_initialized(self, event: Any) -> None:
@@ -589,6 +697,7 @@ class RunnerFactEventBridge:
             protective = reducing and any(
                 marker in order_type for marker in ("STOP", "TAKE_PROFIT", "TRAILING")
             )
+            direction: Literal["flat", "long", "short"]
             if reducing:
                 direction = "flat"
             elif side == "buy":
@@ -948,6 +1057,42 @@ class RunnerFactEventBridge:
                 raise RunnerFactContractError(
                     "position PnL currency differs from the deployment settlement currency"
                 )
+            opened_at = _nt_timestamp(data.get("ts_opened"))
+            closed_at = _nt_timestamp(data.get("ts_closed") or data.get("ts_event"))
+            instrument = str(data.get("instrument_id") or "")
+            closing_order = str(data.get("closing_order_id") or "")
+            source = (
+                event_identity,
+                position_identity,
+                instrument,
+                opening_order,
+                closing_order,
+                opened_at,
+                closed_at,
+                pnl,
+                currency,
+            )
+            if self._recovered_close is not None and self._recovered_close[0][0] == event_identity:
+                original, recorded = self._recovered_close
+                if source != original:
+                    raise RunnerFactContractError("replayed position close changed")
+                self._emitter.emit_sync(authority, (recorded,))
+                return
+            if self._recovered_position is not None:
+                # The engine seeds its new position at restart, with a synthetic
+                # opening order and no prior fees. Use the actual signed trades.
+                cycle = recovered_cycle(
+                    self._emitter.current_position_fills(authority),
+                    self._recovered_position,
+                    position=position_identity,
+                    instrument=instrument,
+                    venue=self._deployment.venue,
+                    currency=currency,
+                    closing_order=closing_order,
+                    closed_at=closed_at,
+                )
+                opening_order, opened_at = cycle.opening_order, cycle.opened_at
+                pnl = format(cycle.net, "f")
             fact = position_closed(
                 event_id=_scoped_event_id(authority, "position_closed", event_identity),
                 # A netting slot keeps its engine position id across every reopen, so
@@ -958,14 +1103,17 @@ class RunnerFactEventBridge:
                     "position_lifecycle",
                     position_identity,
                     opening_order,
-                    _nt_timestamp(data.get("ts_opened")),
+                    opened_at,
                 ),
                 realized_pnl=pnl,
                 currency=currency,
-                opened_at=_nt_timestamp(data.get("ts_opened")),
-                closed_at=_nt_timestamp(data.get("ts_closed") or data.get("ts_event")),
+                opened_at=opened_at,
+                closed_at=closed_at,
             )
             self._emitter.emit_sync(authority, (fact,))
+            if self._recovered_position is not None:
+                self._recovered_close = source, fact
+                self._recovered_position = None
         except Exception as exc:  # the forwarder isolates and records audit failures
             _log.error("runner_fact_position_event_failed", error=str(exc))
             raise
@@ -984,6 +1132,7 @@ class RunnerFactEventBridge:
                 "event_id",
                 "instrument_id",
                 "opening_order_id",
+                "closing_order_id",
                 "position_id",
                 "realized_pnl",
                 "ts_closed",
@@ -991,6 +1140,11 @@ class RunnerFactEventBridge:
                 "ts_opened",
             )
         }
+
+
+def _opening_release_ready(host: RunnerFactHost, instance: str) -> bool:
+    ready = getattr(host, "runner_fact_opening_release_ready", None)
+    return callable(ready) and ready(instance) is True
 
 
 async def observe_pending_opening_release(
@@ -1013,6 +1167,9 @@ async def observe_pending_opening_release(
         )
         if not await host.deployment_ready(instance):
             return
+        takeover = getattr(host, "takeover_in_progress", None)
+        if callable(takeover) and takeover(instance):
+            return  # The takeover continues the release itself, once the positions agree.
         if pending is None and not await state_store.has_opening_release_history(
             authority.deployment_instance_id
         ):
@@ -1047,6 +1204,13 @@ async def observe_pending_opening_release(
             or bundle.trading_gate != "awaiting_release"
             or inventory["scope"]["connector"] != deployment.connector
             or await host.runner_fact_observation_token(authority) != token
+        ):
+            return
+        # A Binance account that moved between its two readings, or was read only once
+        # since, neither answers nor refuses a release, and continues none.
+        if deployment.connector == "binance_perpetual" and (
+            inventory["native_capture"] is None
+            or (pending is not None and not _opening_release_ready(host, instance))
         ):
             return
         # An in-flight Papertrade census is not evidence to refuse a signed release.
@@ -1111,6 +1275,180 @@ async def observe_pending_opening_release(
         )
 
 
+CONTINUITY_TIMEOUT_SECS: Final = 60.0
+# The first wait lets an account that changed under the reading settle. Each reading costs
+# a twelfth of the request weight its address has in a minute.
+_CONTINUITY_WAITS_SECS: Final = (5.0, 15.0)
+
+
+async def continue_taken_over_release(
+    deployment_instance_id: UUID,
+    *,
+    host: RunnerFactHost,
+    state_store: RunnerStateStore,
+    manifest: Mapping[str, Any],
+    timeout_secs: float = CONTINUITY_TIMEOUT_SECS,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> UUID:
+    """Continue the opening release over the running node, and return the takeover's identity.
+
+    The commit that grants the permission also makes the deployment reduce-only. Raises
+    ``RunnerStateAuthorityError`` where the account is not shown to be the released one, and
+    ``TimeoutError`` where that could not be told in time.
+    """
+    from custos.core.reduce_only import takeover_id
+
+    instance = str(deployment_instance_id)
+    (deployment,) = (
+        row for row in host.runner_fact_deployments() if row.deployment_instance_id == instance
+    )
+    authority = deployment.authority
+    async with asyncio.timeout(timeout_secs):
+        waits = iter(_CONTINUITY_WAITS_SECS)
+        wait = _CONTINUITY_WAITS_SECS[-1]
+        while True:
+            token = await host.runner_fact_observation_token(authority)
+            try:
+                bundle = await host.runner_fact_opening_bundle(instance, deployment.currency)
+            except RunnerFactObservationRetired:
+                raise
+            except Exception as error:  # noqa: BLE001 - a reading that failed is taken again
+                _log.warning(
+                    "live_takeover_continuity_unread",
+                    deployment_instance_id=instance,
+                    error_type=type(error).__name__,
+                )
+            else:
+                if bundle.token == token and bundle.inventory["native_capture"] is not None:
+                    lease = await host.runner_fact_opening_process_lease(authority, token)
+                    owner = await host.runner_fact_opening_observation_owner(authority, token)
+                    await state_store.rebind_opening_release(
+                        process_lease=lease,
+                        capability_manifest=manifest,
+                        observation=bundle,
+                        observation_owner=owner,
+                    )
+                    return takeover_id(lease)
+            wait = next(waits, wait)
+            await sleep(wait)
+
+
+# One Binance account observation costs 181 of the 2,400 request weight its address
+# has each minute. Its equity is read this often instead of at every heartbeat. A
+# consumer refuses to trade on equity older than 60 seconds, so one may be missed.
+VENUE_EQUITY_INTERVAL_SECS: Final[Mapping[str, float]] = {"binance_perpetual": 20.0}
+# How soon an observation that found the account changing is taken again, once.
+VENUE_EQUITY_REPEAT_SECS: Final = 5.0
+
+
+def equity_and_position_facts(
+    authority: RunnerFactAuthority,
+    bundle: OpeningObservationBundle,
+    sample: Any,
+    inventory: Mapping[str, Any],
+) -> tuple[dict[str, Any], ...]:
+    """One observation's equity and positions, at the time and amount of its own sample."""
+
+    if isinstance(sample, RiskSampleUnavailable):
+        return ()
+    if sample.currency != bundle.currency:
+        raise RunnerFactContractError("risk sample currency differs from deployment")
+    return (
+        equity_snapshot(
+            event_id=_scoped_event_id(authority, "equity", sample.source, sample.sample_id),
+            amount=sample.equity,
+            currency=sample.currency,
+            observed_at=sample.observed_at,
+            trading_gate=bundle.trading_gate,
+            account_inventory=inventory,
+        ),
+        position_snapshot(
+            event_id=_scoped_event_id(authority, "positions", sample.source, sample.sample_id),
+            positions=sample.positions,
+            observed_at=sample.observed_at,
+        ),
+    )
+
+
+def opening_fact_plan(
+    authority: RunnerFactAuthority,
+    connector: str,
+    bundle: OpeningObservationBundle,
+    auxiliary: tuple[dict[str, Any], ...] = (),
+) -> ObservabilityFactPlan:
+    """The observation's facts, and the same without an inventory that does not fit."""
+
+    from custos.core.opening_inventory_contract import unavailable_opening_inventory
+
+    return ObservabilityFactPlan.from_facts(
+        equity_and_position_facts(
+            authority, bundle, bundle.native or bundle.independent, bundle.inventory
+        )
+        + auxiliary,
+        (
+            equity_and_position_facts(
+                authority,
+                bundle,
+                bundle.independent,
+                unavailable_opening_inventory(authority, connector, "wire_budget_exceeded"),
+            )
+            + auxiliary
+            if isinstance(bundle.independent, IndependentRiskSample)
+            else None
+        ),
+    )
+
+
+# The span an independent ledger is asked for at most, less than any venue keeps.
+_MAX_LEDGER_PERIOD: Final = timedelta(days=85)
+_LATE_ROW_GRACE: Final = timedelta(hours=1)
+# An early close waits this long, so that rows posted a little after their time are in.
+_EARLY_CLOSE_WAIT: Final = timedelta(minutes=2)
+
+
+# How often a followed wallet is compared with the account's income between closes.
+_WALLET_WATCH_SECS: Final = 60
+
+
+class LedgerProgressStore(Protocol):
+    async def load_reported_through(
+        self, deployment_instance_id: UUID, generation: int
+    ) -> datetime | None: ...
+
+    async def remember_first_period_end(
+        self, deployment_instance_id: UUID, generation: int, through: datetime
+    ) -> None: ...
+
+    async def pending_wallet_closes(
+        self, deployment_instance_id: UUID, generation: int
+    ) -> list[datetime]: ...
+
+    def advance_wallet_trail_sync(
+        self,
+        deployment_instance_id: UUID,
+        wallet: WalletTrail,
+        *,
+        close_request: tuple[int, datetime] | None = None,
+    ) -> bool: ...
+
+
+def _next_month(moment: datetime) -> datetime:
+    first = moment.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    return (first + timedelta(days=32)).replace(day=1)
+
+
+def _record_progress(
+    authority: RunnerFactAuthority,
+    through: datetime,
+    wallet: WalletTrail | None,
+    connection: sqlite3.Connection,
+) -> None:
+    instance = authority.deployment_instance_id
+    record_reported_through(connection, instance, authority.generation, through)
+    if wallet is not None:
+        advance_wallet_trail(connection, instance, wallet)
+
+
 class RunnerFactProductionLoop:
     def __init__(
         self,
@@ -1124,6 +1462,7 @@ class RunnerFactProductionLoop:
             [RunnerFactDeployment, OpeningObservationBundle], Awaitable[None]
         ]
         | None = None,
+        progress: LedgerProgressStore | None = None,
     ) -> None:
         if snapshot_interval_secs <= 0 or period_retry_secs <= 0 or period_secs < 60:
             raise ValueError("RunnerFact intervals must be positive and period_secs >= 60")
@@ -1133,6 +1472,10 @@ class RunnerFactProductionLoop:
         self._period_secs = period_secs
         self._period_retry_secs = period_retry_secs
         self._opening_release_observer = opening_release_observer
+        # deployment_instance_id -> monotonic second from which its equity is read again.
+        self._equity_due: dict[str, float] = {}
+        # Deployments whose last observation is taken once more, and from when.
+        self._equity_repeats: dict[str, float] = {}
         self._period_starts: dict[str, datetime] = {}
         # Calendar months whose settlement close is owed or already emitted,
         # per stream: the daemon is the only automatic producer of the close
@@ -1140,21 +1483,102 @@ class RunnerFactProductionLoop:
         self._pending_month_closes: dict[str, tuple[str, datetime]] = {}
         self._emitted_month_closes: dict[str, str] = {}
         self._period_coverage_starts: dict[str, datetime] = {}
+        # What survives a restart of the two maps above; None keeps them in memory only.
+        self._progress = progress
+        # The generation whose period each start belongs to.
+        self._period_generations: dict[str, int] = {}
+        # Keep the first tick across a transient storage failure at the boundary.
+        self._first_ticks: dict[tuple[str, int], datetime] = {}
+        # When a deployment's running period is to end, where that is before its boundary.
+        # One that is not after the start of the period belongs to an earlier one.
+        self._early_closes: dict[str, datetime] = {}
+        self._wallet_closes: dict[tuple[str, int], set[datetime]] = {}
+        # What was said of each followed wallet, by the watch and by the period close.
+        self._wallet_reports: dict[RunnerFactAuthority, WalletReports] = {}
+        self._wallet_reads: dict[RunnerFactAuthority, tuple[str | None, str | None]] = {}
 
     async def run_observability(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
+            deployments = tuple(self._host.runner_fact_deployments())
+            active = {deployment.deployment_instance_id for deployment in deployments}
+            for pending in (self._equity_due, self._equity_repeats):
+                for instance in set(pending) - active:
+                    del pending[instance]
+            for deployment in deployments:
+                if self._awaits_start(deployment):
+                    continue
+                await self._observe(deployment, stop, equity=self._equity_is_due(deployment))
+            await self._wait_with_repeats(stop)
+
+    def _awaits_start(self, deployment: RunnerFactDeployment) -> bool:
+        """The start itself observes this deployment; until it is recorded nothing else does."""
+
+        awaits = getattr(self._emitter, "awaits_start", None)
+        return callable(awaits) and awaits(deployment.authority)
+
+    def _equity_is_due(self, deployment: RunnerFactDeployment) -> bool:
+        interval = self._equity_interval(deployment)
+        due = self._equity_due.get(deployment.deployment_instance_id)
+        return interval is None or due is None or time.monotonic() >= due
+
+    @staticmethod
+    def _equity_interval(deployment: RunnerFactDeployment) -> float | None:
+        if deployment.authority.trading_mode == "sandbox":
+            return None
+        return VENUE_EQUITY_INTERVAL_SECS.get(deployment.connector)
+
+    async def _observe(
+        self,
+        deployment: RunnerFactDeployment,
+        stop: asyncio.Event,
+        *,
+        equity: bool,
+        repeat: bool = False,
+    ) -> None:
+        instance = deployment.deployment_instance_id
+        interval = self._equity_interval(deployment)
+        if equity and interval is not None:
+            self._equity_due[instance] = time.monotonic() + interval
+            self._equity_repeats.pop(instance, None)
+        observation = await self._emit_observability(deployment, equity=equity)
+        if equity and interval is not None and not repeat:
+            wanted = getattr(self._host, "runner_fact_opening_repeat_wanted", None)
+            if callable(wanted) and wanted(instance):
+                self._equity_repeats[instance] = time.monotonic() + VENUE_EQUITY_REPEAT_SECS
+        if (
+            observation is not None
+            and not stop.is_set()
+            and self._opening_release_observer is not None
+        ):
+            await self._opening_release_observer(deployment, observation)
+
+    async def _wait_with_repeats(self, stop: asyncio.Event) -> None:
+        """Wait out one interval, taking a changed account's observation again within it."""
+
+        until = time.monotonic() + self._snapshot_interval_secs
+        while not stop.is_set():
+            instance, due = min(
+                self._equity_repeats.items(), key=lambda item: item[1], default=(None, until)
+            )
+            if instance is None or due >= until:
+                break
+            await self._wait(stop, max(0.0, due - time.monotonic()))
+            if stop.is_set():
+                return
+            self._equity_repeats.pop(instance, None)
             for deployment in tuple(self._host.runner_fact_deployments()):
-                observation = await self._emit_observability(deployment)
-                if (
-                    observation is not None
-                    and not stop.is_set()
-                    and self._opening_release_observer is not None
-                ):
-                    await self._opening_release_observer(deployment, observation)
-            await self._wait(stop, self._snapshot_interval_secs)
+                if deployment.deployment_instance_id == instance:
+                    await self._observe(deployment, stop, equity=True, repeat=True)
+        if not stop.is_set():
+            await self._wait(stop, max(0.0, until - time.monotonic()))
+
+    def _orders_need_attention(self, deployment_instance_id: str) -> bool:
+        """Whether the host holds new exposure back for an order it cannot account for."""
+        asked = getattr(self._host, "orders_needing_attention", None)
+        return callable(asked) and bool(asked(deployment_instance_id))
 
     async def _emit_observability(
-        self, deployment: RunnerFactDeployment
+        self, deployment: RunnerFactDeployment, *, equity: bool = True
     ) -> OpeningObservationBundle | None:
         observed_at = datetime.now(UTC)
         authority = deployment.authority
@@ -1195,6 +1619,28 @@ class RunnerFactProductionLoop:
                     deployment_instance_id=deployment.deployment_instance_id,
                     error_type=type(exc).__name__,
                 )
+            auxiliary: tuple[dict[str, Any], ...] = (
+                heartbeat(
+                    event_id=_scoped_event_id(authority, "heartbeat", observed_at.isoformat()),
+                    status=(
+                        "online"
+                        if health_available
+                        and ready
+                        and (status is None or status.reliable)
+                        and not self._orders_need_attention(deployment.deployment_instance_id)
+                        else "degraded"
+                    ),
+                    observed_at=observed_at,
+                ),
+            )
+            if not equity:
+                await self._emit_plan(
+                    authority,
+                    ObservabilityFactPlan.from_facts(auxiliary, None),
+                    observation_token,
+                    None,
+                )
+                return None
             bundle = await self._host.runner_fact_opening_bundle(
                 deployment.deployment_instance_id, deployment.currency
             )
@@ -1204,19 +1650,6 @@ class RunnerFactProductionLoop:
                 or bundle.inventory["scope"]["connector"] != deployment.connector
             ):
                 raise RunnerFactObservationRetired("opening bundle differs from its source")
-            from custos.core.opening_inventory_contract import unavailable_opening_inventory
-
-            auxiliary: tuple[dict[str, Any], ...] = (
-                heartbeat(
-                    event_id=_scoped_event_id(authority, "heartbeat", observed_at.isoformat()),
-                    status=(
-                        "online"
-                        if health_available and ready and (status is None or status.reliable)
-                        else "degraded"
-                    ),
-                    observed_at=observed_at,
-                ),
-            )
             if isinstance(bundle.independent, IndependentRiskSample):
                 try:
                     capital = await self._host.runner_fact_capital_snapshot(
@@ -1238,45 +1671,7 @@ class RunnerFactProductionLoop:
                         error_type=type(exc).__name__,
                     )
 
-            def risk_facts(sample, inventory):
-                if isinstance(sample, RiskSampleUnavailable):
-                    return ()
-                if sample.currency != deployment.currency:
-                    raise RunnerFactContractError("risk sample currency differs from deployment")
-                return (
-                    equity_snapshot(
-                        event_id=_scoped_event_id(
-                            authority, "equity", sample.source, sample.sample_id
-                        ),
-                        amount=sample.equity,
-                        currency=sample.currency,
-                        observed_at=sample.observed_at,
-                        trading_gate=bundle.trading_gate,
-                        account_inventory=inventory,
-                    ),
-                    position_snapshot(
-                        event_id=_scoped_event_id(
-                            authority, "positions", sample.source, sample.sample_id
-                        ),
-                        positions=sample.positions,
-                        observed_at=sample.observed_at,
-                    ),
-                )
-
-            plan = ObservabilityFactPlan.from_facts(
-                risk_facts(bundle.native or bundle.independent, bundle.inventory) + auxiliary,
-                (
-                    risk_facts(
-                        bundle.independent,
-                        unavailable_opening_inventory(
-                            authority, deployment.connector, "wire_budget_exceeded"
-                        ),
-                    )
-                    + auxiliary
-                    if isinstance(bundle.independent, IndependentRiskSample)
-                    else None
-                ),
-            )
+            plan = opening_fact_plan(authority, deployment.connector, bundle, auxiliary)
         except RunnerFactObservationRetired:
             return None
         except Exception as exc:
@@ -1295,11 +1690,24 @@ class RunnerFactProductionLoop:
                 ),
             )
             plan = ObservabilityFactPlan.from_facts(facts, None)
+        if not await self._emit_plan(authority, plan, observation_token, bundle):
+            return None
+        return bundle
+
+    async def _emit_plan(
+        self,
+        authority: RunnerFactAuthority,
+        plan: ObservabilityFactPlan,
+        observation_token: RunnerFactObservationToken | None,
+        bundle: OpeningObservationBundle | None,
+    ) -> bool:
         try:
             current_token = await self._host.runner_fact_observation_token(authority)
             if observation_token is None or current_token != observation_token:
-                return None
+                return False
             if observation_token.source_kind == "platform":
+                if observation_token.command_fingerprint is None:
+                    raise RunnerFactObservationRetired("platform observation lost its command")
                 if bundle is not None and bundle.trading_gate == "released":
                     owner = await self._host.runner_fact_opening_observation_owner(
                         authority, observation_token
@@ -1329,11 +1737,11 @@ class RunnerFactProductionLoop:
                     )
                 await self._emitter.emit(authority, plan.primary)
         except RunnerFactObservationRetired:
-            return None
+            return False
         except Exception as exc:
             _log.error("runner_fact_observability_enqueue_failed", error=str(exc))
-            return None
-        return bundle
+            return False
+        return True
 
     async def run_periods(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
@@ -1348,45 +1756,299 @@ class RunnerFactProductionLoop:
                 for key, value in self._period_coverage_starts.items()
                 if key in active_keys
             }
+            active_wallet_keys = {
+                (deployment.authority.stream_key, deployment.authority.generation)
+                for deployment in active
+            }
+            self._first_ticks = {
+                key: value for key, value in self._first_ticks.items() if key in active_wallet_keys
+            }
+            self._wallet_closes = {
+                key: value
+                for key, value in self._wallet_closes.items()
+                if key in active_wallet_keys
+            }
             self._pending_month_closes = {
                 key: value
                 for key, value in self._pending_month_closes.items()
                 if key in active_keys
             }
             for deployment in active:
-                key = deployment.authority.stream_key
-                start = self._period_starts.setdefault(key, self._floor_period(now))
-                coverage_from = self._period_coverage_starts.setdefault(
-                    key,
-                    min(deployment.reconciliation_coverage_started_at or start, start),
-                )
-                closed_at = start + timedelta(seconds=self._period_secs)
-                if now < closed_at:
-                    continue
-                if now - closed_at > timedelta(seconds=self._period_secs):
-                    _log.error(
-                        "runner_fact_period_gap_not_fabricated",
-                        deployment_instance_id=deployment.deployment_instance_id,
-                        deployment_spec_id=str(deployment.authority.deployment_spec_id),
-                        missed_period_started_at=start.isoformat(),
-                    )
-                    resumed_at = self._floor_period(now)
-                    self._period_starts[key] = resumed_at
-                    self._period_coverage_starts[key] = resumed_at
-                    continue
-                if await self._close_reconciliation_period(
-                    deployment,
-                    start,
-                    closed_at,
-                    coverage_from=coverage_from,
-                ):
-                    self._period_starts[key] = closed_at
-                    self._period_coverage_starts[key] = closed_at
-                    if self._note_month_boundary(key, start, closed_at):
-                        await self._owe_month_close(deployment)
+                if not self._awaits_start(deployment):
+                    await self._close_due_period(deployment, now)
             for deployment in active:
                 await self._close_pending_month(deployment)
             await self._wait(stop, self._period_retry_secs)
+
+    def wallet_readings(self) -> dict[str, dict[str, str | None]]:
+        """Report current deployments only. A replacement never inherits an earlier reading."""
+        result = {}
+        reason: str | None
+        for deployment in self._host.runner_fact_deployments():
+            authority = deployment.authority
+            if deployment.connector != "binance_perpetual" or authority.trading_mode == "sandbox":
+                last, reason = None, "not_followed"
+            elif deployment.wallet_account_missing:
+                last, reason = None, "account_not_named"
+            else:
+                last, reason = self._wallet_reads.get(authority, (None, "not_read_yet"))
+            result[deployment.deployment_instance_id] = {"last_read_at": last, "reason": reason}
+        return result
+
+    async def run_wallet_watch(self, stop: asyncio.Event) -> None:
+        """Follow every wallet that can be followed, and report what does not add up.
+
+        A transfer that the balance explains ends the running period early, so that whoever
+        waits for the money to be seen does not wait for the next boundary.
+        """
+        while not stop.is_set():
+            active = tuple(self._host.runner_fact_deployments())
+            current = {deployment.authority for deployment in active}
+            for retired in self._wallet_reads.keys() - current:
+                del self._wallet_reads[retired]
+            for retired in self._wallet_reports.keys() - current:
+                del self._wallet_reports[retired]
+            for deployment in active:
+                if self._awaits_start(deployment):
+                    continue
+                try:
+                    await self._watch_wallet(deployment)
+                except Exception as exc:  # noqa: BLE001 - the next round asks again
+                    _log.error(
+                        "runner_wallet_watch_failed",
+                        deployment_instance_id=deployment.deployment_instance_id,
+                        error_type=type(exc).__name__,
+                    )
+            await self._wait(stop, _WALLET_WATCH_SECS)
+
+    def _is_current(self, authority: RunnerFactAuthority) -> bool:
+        return any(d.authority == authority for d in self._host.runner_fact_deployments())
+
+    def _reports_of(self, authority: RunnerFactAuthority) -> WalletReports:
+        if authority not in self._wallet_reports:
+            host = cast("WalletWatchHost", self._host)
+            self._wallet_reports[authority] = WalletReports(
+                partial(host.sign_runner_report, str(authority.deployment_instance_id)),
+                clock=time.monotonic,
+                now_ns=_now_ns,
+            )
+        return self._wallet_reports[authority]
+
+    def _record_unavailable(
+        self, authority: RunnerFactAuthority, last: str | None, reason: str | None
+    ) -> None:
+        # A temporary failure cannot resolve a previous explicit refusal.
+        if reason not in ("venue_refused", "credential_refused"):
+            self._wallet_reads[authority] = last, "read_failed"
+
+    async def _watch_wallet(self, deployment: RunnerFactDeployment) -> None:
+        host = cast("WalletWatchHost", self._host)
+        instance = deployment.deployment_instance_id
+        authority = deployment.authority
+        if deployment.connector != "binance_perpetual" or authority.trading_mode == "sandbox":
+            return
+        if not self._is_current(authority):
+            return
+        reports = self._reports_of(authority)
+        if deployment.wallet_account_missing:
+            reports.observe_read(None, "account_not_named")
+            return
+        last, reason = self._wallet_reads.get(authority, (None, None))
+        try:
+            seen = await host.runner_fact_wallet(instance)
+        except WalletReadRefused as exc:
+            if self._is_current(authority):
+                self._wallet_reads[authority] = last, exc.reason
+                reports.observe_read(None, exc.reason)
+            raise
+        except Exception:
+            if self._is_current(authority):
+                self._record_unavailable(authority, last, reason)
+                reports.observe_read(None, "read_failed")
+            raise
+        # A replaced engine can finish a read after the new one has taken over
+        # the same instance. Its report and restart cursor belong to neither run now.
+        if not self._is_current(authority):
+            return
+        if seen is None:
+            self._record_unavailable(authority, last, reason)
+            reports.observe_read(None, "read_failed")
+            return
+        if seen.read_at_ms is not None:
+            # Invalid venue time must not interrupt the accounting path below.
+            try:
+                at = render_utc_nanos(seen.read_at_ms * 1_000_000)
+            except (ValueError, OSError, OverflowError):
+                self._record_unavailable(authority, last, reason)
+            else:
+                self._wallet_reads[authority] = at, None
+        start = self._period_starts.get(deployment.authority.stream_key)
+        missed = tuple(
+            late
+            for late in seen.late
+            if start is not None and late.occurred_ms < start.timestamp() * 1000
+        )
+        # Said before the balance moves on: afterwards these rows are not read again.
+        reports.observe(
+            replace(seen, unexplained=(*seen.unexplained, *(late.row for late in missed)))
+        )
+        reports.observe_read(seen.read_at_ms, None)
+        if any(late.transfer for late in missed):
+            # Left for the period close to come across: that period says it is incomplete.
+            return
+        if not seen.matched:
+            return
+        request = None
+        if seen.transferred:
+            # The ledger excludes its right endpoint. A transfer the watch just
+            # saw can belong to the current second, including its first instant.
+            now = datetime.now(UTC)
+            through = now.replace(microsecond=0)
+            if now.microsecond or (
+                seen.read_at_ms is not None and seen.read_at_ms >= int(through.timestamp()) * 1000
+            ):
+                through += timedelta(seconds=1)
+            request = (authority.generation, through)
+        if self._progress is not None:
+            await asyncio.to_thread(
+                self._progress.advance_wallet_trail_sync,
+                authority.deployment_instance_id,
+                seen.wallet,
+                close_request=request,
+            )
+        if request is not None:
+            self._wallet_closes.setdefault((authority.stream_key, authority.generation), set()).add(
+                request[1]
+            )
+
+    def _report_rows(
+        self, deployment: RunnerFactDeployment, evidence: VenueLedgerEvidence, *, last: bool
+    ) -> None:
+        if not evidence.unexplained_rows:
+            return
+        try:
+            self._reports_of(deployment.authority).observe_period(
+                evidence.unexplained_rows, last=last
+            )
+        except Exception as exc:  # noqa: BLE001 - the period does not wait for its report
+            _log.error(
+                "runner_wallet_period_report_failed",
+                deployment_instance_id=deployment.deployment_instance_id,
+                rows=[row.number for row in evidence.unexplained_rows],
+                error=str(exc),
+            )
+
+    def request_period_close(self, deployment_instance_id: str) -> None:
+        """End this deployment's running ledger period now, not at its boundary.
+
+        For a movement of money that somebody waits to see reported. The next period starts
+        where this one ends and ends at the usual boundary, so none is lost or counted twice.
+        It is reported two minutes later, when the rows up to now have been posted. What is
+        asked for in the meantime moves the end on.
+        """
+        self._early_closes[deployment_instance_id] = datetime.now(UTC).replace(microsecond=0)
+
+    async def _close_due_period(self, deployment: RunnerFactDeployment, now: datetime) -> None:
+        key = deployment.authority.stream_key
+        instance = deployment.deployment_instance_id
+        generation = deployment.authority.generation
+        pending = self._wallet_closes.setdefault((key, generation), set())
+        if key not in self._period_starts:
+            first_tick = self._first_ticks.setdefault((key, generation), now)
+            reported = None
+            if self._progress is not None:
+                try:
+                    reported = await self._progress.load_reported_through(
+                        deployment.authority.deployment_instance_id, generation
+                    )
+                    pending.update(
+                        await self._progress.pending_wallet_closes(
+                            deployment.authority.deployment_instance_id, generation
+                        )
+                    )
+                    if reported is None and not pending and deployment.reconciliation_available:
+                        # A request names work owed, never a successful observation.
+                        # The ledger transaction retires it with the signed close.
+                        await self._progress.remember_first_period_end(
+                            deployment.authority.deployment_instance_id,
+                            generation,
+                            self._floor_period(first_tick) + timedelta(seconds=self._period_secs),
+                        )
+                except Exception as exc:
+                    # Starting anywhere else would leave a hole or report a span twice.
+                    _log.error(
+                        "runner_fact_period_progress_unreadable",
+                        deployment_instance_id=instance,
+                        error_type=type(exc).__name__,
+                    )
+                    return
+            self._first_ticks.pop((key, generation), None)
+            # Either the first deadline or an earlier wallet request can survive
+            # a restart before the first successful period.
+            first = min(first_tick, min(pending) - timedelta(seconds=1)) if pending else first_tick
+            start = self._floor_period(first) if reported is None else reported
+            self._period_starts[key] = start
+            self._period_coverage_starts[key] = (
+                min(deployment.reconciliation_coverage_started_at or start, start)
+                if reported is None
+                else start
+            )
+            self._period_generations[key] = generation
+        start = self._period_starts[key]
+        period = timedelta(seconds=self._period_secs)
+        # Periods end at the same boundaries wherever they start, also after an early close.
+        boundary = closed_at = self._floor_period(start) + period
+        pending.difference_update([end for end in pending if end <= start])
+        if now < closed_at:
+            asked = self._early_closes.get(instance)
+            if pending:
+                # Group nearby movements without letting a steady stream of
+                # transfers postpone an earlier report indefinitely.
+                cutoff = min(pending) + _EARLY_CLOSE_WAIT
+                due = max(end for end in pending if end < cutoff)
+                if asked is None or asked <= start or due < asked:
+                    asked = due
+            if asked is None or asked <= start or now - asked < _EARLY_CLOSE_WAIT:
+                return
+            closed_at = asked
+        elif now - closed_at > period:
+            if self._period_generations.get(key) != generation or now - start > _MAX_LEDGER_PERIOD:
+                _log.error(
+                    "runner_fact_period_gap_not_fabricated",
+                    deployment_instance_id=instance,
+                    deployment_spec_id=str(deployment.authority.deployment_spec_id),
+                    missed_period_started_at=start.isoformat(),
+                )
+                resumed_at = self._floor_period(now)
+                self._period_starts[key] = resumed_at
+                self._period_coverage_starts[key] = resumed_at
+                self._period_generations[key] = generation
+                return
+            # Nobody read the ledger at the boundaries in between. The venue still answers
+            # for the whole span, so it is reported as one longer period; the next one has
+            # to begin where the last one ended. A month still ends where it ends.
+            boundary = closed_at = min(self._floor_period(now), _next_month(start))
+            _log.warning(
+                "runner_fact_period_extended",
+                deployment_instance_id=instance,
+                period_started_at=start.isoformat(),
+                closed_at=closed_at.isoformat(),
+            )
+        # A row the venue posts late is waited for: at an early close until the boundary, at
+        # the boundary for a while. After that the period goes out with its flows incomplete.
+        if await self._close_reconciliation_period(
+            deployment,
+            start,
+            closed_at,
+            coverage_from=self._period_coverage_starts[key],
+            wait_for_late_rows=now < boundary + _LATE_ROW_GRACE,
+        ):
+            pending.difference_update([end for end in pending if end <= closed_at])
+            self._period_starts[key] = closed_at
+            self._period_coverage_starts[key] = closed_at
+            self._period_generations[key] = generation
+            if self._note_month_boundary(key, start, closed_at):
+                await self._owe_month_close(deployment)
 
     def _note_month_boundary(self, key: str, started_at: datetime, closed_at: datetime) -> bool:
         month_start = closed_at.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
@@ -1455,6 +2117,7 @@ class RunnerFactProductionLoop:
         closed_at: datetime,
         *,
         coverage_from: datetime | None = None,
+        wait_for_late_rows: bool = False,
     ) -> bool:
         authority = deployment.authority
         period = f"{started_at:%Y%m%dT%H%M%SZ}_{closed_at:%Y%m%dT%H%M%SZ}"
@@ -1472,10 +2135,22 @@ class RunnerFactProductionLoop:
                 coverage_from or started_at,
                 closed_at,
             )
-            owned = evidence if isinstance(evidence, OwnedOkxLedgerEvidence) else None
-            if owned is not None:
+            owned = None
+            if isinstance(evidence, OwnedOkxLedgerEvidence):
+                owned = evidence
                 owned.owner.assert_current()
                 evidence = owned.evidence
+            if not self._is_current(authority):
+                raise RunnerFactObservationRetired("deployment changed during ledger collection")
+            waits = evidence.cash_flows_may_settle and wait_for_late_rows
+            self._report_rows(deployment, evidence, last=not waits)
+            if waits:
+                _log.warning(
+                    "runner_fact_period_waits_for_cash_flows",
+                    deployment_instance_id=deployment.deployment_instance_id,
+                    period=period,
+                )
+                return False
             if (
                 evidence.venue == "OKX"
                 or getattr(deployment, "venue", None) == "OKX"
@@ -1518,6 +2193,7 @@ class RunnerFactProductionLoop:
                         "required valuation checkpoint evidence is missing"
                     )
                 checkpoint_inventory = None
+                checkpoint_positions: list[dict[str, Any]] = []
                 if evidence.cash_inventory is not None:
                     internal_equity, inventory = await self._host.runner_fact_cash_snapshot(
                         deployment.deployment_instance_id, deployment.currency
@@ -1549,7 +2225,6 @@ class RunnerFactProductionLoop:
                                 "common_mark_price": venue_asset["mark_price"],
                             }
                         )
-                    checkpoint_positions = []
                 else:
                     (
                         internal_equity,
@@ -1569,7 +2244,6 @@ class RunnerFactProductionLoop:
                         raise RunnerFactContractError(
                             "valuation checkpoint positions must have unique instruments"
                         )
-                    checkpoint_positions: list[dict[str, Any]] = []
                     for instrument in sorted(
                         set(internal_by_instrument) | set(venue_by_instrument)
                     ):
@@ -1625,6 +2299,14 @@ class RunnerFactProductionLoop:
                         ),
                     ),
                 )
+            # A checkpoint can await another reading after the initial collection.
+            if not self._is_current(authority):
+                raise RunnerFactObservationRetired("deployment changed during ledger valuation")
+            # One write commits the transfer report, ledger, and restart cursor.
+            if self._progress is not None:
+                transfer = period_transfer(deployment, evidence, started_at, closed_at, snapshot_id)
+                if transfer is not None:
+                    batches.append((transfer,))
             batches.append(
                 (
                     reconciliation_period_closed(
@@ -1636,13 +2318,18 @@ class RunnerFactProductionLoop:
                     ),
                 ),
             )
+            record: dict[str, Any] = {}
+            if self._progress is not None:
+                record["record"] = partial(
+                    _record_progress, authority, closed_at, evidence.wallet_trail
+                )
             if owned is not None:
                 capture = owned.owner.freeze_group(
                     authority, owned.account_binding, owned.raw_window.content_digest, batches
                 )
-                await self._emitter.emit_ledger_group(authority, capture)
+                await self._emitter.emit_ledger_group(authority, capture, **record)
             else:
-                await self._emitter.emit_group(authority, tuple(batches))
+                await self._emitter.emit_group(authority, tuple(batches), **record)
             return True
         except Exception as exc:
             _log.error(

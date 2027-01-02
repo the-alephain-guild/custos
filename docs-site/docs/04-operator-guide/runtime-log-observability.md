@@ -37,4 +37,17 @@ The durable outbox publishes before recording PubAck completion. Retries retain 
 
 Order lifecycle logs can include initialization, submission, refusal, cancellation and expiry. A strategy signal or submission is not a fill. Correlate by instance and client order id, and inspect execution outcomes separately.
 
+### Events to alert on
+
+The runner signs these for a running deployment. Those in pairs carry one `hold_id`.
+
+| Component | Message | Level | Meaning |
+|---|---|---|---|
+| `custos.new_exposure` | `new_exposure_held` / `new_exposure_resumed` | `WARN` / `INFO` | The order gate refuses orders that add to the position, and why; then no longer. An account that stays unreadable for five minutes is reported once more as `ERROR` |
+| `custos.position_protection` | `position_unprotected` / `position_protected` | `ERROR` / `INFO` | A position has no stop at the exchange; then it has one. `WARN`, once, where the stop mode places none by design. Needs a strategy that can say so |
+| `custos.live_takeover` | `live_takeover_started`, `live_takeover_completed` | `INFO`, `WARN` | A restart goes on with a position; from then on the deployment only reduces |
+| `custos.reduce_only` | `reduce_only_entered`, `reduce_only_released` | `WARN` | A person stopped the deployment from adding, or let it add again |
+| `custos.drawdown_stop` | `drawdown_peak_reset` | `WARN` | A person ended a drawdown stop |
+| `custos.planned_restart` | `planned_restart_registered`, `planned_restart_used`, `planned_restart_lapsed` | `WARN`, `INFO`, `WARN` | A restart was announced, used up, or not made in time |
+
 There is no runner log-query API or configurable historical log service. Collect local stdout with your host tooling and retain consumer evidence according to your own operational requirements.

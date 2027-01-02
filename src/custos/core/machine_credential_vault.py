@@ -2,8 +2,8 @@
 
 The enrollment credential and its Ed25519 private key are one security
 principal.  They are therefore persisted in one sops+age document and are
-never copied into runner.toml, logs, HTTP bodies, NATS payloads, or readiness
-state.  Public metadata is kept separately so startup can fail closed on any
+never copied into runner.toml, logs, NATS payloads, or readiness state.
+The rotation request carries the proposed secret, never the private key.  Public metadata is kept separately so startup can fail closed on any
 binding drift before opening a transport connection.
 """
 
@@ -23,6 +23,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from http import HTTPStatus
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -30,6 +31,8 @@ from uuid import UUID
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from custos.core.signed_admission import unique_members
 
 _DIR_MODE = 0o700
 _FILE_MODE = 0o600
@@ -56,6 +59,10 @@ class MachineCredentialTransportError(MachineCredentialError):
 class MachineCredentialRejectedError(MachineCredentialError):
     """The authority explicitly rejected this machine principal."""
 
+    def __init__(self, message: str, *, conflict_code: str | None = None) -> None:
+        super().__init__(message)
+        self.conflict_code = conflict_code
+
 
 def _canonical_json_bytes(value: Mapping[str, Any]) -> bytes:
     return json.dumps(
@@ -80,7 +87,7 @@ def _uuid(value: UUID | str, field: str) -> UUID:
     return parsed
 
 
-def _timestamp(value: datetime | str, field: str) -> datetime:
+def _timestamp(value: object, field: str) -> datetime:
     if isinstance(value, datetime):
         parsed = value
     elif isinstance(value, str):
@@ -415,7 +422,7 @@ class MachineCredentialVault:
     def __init__(self, path: Path) -> None:
         self.path = path.expanduser().resolve()
 
-    def load(self) -> MachineCredential:
+    def _load_document(self) -> dict[str, Any]:
         if not self.path.exists():
             raise MachineCredentialError(
                 f"machine credential vault {self.path} is missing; run `arx-runner enroll`"
@@ -451,20 +458,26 @@ class MachineCredentialVault:
             raise MachineCredentialError("machine credential vault is not valid JSON") from exc
         if not isinstance(document, dict):
             raise MachineCredentialError("machine credential vault root must be an object")
+        return document
+
+    def load(self) -> MachineCredential:
         credential = replace(
-            MachineCredential.from_document(document),
+            MachineCredential.from_document(self._load_document()),
             source_path=self.path,
         )
         credential.assert_active()
         return credential
 
     def persist(self, credential: MachineCredential, *, age_recipient: str) -> None:
+        self._persist_document(credential.to_document(), age_recipient=age_recipient)
+
+    def _persist_document(self, document: Mapping[str, Any], *, age_recipient: str) -> None:
         recipient = age_recipient.strip()
         if not recipient.startswith("age1"):
             raise MachineCredentialError("age recipient must be an age1 public recipient")
         self.path.parent.mkdir(mode=_DIR_MODE, parents=True, exist_ok=True)
         os.chmod(self.path.parent, _DIR_MODE)
-        plaintext = _canonical_json_bytes(credential.to_document()) + b"\n"
+        plaintext = _canonical_json_bytes(document) + b"\n"
         command = (
             "sops",
             "--encrypt",
@@ -511,16 +524,19 @@ class MachineCredentialVault:
             _fsync_directory(self.path.parent)
 
 
-def _machine_authority_rejection_context(error: HTTPError) -> str:
+def _machine_authority_rejection(
+    error: HTTPError, request_id: UUID
+) -> MachineCredentialRejectedError:
+    message = f"machine authority rejected request with HTTP {error.code}"
     try:
         raw = error.read(_MAX_RESPONSE_BYTES + 1)
         if len(raw) > _MAX_RESPONSE_BYTES:
-            return ""
-        document = json.loads(raw)
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-        return ""
+            return MachineCredentialRejectedError(message)
+        document = json.loads(raw, object_pairs_hook=unique_members)
+    except (OSError, HTTPException, ValueError, RecursionError):
+        return MachineCredentialRejectedError(message)
     if not isinstance(document, dict):
-        return ""
+        return MachineCredentialRejectedError(message)
     fields: list[str] = []
     code = document.get("code")
     if isinstance(code, str) and _SAFE_ID.fullmatch(code):
@@ -530,7 +546,19 @@ def _machine_authority_rejection_context(error: HTTPError) -> str:
         fields.append(f"correlation_id={UUID(str(correlation_id))}")
     except (TypeError, ValueError, AttributeError):
         pass
-    return f" ({', '.join(fields)})" if fields else ""
+    if fields:
+        message += f" ({', '.join(fields)})"
+    # A proxy error or a response to an earlier request cannot veto a restart.
+    conflict = (
+        error.code == HTTPStatus.CONFLICT
+        and document.get("correlation_id") == str(request_id)
+        and document.get("retryable") is False
+        and isinstance(document.get("message"), str)
+        and set(document) == {"code", "message", "correlation_id", "retryable"}
+        and isinstance(code, str)
+        and _SAFE_ID.fullmatch(code)
+    )
+    return MachineCredentialRejectedError(message, conflict_code=code if conflict else None)
 
 
 class MachineCredentialHttpClient:
@@ -573,14 +601,11 @@ class MachineCredentialHttpClient:
                 raw = response.read(_MAX_RESPONSE_BYTES + 1)
         except HTTPError as exc:
             if 400 <= exc.code < 500 and exc.code not in {408, 425, 429}:
-                raise MachineCredentialRejectedError(
-                    f"machine authority rejected request with HTTP {exc.code}"
-                    f"{_machine_authority_rejection_context(exc)}"
-                ) from exc
+                raise _machine_authority_rejection(exc, correlation_id) from exc
             raise MachineCredentialTransportError(
                 "machine authority returned a server error"
             ) from exc
-        except URLError as exc:
+        except (URLError, HTTPException, OSError) as exc:
             raise MachineCredentialTransportError("machine authority is unavailable") from exc
         if status >= 300 or len(raw) > _MAX_RESPONSE_BYTES:
             raise MachineCredentialTransportError("machine authority returned an invalid response")
@@ -596,7 +621,7 @@ class MachineCredentialHttpClient:
             )
         return document
 
-    def verify_active(self) -> None:
+    def verified_expiry(self, *, require_live: bool = False) -> datetime:
         correlation_id = _new_uuid4()
         body = {
             "tenant_id": self.credential.tenant_id,
@@ -620,8 +645,22 @@ class MachineCredentialHttpClient:
         }
         if any(response.get(field) != value for field, value in expected.items()):
             raise MachineCredentialError("machine authority binding is not active")
+        if require_live and (
+            response.get("paper_only") is not False
+            or type(response.get("scope")) is not int
+            or not 1 <= response["scope"] <= 63
+        ):
+            raise MachineCredentialError("machine authority is not enabled for live verification")
         valid_until = _timestamp(response.get("credential_valid_until"), "credential_valid_until")
-        if valid_until != self.credential.credential_valid_until:
+        if valid_until <= datetime.now(UTC):
+            raise MachineCredentialError("machine authority reports an expired credential")
+        return valid_until
+
+    def verify_active(self, *, require_live: bool = False) -> None:
+        if (
+            self.verified_expiry(require_live=require_live)
+            != self.credential.credential_valid_until
+        ):
             raise MachineCredentialError("machine authority expiry binding mismatch")
         self.credential.assert_active()
 

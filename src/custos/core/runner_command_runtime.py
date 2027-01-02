@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Protocol
+from uuid import UUID
 
 from custos.artifacts.development_runtime import (
     ActivatedDevelopmentStrategyArtifact,
@@ -32,13 +34,16 @@ from custos.artifacts.runtime import (
     StrategyArtifactRuntimeV1,
 )
 from custos.core.engine_lifecycle import (
+    UNWATCHED_AFTER_LAST_ATTEMPT,
     EngineLifecycleBlocked,
     EngineLifecycleQuarantined,
     EngineLifecycleRefused,
     EngineLifecycleSupervisor,
     EngineStopIncomplete,
+    report_left_unwatched,
 )
 from custos.core.engine_protocol import EngineNodeCapacity, EngineNodeHolder, EngineReadyReceipt
+from custos.core.live_admission import Entry
 from custos.core.log import get_logger
 from custos.core.runner_command_intake import (
     CommandDeliveryPolicy,
@@ -167,6 +172,13 @@ class RunnerCommandRuntimeResult:
     activation_id: str | None = None
     ready_receipt: EngineReadyReceipt | None = None
     reason_code: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RunningDeployment:
+    verified: VerifiedRunnerCommand
+    runtime_spec: Mapping[str, Any]
+    credential: Mapping[str, Any] = field(repr=False)
 
 
 class RunnerCommandRuntimeCoordinator:
@@ -411,6 +423,7 @@ class RunnerCommandRuntimeCoordinator:
         verified: VerifiedRunnerCommand,
         *,
         after: asyncio.Task[None] | None = None,
+        before_running: Callable[[str], Awaitable[bool]] | None = None,
     ) -> asyncio.Task[None]:
         """Recover one durable command in the background.
 
@@ -426,14 +439,19 @@ class RunnerCommandRuntimeCoordinator:
         if existing is not None and not existing.done():
             existing.cancel()
         task = asyncio.create_task(
-            self._recover_in_background(verified, after=after),
+            self._recover_in_background(verified, after=after, before_running=before_running),
             name=f"runner-recovery-{instance}",
         )
         self._recoveries[instance] = task
         task.add_done_callback(lambda done: self._forget_recovery(instance, done))
         return task
 
-    def schedule_recoveries(self, verified_commands: Sequence[VerifiedRunnerCommand]) -> None:
+    def schedule_recoveries(
+        self,
+        verified_commands: Sequence[VerifiedRunnerCommand],
+        *,
+        before_running: Callable[[str], Awaitable[bool]] | None = None,
+    ) -> None:
         """Recover durable commands, using a single queue for engine slot holders.
 
         An engine that runs one node per process can recover only one instance;
@@ -457,9 +475,11 @@ class RunnerCommandRuntimeCoordinator:
                 )
             takes_slot = command.lifecycle_state == "running" or papertrade_stop
             if self._node_capacity is None or not takes_slot:
-                self.schedule_recovery(verified)
+                self.schedule_recovery(verified, before_running=before_running)
                 continue
-            previous = self.schedule_recovery(verified, after=previous)
+            previous = self.schedule_recovery(
+                verified, after=previous, before_running=before_running
+            )
 
     def recovery_in_progress(self, instance: object) -> bool:
         task = self._recoveries.get(instance)
@@ -496,12 +516,24 @@ class RunnerCommandRuntimeCoordinator:
         verified: VerifiedRunnerCommand,
         *,
         after: asyncio.Task[None] | None = None,
+        before_running: Callable[[str], Awaitable[bool]] | None = None,
     ) -> None:
         if after is not None:
             # ``wait`` rather than ``gather``: cancelling this recovery must not
             # cancel the one it is waiting for.
             await asyncio.wait({after})
         instance = verified.command.deployment_instance_id
+        # A queued stop must be able to cancel this task without waiting on
+        # the lifecycle lock. Locally pending stops need no permission to run.
+        if before_running is not None and verified.command.lifecycle_state == "running":
+            if not await before_running(verified.command.trading_mode):
+                _slog.error(
+                    "durable_command_recovery_skipped",
+                    deployment_instance_id=str(instance),
+                    generation=verified.command.generation,
+                    reason="startup_control_history_unavailable",
+                )
+                return
         attempt = 1
         while True:
             async with self._lifecycle_lock(instance):
@@ -577,9 +609,20 @@ class RunnerCommandRuntimeCoordinator:
             max_attempts=self._policy.max_deliver,
             retry_in_seconds=retry_in,
             reason_code=failure.reason_code,
+            **self._after_last_attempt(verified, attempt),
             **_failure_detail(error, failure),
         )
         return retry_in
+
+    def _after_last_attempt(self, verified: VerifiedRunnerCommand, attempt: int) -> dict[str, Any]:
+        """When the last attempt is due, and what a start that fails then leaves behind."""
+
+        if verified.command.lifecycle_state != "running":
+            return {}
+        return {
+            "last_attempt_in_seconds": self._policy.waits_before_last(attempt),
+            "consequence": UNWATCHED_AFTER_LAST_ATTEMPT,
+        }
 
     async def _report_recovery_failure(
         self,
@@ -636,6 +679,8 @@ class RunnerCommandRuntimeCoordinator:
                 reason_code=str(error) if failure.kind is _FailureKind.QUARANTINED else None,
                 **_failure_detail(error, failure),
             )
+            if lifecycle_state == "running":
+                report_left_unwatched(_slog, verified, str(error))
             return
 
         async def commit_refusal() -> None:
@@ -672,6 +717,8 @@ class RunnerCommandRuntimeCoordinator:
             reason_code=reason_code,
             **_failure_detail(error, failure),
         )
+        if lifecycle_state == "running":
+            report_left_unwatched(_slog, verified, reason_code)
 
     async def recover(self, verified: VerifiedRunnerCommand) -> EngineReadyReceipt | None:
         """Restore one durable command without an inbound ACK boundary.
@@ -695,6 +742,7 @@ class RunnerCommandRuntimeCoordinator:
             _recovery_delivery_id(verified),
             verified,
             initial_reconciliation_backfill=False,
+            entry="startup_recovery",
         )
         return ready
 
@@ -704,6 +752,7 @@ class RunnerCommandRuntimeCoordinator:
         verified: VerifiedRunnerCommand,
         *,
         initial_reconciliation_backfill: bool = True,
+        entry: Entry = "delivery",
     ) -> tuple[
         PreparedStrategyArtifact | PreparedDevelopmentStrategyArtifact,
         ActivatedStrategyArtifact | ActivatedDevelopmentStrategyArtifact,
@@ -772,6 +821,7 @@ class RunnerCommandRuntimeCoordinator:
                 credential=credential,
                 artifact=activated,
                 artifact_policy_id=artifact_policy_id,
+                entry=entry,
             )
         except Exception:
             # Whatever failed, an earlier generation whose node still runs goes back
@@ -896,6 +946,42 @@ class RunnerCommandRuntimeCoordinator:
                 instance,
                 completed,
             )
+        )
+
+    def running_deployment(self, instance: UUID) -> RunningDeployment | None:
+        """What runs under this instance in this process, or None."""
+        return next(
+            (
+                row
+                for row in self.running_deployments()
+                if row.verified.command.deployment_instance_id == instance
+            ),
+            None,
+        )
+
+    def running_deployments(self) -> tuple[RunningDeployment, ...]:
+        return tuple(
+            RunningDeployment(row["verified"], row["runtime_spec"], row["credential"])
+            for row in self._engine_supervision_contexts.values()
+        )
+
+    @asynccontextmanager
+    async def holding(self, instance: UUID) -> AsyncIterator[bool]:
+        """Keep starts and stops of this instance out; False, at once, while one is under way."""
+        lock = self._lifecycle_lock(instance)
+        if lock.locked():
+            yield False
+            return
+        async with lock:
+            yield True
+
+    def supervised_live_commands(self) -> tuple[VerifiedRunnerCommand, ...]:
+        """The live deployments that run in this process now."""
+
+        return tuple(
+            context["verified"]
+            for context in self._engine_supervision_contexts.values()
+            if context["verified"].command.trading_mode == "live"
         )
 
     async def _supervise_running_engine(self, **context: Any) -> None:

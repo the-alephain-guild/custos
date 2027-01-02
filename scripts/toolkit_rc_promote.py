@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Any, Final, Protocol
@@ -39,7 +40,7 @@ WORKFLOW_REF: Final = (
     "the-alephain-guild/custos/.github/workflows/release-toolkit-rc.yml@refs/heads/main"
 )
 OIDC_ISSUER: Final = "https://token.actions.githubusercontent.com"
-STABLE_READY_PATH: Final = Path("docs/authority/receipts/custos-toolkit-rc11-authority-v1.json")
+AUTHORITY_DIRECTORY: Final = Path("docs/authority/receipts")
 PREREQUISITE_PATHS: Final = (
     Path("docs/authority/receipts/strategy-toolkit-extraction-receipt-v1.json"),
     Path("docs/authority/receipts/strategy-toolkit-typing-closure-receipt-v1.json"),
@@ -398,11 +399,16 @@ def promote_toolkit_rc(
 ) -> Path:
     repository_root = repository_root.resolve()
     output_path = output_path.resolve()
-    if output_path == (repository_root / STABLE_READY_PATH).resolve():
+    # The workflow can verify evidence from a different source tree. Neither
+    # tree may be updated by producing a promotion candidate.
+    if any(
+        output_path.is_relative_to((root / AUTHORITY_DIRECTORY).resolve())
+        for root in (repository_root, Path(__file__).resolve().parents[1])
+    ):
         raise ToolkitRcPromotionError("promotion writes a candidate, never the authority path")
     if output_path.exists():
         raise ToolkitRcPromotionError("READY candidate output is immutable and must not exist")
-    if not manifest_digest.startswith("sha256:") or len(manifest_digest) != 71:
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", manifest_digest):
         raise ToolkitRcPromotionError("operator manifest digest is invalid")
     client: _RegistryClient = registry_client or OciRegistryClient(
         registry,

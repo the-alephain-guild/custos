@@ -547,9 +547,12 @@ logged. A lane without that gate flattens it as it always did.
 whether the venue will take the close. Where the venue refuses a reduce-only close after the
 protection was withdrawn, the flatten fails with `nt_shutdown_flatten_unconfirmed` and
 `shutdown_incomplete()` places the stops again. A toolkit strategy in one of the modes that
-rest a stop at the venue (`exchange`, `hybrid`, `native_trailing`) answers a close refused
-for any reason that is not a server error by cancelling every order of the instrument and
-waiting for its repair to place the stops again; this is unchanged.
+rest a stop at the venue (`exchange`, `hybrid`, `native_trailing`) keeps its protective
+stops on rejected closes during live trading. Even repeated refusals do not mean a new
+exit will follow. The rejection breaker and the automatic repair of a stop lost at the
+venue still run. This rule does not alter an explicit shutdown with `flatten`. Outside
+live trading, distinct repeated reduce-only refusals for the same position can trigger
+withdrawal for a retry and timed repair.
 
 `sl_tp_mode: strategy` is therefore deployed on testnet and live only where the venue has
 been shown to accept a reduce-only close while the strategy's stops rest, a table the

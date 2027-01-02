@@ -5,9 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Literal, get_args
+from typing import Any, Literal, get_args
 from uuid import UUID
 
 from custos.core.engine_protocol import EngineLifecycleAuthority
@@ -53,9 +54,121 @@ REFUSAL_PENDING_STOP_DDL = """
       updated_at_ns INTEGER NOT NULL
     )
 """
-# Tables added to the runner state after the opening extensions, by DDL. A store
-# written before one of them existed is upgraded in place by creating it.
-RUNNER_STATE_EXTENSION_DDL = {REFUSAL_PENDING_STOP_TABLE: REFUSAL_PENDING_STOP_DDL}
+# The name the engine gave a deployment's strategy. It is part of the id of every position
+# of that strategy, so a fill learned before the engine runs can be booked under that id.
+# And whether a run of it has kept its risk state: one that then finds none has lost it.
+ENGINE_STRATEGY_TABLE = "runner_engine_strategy"
+ENGINE_STRATEGY_DDL = """
+    CREATE TABLE IF NOT EXISTS runner_engine_strategy (
+      deployment_instance_id TEXT PRIMARY KEY,
+      strategy_id TEXT NOT NULL,
+      recorded_at_ns INTEGER NOT NULL,
+      keeps_risk_state INTEGER NOT NULL DEFAULT 0 CHECK (keeps_risk_state IN (0, 1))
+    )
+"""
+# When a deployment could only reduce its position, why, and who let it add again.
+REDUCE_ONLY_TABLE = "runner_reduce_only"
+REDUCE_ONLY_DDL = """
+    CREATE TABLE IF NOT EXISTS runner_reduce_only (
+      takeover_id TEXT PRIMARY KEY,
+      deployment_instance_id TEXT NOT NULL,
+      generation INTEGER NOT NULL CHECK (generation > 0),
+      cause TEXT NOT NULL CHECK (cause IN ('takeover', 'operator')),
+      operator TEXT,
+      reason TEXT,
+      entered_at_ns INTEGER NOT NULL,
+      released_at_ns INTEGER,
+      released_by TEXT,
+      release_reason TEXT,
+      CHECK ((released_at_ns IS NULL) = (released_by IS NULL))
+    )
+"""
+# Restarts of the runner a person announced, so that they use up no restart of a deployment.
+PLANNED_RESTART_TABLE = "runner_planned_restart"
+PLANNED_RESTART_DDL = """
+    CREATE TABLE IF NOT EXISTS runner_planned_restart (
+      registration_id TEXT PRIMARY KEY,
+      deployment_instance_id TEXT NOT NULL,
+      generation INTEGER NOT NULL CHECK (generation > 0),
+      command_fingerprint TEXT NOT NULL,
+      cause TEXT NOT NULL CHECK (cause IN ('host_maintenance')),
+      operator TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      registered_at_ns INTEGER NOT NULL,
+      valid_until_ns INTEGER NOT NULL,
+      outcome TEXT CHECK (outcome IN ('used', 'lapsed')),
+      ended_at_ns INTEGER,
+      CHECK ((outcome IS NULL) = (ended_at_ns IS NULL))
+    )
+"""
+# The end of the last ledger period a deployment reported.
+LEDGER_PERIOD_TABLE = "runner_ledger_period"
+LEDGER_PERIOD_DDL = """
+    CREATE TABLE IF NOT EXISTS runner_ledger_period (
+      deployment_instance_id TEXT PRIMARY KEY,
+      generation INTEGER NOT NULL CHECK (generation > 0),
+      reported_through TEXT NOT NULL,
+      recorded_at_ns INTEGER NOT NULL
+    )
+"""
+# The wallet balance a deployment was last matched at, one row for each settled currency.
+WALLET_BALANCE_TABLE = "runner_wallet_balance"
+WALLET_BALANCE_DDL = """
+    CREATE TABLE IF NOT EXISTS runner_wallet_balance (
+      deployment_instance_id TEXT NOT NULL,
+      currency TEXT NOT NULL,
+      account TEXT NOT NULL,
+      since_ms INTEGER NOT NULL CHECK (since_ms >= 0),
+      balance TEXT NOT NULL,
+      asked_ms INTEGER NOT NULL CHECK (asked_ms >= 0),
+      answered_ms INTEGER NOT NULL CHECK (answered_ms >= asked_ms),
+      counted TEXT NOT NULL,
+      recorded_at_ns INTEGER NOT NULL,
+      PRIMARY KEY (deployment_instance_id, currency)
+    )
+"""
+# A probe has no deployment instance. Its outstanding amount is included in
+# the same runner exposure as normal reservations until verified closure.
+PROBE_RESERVATION_TABLE = "runner_probe_reservation"
+PROBE_RESERVATION_DDL = """
+    CREATE TABLE IF NOT EXISTS runner_probe_reservation (
+      approval_id TEXT PRIMARY KEY NOT NULL,
+      execution_id TEXT UNIQUE NOT NULL,
+      binding_digest TEXT NOT NULL CHECK(length(binding_digest)=64),
+      policy_id TEXT NOT NULL REFERENCES runner_cap_policy(policy_id),
+      reserved_notional TEXT NOT NULL,
+      released INTEGER NOT NULL DEFAULT 0 CHECK(released IN (0,1))
+    )
+"""
+# Matched wallet movements awaiting a signed period. Keep the existing
+# balance and period tables readable when upgrading from earlier releases.
+LEDGER_CLOSE_TABLE = "runner_ledger_close_request"
+LEDGER_CLOSE_DDL = """
+    CREATE TABLE IF NOT EXISTS runner_ledger_close_request (
+      deployment_instance_id TEXT NOT NULL,
+      generation INTEGER NOT NULL CHECK (generation > 0),
+      through_second INTEGER NOT NULL CHECK (through_second > 0),
+      PRIMARY KEY (deployment_instance_id, generation, through_second)
+    )
+"""
+
+# Tables added to the runner state after the opening extensions, by DDL, oldest release
+# first. A store written before one of them existed is upgraded in place by creating it.
+RUNNER_STATE_EXTENSION_STEPS = (
+    {REFUSAL_PENDING_STOP_TABLE: REFUSAL_PENDING_STOP_DDL},
+    {
+        ENGINE_STRATEGY_TABLE: ENGINE_STRATEGY_DDL,
+        REDUCE_ONLY_TABLE: REDUCE_ONLY_DDL,
+        PLANNED_RESTART_TABLE: PLANNED_RESTART_DDL,
+        LEDGER_PERIOD_TABLE: LEDGER_PERIOD_DDL,
+        WALLET_BALANCE_TABLE: WALLET_BALANCE_DDL,
+    },
+    {PROBE_RESERVATION_TABLE: PROBE_RESERVATION_DDL},
+    {LEDGER_CLOSE_TABLE: LEDGER_CLOSE_DDL},
+)
+RUNNER_STATE_EXTENSION_DDL = {
+    table: ddl for step in RUNNER_STATE_EXTENSION_STEPS for table, ddl in step.items()
+}
 
 PLATFORM_STATE_TABLES = (
     frozenset(
@@ -399,6 +512,24 @@ def papertrade_opening_account(context: PlatformProcessContext) -> RuntimeAccoun
         raise RuntimeAuthorityError("platform opening account is invalid") from error
 
 
+# Largest account id a consumer that reads JSON numbers as doubles still keeps exact.
+_BINANCE_ACCOUNT_UID_MAX = 2**53 - 1
+_BINANCE_ACCOUNT_UID = re.compile(r"[1-9][0-9]{0,15}")
+
+
+def specified_binance_uid(spec: Mapping[str, Any]) -> int:
+    """The Binance account a signed specification names: a decimal string, exactly."""
+
+    config = spec.get("nautilus_config")
+    venue = config.get("venue") if isinstance(config, Mapping) else None
+    value = venue.get("binance_uid") if isinstance(venue, Mapping) else None
+    if not isinstance(value, str) or _BINANCE_ACCOUNT_UID.fullmatch(value) is None:
+        raise ValueError("the specification names no exact Binance account")
+    if int(value) > _BINANCE_ACCOUNT_UID_MAX:
+        raise ValueError("the specified Binance account is outside its exact range")
+    return int(value)
+
+
 def signed_account_aliases(context: PlatformProcessContext) -> tuple[PlatformAccountAlias, ...]:
     mode = context.authority.trading_mode
     spec = context.spec
@@ -419,6 +550,20 @@ def signed_account_aliases(context: PlatformProcessContext) -> tuple[PlatformAcc
             PlatformAccountAlias(
                 mode, "platform_instance", str(context.authority.deployment_instance_id)
             ),
+        )
+    if spec["connector"] in {"binance", "binance_perpetual"}:
+        try:
+            uid = specified_binance_uid(spec)
+            scope = UUID(str(spec["credential_scope"]["scope_id"]))
+            if scope.int == 0:
+                raise ValueError("credential scope must not be nil")
+        except (KeyError, TypeError, ValueError) as error:
+            raise PlatformFenceError("platform_account_identity_invalid") from error
+        # Spot and perpetual are one account, so the prefix is the exchange and never
+        # the venue name a specification may choose.
+        return (
+            PlatformAccountAlias(mode, "credential_scope", str(scope)),
+            PlatformAccountAlias(mode, "venue_binance_uid", f"binance:{uid}"),
         )
     if spec["connector"] not in {"sodex", "sodex_perpetual"}:
         raise PlatformFenceError("unsupported_account_identity")
@@ -506,6 +651,16 @@ class PlatformAccountAliases:
                 or value["account_id"] in {"", "None"}
                 or value["account_type"] not in {"CASH", "MARGIN", "BETTING", "WALLET"}
             ):
+                raise PlatformFenceError("platform_adapter_identity_differs")
+        elif connector in {"binance", "binance_perpetual"}:
+            if value != {
+                "connector": connector,
+                "network": (
+                    "testnet" if self.context.authority.trading_mode == "testnet" else "mainnet"
+                ),
+                "product": "usdm" if connector == "binance_perpetual" else "spot",
+                "account_uid": specified_binance_uid(self.context.spec),
+            }:
                 raise PlatformFenceError("platform_adapter_identity_differs")
         else:
             expected_network = (

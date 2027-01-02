@@ -10,7 +10,7 @@ pytest.importorskip("nautilus_trader")
 from custos_toolkit.risk.orders import OrderPriceCalculator
 from custos_toolkit.signals.types import Signal
 from custos_toolkit_nautilus.adapter.orders import StopLossSubmitter, TakeProfitSubmitter
-from nautilus_trader.model import InstrumentId, OrderSide, TimeInForce
+from nautilus_trader.model import InstrumentId, OrderSide, Quantity, TimeInForce
 
 # =============================================================================
 # Mock Classes
@@ -22,6 +22,9 @@ class MockInstrument:
 
     price_precision = 2
     price_increment = Decimal("0.01")
+    size_increment = Quantity.from_str("0.001")
+    min_quantity = None
+    min_notional = None
 
     def make_qty(self, qty):
         """Return quantity as-is for testing."""
@@ -387,17 +390,21 @@ class TestSafetySLEndToEndAlignment:
 
         from custos_toolkit_nautilus.adapter.coordinators import SLTPCoordinator
         from custos_toolkit_nautilus.adapter.coordinators.shutdown_repair import ShutdownRepair
+        from custos_toolkit_nautilus.adapter.sltp_mode import SLTPMode
 
         position = MagicMock(is_long=is_long, avg_px_open=entry, quantity=Decimal("1"))
         stub_cache = MagicMock()
         stub_cache.positions_open.return_value = [position]
+        stub_cache.instrument.return_value = None
         ctx = SimpleNamespace(
             instrument_id=InstrumentId.from_str("BTCUSDT.BINANCE"),
             pair="BTC-USDT",
             order_tracker=MagicMock(),
             sl_submitter=submitter,
             active_signal_id="s",
+            last_stop=None,
         )
+        submitter._order_factory.stop_market.return_value.trigger_price = "95"
         config = SimpleNamespace(
             risk=SimpleNamespace(trade=SimpleNamespace(max_loss_pct=max_loss_pct))
         )
@@ -408,8 +415,10 @@ class TestSafetySLEndToEndAlignment:
             submit_order=MagicMock(),
             _order_signal_map={},
             _shutdown_position_policy=None,
+            _mode=SLTPMode.HYBRID,
         )
         stub._shutdown_repair = ShutdownRepair(stub)
+        stub._unprotected = MagicMock()
         SLTPCoordinator(stub).submit_safety_stop_loss(ctx, MagicMock())
 
     def test_long_safety_sl_sell_rounds_down(

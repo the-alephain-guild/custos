@@ -399,6 +399,27 @@ def load_toolkit_authority(
     )
 
 
+def require_runner_toolkit(authority: CustosToolkitAuthorityV1, ecosystem: bytes) -> None:
+    """A historical receipt remains valid even after a runner switches to another toolkit."""
+    label = "runner toolkit registration"
+    release = _mapping(_strict_json(ecosystem, label).get("toolkit_rc_release"), label)
+    expected = {
+        "candidate_version": authority.candidate_version,
+        "source_commit": authority.source_commit,
+        "registry_repository": f"{authority.registry}/{authority.repository}",
+        "manifest_digest": authority.manifest_digest,
+        "oci_coordinate": authority.oci_coordinate,
+        "receipt_path": authority.authority_receipt.path,
+        "receipt_sha256": authority.authority_receipt.sha256,
+        "receipt_status": "READY_TOOLKIT_RC",
+        "receipt_present": True,
+        "handoff_ready": True,
+    }
+    for key, value in expected.items():
+        if type(release.get(key)) is not type(value) or release.get(key) != value:
+            raise ToolkitAuthorityError(f"{label} differs in {key}")
+
+
 def bind_contract_authority(
     authority: CustosToolkitAuthorityV1,
     contract_asset_index: bytes,
@@ -442,4 +463,5 @@ __all__ = [
     "ToolkitAuthorityError",
     "bind_contract_authority",
     "load_toolkit_authority",
+    "require_runner_toolkit",
 ]

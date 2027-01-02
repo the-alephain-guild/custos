@@ -58,9 +58,8 @@ class StartupValidator:
         margin account where a reduce-only close with stops resting has not been measured
         (``protective_replacement.REDUCE_ONLY_CLOSE_WITH_STOPS_RESTING``).
 
-        It starts all the same. If the venue refuses a close for a logical reason, every
-        order of the instrument is cancelled and the stops are put back by the repair that
-        follows. ``sl_tp_mode: strategy`` is refused at its declaration instead; a cash
+        It starts all the same. Live closes leave protection in place on rejection.
+        ``sl_tp_mode: strategy`` is refused at its declaration instead; a cash
         account, a backtest, a sandbox and an undeclared run are not looked up."""
         s = self._strategy
         mode = s._mode
@@ -77,11 +76,15 @@ class StartupValidator:
         key = s._close_capability_key(declaration, margin_account=True)
         if reduce_only_close_measured(key):
             return
+        consequence = (
+            "Rejected closes leave live protective stops in place"
+            if declaration.environment is RunEnvironment.LIVE
+            else "Repeated refusals of distinct reduce-only closes can withdraw stops until repair"
+        )
         s.log.warning(
             f"venue_close_with_stops_unmeasured venue={key.describe()} "
             f"sl_tp_mode={mode.value}: a reduce-only close with stops resting has not been "
-            "measured on this venue; a close it refuses for a logical reason cancels every "
-            "order of the instrument until the stops are put back",
+            f"measured on this venue. {consequence}",
             color=LogColor.YELLOW,
         )
 

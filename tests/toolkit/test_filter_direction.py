@@ -201,7 +201,9 @@ def _gate_stub(*, risk_ok, reliable, filters_ok=True):
         _risk_control_coordinator=SimpleNamespace(
             check_risk_limits=MagicMock(return_value=risk_ok)
         ),
-        _equity_provider=SimpleNamespace(is_risk_equity_reliable=MagicMock(return_value=reliable)),
+        _equity_provider=SimpleNamespace(
+            is_risk_equity_reliable=MagicMock(return_value=reliable), entry_balance=lambda: 1000
+        ),
         _filter_coordinator=SimpleNamespace(
             check_global=MagicMock(return_value=filters_ok),
             check_pair=MagicMock(return_value=filters_ok),

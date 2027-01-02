@@ -326,12 +326,13 @@ class PlatformReservationStore:
 
     def record_position_reduction_fifo_sync(
         self, *, runtime_id: UUID, **fields: Any
-    ) -> ExecutionReservationSnapshot:
-        return self._snapshot(
-            self._store.record_position_reduction_fifo_sync(
-                deployment_instance_id=self._instance(runtime_id), **fields
-            )
+    ) -> ExecutionReservationSnapshot | None:
+        snapshot = self._store.record_position_reduction_fifo_sync(
+            deployment_instance_id=self._instance(runtime_id), **fields
         )
+        if snapshot is None and fields.get("remembered_close") is not None:
+            return None  # An account-wide report for another instance.
+        return self._snapshot(snapshot)
 
     async def load_runner_exposure(self, policy_id: UUID) -> ExecutionExposureSnapshot:
         snapshot = await self._store.load_runner_exposure(policy_id)

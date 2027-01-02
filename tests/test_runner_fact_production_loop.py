@@ -7,6 +7,8 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
+import pytest
+
 from custos.core.runner_fact_producer import (
     RunnerCapitalBasisSnapshot,
     RunnerFactProductionLoop,
@@ -67,6 +69,9 @@ class _CapturingEmitter:
 
 
 class _CoverageHost:
+    def runner_fact_deployments(self):
+        return (self.current,)
+
     def __init__(self) -> None:
         self.requests = []
 
@@ -125,6 +130,7 @@ async def test_first_reconciliation_period_can_cover_from_signed_command_time() 
         reconciliation_available=True,
     )
 
+    host.current = deployment
     assert await loop._close_reconciliation_period(
         deployment,
         started_at,
@@ -214,6 +220,7 @@ async def test_period_close_emits_one_owner_signed_common_valuation_fact() -> No
         valuation_checkpoint_available=True,
     )
 
+    host.current = deployment
     assert await loop._close_reconciliation_period(
         deployment, started_at, started_at + timedelta(seconds=60)
     )
@@ -290,9 +297,6 @@ async def test_generation_change_keeps_one_instance_period_coverage(monkeypatch)
     class Host(_ValuationHost):
         current = deployment(first, started_at)
 
-        def runner_fact_deployments(self):
-            return (self.current,)
-
         async def runner_fact_venue_ledger(self, *args):
             evidence = await super().runner_fact_venue_ledger(*args)
             return replace(evidence, fills=(external_fill,))
@@ -366,9 +370,6 @@ async def test_generation_change_after_long_gap_resets_without_fabricated_close(
 
     class Host(_CoverageHost):
         current = deployment(first, started_at)
-
-        def runner_fact_deployments(self):
-            return (self.current,)
 
     class Clock(datetime):
         @classmethod
@@ -452,8 +453,8 @@ class _CapitalBasisHost:
         assert currency == "USDT"
         return RunnerCapitalBasisSnapshot(
             currency="USDT",
-            venue_available="4463.27",
-            strategy_sizing_basis="4463.27",
+            venue_available=self.deployment.available,
+            strategy_sizing_basis=self.deployment.available,
             configured_initial_capital="10000",
             capital_mode="compound",
             reserved_notional="7",
@@ -464,7 +465,8 @@ class _CapitalBasisHost:
         )
 
 
-async def test_observability_emits_signed_capital_basis_without_log_inference() -> None:
+@pytest.mark.parametrize("available", ["4463.27", "0", None])
+async def test_observability_emits_signed_capital_basis_without_log_inference(available) -> None:
     authority = SimpleNamespace(
         stream_key="default:testnet:runner:instance",
         tenant_id="default",
@@ -493,6 +495,7 @@ async def test_observability_emits_signed_capital_basis_without_log_inference() 
         period_retry_secs=1,
     )
 
+    deployment.available = available
     await loop._emit_observability(deployment)
 
     assert len(emitter.emissions) == 1
@@ -510,8 +513,11 @@ async def test_observability_emits_signed_capital_basis_without_log_inference() 
         "schema_version": 1,
         "currency": "USDT",
         "venue_equity": "4470",
-        "venue_available": "4463.27",
-        "strategy_sizing_basis": "4463.27",
+        **(
+            {"venue_available": available, "strategy_sizing_basis": available}
+            if available is not None
+            else {}
+        ),
         "configured_initial_capital": "10000",
         "capital_mode": "compound",
         "reserved_notional": "7",
@@ -583,10 +589,15 @@ async def test_observability_reports_degraded_until_the_engine_is_ready() -> Non
 
     class StartingHost(_CapitalBasisHost):
         ready = False
+        unaccounted: tuple = ()
 
         async def deployment_ready(self, deployment_instance_id):
             assert deployment_instance_id == deployment.deployment_instance_id
             return self.ready
+
+        def orders_needing_attention(self, deployment_instance_id):
+            assert deployment_instance_id == deployment.deployment_instance_id
+            return self.unaccounted
 
     host = StartingHost(deployment)
     emitter = _CapturingEmitter()
@@ -601,12 +612,17 @@ async def test_observability_reports_degraded_until_the_engine_is_ready() -> Non
     await loop._emit_observability(deployment)
     host.ready = True
     await loop._emit_observability(deployment)
+    # An order the host cannot account for shows here for as long as it is open.
+    host.unaccounted = ("entry-1",)
+    await loop._emit_observability(deployment)
+    host.unaccounted = ()
+    await loop._emit_observability(deployment)
 
     statuses = [
         next(fact for fact in facts if fact["kind"] == "heartbeat")["status"]
         for _, facts in emitter.emissions
     ]
-    assert statuses == ["degraded", "online"]
+    assert statuses == ["degraded", "online", "degraded", "online"]
 
 
 async def test_valuation_failure_publishes_no_partial_period() -> None:
@@ -615,8 +631,9 @@ async def test_valuation_failure_publishes_no_partial_period() -> None:
             raise ValueError("mark unavailable")
 
     emitter = _CapturingEmitter()
+    host = UnpricedHost()
     loop = RunnerFactProductionLoop(
-        host=UnpricedHost(),
+        host=host,
         emitter=emitter,
         snapshot_interval_secs=1,
         period_secs=60,
@@ -630,6 +647,7 @@ async def test_valuation_failure_publishes_no_partial_period() -> None:
         valuation_checkpoint_available=True,
     )
     start = datetime(2026, 9, 20, tzinfo=UTC)
+    host.current = deployment
     assert not await loop._close_reconciliation_period(
         deployment, start, start + timedelta(seconds=60)
     )
@@ -638,8 +656,9 @@ async def test_valuation_failure_publishes_no_partial_period() -> None:
 
 async def test_required_checkpoint_missing_data_cannot_close_period():
     emitter = _CapturingEmitter()
+    host = _CoverageHost()
     loop = RunnerFactProductionLoop(
-        host=_CoverageHost(),
+        host=host,
         emitter=emitter,
         snapshot_interval_secs=1,
         period_secs=60,
@@ -653,6 +672,7 @@ async def test_required_checkpoint_missing_data_cannot_close_period():
         valuation_checkpoint_available=True,
     )
     start = datetime(2026, 9, 20, tzinfo=UTC)
+    host.current = deployment
     assert not await loop._close_reconciliation_period(
         deployment, start, start + timedelta(seconds=60)
     )
@@ -687,8 +707,9 @@ async def test_cash_checkpoint_compares_account_inventory_without_strategy_cost(
             raise AssertionError("cash inventory must not use derivative cost basis")
 
     emitter = _CapturingEmitter()
+    host = CashHost()
     loop = RunnerFactProductionLoop(
-        host=CashHost(),
+        host=host,
         emitter=emitter,
         snapshot_interval_secs=1,
         period_secs=60,
@@ -702,6 +723,7 @@ async def test_cash_checkpoint_compares_account_inventory_without_strategy_cost(
         valuation_checkpoint_available=True,
     )
     start = datetime(2026, 9, 20, tzinfo=UTC)
+    host.current = deployment
     assert await loop._close_reconciliation_period(deployment, start, start + timedelta(seconds=60))
     fact = next(
         facts[0]

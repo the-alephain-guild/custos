@@ -154,7 +154,9 @@ def _make_pipeline_stub(manager, signal):
         calculate_signal=lambda _ctx, _bar: signal,
         log=MagicMock(),
         _is_direction_allowed=lambda _d: True,
-        _equity_provider=SimpleNamespace(is_risk_equity_reliable=lambda: True),
+        _equity_provider=SimpleNamespace(
+            is_risk_equity_reliable=lambda: True, entry_balance=lambda: 1000
+        ),
         calculate_position_size=lambda _ctx, _sig: 100,
         on_post_bar=MagicMock(),
     )
@@ -228,5 +230,22 @@ def test_process_bar_risk_gate_blocks_entry_but_keeps_position_management():
 
     NautilusTradingStrategy._process_bar(stub, bar)
 
+    manager.sig.execute_entry_for_pair.assert_not_called()
+    manager.sig.manage_positions_for_pair.assert_called_once_with(ctx, bar)
+
+
+@requires_nautilus
+def test_missing_free_balance_holds_the_entry_but_still_manages_the_position():
+    from unittest.mock import MagicMock
+
+    from custos_toolkit.signals.types import Signal
+    from custos_toolkit_nautilus.adapter.trading_strategy import NautilusTradingStrategy
+
+    manager = MagicMock()
+    signal = Signal.enter_long(price=100.0)
+    stub, ctx = _make_pipeline_stub(manager, signal)
+    stub._equity_provider.entry_balance = lambda: 0
+    bar = MagicMock()
+    NautilusTradingStrategy._process_bar(stub, bar)
     manager.sig.execute_entry_for_pair.assert_not_called()
     manager.sig.manage_positions_for_pair.assert_called_once_with(ctx, bar)

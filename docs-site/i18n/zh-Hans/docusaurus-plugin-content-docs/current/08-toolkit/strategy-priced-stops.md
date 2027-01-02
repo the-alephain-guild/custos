@@ -7,7 +7,7 @@ sidebar_position: 4
 
 这个模式只挂止损。它没有止盈，没有追踪止损，不会移动到保本，也不按逐笔行情出场。止盈由你的策略自己发出场信号。
 
-**目前在 testnet 上可以移动止损，在 live 上还不能。** 只有工具包确知移动是安全的地方，才能移动已经挂出的止损。现在满足这一条的是单向持仓的 `binance_perpetual`，在回测与 testnet 上。testnet 这一项是在 Binance U 本位合约的 demo 交易所上实测得出的，它与 testnet 接受同一把 API key，看到的账户也相同。在 live 和 sandbox 上，移动止损的请求会被拒绝，止损留在最初挂出的价位，因为还没有在正式交易所上实测过。请在代码里检查 `protect()` 的返回值。如果回测或 testnet 运行里移动过止损，不要指望实盘结果与它一致。
+**目前在 testnet 上可以移动止损，在 live 上还不能。** 只有工具包确知移动是安全的地方，才能移动已经挂出的止损。现在满足这一条的是单向持仓的 `binance_perpetual`，在回测与 testnet 上。testnet 这一项是在 Binance U 本位合约的 demo 交易所上实测得出的，testnet 部署就在那里交易。在 live 和 sandbox 上，移动止损的请求会被拒绝，止损留在最初挂出的价位，因为还没有在正式交易所上实测过。请在代码里检查 `protect()` 的返回值。如果回测或 testnet 运行里移动过止损，不要指望实盘结果与它一致。
 
 **在 testnet 与 live 上，这个模式只在实测过「止损挂着时平仓」的地方运行。** runner 停止你的策略时，会在止损仍挂在交易所的情况下用只减仓单平仓，所以交易所必须受理这样的平仓。目前实测过的是单向持仓的 `binance_perpetual` testnet。其他地方（包括 live）`declare_run_environment` 会抛出 `VenueCapabilityNotRegistered`，runner 在策略启动之前就拒绝部署。回测与 sandbox 不受影响。
 

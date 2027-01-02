@@ -29,6 +29,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -60,12 +61,17 @@ class ReleaseDistError(RuntimeError):
 
 
 def _load_pin_check() -> ModuleType:
-    path = ROOT / "scripts" / "check-toolkit-release-pin.py"
-    spec = importlib.util.spec_from_file_location("check_toolkit_release_pin", path)
+    return _load_module(ROOT / "scripts" / "check-toolkit-release-pin.py")
+
+
+def _load_module(path: Path) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(path.stem.replace("-", "_"), path)
     if spec is None or spec.loader is None:
         raise ReleaseDistError(f"cannot load {path}")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    # Read the reviewed source directly. Loading through the bytecode cache
+    # can both dirty a clean checkout and reuse a stale same-size helper.
+    exec(compile(path.read_bytes(), str(path), "exec", dont_inherit=True), module.__dict__)
     return module
 
 
@@ -100,12 +106,13 @@ def receipt_wheels(receipt: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
         size = layer.get("size_bytes")
         if (
             not isinstance(digest, str)
-            or not digest.startswith("sha256:")
-            or len(digest) != len("sha256:") + 64
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
             or not isinstance(title, str)
             or not title.endswith(".whl")
             or "/" in title
+            or "\\" in title
             or type(size) is not int
+            or size <= 0
         ):
             raise ReleaseDistError(f"the toolkit receipt's {role} entry is malformed")
         wheels[key] = {"filename": title, "sha256": digest.removeprefix("sha256:"), "size": size}
@@ -117,7 +124,7 @@ def verify_fetched(directory: Path, wheels: Mapping[str, Mapping[str, Any]]) -> 
 
     for key, wheel in wheels.items():
         path = directory / wheel["filename"]
-        if not path.is_file():
+        if path.is_symlink() or not path.is_file():
             raise ReleaseDistError(f"the {key} {wheel['filename']} was not fetched")
         content = path.read_bytes()
         if len(content) != wheel["size"]:
@@ -146,6 +153,8 @@ def check_pins_agree(directory: Path, candidate_version: str) -> None:
     nautilus = sorted(directory.glob("custos_strategy_toolkit_nautilus-*.whl"))
     if len(runners) != 1 or len(nautilus) != 1:
         raise ReleaseDistError("expected one runner wheel and one Nautilus toolkit wheel")
+    if runners[0].is_symlink() or not runners[0].is_file():
+        raise ReleaseDistError("expected a regular runner wheel")
     expected = {
         "custos-strategy-toolkit": f"custos-strategy-toolkit=={candidate_version}",
         "custos-strategy-toolkit-nautilus": f"custos-strategy-toolkit-nautilus=={candidate_version}",
@@ -193,27 +202,48 @@ def _run(runner: Runner, args: Sequence[str], **kwargs: Any) -> subprocess.Compl
     return completed
 
 
-def authority_commit(root: Path, receipt_path: str, runner: Runner = subprocess.run) -> str:
-    """The commit that added the receipt; the registry client records it."""
+def authority_commit(root: Path, receipt_path: str) -> str:
+    """Use the publisher's resolver without installing its build dependencies."""
+    history = _load_module(
+        ROOT / "packages/custos-strategy-publisher/src/custos_strategy_publisher/toolkit_history.py"
+    )
+    try:
+        return history.registration_commit(root, receipt_path)
+    except ValueError as error:
+        raise ReleaseDistError(str(error)) from error
 
-    added = _run(
+
+def _runner_source(root: Path, runner: Runner) -> tuple[str, str]:
+    # The release workflow uses the committer time. A local rehearsal can
+    # inherit the toolkit's fixed build epoch, which would change every wheel.
+    source = _run(
         runner,
-        ["git", "-C", str(root), "log", "--diff-filter=A", "--format=%H", "-1", "--", receipt_path],
+        ["git", "-C", str(root), "log", "-1", "--no-show-signature", "--format=%H:%ct", "HEAD"],
     ).stdout.strip()
-    if len(added) != 40:
-        raise ReleaseDistError(f"no commit adds {receipt_path}")
-    return added
+    revision, _, epoch = source.partition(":")
+    if not re.fullmatch(r"[0-9a-f]{40}", revision) or not re.fullmatch(r"[0-9]+", epoch):
+        raise ReleaseDistError("cannot resolve runner source commit and build time")
+    return revision, epoch
 
 
 def build_runner(
-    root: Path, out: Path, candidate_version: str, runner: Runner = subprocess.run
+    root: Path,
+    out: Path,
+    candidate_version: str,
+    runner: Runner = subprocess.run,
+    *,
+    expected_commit: str | None = None,
 ) -> None:
-    """Build the runner sdist and wheel from HEAD with the toolkit pinned to the rc."""
+    """Use one immutable Git revision for both the source archive and its timestamp."""
 
+    revision, epoch = _runner_source(root, runner)
+    if expected_commit is not None and revision != expected_commit:
+        raise ReleaseDistError("runner source commit changed before the build")
     with tempfile.TemporaryDirectory(prefix="custos-release-") as scratch:
         archive = Path(scratch) / "head.tar"
         _run(
-            runner, ["git", "-C", str(root), "archive", "--format=tar", "-o", str(archive), "HEAD"]
+            runner,
+            ["git", "-C", str(root), "archive", "--format=tar", "-o", str(archive), revision],
         )
         stage = Path(scratch) / "source"
         stage.mkdir()
@@ -224,7 +254,12 @@ def build_runner(
             rewrite_toolkit_pins(pyproject.read_text(encoding="utf-8"), candidate_version),
             encoding="utf-8",
         )
-        _run(runner, ["uv", "build", "--no-sources", "--out-dir", str(out)], cwd=stage)
+        _run(
+            runner,
+            ["uv", "build", "--no-sources", "--out-dir", str(out)],
+            cwd=stage,
+            env={**os.environ, "SOURCE_DATE_EPOCH": epoch},
+        )
 
 
 def fetch_toolkit(
@@ -262,7 +297,7 @@ def fetch_toolkit(
     )
 
 
-def build_release_dist(root: Path, out: Path, runner: Runner = subprocess.run) -> dict[str, Any]:
+def _registered_toolkit(root: Path) -> tuple[dict[str, Any], str, dict[str, dict[str, Any]]]:
     pin = _load_pin_check()
     rc = pin.check(root)
     if not rc["toolkit_matches_rc"]:
@@ -270,22 +305,52 @@ def build_release_dist(root: Path, out: Path, runner: Runner = subprocess.run) -
             "the toolkit differs from the authorized rc "
             f"{rc['candidate_version']}: {', '.join(rc['differing_files'])}"
         )
-    receipt = json.loads((root / rc["receipt_path"]).read_text(encoding="utf-8"))
+    raw = (root / rc["receipt_path"]).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != rc["receipt_sha256"]:
+        raise ReleaseDistError("the registered toolkit receipt changed during verification")
+    receipt = json.loads(raw)
     if receipt.get("candidate_version") != rc["candidate_version"]:
         raise ReleaseDistError("the receipt names another candidate version")
-    wheels = receipt_wheels(receipt)
+    return rc, authority_commit(root, rc["receipt_path"]), receipt_wheels(receipt)
+
+
+def _authority_bytes(document: Mapping[str, Any]) -> bytes:
+    return (json.dumps(document, indent=2, sort_keys=True) + "\n").encode()
+
+
+def verify_staged_toolkit(root: Path, directory: Path) -> None:
+    """Read the registration again after signing. Never trust a staged wheel list."""
+    rc, commit, wheels = _registered_toolkit(root)
+    manifest = directory / AUTHORITY_FILE
+    expected = authority_document(rc, commit, wheels)
+    if (
+        manifest.is_symlink()
+        or not manifest.is_file()
+        or manifest.read_bytes() != _authority_bytes(expected)
+    ):
+        raise ReleaseDistError("staged toolkit authority differs from the registration")
+    names = {wheel["filename"] for wheel in wheels.values()}
+    staged = {
+        path.name for path in directory.glob("*.whl") if not path.name.startswith("custos_runner-")
+    }
+    if len(names) != len(WHEEL_ROLES) or staged != names:
+        raise ReleaseDistError("expected exactly the two registered toolkit wheels")
+    verify_fetched(directory, wheels)
+    check_pins_agree(directory, rc["candidate_version"])
+
+
+def build_release_dist(root: Path, out: Path, runner: Runner = subprocess.run) -> dict[str, Any]:
+    revision, _ = _runner_source(root, runner)
+    rc, commit, wheels = _registered_toolkit(root)
     out.mkdir(parents=True, exist_ok=True)
     if any(out.iterdir()):
         raise ReleaseDistError(f"{out} must be empty")
-    commit = authority_commit(root, rc["receipt_path"], runner)
-    build_runner(root, out, rc["candidate_version"], runner)
+    build_runner(root, out, rc["candidate_version"], runner, expected_commit=revision)
     fetch_toolkit(root, out, rc["candidate_version"], commit, runner)
     verify_fetched(out, wheels)
     check_pins_agree(out, rc["candidate_version"])
     document = authority_document(rc, commit, wheels)
-    (out / AUTHORITY_FILE).write_text(
-        json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
+    (out / AUTHORITY_FILE).write_bytes(_authority_bytes(document))
     return document
 
 

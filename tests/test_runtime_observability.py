@@ -306,6 +306,50 @@ async def test_readiness_json_exposes_exact_mode_and_runtime_health(
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("admission", ["absent", "refused(promotion_receipt_expired)", "accepted"])
+@pytest.mark.parametrize("modes", [("live",), ("live", "sandbox"), ("sandbox",)])
+async def test_only_a_runner_for_live_alone_is_unready_while_live_is_closed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], admission: str, modes: tuple[str, ...]
+) -> None:
+    ready_path = tmp_path / "runner-ready.json"
+    metrics = await RunnerFactOutbox(tmp_path / "runner-state.sqlite3").runtime_metrics()
+    readiness = ReadinessFile(
+        ready_path,
+        tenant_id="tenant-a",
+        runner_id="runner-a",
+        credential_id="00000000-0000-4000-8000-000000000001",
+        credential_version=1,
+        credential_valid_until="2099-01-01T00:00:00Z",
+        machine_key_id="machine-key-a",
+    )
+    readiness.mark_ready(
+        strategy_id=None,
+        nats_connected=True,
+        deployment_subscription=True,
+        transport_modes={mode: True for mode in modes},
+        runtime_metrics=metrics.to_dict(),
+        live_admission=admission,
+        promotion_expires_at="2026-12-31T00:00:00Z",
+        runtime_admission={"candidate_digest": "sha256:" + "a" * 64},
+    )
+
+    ready = modes != ("live",) or admission == "accepted"
+    assert _health(argparse.Namespace(ready_file=ready_path, json=True)) == (0 if ready else 1)
+    output = json.loads(capsys.readouterr().out)
+    assert output["ready"] is ready
+    assert output["live_admission"] == admission
+    assert output["promotion_expires_at"] == "2026-12-31T00:00:00Z"
+    assert output["runtime_admission"] == {"candidate_digest": "sha256:" + "a" * 64}
+
+    # Decided again by the reader, and a file of an earlier runner is not read at all.
+    ready_path.write_text(json.dumps({**output, "ready": True}))
+    assert is_ready_file(ready_path) is ready
+    for field in ("live_admission", "promotion_expires_at", "runtime_admission"):
+        ready_path.write_text(json.dumps({k: v for k, v in output.items() if k != field}))
+        assert read_health_file(ready_path) is None
+
+
 def test_readiness_rejects_a_hidden_failed_transport_mode(tmp_path: Path) -> None:
     ready_path = tmp_path / "runner-ready.json"
     readiness = ReadinessFile(
@@ -363,3 +407,311 @@ def test_readiness_rejects_a_hidden_failed_transport_mode(tmp_path: Path) -> Non
     assert state is not None
     assert state["ready"] is False
     assert _health(argparse.Namespace(ready_file=ready_path, json=True)) == 1
+
+
+@pytest.mark.asyncio
+async def test_command_loss_and_live_admission_are_independent_readiness_gates(tmp_path: Path):
+    ready = tmp_path / "ready.json"
+    metrics = await RunnerFactOutbox(tmp_path / "runner.sqlite3").runtime_metrics()
+    file = ReadinessFile(
+        ready,
+        "tenant-a",
+        "runner-a",
+        "00000000-0000-4000-8000-000000000001",
+        1,
+        "2099-01-01T00:00:00Z",
+        "machine-key-a",
+    )
+    unheard = {
+        "unheard_since": "2020-01-01T00:00:00Z",
+        "unhealthy_from": "2020-01-01T00:03:00Z",
+        "reason": "consumer unavailable",
+    }
+    heard = dict.fromkeys(unheard)
+    for admission, commands, expected in (
+        ("accepted", heard, True),
+        ("accepted", unheard, False),
+        ("refused(runtime_revoked)", heard, False),
+        ("accepted", heard, True),
+    ):
+        file.mark_ready(
+            strategy_id=None,
+            nats_connected=True,
+            deployment_subscription=commands is heard,
+            transport_modes={"live": True},
+            runtime_metrics=metrics.to_dict(),
+            live_admission=admission,
+            commands=commands,
+        )
+        record = read_health_file(ready)
+        assert record["ready"] is expected
+        assert record["commands"] == commands
+        ready.write_text(json.dumps({**record, "ready": True}))
+        assert is_ready_file(ready) is expected
+    ready.write_text(json.dumps({**record, "commands": {**heard, "reason": "unknown"}}))
+    assert read_health_file(ready) is None
+
+
+def _publish_until_killed(ready_path: Path, metrics: dict, pipe) -> None:
+    publisher = ReadinessFile(
+        ready_path,
+        "tenant-a",
+        "runner-a",
+        "00000000-0000-4000-8000-000000000001",
+        1,
+        "2099-01-01T00:00:00Z",
+        "machine-key-a",
+    )
+    for _ in range(2):
+        publisher.mark_ready(
+            strategy_id=None,
+            nats_connected=True,
+            deployment_subscription=True,
+            transport_modes={"live": True},
+            runtime_metrics=metrics,
+            live_admission="accepted",
+        )
+        pipe.send("ready")
+        pipe.recv()
+
+
+@pytest.mark.asyncio
+async def test_live_health_does_not_survive_a_crashed_publisher(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import multiprocessing
+
+    path = tmp_path / "runner-ready.json"
+    metrics = await RunnerFactOutbox(tmp_path / "runner.sqlite3").runtime_metrics()
+    context = multiprocessing.get_context("spawn")
+    reader, child = context.Pipe()
+    daemon = context.Process(target=_publish_until_killed, args=(path, metrics.to_dict(), child))
+    daemon.start()
+    child.close()
+    try:
+        for attempt in range(2):
+            if attempt:
+                reader.send("refresh")
+            assert reader.poll(20) and reader.recv() == "ready"
+            assert is_ready_file(path)
+            if not attempt:
+                # A byte-for-byte copy is not the live publisher's file.
+                copy = tmp_path / "copied-ready.json"
+                copy.write_bytes(path.read_bytes())
+                assert not is_ready_file(copy)
+                assert is_ready_file(path)
+                first = path.stat()
+            else:
+                assert first.st_ino != path.stat().st_ino
+        original = path.read_bytes()
+    finally:
+        daemon.kill()
+        daemon.join(10)
+        reader.close()
+    assert daemon.exitcode is not None and daemon.exitcode < 0
+    assert path.read_bytes() == original
+    assert _health(argparse.Namespace(ready_file=path, json=True)) == 1
+    assert json.loads(capsys.readouterr().out)["ready"] is False
+    assert not is_ready_file(path)
+    assert path.read_bytes() == original
+
+
+@pytest.mark.asyncio
+async def test_account_verification_status_is_private_and_advisory(tmp_path, capsys, monkeypatch):
+    from custos.core import readiness
+
+    now = [10.0]
+    monkeypatch.setattr(readiness, "monotonic", lambda: now[0])
+    check = readiness.AccountVerificationHealth()
+    assert check.report() is None
+    now[0] += 181
+    assert check.report() == "unavailable"
+    check.record("awaiting_probe")
+    assert check.report() == "awaiting_probe"
+    path = tmp_path / "ready.json"
+    metrics = await RunnerFactOutbox(tmp_path / "state.sqlite3").runtime_metrics()
+    marker = ReadinessFile(path, "tenant", "runner", "cred", 1, "2099-01-01T00:00:00Z", "key")
+
+    def publish(status, admission="accepted"):
+        marker.mark_ready(
+            strategy_id=None,
+            nats_connected=True,
+            deployment_subscription=True,
+            transport_modes={"live": True},
+            runtime_metrics=metrics.to_dict(),
+            live_admission=admission,
+            account_verification=status,
+        )
+
+    check.record("current")
+    assert check.report() == "current"
+    now[0] += 181
+    publish(check.report())
+    assert _health(argparse.Namespace(ready_file=path, json=True)) == 0
+    assert json.loads(capsys.readouterr().out)["account_verification"] == "unavailable"
+    publish("current", "absent")
+    assert not is_ready_file(path)
+    raw = path.read_bytes()
+    for invalid in ("private", {"id": 123}, False):
+        with pytest.raises(ValueError):
+            publish(invalid)
+        assert path.read_bytes() == raw
+        path.write_text(json.dumps(json.loads(raw) | {"account_verification": invalid}))
+        assert read_health_file(path) is None
+        path.write_bytes(raw)
+    marker.clear()
+
+
+@pytest.mark.asyncio
+async def test_wallet_diagnostics_are_optional_and_never_open_or_close_live(tmp_path, capsys):
+    path = tmp_path / "ready.json"
+    metrics = await RunnerFactOutbox(tmp_path / "state.sqlite3").runtime_metrics()
+    marker = ReadinessFile(path, "tenant", "runner", "cred", 1, "2099-01-01T00:00:00Z", "key")
+    instance = "20000000-0000-4000-8000-000000000001"
+    diagnostics = {
+        instance: {"last_read_at": "2026-12-01T00:00:00Z", "reason": "credential_refused"}
+    }
+
+    def publish(admission, readings):
+        marker.mark_ready(
+            strategy_id=None,
+            nats_connected=True,
+            deployment_subscription=True,
+            transport_modes={"live": True},
+            runtime_metrics=metrics.to_dict(),
+            live_admission=admission,
+            wallet_readings=readings,
+        )
+
+    publish("accepted", diagnostics)
+    assert _health(argparse.Namespace(ready_file=path, json=True)) == 0
+    assert json.loads(capsys.readouterr().out)["wallet_readings"] == diagnostics
+    publish("absent", diagnostics)
+    assert not is_ready_file(path)
+    raw = path.read_bytes()
+    for row in ({"reason": "secret"}, {"uid": "123"}, {"last_read_at": "invalid"}, {"balance": 12}):
+        invalid = {instance: diagnostics[instance] | row}
+        with pytest.raises(ValueError):
+            publish("accepted", invalid)
+        assert path.read_bytes() == raw
+        path.write_text(json.dumps(json.loads(raw) | {"wallet_readings": invalid}))
+        assert read_health_file(path) is None
+        path.write_bytes(raw)
+    marker.clear()
+
+
+@pytest.mark.parametrize("expires", ["commands", "credential"])
+async def test_health_rechecks_the_deadline_after_the_last_publication(
+    tmp_path: Path, monkeypatch, capsys, expires: str
+) -> None:
+    from custos.core import readiness
+
+    published = datetime(2026, 12, 1, tzinfo=UTC)
+    deadline = published + timedelta(minutes=3)
+    later = deadline + timedelta(minutes=5)
+
+    class Clock(datetime):
+        at = published
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.at.astimezone(tz)
+
+    monkeypatch.setattr(readiness, "datetime", Clock)
+    path = tmp_path / "ready.json"
+    metrics = await RunnerFactOutbox(tmp_path / "runner.sqlite3").runtime_metrics()
+    marker = ReadinessFile(
+        path,
+        "tenant-a",
+        "runner-a",
+        "00000000-0000-4000-8000-000000000001",
+        1,
+        (deadline if expires == "credential" else later).isoformat(),
+        "machine-key-a",
+    )
+    commands = {
+        "unheard_since": published.isoformat(),
+        "unhealthy_from": (deadline if expires == "commands" else later).isoformat(),
+        "reason": "live: the broker does not have the consumer",
+    }
+    args = argparse.Namespace(ready_file=path, json=True)
+    settings = dict(
+        strategy_id=None,
+        nats_connected=True,
+        deployment_subscription=True,
+        transport_modes={"live": True},
+        runtime_metrics=metrics.to_dict(),
+        live_admission="accepted",
+    )
+    marker.mark_ready(commands=commands, **settings)
+    snapshot = path.read_bytes()
+    assert _health(args) == 0
+    assert json.loads(capsys.readouterr().out)["ready"] is True
+
+    Clock.at = deadline
+    assert _health(args) == 1
+    actual = json.loads(capsys.readouterr().out)
+    assert actual == {**json.loads(snapshot), "ready": False}
+    assert path.read_bytes() == snapshot
+
+    assert _health(argparse.Namespace(ready_file=path, json=False)) == 1
+    message = capsys.readouterr().err
+    assert ("stop" in message) is (expires == "commands")
+    assert ("machine credential" in message) is (expires == "credential")
+    if expires == "commands":
+        marker.mark_ready(commands=dict.fromkeys(commands), **settings)
+        assert _health(args) == 0
+        assert json.loads(capsys.readouterr().out)["ready"] is True
+    marker.clear()
+
+
+async def test_command_health_reports_loss_and_recovery_once(tmp_path: Path) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from structlog.testing import capture_logs
+
+    from custos.cli._daemon import _publish_runtime_readiness
+    from custos.core.live_admission import not_admitted
+
+    stop = asyncio.Event()
+    overdue = {
+        "unheard_since": "2020-01-01T00:00:00Z",
+        "unhealthy_from": "2020-01-01T00:03:00Z",
+        "reason": "testnet: the broker does not have the consumer",
+    }
+    clear = dict.fromkeys(overdue)
+    grace = {**overdue, "unhealthy_from": "2099-01-01T00:00:00Z"}
+    readings = iter([clear, grace, overdue, overdue, clear, clear, overdue, clear])
+    published = []
+
+    def publish(**fields):
+        assert fields["account_verification"] == "unavailable"
+        published.append(fields["commands"])
+        if len(published) == 8:
+            stop.set()
+
+    with capture_logs() as logs:
+        await _publish_runtime_readiness(
+            stop,
+            readiness=SimpleNamespace(mark_ready=publish),
+            live_admission=not_admitted(),
+            fact_outbox=RunnerFactOutbox(tmp_path / "outbox.sqlite3"),
+            clients={},
+            transport_profiles={},
+            fact_publisher=SimpleNamespace(),
+            control=SimpleNamespace(bound=True, commands=lambda: next(readings)),
+            account_health=SimpleNamespace(report=lambda: "unavailable"),
+            artifact_cache_dir=tmp_path,
+            artifact_activation_dir=tmp_path,
+            artifact_quarantine_dir=tmp_path,
+            interval_seconds=0.001,
+        )
+    assert published == [clear, grace, overdue, overdue, clear, clear, overdue, clear]
+    changes = [row for row in logs if row["event"].startswith("runner_commands_")]
+    assert [row["event"] for row in changes] == [
+        "runner_commands_unheard",
+        "runner_commands_heard_again",
+    ] * 2
+    assert changes[0]["unheard_since"] == overdue["unheard_since"]
+    assert changes[0]["log_level"] == "error"

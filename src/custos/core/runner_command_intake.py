@@ -130,6 +130,11 @@ class CommandDeliveryPolicy:
             raise ValueError("delivered_count must be a positive integer")
         return self.backoff_seconds[min(delivered_count - 1, len(self.backoff_seconds) - 1)]
 
+    def waits_before_last(self, attempt: int) -> float:
+        """Seconds of back-off between a failed ``attempt`` and the last one."""
+
+        return sum(self.backoff_for(number) for number in range(attempt, self.max_deliver))
+
 
 @dataclass(frozen=True, slots=True)
 class CommandVerificationReceipt:
@@ -477,17 +482,17 @@ class CommandIntakeCoordinator:
                 disposition=InboundCommandDisposition.NONE,
                 verified=verified,
             )
-        if record.decision is CommandIdentityDecision.IDEMPOTENT:
-            if record.replay_disposition is InboundCommandDisposition.NONE:
-                return CommandIntakeResult(
-                    status=CommandIntakeStatus.IDEMPOTENT_PENDING,
-                    disposition=InboundCommandDisposition.NONE,
-                    verified=verified,
-                )
+        if record.replay_disposition is not InboundCommandDisposition.NONE:
             await _apply_inbound_disposition(delivery, record.replay_disposition)
             return CommandIntakeResult(
                 status=CommandIntakeStatus.IDEMPOTENT_TERMINAL_REPLAY,
                 disposition=record.replay_disposition,
+                verified=verified,
+            )
+        if record.decision is CommandIdentityDecision.IDEMPOTENT:
+            return CommandIntakeResult(
+                status=CommandIntakeStatus.IDEMPOTENT_PENDING,
+                disposition=InboundCommandDisposition.NONE,
                 verified=verified,
             )
 
@@ -499,9 +504,9 @@ class CommandIntakeCoordinator:
                 reason_code="same_generation_different_exact_bytes",
                 pending_outcome=CommandTerminalOutcome.CONFLICT,
             )
-        # An older generation than the desired one. Its stopped outcome is about a
-        # generation already replaced; only a redelivered acknowledged command
-        # could still be running, and JetStream does not redeliver those.
+        # An older generation than the desired one, and one this runner never had before:
+        # what it had was settled above. So its stopped outcome is about a generation
+        # that never ran here.
         return await self._commit_verified_terminal(
             delivery,
             verified=verified,
@@ -781,15 +786,15 @@ def _require_bound_record(
         or record.command_fingerprint != verified.command_fingerprint
     ):
         raise RuntimeError("desired command record differs from verified identity")
-    if record.decision is not CommandIdentityDecision.IDEMPOTENT:
+    if record.decision is CommandIdentityDecision.NEWER:
         if record.replay_disposition is not InboundCommandDisposition.NONE:
-            raise RuntimeError("only an idempotent record may carry a replay disposition")
+            raise RuntimeError("a new command may not carry a replay disposition")
     elif record.replay_disposition not in {
         InboundCommandDisposition.NONE,
         InboundCommandDisposition.ACK,
         InboundCommandDisposition.TERM,
     }:
-        raise RuntimeError("idempotent replay disposition is invalid")
+        raise RuntimeError("replay disposition is invalid")
 
 
 def _require_durable_outcome(

@@ -109,10 +109,7 @@ _REGISTERED: dict[VenueKey, VenueCapabilities] = {
     # than the position closed it to flat, a reduce-only close was accepted with both
     # stops resting, and every client id read back unchanged.
     #
-    # Custos's testnet mode sends orders to testnet.binancefuture.com, not to the demo
-    # host the evidence came from. The two accept the same API key and report the same
-    # account state; a full probe run against the testnet host did not complete because
-    # the connection kept dropping, so this row rests on the demo measurement.
+    # The demo venue is where Custos's testnet mode trades, over REST like the probe.
     #
     # Live is not registered: nothing has been measured on the production venue, and
     # there a replacement is refused and the stop stays where it was first placed.

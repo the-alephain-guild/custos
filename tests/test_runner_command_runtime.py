@@ -25,6 +25,7 @@ from custos.core.runner_command_runtime import (
 )
 from custos.core.runtime_authority import RuntimeStopEvidencePending
 from tests.fixtures.toolkit_identity import release_bom, running
+from tests.live_admission_fixture import Admitting
 
 
 class _RuntimeSpec:
@@ -598,6 +599,9 @@ class _LifecycleStore:
         self.events: list[str] = []
         self.terminal: list[str] = []
 
+    async def load_released_generation(self, _instance):
+        return None
+
     async def load_engine_lifecycle_state(self, verified):
         self.events.append("load_state")
         return self.state
@@ -647,7 +651,7 @@ class _LiveEngine:
         return self.terminal_events.pop(0)
 
 
-def _live_supervisor(store, engine, error: BaseException):
+def _live_supervisor(store, engine, error: BaseException, live_admission=None):
     from custos.artifacts.runtime import ArtifactRuntimeCapabilityV1
     from custos.core.engine_lifecycle import EngineLifecycleConfig, EngineLifecycleSupervisor
 
@@ -662,13 +666,13 @@ def _live_supervisor(store, engine, error: BaseException):
         state_store=store,
         artifact_capability=ArtifactRuntimeCapabilityV1.production_ready(),
         config=EngineLifecycleConfig(
-            live_execution_enabled=True,
             restart_budget=2,
             restart_backoff_initial_secs=0.001,
             restart_backoff_max_secs=0.01,
         ),
         sleep=no_sleep,
         venue_credential_restrictions=check,
+        live_admission=live_admission or Admitting(),
     )
 
 

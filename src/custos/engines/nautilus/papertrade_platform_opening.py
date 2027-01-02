@@ -315,7 +315,7 @@ def _require_papertrade_strategy(artifact: ActivatedEngineArtifactV1, spec: dict
     return strategy
 
 
-def _registered_native_strategy_id(strategy: object) -> str:
+def registered_native_strategy_id(strategy: object) -> str:
     from nautilus_trader.trading import Strategy
 
     return str(Strategy.strategy_id.__get__(strategy, Strategy))
@@ -645,7 +645,7 @@ class PapertradeClosedOpening:
         expected_strategy = self._lease.papertrade_native_strategy_id
         if (
             expected_strategy is not None
-            and _registered_native_strategy_id(self._strategy) != expected_strategy
+            and registered_native_strategy_id(self._strategy) != expected_strategy
         ):
             raise PlatformFenceError("platform_storage_binding_differs")
         self._handle = self._node.handle()
@@ -711,7 +711,7 @@ class PapertradeClosedOpening:
             raise RuntimeAuthorityError("Papertrade strategy mount requires its current held node")
         self._lease.assert_current()
         self._node.add_strategy(strategy)
-        self._lease.bind_papertrade_native_strategy(_registered_native_strategy_id(strategy))
+        self._lease.bind_papertrade_native_strategy(registered_native_strategy_id(strategy))
         self._strategy = strategy
 
     def _read_account(self) -> NativeAccountObservation:

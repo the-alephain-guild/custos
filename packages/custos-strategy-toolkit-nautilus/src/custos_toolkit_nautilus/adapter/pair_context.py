@@ -9,13 +9,15 @@ from decimal import Decimal
 from typing import TYPE_CHECKING
 
 from custos_toolkit.position import PositionTracker
-from nautilus_trader.model import BarType, InstrumentId
+from nautilus_trader.model import BarType, ClientOrderId, InstrumentId
 
 from custos_toolkit_nautilus.adapter.orders import OrderTracker
 from custos_toolkit_nautilus.adapter.protective_slots import ProtectiveSlots
 from custos_toolkit_nautilus.adapter.tick_monitor import TickMonitorManager
 
 if TYPE_CHECKING:
+    from custos_toolkit_nautilus.adapter.coordinators.signal_execution import EntryAfterClose
+    from custos_toolkit_nautilus.adapter.coordinators.spot_release import SpotRelease
     from custos_toolkit_nautilus.adapter.execution import ExecutionManager
     from custos_toolkit_nautilus.adapter.filter_manager import FilterManager
     from custos_toolkit_nautilus.adapter.orders import (
@@ -23,6 +25,45 @@ if TYPE_CHECKING:
         StopLossSubmitter,
         TakeProfitSubmitter,
     )
+
+
+@dataclass
+class TakeProfitState:
+    """What is known about the take-profit of one position."""
+
+    # The position it is about: a netting position opened again keeps its id, not this.
+    opened_ns: int | None = None
+    price: Decimal | None = None
+    refusals: int = 0
+    next_try_ns: int = 0
+    missing: bool = False
+
+
+@dataclass
+class Unprotected:
+    """Since when and why a position has less of a stop at the venue than it needs."""
+
+    since_ns: int
+    reason: str
+    code: str | None = None
+    attempts: int = 0
+    next_try_ns: int = 0
+    # From when the time after which the position is closed counts: since it is without, or
+    # since the runner's order gate last let nothing through.
+    counted_from_ns: int = 0
+    # The closes sent for that, with nothing gone since the first, and for how much.
+    closes: int = 0
+    close_quantity: Decimal | None = None
+    next_close_ns: int = 0
+
+
+@dataclass(frozen=True)
+class LastStop:
+    """The price of the stop that was sent or taken up last, for the position it guards."""
+
+    opened_ns: int
+    price: Decimal
+    at_loss_bound: bool = False
 
 
 @dataclass
@@ -90,19 +131,43 @@ class PairContext:
     # State flags
     warmed_up: bool = False
     break_even_applied: bool = False
-    sl_tp_submitted_for_reversal: bool = False
-    # Set by SignalExecutionCoordinator.execute_entry_for_pair when the entry is a
-    # reversal; consumed by on_order_filled so sl_tp_submitted_for_reversal is
-    # only raised for reversal entries (normal closes must cancel SL/TP).
-    pending_entry_is_reversal: bool = False
+    # The price reached the break-even trigger while the runner would have refused the new
+    # stop: the move is still owed, also if the price has come back below the trigger.
+    break_even_due: bool = False
+    # An entry on the other side that waits for the open position to be closed.
+    entry_after_close: "EntryAfterClose | None" = None
+    # Own stops being taken down so that a cash account can sell the coins they hold.
+    spot_release: "SpotRelease | None" = None
 
     # Entry signal id of the current position (set on entry), used to link subsequent
     # SL/TP orders back to that signal -- both as an order tag and in
     # strategy._order_signal_map. See adapter/signal_correlation.py.
     active_signal_id: str | None = None
 
+    # Entry orders found resting at the start that this strategy cannot follow: the tracker
+    # holds one. No entry goes out while one of them can still fill.
+    unowned_entry_order_ids: set[ClientOrderId] = field(default_factory=set)
+    # Orders this strategy does not follow whose fill added to its position, until the
+    # runner has taken them for its alert.
+    unfollowed_fills: list[tuple[ClientOrderId, InstrumentId]] = field(default_factory=list)
+
     # Stale-order sweep rate guard: client_order_id -> last cancel attempt (ns)
     stale_cancel_attempts: dict[object, int] = field(default_factory=dict)
+
+    # When it was last said that this instrument has more than one position.
+    several_positions_said_ns: int | None = None
+
+    # Set while a stop is missing (``coordinators.unprotected``).
+    unprotected: Unprotected | None = None
+    # When a stop was last sent.
+    stop_sent_ns: int = 0
+    # A tick exit has taken the stops down and closes on a coming tick: until then none is
+    # placed again.
+    exit_expected_until_ns: int = 0
+    # What a lost stop of the position held now is placed again at (exchange mode).
+    last_stop: LastStop | None = None
+    # What is known about the take-profit of the position held now (exchange mode).
+    take_profit: TakeProfitState = field(default_factory=TakeProfitState)
 
     # native_trailing protection rebuild cooldown (ns).
     # Guards the per-bar self-heal against a reject->rebuild->reject flood when the
@@ -119,11 +184,17 @@ class PairContext:
         self.indicators.clear()
         self.warmed_up = False
         self.break_even_applied = False
-        self.sl_tp_submitted_for_reversal = False
-        self.pending_entry_is_reversal = False
+        self.break_even_due = False
+        self.entry_after_close = None
+        self.spot_release = None
         self.active_signal_id = None
         self.allocated_capital = Decimal("0")
         self.stale_cancel_attempts.clear()
+        self.unprotected = None
+        self.stop_sent_ns = 0
+        self.exit_expected_until_ns = 0
+        self.last_stop = None
+        self.take_profit = TakeProfitState()
         self.native_trailing_rebuild_deadline_ns = 0
         self.exchange_sl_rebuild_deadline_ns = 0
         if self.tick_monitor:

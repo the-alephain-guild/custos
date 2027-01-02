@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 import pytest
@@ -82,8 +83,9 @@ def _credential() -> dict:
 class _StrategyDouble:
     """The least a strategy can be and still be deployable.
 
-    2.0 delivers execution events only to these two callbacks, so the host installs
-    its event forwarding on them and refuses a strategy without them. A bare object
+    2.0 delivers execution events only to the two event callbacks, so the host installs
+    its event forwarding on them and refuses a strategy without them. On Binance
+    perpetuals its leverage check goes around the start and the stop. A bare object
     is therefore no longer a usable stand-in -- which is the point, and is asserted
     directly by ``test_a_strategy_without_the_event_callbacks_is_refused``.
     """
@@ -94,6 +96,12 @@ class _StrategyDouble:
         # The host refuses a strategy that does not declare what it trades; a
         # double stands in for one trading exactly what its deployment authorizes.
         declare_trading_scope_of(self, spec if spec is not None else _spec())
+
+    def on_start(self) -> None:
+        """Every NautilusTrader strategy has one."""
+
+    def on_stop(self) -> None:
+        """Every NautilusTrader strategy has one."""
 
     def on_order_event(self, event) -> None:
         self.order_events.append(event)
@@ -1213,6 +1221,42 @@ async def test_the_node_holder_carries_its_generation_while_a_platform_lease_is_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("trading_mode", ["testnet", "sandbox"])
+async def test_the_strategys_engine_name_is_kept_before_it_can_trade(
+    monkeypatch, trading_mode: str
+) -> None:
+    """A first fill missed while the runner is down is booked under a position of that name."""
+    monkeypatch.setattr(nautilus_host, "LiveNode", FakeLiveNodeType)
+    kept: list[tuple[object, str, bool]] = []
+    strategies: list[object] = []
+
+    def name(strategy: object) -> str:
+        strategies.append(strategy)
+        return "TripleFilter-000"
+
+    def remember(instance: UUID, strategy_id: str) -> None:
+        kept.append((instance, strategy_id, label in host._active_nodes))
+
+    monkeypatch.setattr(nautilus_host, "registered_native_strategy_id", name)
+    host = NtTradingNodeHost()
+    host._state_store = SimpleNamespace(
+        remember_engine_strategy_sync=remember,
+        risk_state_was_kept_sync=lambda _instance: False,
+        load_released_generation=AsyncMock(return_value=None),
+    )
+    label = _deployment_instance_id("engine-name")
+    await host.deploy(_spec("engine-name", trading_mode=trading_mode), _credential(), _Artifact())
+    try:
+        if trading_mode == "sandbox":
+            assert kept == []
+        else:
+            assert kept == [(UUID(label), "TripleFilter-000", False)]
+            assert strategies == list(host._active_nodes[label].strategies)
+    finally:
+        await host.stop(label)
+
+
+@pytest.mark.asyncio
 async def test_an_occupied_refusal_from_the_host_is_final_and_spends_no_restart(
     monkeypatch,
 ) -> None:
@@ -1437,7 +1481,6 @@ async def test_deploy_sodex_sandbox_simulates_execution_against_the_venues_own_f
 
 @pytest.mark.asyncio
 async def test_deploy_sodex_testnet_uses_the_adapters_own_execution_client(monkeypatch) -> None:
-    from unittest.mock import AsyncMock
 
     from nautilus_trader.adapters.sodex import SodexExecutionClientFactory
 

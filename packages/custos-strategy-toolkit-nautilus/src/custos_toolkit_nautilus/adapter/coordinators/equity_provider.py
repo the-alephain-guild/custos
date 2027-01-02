@@ -50,7 +50,19 @@ class EquityProvider:
         pos_config = self._strategy.config.position
         if pos_config.capital_mode == "fixed_capital":
             return Decimal(str(pos_config.initial_capital))
-        return self.get_actual_balance()
+        return self.entry_balance()
+
+    def entry_balance(self) -> Decimal:
+        """Only a positive, observed quote balance can fund a new entry."""
+        try:
+            value = self._free_balance()
+        except Exception as error:
+            # A failed read must not interrupt existing positions' exit and stop work.
+            self._strategy.log.warning(f"[RISK] Free balance unavailable ({type(error).__name__})")
+            return Decimal(0)
+        if value is None or value <= 0:
+            return Decimal(0)
+        return value
 
     def _primary_instrument_id(self) -> InstrumentId | None:
         """The first configured pair's InstrumentId (lookups only need venue + quote currency).
@@ -65,11 +77,16 @@ class EquityProvider:
         return s._derive_instrument_id_for_pair(pairs[0]) if pairs else None
 
     def get_actual_balance(self) -> Decimal:
-        """Read the available balance in the first pair's quote currency."""
+        """Keep the historical estimate for diagnostics, never as entry funds."""
+        balance = self._free_balance()
+        return self.fallback_capital() if balance is None else balance
+
+    def _free_balance(self) -> Decimal | None:
+        """Keep an absent observation distinct from configured capital."""
         s = self._strategy
         instrument_id = self._primary_instrument_id()
         if instrument_id is None:
-            return self.fallback_capital()
+            return None
 
         account = s.portfolio.account(instrument_id.venue)
         balances = account.balances() if account else None
@@ -78,16 +95,20 @@ class EquityProvider:
             instrument = s.cache.instrument(instrument_id)
             if instrument is None:
                 s.log.warning(f"Instrument not found: {instrument_id}")
-                return self.fallback_capital()
+                return None
 
             quote_currency = instrument.quote_currency
 
             if quote_currency in balances:
-                return Decimal(str(balances[quote_currency].free.as_decimal()))
+                value = Decimal(str(balances[quote_currency].free.as_decimal()))
+                if not value.is_finite():
+                    s.log.warning("[RISK] Non-finite free quote balance")
+                    return None
+                return value
 
             s.log.warning(f"Quote currency {quote_currency} not found in balances")
 
-        return self.fallback_capital()
+        return None
 
     def fallback_capital(self) -> Decimal:
         """The configured initial_capital as a fallback."""

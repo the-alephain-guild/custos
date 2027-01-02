@@ -123,3 +123,90 @@ def test_risk_equity_balance_exception_falls_back_to_fallback_capital():
     s.portfolio.account.side_effect = RuntimeError("balance boom")
     assert EquityProvider(s).get_risk_equity() == Decimal("5000")
     s.log.warning.assert_called()
+
+
+@pytest.mark.parametrize("mode", ["compound", "fixed_capital"])
+@pytest.mark.parametrize(
+    "balance", ["absent", "empty", "other", "error", "NaN", "Infinity", "-1", "0"]
+)
+def test_no_new_entry_on_unavailable_quote_funds_even_with_priced_equity(mode, balance):
+    from custos_toolkit.signals.types import SignalDirection
+    from custos_toolkit_nautilus.adapter.trading_strategy import NautilusTradingStrategy
+
+    s = _strategy(
+        capital_mode=mode,
+        initial_capital=10000,
+        balances={QUOTE: _money("1000")},
+        equity_dict={QUOTE: SimpleNamespace(as_decimal=lambda: Decimal("1000"))},
+    )
+    provider = s._equity_provider = EquityProvider(s)
+    s._filter_coordinator = SimpleNamespace(
+        check_global=lambda *_: True, check_pair=lambda *_: True
+    )
+    s._risk_control_coordinator = SimpleNamespace(
+        check_risk_limits=lambda _: provider.get_risk_equity() > 0
+    )
+
+    def allowed():
+        return NautilusTradingStrategy._entry_gates_pass(
+            s,
+            SimpleNamespace(pair="BTC-USDT"),
+            SimpleNamespace(ts_event=1),
+            SignalDirection.ENTER_LONG,
+        )
+
+    assert allowed()
+    account = s.portfolio.account.return_value
+    if balance == "absent":
+        s.portfolio.account.return_value = None
+    elif balance == "empty":
+        account.balances.return_value = {}
+    elif balance == "other":
+        account.balances.return_value = {object(): _money("3000")}
+    elif balance == "error":
+        account.balances.side_effect = RuntimeError("unavailable")
+    else:
+        account.balances.return_value = {QUOTE: _money(balance)}
+    assert not allowed()
+    if mode == "compound":
+        assert provider.get_effective_capital() == 0
+    else:
+        assert provider.get_effective_capital() == Decimal("10000")
+
+    s.portfolio.account.return_value = account
+    account.balances.side_effect = None
+    account.balances.return_value = {QUOTE: _money("123.45")}
+    assert allowed()
+    if mode == "compound":
+        assert provider.get_effective_capital() == Decimal("123.45")
+
+
+def test_bad_free_balance_and_missing_mark_after_a_good_bar_do_not_break_risk_checks():
+    s = _strategy(
+        initial_capital=10000,
+        balances={QUOTE: _money("1000")},
+        equity_dict={QUOTE: SimpleNamespace(as_decimal=lambda: Decimal("900"))},
+    )
+    provider = EquityProvider(s)
+    assert provider.get_risk_equity() == Decimal("900")
+    s.portfolio.account.return_value.balances.return_value = {QUOTE: _money("NaN")}
+    s.portfolio.missing_price_instruments.return_value = ["BTC-USDT"]
+    assert provider.get_risk_equity() <= Decimal("900")
+    assert not provider.is_risk_equity_reliable()
+    assert provider.entry_balance() == 0
+
+
+@pytest.mark.parametrize("size_type", ["fixed", "fixed_risk", "percentage"])
+def test_losing_the_free_balance_before_sizing_never_sizes_from_config(size_type):
+    from custos_toolkit_nautilus.adapter.coordinators import SizingCoordinator
+
+    s = _strategy(initial_capital=10000, balances={QUOTE: _money("1000")})
+    provider = EquityProvider(s)
+    s._get_effective_capital = provider.get_effective_capital
+    s.config.position.size_type = size_type
+    s._order_calculator = SimpleNamespace(calculate_stop_loss=lambda *_: Decimal("99"))
+    ctx = SimpleNamespace(instrument_id="BTC-USDT", indicators={})
+    signal = SimpleNamespace(price=100, direction="long")
+    assert provider.entry_balance() == Decimal("1000")
+    s.portfolio.account.return_value.balances.return_value = {}
+    assert SizingCoordinator(s).default_position_size(ctx, signal) == 0

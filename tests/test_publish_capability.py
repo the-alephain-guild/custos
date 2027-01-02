@@ -108,7 +108,9 @@ class Publication:
                 ).hexdigest(),
                 "valid_from": "2026-10-03T00:00:00Z",
                 "key_authority_digest": "c" * 64,
-                "proof_digest": "d" * 64,
+                "proof_digest": hashlib.sha256(
+                    base64.b64decode(body["proof_signature_base64"], validate=True)
+                ).hexdigest(),
                 "binding_status": "validated",
                 "binding_evidence_digest": capability_binding_evidence_digest(
                     TENANT_ID, RUNNER_ID, bindings
@@ -131,7 +133,7 @@ def publication(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Publication:
         tenant_id=TENANT_ID,
         runner_id=RUNNER_ID,
         backend_url="https://crucible.invalid",
-        machine_vault_path=str(tmp_path / "vault"),
+        machine_vault_path=str(tmp_path / "vault" / "runner-machine.enc"),
     )
     credential = SimpleNamespace(
         private_key_bytes=PRIVATE_KEY_BYTES,
@@ -236,3 +238,96 @@ def test_malformed_configured_digest_fails_publication(
     assert publication.posted == []
     assert not publication.receipt_path.exists()
     assert "runtime_image_digest_invalid" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("bad", ["not-a-time", "2027-01-01T00:00:00", "2027-02-30T00:00:00Z"])
+def test_unusable_key_start_never_replaces_a_working_capability(publication, monkeypatch, bad):
+    from custos.core.runner_fact import RunnerFactContractError
+
+    monkeypatch.setenv(RUNTIME_IMAGE_DIGEST_ENV, IMAGE_DIGEST)
+    assert publication.run(publication.template()) == 0
+    original = publication.receipt_path.read_bytes()
+    doc = json.loads(original)
+    with pytest.raises(RunnerFactContractError):
+        RunnerCapabilityReceipt.from_document({**doc, "valid_from": bad})
+    del doc["valid_from"]
+    assert RunnerCapabilityReceipt.from_document(doc).valid_from is None
+    client = publication.client("", None)
+    post = client.post
+
+    def malformed(*args, **kwargs):
+        return {**post(*args, **kwargs), "valid_from": bad}
+
+    client.post = malformed
+    monkeypatch.setattr(publish_capability, "MachineCredentialHttpClient", lambda *args: client)
+    assert publication.run(publication.template()) == 1
+    assert publication.receipt_path.read_bytes() == original
+
+
+def test_pending_live_scope_retries_without_replacing_recovery_identity(
+    publication: Publication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from custos.core.runner_fact import RunnerFactError, RunnerFactIdentity
+
+    monkeypatch.setenv(RUNTIME_IMAGE_DIGEST_ENV, IMAGE_DIGEST)
+    assert publication.run(publication.template()) == 0
+    path = publication.receipt_path
+    original = path.read_bytes()
+    manifest = publication.template()
+    for name, rows in manifest.items():
+        if name.endswith("_scope_bindings"):
+            for row in rows:
+                row["trading_mode"] = "live"
+    client = publication.client("", None)
+    post = client.post
+
+    def stage(url, body, *, correlation_id):
+        result = post(url, body, correlation_id=correlation_id)
+        return {**result, "binding_status": "pending_projection", "binding_evidence_digest": None}
+
+    monkeypatch.setattr(publish_capability, "MachineCredentialHttpClient", lambda *args: client)
+    client.post = stage
+    assert publication.run(manifest) == 0
+    pending = publish_capability.pending_path(path)
+    assert pending.exists() and path.read_bytes() == original
+
+    def confirm():
+        return publish_capability.confirm_pending_live(
+            path,
+            TENANT_ID,
+            UUID(RUNNER_ID),
+            client,
+            RunnerFactIdentity.from_private_bytes(PRIVATE_KEY_BYTES, _key_id()),
+        )
+
+    requests = []
+
+    def answer(url, body, *, correlation_id):
+        assert url == "/api/v1/runner/capability-confirmations"
+        requests.append((correlation_id, body))
+        result = post(url, body, correlation_id=correlation_id)
+        if len(requests) == 1:
+            raise TimeoutError("lost response")
+        if len(requests) == 2:
+            return {**result, "binding_evidence_digest": "0" * 64}
+        return result
+
+    client.post = answer
+    assert publication.run(manifest) == 1
+    saved = pending.read_bytes()
+    pending.write_text(json.dumps({**json.loads(saved), "tenant_id": "neighbour"}))
+    with pytest.raises(RunnerFactError, match="does not match"):
+        confirm()
+    assert not requests and original == path.read_bytes()
+    pending.write_bytes(saved)
+    with pytest.raises(TimeoutError):
+        confirm()
+    with pytest.raises(RunnerFactError, match="confirmation mismatch"):
+        confirm()
+    assert pending.exists() and path.read_bytes() == original
+    result = confirm()
+    assert result == RunnerCapabilityReceipt.load(path)
+    assert result.capability_version == 2 and not pending.exists()
+    assert result.valid_from == "2026-10-03T00:00:00Z"
+    assert len({request_id for request_id, _ in requests}) == 3
+    assert requests[0][1] == requests[1][1] == requests[2][1]

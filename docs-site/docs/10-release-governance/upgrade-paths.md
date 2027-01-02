@@ -35,6 +35,15 @@ A live instance refused on an upgraded runner does not start. Nothing on the run
 
 Every change of engine version in the runner image has the same cost: all live strategies have to be republished against the new engine before the upgrade.
 
+## Binance deployments that name no account
+
+Every signed testnet and live deployment on Binance, spot and perpetual, must name its account in `nautilus_config.venue.binance_uid` ([Binance connector](/engines/binance#name-the-account)). Releases up to 0.8.0 do not check this. A later runner refuses a deployment without the UID when it starts it again after the upgrade. The refusal is final and is not retried, and going back to the earlier runner does not start that deployment again. A position it still has stays at Binance with nothing watching it. Before you upgrade, for each deployment without the UID:
+
+1. Stop it. With `shutdown_position_policy: flatten` the stop closes its positions; with `preserve`, the default, close them yourself.
+2. At Binance, confirm that the account has no position and no open order left, stops included.
+3. Upgrade the runner.
+4. Issue the deployment again with the UID.
+
 ## Signed and offline input
 
 Signed deployments continue to come from ARX. The local `deployment validate/publish` commands handle a distinct `OfflineDeploymentSpec`, only for sandbox/testnet. They do not validate or publish canonical signed deployment commands.

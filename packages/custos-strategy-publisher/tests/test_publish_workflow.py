@@ -84,3 +84,13 @@ def test_every_action_is_pinned_to_a_commit() -> None:
             uses = step.get("uses")
             if uses:
                 assert len(uses.split("@")[1]) == 40, uses
+
+
+def test_build_checks_out_the_registration_history_without_persisting_credentials() -> None:
+    checkout = next(
+        step
+        for step in _jobs()["candidate"]["steps"]
+        if step.get("with", {}).get("path") == "publisher"
+    )
+    assert checkout["with"]["fetch-depth"] == "0"
+    assert checkout["with"]["persist-credentials"] == "false"

@@ -3,16 +3,30 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 from uuid import UUID
 
 from nats.js.api import AckPolicy, DeliverPolicy, ReplayPolicy
 
+from custos.core.log import get_logger
 from custos.core.nats_transport import (
     RUNNER_OPENING_RELEASE_SUBJECT_PREFIX,
     RunnerNatsConnectionProfile,
     RunnerNatsTransportError,
 )
+from custos.core.push_consumer import ConsumerLost, delivering_consumer
+
+log = get_logger("custos.runner-control")
+
+
+@dataclass(frozen=True, slots=True)
+class ControlBacklog:
+    """What the agreed consumer had left for this runner when the broker was asked."""
+
+    # Those that wait, and the one that is under way.
+    messages: int
+    consumer_made_at: datetime
 
 
 @dataclass
@@ -26,6 +40,9 @@ class CrucibleNatsClient:
     _nc: Any = field(default=None, init=False, repr=False)
     _js: Any = field(default=None, init=False, repr=False)
     _jsm: Any = field(default=None, init=False, repr=False)
+    _consumer_made_at: datetime | None = field(default=None, init=False, repr=False)
+    consumer_replaced_at: datetime | None = field(default=None, init=False)
+    startup_backlog: ControlBacklog | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
         self.machine_credential.assert_active()
@@ -77,12 +94,67 @@ class CrucibleNatsClient:
         info = await self._jsm.consumer_info(stream, durable)
         config = info.config
         _assert_existing_consumer(config, expected)
+        self._notice_another_consumer(info.created)
+        # A reconnect cannot replace the backlog observed at process startup.
+        if self.startup_backlog is None:
+            counts = (info.num_pending, info.num_ack_pending)
+            if any(type(count) is not int or count < 0 for count in counts):
+                raise RunnerNatsTransportError("missing initial control backlog")
+            self.startup_backlog = ControlBacklog(sum(counts), info.created)
         return await self._js.subscribe_bind(
             stream=stream,
             config=config,
             consumer=durable,
             manual_ack=True,
         )
+
+    async def bind_control_again(self) -> Any:
+        """Another subscription, by the same checks as the first one."""
+        if self._nc is None or self._nc.is_closed:
+            await self.connect()
+        return await self.subscribe_control()
+
+    async def control_backlog(self) -> ControlBacklog:
+        """What the broker holds for this runner that was not dealt with. Raises
+        ``ConsumerLost`` where the agreed consumer does not deliver to it any more."""
+        expected = self.connection_profile.durable_config
+        info = await delivering_consumer(
+            self._jsm, str(expected["stream_name"]), str(expected["durable_name"])
+        )
+        try:
+            _assert_existing_consumer(info.config, expected)
+        except RunnerNatsTransportError as exc:
+            raise ConsumerLost(str(exc)) from exc
+        self._notice_another_consumer(info.created)
+        return ControlBacklog(
+            messages=(info.num_pending or 0) + (info.num_ack_pending or 0),
+            consumer_made_at=info.created,
+        )
+
+    def _notice_another_consumer(self, made_at: datetime) -> None:
+        """Say that this is not the consumer the runner had before, also where it was replaced
+        between two looks. Its stream may be another one too, which the runner may not ask. What
+        the old one held and the runner had not read is gone with it then, and only the control
+        plane can tell what that was."""
+        before, self._consumer_made_at = self._consumer_made_at, made_at
+        if before is None or before == made_at:
+            return
+        self.consumer_replaced_at = made_at
+        log.error(
+            "runner_control_consumer_replaced",
+            trading_mode=self.trading_mode,
+            previously_made_at=before.isoformat(),
+            made_at=made_at.isoformat(),
+            detail=(
+                "commands published before made_at that are without an outcome may be "
+                "lost, a stop among them; the control plane has to compare what it published "
+                "with the outcomes and publish the missing commands again"
+            ),
+        )
+
+    @property
+    def trading_mode(self) -> str:
+        return self.connection_profile.trading_mode
 
     def assert_command_binding(self, subject: str, command: Any) -> None:
         """Bind the broker subject and verified payload to this exact-mode session."""

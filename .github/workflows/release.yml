@@ -80,12 +80,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            version="${GITHUB_REF_NAME#v}"
-          else
-            version="$(awk -F ' *= *' '/^version = / {gsub(/"/, "", $2); print $2; exit}' pyproject.toml)"
-          fi
-          test -n "$version"
+          version="$(python3 scripts/check_release_version.py --ref "$GITHUB_REF" --image-tag "$IMAGE_TAG")"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Verify the complete production runtime contract
@@ -134,15 +129,20 @@ jobs:
           # A runner ships only while its toolkit is the authorized rc's source.
           python3 scripts/check-toolkit-release-pin.py --release
           make dist-release
+          python3 scripts/check_release_version.py --ref "$GITHUB_REF" --image-tag "$IMAGE_TAG" --dist dist
           for file in dist/*.whl dist/*.tar.gz; do
             sha256sum "$file"
           done | tee dist/SHA256SUMS
 
-      - name: Sign every wheel with Sigstore keyless
+      - name: Sign the runner and verify all release inputs
+        shell: bash
         run: |
-          uv sync --extra dev --extra lts --extra nautilus
-          uv run bash .github/workflows/scripts/sign-wheel.sh
-          uv run pytest tests/test_wheel_signature.py -v -m ci_only
+          set -euo pipefail
+          test -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}"
+          uv sync --frozen --extra dev --extra lts --extra nautilus
+          uv run --no-sync bash .github/workflows/scripts/sign-wheel.sh
+          uv run --no-sync pytest tests/test_wheel_signature.py -v -m ci_only
+          sha256sum --strict --check dist/SHA256SUMS
 
       - name: Upload exact signed Python artifacts
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
@@ -169,12 +169,11 @@ jobs:
 
       - name: Reject an existing discovery tag
         shell: bash
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          if docker buildx imagetools inspect "${IMAGE_NAME}:${IMAGE_TAG}" >/dev/null 2>&1; then
-            echo "release tag already exists and cannot be repointed" >&2
-            exit 1
-          fi
+          python3 scripts/runtime_candidate_observe.py unused-tag --image "$IMAGE_NAME" --tag "$IMAGE_TAG"
 
       - name: Build and push exact multi-platform image
         id: push
@@ -200,6 +199,7 @@ jobs:
           CUSTOS_TEST_IMAGE: ${{ env.IMAGE_NAME }}@${{ steps.push.outputs.digest }}
           # Built from release inputs: the toolkit identity tests must run, not skip.
           CUSTOS_EXPECT_TOOLKIT_IDENTITY: "1"
+          CUSTOS_EXPECTED_REVISION: ${{ github.sha }}
         run: |
           docker pull --platform linux/amd64 "${CUSTOS_TEST_IMAGE}"
           make install
@@ -208,14 +208,17 @@ jobs:
             /usr/local/share/custos/toolkit-identity.json > toolkit-identity-amd64.json
           docker image rm "${CUSTOS_TEST_IMAGE}"
           docker pull --platform linux/arm64 "${CUSTOS_TEST_IMAGE}"
+          test "$(docker image inspect "${CUSTOS_TEST_IMAGE}" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$GITHUB_SHA"
           test "$(docker run --rm --platform linux/arm64 --entrypoint /usr/bin/id "${CUSTOS_TEST_IMAGE}" -u)" = 1000
           docker run --rm --platform linux/arm64 --entrypoint cat "${CUSTOS_TEST_IMAGE}" \
             /usr/local/share/custos/toolkit-identity.json | cmp - toolkit-identity-amd64.json
           docker run --rm --platform linux/arm64 "${CUSTOS_TEST_IMAGE}" --help
-          for command in breaker credential deployment enroll health identity local nats nats-transport publish-capability release-policy start toolkit-identity vault; do
+          for command in breaker control credential deployment enroll health identity local nats nats-transport platform-storage publish-capability release-policy restart revocation-list start toolkit-identity vault; do
             docker run --rm --platform linux/arm64 "${CUSTOS_TEST_IMAGE}" "$command" --help
           done
           docker run --rm --platform linux/arm64 "${CUSTOS_TEST_IMAGE}" local prepare --help
+          docker run --rm --platform linux/arm64 "${CUSTOS_TEST_IMAGE}" platform-storage check --help
+          docker run --rm --platform linux/arm64 "${CUSTOS_TEST_IMAGE}" platform-storage publications --help
 
       - name: Install pinned Cosign
         uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
@@ -380,14 +383,17 @@ jobs:
             "$IMAGE_REF"
           for platform in linux/amd64 linux/arm64; do
             docker pull --platform "$platform" "$IMAGE_REF"
+            test "$(docker image inspect "$IMAGE_REF" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$GITHUB_SHA"
             test "$(docker run --rm --platform "$platform" --entrypoint /usr/bin/id "$IMAGE_REF" -u)" = 1000
             test "$(docker image inspect "$IMAGE_REF" --format '{{json .Config.Cmd}}')" = \
               '["start","--production-state-root","/home/custos/.arx"]'
             docker run --rm --platform "$platform" "$IMAGE_REF" --help
-            for command in breaker credential deployment enroll health identity local nats nats-transport publish-capability release-policy start toolkit-identity vault; do
+            for command in breaker control credential deployment enroll health identity local nats nats-transport platform-storage publish-capability release-policy restart revocation-list start toolkit-identity vault; do
               docker run --rm --platform "$platform" "$IMAGE_REF" "$command" --help
             done
             docker run --rm --platform "$platform" "$IMAGE_REF" local prepare --help
+            docker run --rm --platform "$platform" "$IMAGE_REF" platform-storage check --help
+            docker run --rm --platform "$platform" "$IMAGE_REF" platform-storage publications --help
             docker image rm "$IMAGE_REF"
           done
 

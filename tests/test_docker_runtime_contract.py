@@ -33,6 +33,8 @@ def _git_head() -> str | None:
 
 def _require_image() -> None:
     if shutil.which("docker") is None:
+        if EXPECTED_REVISION is not None:
+            pytest.fail("Docker is required to check the release image")
         pytest.skip("docker CLI not on PATH")
     inspect = subprocess.run(
         ["docker", "image", "inspect", IMAGE, "--format", _REVISION_FORMAT],
@@ -41,16 +43,22 @@ def _require_image() -> None:
         text=True,
     )
     if inspect.returncode != 0:
+        if EXPECTED_REVISION is not None:
+            pytest.fail(f"cannot inspect required image {IMAGE}")
         pytest.skip(f"image {IMAGE} not present; run `make docker-build` first")
 
     # An image built from another revision answers questions about that
     # revision, not this one. A stale local image passed the old hard-coded
     # command matrix for weeks after the CLI it described had been replaced --
-    # the image and the list were simply the same age. When a revision is
-    # supplied explicitly, the dedicated label test fails instead of skipping.
+    # the image and the list were simply the same age. A release must fail
+    # before running any probe against an unverified image.
     revision = inspect.stdout.strip()
+    if EXPECTED_REVISION is not None:
+        if not re.fullmatch(r"[0-9a-f]{40}", revision) or revision != EXPECTED_REVISION:
+            pytest.fail("image revision differs from the requested source")
+        return
     head = _git_head()
-    if EXPECTED_REVISION is None and revision and head and revision != head:
+    if revision and head and revision != head:
         pytest.skip(
             f"image {IMAGE} was built from {revision[:12]}, HEAD is {head[:12]}; "
             "rebuild with `make docker-build` before trusting this contract"
@@ -72,7 +80,7 @@ def _run_image(*args: str, entrypoint: str | None = None) -> subprocess.Complete
 
 
 def _command_matrix() -> list[tuple[str, ...]]:
-    """Every real subcommand, plus one nested command and the bare entrypoint.
+    """Every real subcommand, selected nested commands and the bare entrypoint.
 
     Derived from the parser rather than listed here. A hard-coded list drifted
     once already: it required the image to expose `nats bootstrap` and
@@ -83,7 +91,12 @@ def _command_matrix() -> list[tuple[str, ...]]:
     parser = _build_parser()
     actions = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
     names = sorted(actions[0].choices)
-    return [("--help",), ("vault", "put", "--help")] + [(name, "--help") for name in names]
+    return [
+        ("--help",),
+        ("vault", "put", "--help"),
+        ("platform-storage", "check", "--help"),
+        ("platform-storage", "publications", "--help"),
+    ] + [(name, "--help") for name in names]
 
 
 @pytest.mark.docker
@@ -155,7 +168,7 @@ def test_official_image_contains_v030_distribution() -> None:
         "official image must contain the custos-runner distribution; "
         f"stdout={proc.stdout!r}; stderr={proc.stderr!r}"
     )
-    assert proc.stdout.strip() == "0.8.0"
+    assert proc.stdout.strip() == "0.9.0"
 
 
 @pytest.mark.docker

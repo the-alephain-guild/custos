@@ -1,134 +1,194 @@
 name: Promote attested runtime candidate without changing OCI bytes
 
+# The only input selects a declaration that was reviewed on main. Every other value
+# comes from that file, from the two signed acceptances next to it, or from the registry.
 on:
   workflow_dispatch:
+    inputs:
+      candidate:
+        description: Image digest of the declared candidate, as 64 hexadecimal digits
+        required: true
+        type: string
 
 permissions:
   contents: read
-  packages: read
+  actions: read
+  pull-requests: read
   id-token: write
 
 concurrency:
-  group: runtime-candidate-promotion-sha256-2e9081c14df31cac15112ba0a38100da94cb271a6bbaf7f9ad3c1096548c6753
+  group: runtime-candidate-promotion-${{ inputs.candidate }}
   cancel-in-progress: false
 
 jobs:
   promote-unchanged-candidate:
     if: github.repository == 'the-alephain-guild/custos' && github.ref == 'refs/heads/main'
+    # A hosted machine on purpose: the contract accepts a promotion from no other kind.
     runs-on: ubuntu-24.04
     environment: v1-team-runtime-promotion
     env:
-      CANDIDATE_REPOSITORY: ghcr.io/the-alephain-guild/custos
-      CANDIDATE_DIGEST: sha256:2e9081c14df31cac15112ba0a38100da94cb271a6bbaf7f9ad3c1096548c6753
-      PUBLICATION_RECEIPT: docs/authority/external/custos/runtime-image-publication-receipt-v1.json
-      PUBLICATION_RECEIPT_SHA256: b7fca7c14deba4ad3b0566684a2bdad02fb2374102190dfb0e2fe4095ce51194
-      CRUCIBLE_ACCEPTANCE: docs/authority/external/crucible-rust/runtime-candidate-deployed-round-trip-acceptance-v1.json
-      CRUCIBLE_ACCEPTANCE_BUNDLE: docs/authority/external/crucible-rust/runtime-candidate-deployed-round-trip-acceptance-v1.sigstore.json
-      STRATEGY_OWNER_ACCEPTANCE: docs/authority/external/philosophers-stone/runtime-candidate-acceptance-v1.json
-      STRATEGY_OWNER_ACCEPTANCE_BUNDLE: docs/authority/external/philosophers-stone/runtime-candidate-acceptance-v1.sigstore.json
+      ISSUER: https://token.actions.githubusercontent.com
+      PROMOTION_IDENTITY: https://github.com/the-alephain-guild/custos/.github/workflows/promote-runtime-candidate.yml@refs/heads/main
     steps:
       - name: Check out the authority commit
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          fetch-depth: 0
           persist-credentials: false
 
+      - name: Install pinned uv
+        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          version: '0.11.16'
+          enable-cache: false
+
+      - name: Install the locked runner dependencies
+        run: uv sync --frozen --no-dev --python 3.12 --package custos-runner
+
       - name: Install pinned Cosign
-        uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
         with:
           cosign-release: v3.1.3
 
-      - name: Require exact committed owner receipts
+      - name: Read the reviewed candidate inputs
+        id: inputs
         shell: bash
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse --abbrev-ref HEAD)" = "main"
-          test "$(sha256sum "$PUBLICATION_RECEIPT" | awk '{print $1}')" = "$PUBLICATION_RECEIPT_SHA256"
-          test -s "$CRUCIBLE_ACCEPTANCE"
-          test -s "$CRUCIBLE_ACCEPTANCE_BUNDLE"
-          test -s "$STRATEGY_OWNER_ACCEPTANCE"
-          test -s "$STRATEGY_OWNER_ACCEPTANCE_BUNDLE"
+        env:
+          CANDIDATE: ${{ inputs.candidate }}
+        run: uv run --no-sync python -m scripts.runtime_candidate_inputs --candidate "$CANDIDATE"
 
-      - name: Verify owner receipt GitHub OIDC identities
+      - name: Fetch main and the release tag again
         shell: bash
+        env:
+          SOURCE_REF: ${{ steps.inputs.outputs.source_ref }}
         run: |
           set -euo pipefail
-          cosign verify-blob \
-            --bundle "$CRUCIBLE_ACCEPTANCE_BUNDLE" \
-            --certificate-identity "https://github.com/tesseract-trading-ltd/crucible-rust/.github/workflows/accept-custos-runtime-candidate.yml@refs/heads/main" \
-            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-            "$CRUCIBLE_ACCEPTANCE" \
-            > "$RUNNER_TEMP/crucible-acceptance-verification.txt"
-          cosign verify-blob \
-            --bundle "$STRATEGY_OWNER_ACCEPTANCE_BUNDLE" \
-            --certificate-identity "https://github.com/alchymia-labs/philosophers-stone/.github/workflows/custos-runtime-acceptance.yml@refs/heads/main" \
-            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-            "$STRATEGY_OWNER_ACCEPTANCE" \
-            > "$RUNNER_TEMP/strategy-owner-acceptance-verification.txt"
+          git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+          if [[ "$SOURCE_REF" == refs/tags/* ]]; then
+            git fetch --no-tags origin "$SOURCE_REF:$SOURCE_REF"
+          fi
 
-      - name: Reverify the exact candidate before promotion
+      - name: Verify both acceptances
         shell: bash
+        env:
+          RECEIPTS: ${{ steps.inputs.outputs.receipts }}
         run: |
           set -euo pipefail
+          verify() {
+            cosign verify-blob \
+              --bundle "$RECEIPTS/$1.sigstore.json" \
+              --certificate-identity "https://github.com/$2/$3@refs/heads/main" \
+              --certificate-oidc-issuer "$ISSUER" \
+              --certificate-github-workflow-repository "$2" \
+              --certificate-github-workflow-ref refs/heads/main \
+              --certificate-github-workflow-trigger workflow_dispatch \
+              "$RECEIPTS/$1.json"
+          }
+          verify crucible-acceptance tesseract-trading-ltd/crucible-rust \
+            .github/workflows/accept-custos-runtime-candidate.yml
+          verify custos-acceptance the-alephain-guild/custos \
+            .github/workflows/accept-runtime-candidate.yml
+
+      - name: Observe the exact candidate before the checks
+        shell: bash
+        env:
+          REFERENCE: ${{ steps.inputs.outputs.reference }}
+          SOURCE_REVISION: ${{ steps.inputs.outputs.source_revision }}
+          SOURCE_REF: ${{ steps.inputs.outputs.source_ref }}
+          BUILD_IDENTITY: ${{ steps.inputs.outputs.build_identity }}
+          BUILD_TRIGGER: ${{ steps.inputs.outputs.build_trigger }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools inspect --raw "$REFERENCE" > "$RUNNER_TEMP/index-before.json"
           cosign verify \
-            --certificate-identity "https://github.com/the-alephain-guild/custos/.github/workflows/release.yml@refs/heads/main" \
-            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-            "$CANDIDATE_REPOSITORY@$CANDIDATE_DIGEST" \
-            > "$RUNNER_TEMP/candidate-verification-before.json"
+            --certificate-identity "$BUILD_IDENTITY" \
+            --certificate-oidc-issuer "$ISSUER" \
+            --certificate-github-workflow-repository the-alephain-guild/custos \
+            --certificate-github-workflow-ref "$SOURCE_REF" \
+            --certificate-github-workflow-sha "$SOURCE_REVISION" \
+            --certificate-github-workflow-trigger "$BUILD_TRIGGER" \
+            --output json \
+            "$REFERENCE" > "$RUNNER_TEMP/signature-before.json"
 
-      - name: Reverify the exact candidate after the read-only gate
+      - name: Record who approved this run
         shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DECLARATION: ${{ steps.inputs.outputs.declaration }}
+        run: |
+          uv run --no-sync python -m scripts.runtime_acceptance_approval \
+            --environment v1-team-runtime-promotion \
+            --declaration "$DECLARATION" \
+            --output "$RUNNER_TEMP/approval.json"
+
+      - name: Observe the exact candidate again
+        shell: bash
+        env:
+          REFERENCE: ${{ steps.inputs.outputs.reference }}
+          SOURCE_REVISION: ${{ steps.inputs.outputs.source_revision }}
+          SOURCE_REF: ${{ steps.inputs.outputs.source_ref }}
+          BUILD_IDENTITY: ${{ steps.inputs.outputs.build_identity }}
+          BUILD_TRIGGER: ${{ steps.inputs.outputs.build_trigger }}
         run: |
           set -euo pipefail
+          docker buildx imagetools inspect --raw "$REFERENCE" > "$RUNNER_TEMP/index-after.json"
           cosign verify \
-            --certificate-identity "https://github.com/the-alephain-guild/custos/.github/workflows/release.yml@refs/heads/main" \
-            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-            "$CANDIDATE_REPOSITORY@$CANDIDATE_DIGEST" \
-            > "$RUNNER_TEMP/candidate-verification-after.json"
+            --certificate-identity "$BUILD_IDENTITY" \
+            --certificate-oidc-issuer "$ISSUER" \
+            --certificate-github-workflow-repository the-alephain-guild/custos \
+            --certificate-github-workflow-ref "$SOURCE_REF" \
+            --certificate-github-workflow-sha "$SOURCE_REVISION" \
+            --certificate-github-workflow-trigger "$BUILD_TRIGGER" \
+            --output json \
+            "$REFERENCE" > "$RUNNER_TEMP/signature-after.json"
 
-      - name: Emit the digest-bound promotion receipt
+      - name: Check everything and write the promotion
+        shell: bash
+        env:
+          CANDIDATE: ${{ inputs.candidate }}
+        run: |
+          uv run --no-sync python -m scripts.runtime_candidate_promote write \
+            --candidate "$CANDIDATE" \
+            --approval "$RUNNER_TEMP/approval.json" \
+            --index-before "$RUNNER_TEMP/index-before.json" \
+            --signature-before "$RUNNER_TEMP/signature-before.json" \
+            --index-after "$RUNNER_TEMP/index-after.json" \
+            --signature-after "$RUNNER_TEMP/signature-after.json" \
+            --output "$RUNNER_TEMP/runtime-candidate-promotion-v2.json"
+
+      # The runner's library reads entries of the first Rekor log version only, so the
+      # default choice of services is not used.
+      - name: Sign the promotion and verify it twice
         shell: bash
         run: |
           set -euo pipefail
-          output="$RUNNER_TEMP/custos-runtime-candidate-promotion-v1.json"
-          python3 scripts/runtime_candidate_promote.py \
-            --candidate-receipt "$PUBLICATION_RECEIPT" \
-            --crucible-acceptance "$CRUCIBLE_ACCEPTANCE" \
-            --strategy-owner-acceptance "$STRATEGY_OWNER_ACCEPTANCE" \
-            --expected-publication-receipt-sha256 "$PUBLICATION_RECEIPT_SHA256" \
-            --observed-manifest-digest-before "$CANDIDATE_DIGEST" \
-            --observed-manifest-digest-after "$CANDIDATE_DIGEST" \
-            --workflow-revision "${{ github.sha }}" \
-            --workflow-run-id "${{ github.run_id }}" \
-            --workflow-run-attempt "${{ github.run_attempt }}" \
-            --promoted-at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            --output "$output"
-          sha256sum "$output" > "$output.sha256"
-
-      - name: Sign and independently verify the promotion receipt
-        shell: bash
-        run: |
-          set -euo pipefail
-          receipt="$RUNNER_TEMP/custos-runtime-candidate-promotion-v1.json"
-          bundle="$RUNNER_TEMP/custos-runtime-candidate-promotion-v1.sigstore.json"
-          cosign sign-blob --yes --bundle "$bundle" "$receipt"
+          promotion="$RUNNER_TEMP/runtime-candidate-promotion-v2.json"
+          bundle="$RUNNER_TEMP/runtime-candidate-promotion-v2.sigstore.json"
+          cosign sign-blob --yes --use-signing-config=false --bundle "$bundle" "$promotion"
           cosign verify-blob \
             --bundle "$bundle" \
-            --certificate-identity "https://github.com/the-alephain-guild/custos/.github/workflows/promote-runtime-candidate.yml@refs/heads/main" \
-            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-            "$receipt"
+            --certificate-identity "$PROMOTION_IDENTITY" \
+            --certificate-oidc-issuer "$ISSUER" \
+            --certificate-github-workflow-repository "$GITHUB_REPOSITORY" \
+            --certificate-github-workflow-ref refs/heads/main \
+            --certificate-github-workflow-sha "$GITHUB_SHA" \
+            --certificate-github-workflow-trigger workflow_dispatch \
+            "$promotion"
+          uv run --no-sync python -m scripts.runtime_candidate_promote check \
+            --promotion "$promotion" --bundle "$bundle"
 
-      - name: Upload immutable promotion evidence
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - name: Upload the signed promotion and what it was decided on
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: runtime-candidate-promotion-${{ github.sha }}-${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/custos-runtime-candidate-promotion-v1.json
-            ${{ runner.temp }}/custos-runtime-candidate-promotion-v1.json.sha256
-            ${{ runner.temp }}/custos-runtime-candidate-promotion-v1.sigstore.json
-            ${{ runner.temp }}/candidate-verification-before.json
-            ${{ runner.temp }}/candidate-verification-after.json
-            ${{ runner.temp }}/crucible-acceptance-verification.txt
-            ${{ runner.temp }}/strategy-owner-acceptance-verification.txt
+            ${{ runner.temp }}/runtime-candidate-promotion-v2.json
+            ${{ runner.temp }}/runtime-candidate-promotion-v2.sigstore.json
+            ${{ runner.temp }}/approval.json
+            ${{ runner.temp }}/index-before.json
+            ${{ runner.temp }}/index-after.json
+            ${{ runner.temp }}/signature-before.json
+            ${{ runner.temp }}/signature-after.json
           if-no-files-found: error
           retention-days: 90
           overwrite: false

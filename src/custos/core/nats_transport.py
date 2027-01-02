@@ -33,6 +33,7 @@ from nacl.exceptions import BadSignatureError
 from nacl.signing import VerifyKey
 from nats import errors as nats_errors
 
+from custos.core.push_consumer import PING_SECS
 from custos.core.utc_time import render_utc
 
 RUNNER_NATS_TRANSPORT_SCHEMA_VERSION = 1
@@ -1123,6 +1124,7 @@ class RunnerNatsTransportConnectionProfile:
                 disconnected_cb=guarded_disconnected_cb,
                 allow_reconnect=allow_reconnect,
                 max_reconnect_attempts=max_reconnect_attempts,
+                ping_interval=PING_SECS,
             )
         except nats_errors.Error as exc:
             if _is_explicit_nats_authorization_rejection(exc):
@@ -1196,6 +1198,7 @@ class DevelopmentLocalNatsConnectionProfile:
             name=name,
             error_cb=error_cb,
             disconnected_cb=disconnected_cb,
+            ping_interval=PING_SECS,
             allow_reconnect=allow_reconnect,
             max_reconnect_attempts=max_reconnect_attempts,
         )

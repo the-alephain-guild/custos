@@ -12,12 +12,14 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 if TYPE_CHECKING:
+    from custos.core.runtime_admission import Admission, AdmissionInputs
     from custos.engines.nautilus.external_source_runner_runtime import SourceRunnerOptions
 
 from custos.core.machine_credential_vault import (
     MachineCredentialError,
     MachineCredentialVault,
 )
+from custos.core.machine_rotation import identity_lock, journal_for, rotate
 from custos.core.nats_transport import RunnerNatsTransportError
 from custos.core.runner_toml import (
     RunnerToml,
@@ -101,7 +103,22 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         default=os.environ.get("CRUCIBLE_NATS_LIVE_ISSUER_PUBLIC_KEY", ""),
     )
     parser.add_argument("--vault-dir", type=Path, default=DEFAULT_VAULT_DIR)
-    parser.add_argument("--reconcile", action="store_true")
+    subscription = parser.add_mutually_exclusive_group()
+    subscription.add_argument(
+        "--account-review-only",
+        action="store_true",
+        help="Run only the offline account reader on an isolated live execution host.",
+    )
+    subscription.add_argument("--reconcile", action="store_true")
+    subscription.add_argument(
+        "--deployment-subscription",
+        action="append",
+        choices=("transport", "signed"),
+        help=(
+            "For a single-mode production state root: transport connects without consuming "
+            "deployment commands; signed uses the same verified command path as --reconcile."
+        ),
+    )
     parser.add_argument(
         "--reconcile-strategy-id",
         default=None,
@@ -353,7 +370,8 @@ def _source_runner_options(args: argparse.Namespace) -> SourceRunnerOptions | No
     )
     if not any(value is not None for value in selected):
         return None
-    if not all(value is not None for value in selected):
+    instance_id, authorization, credentials = selected
+    if instance_id is None or authorization is None or credentials is None:
         raise ValueError("external source subscription requires all three explicit flags")
     if (
         getattr(args, "reconcile_strategy_id", None)
@@ -372,17 +390,16 @@ def _source_runner_options(args: argparse.Namespace) -> SourceRunnerOptions | No
         raise ValueError("external source requires the signed SIM NATS TLS endpoint")
     root = getattr(args, "production_state_root", None)
     if root is not None:
-        for value in selected[1:]:
+        for value in (authorization, credentials):
             candidate = Path(value).expanduser().resolve()
             if candidate != root and root not in candidate.parents:
                 raise ValueError("external source files must be under production state root")
     from custos.engines.nautilus.external_source_runner_runtime import SourceRunnerOptions
 
-    instance_id = selected[0]
     return SourceRunnerOptions(
         instance_id=instance_id,
-        authorization_path=selected[1],
-        credentials_path=selected[2],
+        authorization_path=authorization,
+        credentials_path=credentials,
         inbox_path=args.runner_fact_outbox.parent / f"external-source-{instance_id}.db",
         nats_url=args.nats_sim_url,
         nats_ca=args.nats_sim_ca,
@@ -390,23 +407,99 @@ def _source_runner_options(args: argparse.Namespace) -> SourceRunnerOptions | No
     )
 
 
+def _runtime_admission_inputs(args: argparse.Namespace) -> AdmissionInputs:
+    """The options first, then the environment. The revocation list has no option."""
+    from custos.core.runtime_admission import AdmissionInputs
+
+    return AdmissionInputs(
+        promotion_receipt=getattr(args, "runtime_promotion_receipt", None),
+        promotion_bundle=getattr(args, "runtime_promotion_bundle", None),
+        sigstore_trusted_root=getattr(args, "runtime_sigstore_trusted_root", None),
+        image_digest=getattr(args, "runtime_image_digest", None),
+        source_revision=getattr(args, "runtime_source_revision", None),
+    ).over(AdmissionInputs.from_environment(os.environ))
+
+
+def _admit_runtime(
+    args: argparse.Namespace, inputs: AdmissionInputs, state_root: Path | None
+) -> Admission | None:
+    if args.reconcile_strategy_id:
+        return None
+    from custos.core.runtime_admission import admit
+
+    admission = admit(inputs, state_root)
+    print(admission.decision.line("receipts"), file=sys.stderr, flush=True)
+    return admission
+
+
+def _select_subscription(args: argparse.Namespace) -> None:
+    selection = getattr(args, "deployment_subscription", None)
+    if selection is None:
+        return
+    if (
+        selection not in (["transport"], ["signed"])
+        or args.production_state_root is None
+        or len(args.enabled_mode or ()) != 1
+        or args.engine != "nautilus"
+        or args.development_local_nats_url
+        or args.reconcile_strategy_id
+        or args.reconcile
+    ):
+        raise ValueError(
+            "select one production subscription and one mode on an attested Nautilus node"
+        )
+    # This is a request, not readiness. The daemon still authenticates commands,
+    # synchronizes the effective safety policy and reports the actual subscription.
+    args.reconcile = selection == ["signed"]
+
+
 def run(args: argparse.Namespace) -> int:
+    review = getattr(args, "account_review_only", False)
+    live = "live" in (args.enabled_mode or ())
+    if review and (
+        not args.production_state_root
+        or args.enabled_mode != ["live"]
+        or args.engine != "nautilus"
+        or args.reconcile_strategy_id
+        or args.development_local_nats_url
+        or args.native_runtime_bundle
+        or args.external_source_instance_id
+    ):
+        print("account review requires a dedicated production live state root", file=sys.stderr)
+        return 1
+    if live and args.production_state_root is None:
+        print("live execution requires --production-state-root", file=sys.stderr)
+        return 1
+    if not live:
+        return _run(args, None)
+    from custos.core.execution_fence import execution_fence
+
     try:
+        root = _require_production_state_root(args)
+        assert root is not None
+        with execution_fence(root, review=review) as fence:
+            return _run(args, fence if review else None)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"Runner execution unavailable: {type(exc).__name__}", file=sys.stderr)
+        return 1
+
+
+def _run(args: argparse.Namespace, review_fence) -> int:
+    try:
+        _select_subscription(args)
         if args.reconcile_strategy_id and getattr(args, "native_runtime_bundle", None) is not None:
             raise ValueError("native runtime bundle applies only to the signed lane")
-        if args.reconcile_strategy_id and any(
-            getattr(args, field, None)
-            for field in (
-                "runtime_promotion_receipt",
-                "runtime_promotion_bundle",
-                "runtime_sigstore_trusted_root",
-                "runtime_image_digest",
-                "runtime_source_revision",
-            )
-        ):
+        admission_inputs = _runtime_admission_inputs(args)
+        if args.reconcile_strategy_id and admission_inputs.given:
             raise ValueError("runtime promotion evidence applies only to the signed lane")
-        production_state_root = _require_production_state_root(args)
+        production_state_root = (
+            args.production_state_root
+            if "live" in (args.enabled_mode or ())
+            else _require_production_state_root(args)
+        )
         source_runner_options = _source_runner_options(args)
+        # Decided and said before any key or machine identity is read.
+        runtime_admission = _admit_runtime(args, admission_inputs, production_state_root)
         args.ready_file.expanduser().resolve().unlink(missing_ok=True)
         metadata = RunnerToml.read(args.runner_toml_path)
         bound_vault_path = Path(metadata.machine_vault_path).expanduser().resolve()
@@ -425,12 +518,53 @@ def run(args: argparse.Namespace) -> int:
             raise MachineCredentialError(
                 "--machine-vault differs from runner.toml authority binding"
             )
-        credential = MachineCredentialVault(bound_vault_path).load()
-        credential.assert_binding(metadata)
+        if journal_for(metadata).path.exists():
+            try:
+                rotate(args.runner_toml_path)
+                if journal_for(metadata).path.exists():
+                    raise MachineCredentialError("rotation pending, retry the maintenance command")
+            except (OSError, ValueError, MachineCredentialError):
+                print(
+                    '{"event":"machine_credential_rotation_unfinished","level":"error"}',
+                    file=sys.stderr,
+                )
+                raise
+            metadata = RunnerToml.read(args.runner_toml_path)
+            if Path(metadata.machine_vault_path).expanduser().resolve() != bound_vault_path:
+                raise MachineCredentialError("machine vault changed during recovery")
+        with identity_lock(args.runner_toml_path, exclusive=False):
+            if (
+                journal_for(metadata).path.exists()
+                or RunnerToml.read(args.runner_toml_path) != metadata
+            ):
+                raise MachineCredentialError("machine rotation unfinished")
+            credential = MachineCredentialVault(bound_vault_path).load()
+            credential.assert_binding(metadata)
+            return _run_bound(
+                args,
+                review_fence,
+                metadata,
+                credential,
+                bound_vault_path,
+                runtime_admission,
+                source_runner_options,
+                production_state_root,
+            )
     except (OSError, ValueError, MachineCredentialError) as exc:
         print(f"Runner startup authority check failed: {exc}", file=sys.stderr)
         return 1
 
+
+def _run_bound(
+    args,
+    review_fence,
+    metadata,
+    credential,
+    bound_vault_path,
+    runtime_admission,
+    source_runner_options,
+    production_state_root,
+) -> int:
     if args.reconcile_strategy_id:
         return _run_offline_lane(args, metadata, credential)
 
@@ -489,16 +623,16 @@ def run(args: argparse.Namespace) -> int:
         runner_fact_period_secs=args.runner_fact_period_secs,
         runner_fact_period_retry_secs=args.runner_fact_period_retry_secs,
         production_state_root=production_state_root,
-        runtime_promotion_receipt=args.runtime_promotion_receipt,
-        runtime_promotion_bundle=args.runtime_promotion_bundle,
-        runtime_sigstore_trusted_root=args.runtime_sigstore_trusted_root,
-        runtime_image_digest=args.runtime_image_digest,
-        runtime_source_revision=args.runtime_source_revision,
+        runtime_admission=runtime_admission,
         source_runner_options=source_runner_options,
     )
     from custos.cli._daemon import run_daemon
 
     try:
+        if review_fence is not None:
+            from custos.cli._daemon import _review_accounts
+
+            return asyncio.run(_review_accounts(namespace, review_fence))
         return asyncio.run(run_daemon(namespace))
     except (
         OSError,

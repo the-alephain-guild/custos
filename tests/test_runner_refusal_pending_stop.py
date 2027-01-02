@@ -817,7 +817,12 @@ async def test_restart_isolates_one_unreadable_refusal_and_keeps_the_other_insta
     scenario.first = previous.first
     scenario.coordinator = scenario._coordinator(conflict)
     scheduled = []
-    scenario.coordinator.schedule_recoveries = scheduled.extend
+
+    def capture(commands, *, before_running):
+        assert callable(before_running)
+        scheduled.extend(commands)
+
+    scenario.coordinator.schedule_recoveries = capture
     capability = _InstanceCapability(
         {
             item.command.deployment_instance_id: item.command.deployment_spec_digest

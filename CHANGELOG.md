@@ -13,6 +13,30 @@ protocol — is published at
 
 ## [Unreleased]
 
+## [0.9.0] - Unreleased
+
+The source targets `publish-strategy-release.yml@v0.9.0`.
+The toolkit version is pending registration.
+Before publishing, verify the registered toolkit against this source and
+use the image digest from that release. Do not reuse the 0.8.0 image.
+A local version string alone grants no deployment authority.
+
+- Live startup requires an explicit production state root. On an isolated
+  node, `--account-review-only` checks the stopped account without starting
+  execution. A successful check temporarily blocks trading restarts.
+- Confirm the exchange account UID and review the shutdown policy for each
+  existing deployment before the upgrade. Retained positions require
+  independent protection and reconciliation.
+
+- A Binance USD-M node with a tracked USDT wallet records the net transfer
+  of a closed period in the same signed outbox transaction as the ledger.
+  The platform uses the observed margin equity to adjust its drawdown peak.
+  When the transfer has no verified basis the node reports it without a ratio.
+  This does not reset a tripped breaker or alter the strategy's own risk limits.
+
+- A single-mode production node can select transport only or signed command
+  consumption with `--deployment-subscription`. Existing invocations keep their behavior.
+
 The RunnerFact batch contract moves to revision 6 and the strategy signal fact
 gets its own contract, `alephain.custos.strategy_signal.v1`, at revision 3. The
 contract changes leave the runner as it was: it does not sign the new facts or
@@ -41,7 +65,54 @@ become stricter for every strategy. Read these before upgrading:
 
 ### Added
 
-- **Contracts for admitting a runtime image to live, not used by the runner yet.**
+- **`risk.trade.unprotected_close_after`** closes a position that has been without its stop at
+  the exchange for that many seconds. It is 0, never, by default, and otherwise at least 60.
+- **`strategy.unprotected_positions()`** lists what no stop at the exchange covers, since when,
+  how often it was tried and why.
+- **Cash flows of a `binance_perpetual` account are reported.** The runner compares the USDⓈ-M
+  wallet balance with the account's income once a minute and at each ledger period close,
+  and reports every transfer with where the money came from or went to. A period says that
+  its cash flows are complete only when every change of the balance is explained. A
+  difference that lasts five minutes, and an income row the runner cannot report, are
+  written to the signed runtime log. Demo Trading has no transfer history, so a period with
+  a transfer is not complete there. This was tested against simulated answers, not yet
+  against a real account. See [the Binance connector](https://custos.alephain.com/engines/binance).
+- **A new testnet or live deployment on `binance_perpetual` can prove its account before it
+  opens a position.** The runner reads the whole USDⓈ-M account twice around one exchange
+  clock reading and reports it in the opening inventory, for the control plane to decide on.
+  The account must be in one-way and single-asset mode, hold USDT only and have no position
+  and no order. After a restart the runner reads it again to show that it is still the same
+  account; a position is allowed then. The RunnerFact batch contract moves to revision 11
+  and the opening release command to revision 3 for it. This was tested against simulated
+  answers, not yet against a real account. Binance spot has no such reading.
+- **A runner reports which safety policy it works under.** Every running deployment signs
+  a runtime log fact when the runner accepts, passes over or refuses a policy, and one for
+  the policy in use after it starts. The component is `custos.safety_policy` and the
+  message `runner_safety_policy_reported`. The structured fields name the outcome, the
+  reason code, the policy that arrived and the policy in use. A message delivered again is
+  reported once. A trading mode with no running deployment reports nothing until one starts.
+- **A released Binance perpetual deployment goes on with its position after a restart.**
+  Before its engine starts again, on testnet and live, the runner compares the account with
+  its own books and books the fills it missed. Once the engine runs, the engine's position
+  is compared as well, and nothing leaves the runner until all three agree. The deployment
+  then only reduces its position until a person lets it add again. Any other difference
+  refuses the start for good and leaves the position and its stops at the exchange. This was
+  tested against simulated answers, not yet against a real account. See the
+  [Binance connector](https://custos.alephain.com/engines/binance#after-a-restart).
+- **`arx-runner control` speaks to the running daemon over a local socket.** `show` lists the
+  running deployments and what keeps each one from adding to its position.
+  `enter-reduce-only` and `release-reduce-only` start and end the reduce-only state.
+  `reset-drawdown-peak` ends a stop at the strategy's maximum drawdown. `plan-restart`
+  announces a restart for maintenance, so that it uses up none of a deployment's restarts.
+  Every change is signed with who asked for it and why. The name is attribution, not
+  authentication: whoever can run a command in the container can use it.
+- **`arx-runner restart check` says whether a restart would be admitted for live** before the
+  runner is restarted. It writes nothing and answers with one JSON line and an exit code.
+- **Signed reports of what a person has to look at.** The runner signs a log fact when the
+  order gate starts to refuse orders that add to a position and when it stops, and when a
+  position has no stop at the exchange and when it has one again. The second needs a
+  strategy that can say so.
+- **Contracts for admitting a runtime image to live.**
   Five documents under `docs/gateway-contract/v1/`: the candidate declaration and
   the revocation list, both at version 1, and version 2 of the two runtime
   acceptances and of the promotion that joins them. An acceptance now states when
@@ -54,8 +125,29 @@ become stricter for every strategy. Read these before upgrading:
   come from a machine hosted by GitHub. These contracts verify no signature and look for
   no file; the code that loads the documents has to.
   `runtime-admission-vectors-v1.json` holds 168 shared cases, 1011 single changes that
-  must each be refused, and every reason code. The runner still reads the version 1
-  promotion.
+  must each be refused, and every reason code.
+- **The runtime tests its own published image and signs what it found.**
+  `acceptance/runtime/` runs one image, by digest, through 25 scenarios against a real
+  broker and a control-plane stub, without importing the runner. The acceptance workflow
+  checks the source and the build signature, hashes every layer of both platforms, runs
+  all scenarios on amd64 and arm64, waits for an approval and signs a receipt that is
+  written from the result files. A failed, missing or unfinished scenario leaves no
+  receipt. See `acceptance/README.md`.
+- **Promotion from two signed acceptances.** The promotion
+  workflow takes one input, the image digest. It verifies the deployed acceptance and the
+  runtime's own acceptance, waits for an approval, observes the published image before and
+  after it, and signs a promotion that carries both acceptances. The approval policy is a
+  file on main that only grows, and a looser version waits for a cooling period.
+- **Signed list of revoked runtime admissions.**
+  `docs/authority/runtime-admission/revocations.json` holds the entries, and none is
+  revoked today. A workflow signs and publishes the list every day and whenever it is
+  started by hand. A list is valid for 72 hours. See `docs/authority/runtime-revocation-list.md`.
+- **The runner says what it decided about live.** `start` writes one line to standard
+  error before it reads any key, with the outcome, the reason code and the expiry dates.
+  The readiness file has three new fields, `live_admission`, `promotion_expires_at` and
+  `runtime_admission`. While it runs, the runner judges the mounted files every five
+  minutes and reports an approval with less than 72 hours left, a list with less than 24
+  hours left, files that a restart would refuse, and a runtime that was revoked.
 - **Payout-account fact contract, `alephain.custos.payout_account_fact_batch.v1`,
   revision 1.** A separate signed contract for a payout observer that belongs to
   no deployment: one batch per payout account, one window fact per observation
@@ -151,8 +243,8 @@ become stricter for every strategy. Read these before upgrading:
     with a margin account in one-way mode, in a backtest and on testnet. On live a
     request to move a resting stop is refused, and the stop stays where it was
     first placed.** The testnet entry was measured on 2026-12-22 on Binance's USD-M
-    futures demo exchange, which takes the same API key as the testnet and shows
-    the same account; nothing has been measured on the production exchange yet. On
+    futures demo exchange, where testnet deployments trade; nothing has been
+    measured on the production exchange yet. On
     testnet a move also needs the runner's state root, so the offline lane refuses
     it too.
   - A backtest has to declare itself with `declare_run_environment` before it
@@ -177,9 +269,139 @@ become stricter for every strategy. Read these before upgrading:
 - **A strategy says why it takes no decisions.** `block_reasons` names each reason
   and its instrument: an operator's pause, refused orders, a quarantine, or a
   file that cannot be written.
+- **`arx-runner revocation-list check` judges a revocation list before it is mounted.** It
+  runs in the runner's image, with the code a start uses, and writes nothing. One JSON line
+  and the exit code say whether the host puts the list in place (0), puts it in place and
+  calls a person because it names this image (3), or keeps the mounted one (4). See the
+  [CLI reference](https://custos.alephain.com/reference/cli).
 
 ### Changed
 
+- **Live opens for Binance perpetual deployments.** Every live deployment was refused at
+  readiness before. One on `binance_perpetual` can now become ready, where the runtime is
+  approved for live, its orders wait for a signed opening release and the runner keeps its
+  state. Every other connector stays closed on live.
+- **A new generation of a released Binance perpetual deployment is refused**, on testnet and
+  live, with `live_takeover_refused:new_generation_unsupported`. As with every final refusal,
+  the generation that runs is stopped under its shutdown policy first. Close the position and
+  deploy a new instance to change the strategy, its parameters or the toolkit.
+- **A `binance_perpetual` ledger names its account by its UID.** Balances, transfers and the
+  valuation of a deployment that names `binance_uid` carry it as the sub-account. Until now
+  they carried none.
+- **Breaking: live needs seven signed inputs, checked again before every start.** The
+  runner reads the promotion of version 2 with both acceptances, and the signed revocation
+  list with its bundle, which come only from the environment. The other five inputs have
+  environment variables too. `--production-state-root` is required with them. The version 1
+  promotion is no longer read, and its schema is removed; none was ever issued. What to
+  expect:
+  - An approval that does not hold no longer ends the start. Live is closed, and sandbox and
+    testnet run. A runner that serves live alone reports unready.
+  - A new live deployment, a new generation, and the recovery after a restart of the runner
+    are refused when the approval or the list has expired, is unreadable or names this
+    runtime. The deployment is quarantined with `live_admission_refused:<code>` and is not
+    tried again. **So restarting a runner without valid files leaves its live deployments
+    down.** Check the files before every planned restart.
+  - A live deployment that runs goes on through all of this. After a crash the runner
+    restarts it unless its runtime was revoked. The exception is a new generation that is
+    refused: the running one is stopped first, by its shutdown policy.
+  - The list lasts 72 hours, so the host has to replace it daily. Mount the directory of the
+    list, not the single file.
+  - `toolkit-identity check` also requires `--runtime-revocation-list`,
+    `--runtime-revocation-bundle` and `--production-state-root`.
+  - The capability has to promise what was approved, next to declaring the approved image.
+  See [production preparation](https://custos.alephain.com/operator-guide/production-preparation#runtime-approval).
+- **Breaking: the maximum drawdown stops new positions until somebody resets the peak.** In a
+  strategy built on the toolkit, `risk.global.max_drawdown` let entries out again as soon as the
+  equity recovered, and a restart began with a new peak, no loss of the day and no losing
+  streak, which lifted the limit too. Now neither a recovery nor a new day nor a restart does.
+  Open positions are managed as before. On testnet and live the peak, the day's result, the
+  losses in a row, a pause and the stop are kept in `risk-state.json` in the deployment's
+  directory; a file that is damaged or cannot be written keeps new positions out. What to
+  expect:
+  - **The default is 10%.** A strategy that sets nothing stops there as well.
+  - **Backtests change.** After the maximum drawdown a backtest stays out of the market to its
+    end. `strategy.drawdown_stop` says after the run whether, when and at what equity.
+  - `reset_drawdown_peak(operator=..., reason=...)` ends the stop, for a command a person gives
+    to the runner. With `capital_mode: fixed_capital` it is refused.
+  See [stops, profits and risk limits](https://custos.alephain.com/toolkit/stops-and-limits).
+- **Breaking: a missing stop is placed again within seconds, and only entries wait for it.** A
+  stop that was refused, cancelled from outside or never answered was placed again on the next
+  bar, up to an hour later on hourly bars. A refusal also paused the strategy for the
+  instrument, its exits too, until somebody resumed it. Now it is placed again at once, after
+  2, 10 and 30 seconds and then every minute. Until it is there the strategy opens nothing new
+  on any instrument. Exits go on, and the hold ends by itself.
+- **Breaking: a stop is placed again where the position had it.** In `exchange` mode it was
+  computed anew with the ATR of the moment, which undid a move to break-even, and without an
+  ATR, as after a restart while indicators warm up, none was placed. Now it goes where the last
+  one was. An ATR stop without an ATR goes to the `max_loss_pct` bound.
+- **Breaking: a stop whose price the market has passed closes the position.** The exchange
+  refuses such a stop, and it was placed and refused again on every bar while the position ran
+  on. What no other stop covers is now closed at the market, reduce-only. Set
+  `risk.trade.stop_loss.close_if_passed: false` to turn this off. A stop at the default
+  `max_loss_pct`, written nowhere, closes nothing.
+- **Breaking: a lost take-profit is placed again in `exchange` mode.** One that the exchange
+  refused or that was cancelled never came back, and one that rested over a restart was not
+  followed. Now it is placed at the price it had, once a minute, until five refusals in a row. A
+  scaled take-profit, and one on a spot account, is not placed again.
+- **Breaking: in `tick` and `hybrid` mode a take-profit is taken where the configuration says.**
+  `hybrid` is the default mode. `risk.trade.take_profit.method: none` and `atr` both closed the
+  position at a gain of 4%, and so did a misspelt method, while the start logged `atr(6.0x)`.
+  `none` now takes no profit, `atr` takes it at the multiplier times the ATR of the entry, and a
+  method that does not exist refuses the start. **Check your configuration before upgrading:
+  the take-profit of a running strategy moves.** With `none` a winning position is closed only
+  by your exit signal or a stop. With `atr` the distance is no longer 4%, and can be smaller or
+  larger. A configuration that sets neither a method nor `atr.multiplier` stays at 4%, and the
+  start now says so. `exchange` mode already did what was written and does not change. A
+  backtest on bars alone never took this profit; one with ticks changes as live does.
+- **Breaking: a reversal is two orders.** When a toolkit strategy signals an entry against its
+  open position, that position is closed first with a reduce-only market order, and the entry
+  goes out as soon as the close has filled, not at the next bar. One order used to do both. When
+  the old stop fired before it, the order opened the old position's size on top of its own.
+  The old stop was also cancelled before the order was sent, so a refused reversal left the
+  old position without a stop, and a resting limit reversal did for up to one bar. Now the old
+  stop rests until the position is closed. Every release from 0.3.0 to 0.8.0 is affected. What
+  to expect:
+  - With `order_type: limit`, which is the default, the close trades at the market and pays the
+    taker fee. Backtests of strategies that reverse directly with limit entries change.
+  - If the entry is refused after the close, by a risk limit or a hold on new orders, the
+    account stays flat. A close that fills in part or takes longer than 30 seconds drops the
+    entry too.
+  - Strategies that exit first and enter on a later signal are not affected, and
+    `sl_tp_mode: strategy` refuses such an entry as before. See
+    [the strategy toolkit](https://custos.alephain.com/toolkit/overview).
+- **Breaking: a signed testnet or live deployment on Binance names its account.** Set
+  `nautilus_config.venue.binance_uid` to the account's UID, as a decimal string; for a
+  sub-account, its own UID. Before the engine starts, the runner asks Binance which account
+  the key belongs to and refuses the deployment when it is another one. A deployment without
+  the UID, or one whose account cannot be read, does not start. Sandbox and the offline lane
+  are not affected. **Before you upgrade, close the positions of every Binance deployment that
+  names no UID and stop it.** The upgraded runner refuses it for good, and a position it still
+  has is then watched by nothing. See
+  [the Binance connector](https://custos.alephain.com/engines/binance) and
+  [upgrade paths](https://custos.alephain.com/release-governance/upgrade-paths).
+- **The log says when a deployment is given up.** A start after a restart or a crash that keeps
+  failing is tried for about four minutes. Each retry now says when the last attempt is due and
+  that nothing watches the deployment's positions after it. The end is an error of its own,
+  `deployment_given_up_positions_unwatched`.
+- **A Binance deployment reports its first equity together with its start.** The two are
+  committed at once, so a deployment is never shown as started without an equity.
+- **Breaking: on Binance, `testnet` trades on Binance Demo Trading.** Orders, prices,
+  account events and the runner's account reads all go to the Demo hosts, for spot
+  and futures. Until now futures orders and prices went to the older futures testnet
+  while the runner checked them against the Demo account, and spot used the spot
+  testnet. A spot deployment needs a new API key, made on the Demo Trading site: a
+  spot testnet key is not valid there.
+- **Binance orders go out over REST on testnet and live.** The adapter's WebSocket
+  order channel is off. On futures it has no Demo host and would send Demo orders to
+  the older testnet; live uses the same path, so that a testnet run exercises the
+  path live orders take.
+- **Spot prices on testnet come from the JSON stream.** The adapter's default spot
+  stream has a single host, the production one, and needs an Ed25519 key. Live keeps
+  that default.
+- **Breaking for strategy repositories: a strategy release is published from the
+  default branch.** `publish-strategy-release.yml` stops before it builds anything
+  when the run was started from another branch or from a tag. Merge the strategy
+  first, then start the release workflow on the default branch.
 - **Breaking: the state root is checked before a strategy starts on testnet or
   live.** This holds for every strategy built on the new toolkit, whatever its stop
   mode. Each level of
@@ -520,6 +742,110 @@ become stricter for every strategy. Read these before upgrading:
 
 ### Fixed
 
+- **A restart the runner did not live to finish is counted.** A deployment whose start ended
+  the runner's process each time never ran out of restarts. It is now counted once for each
+  process.
+- **A restart no longer leaves a day out of the ledger.** The runner keeps the end of the last
+  ledger period it reported and goes on from there. Days on which no runner ran, or on which
+  the exchange could not be read, are reported as one longer period, split at the end of a
+  month. A span of more than 85 days is left out as before, with the error
+  `runner_fact_period_gap_not_fabricated`. A new generation starts its own ledger, as before.
+- **Futures income on `binance_perpetual` is read by time, not by page number.** Binance's
+  documentation of the income history no longer names the page parameter the runner used.
+  The runner now walks the period forward by time. When an answer is full it asks once more
+  for everything up to the first row of that answer, and stops the collection with an error
+  if a row had been left out. A period with fewer than 1,000 rows costs one request, as
+  before.
+- **A spot position can be closed while its stop rests.** A resting stop sets its coins aside at
+  a spot exchange, so a strategy's exit, a partial exit, the close before a reversal and the
+  runner's containment found nothing free and sold nothing. `emergency_close()` cancelled the
+  stop first and still sold nothing, which left the position without a stop until the next bar.
+  Now the stop comes down, the coins are sold once the exchange has confirmed the cancel and
+  the account shows them free, and what was not sold gets its stop back at the same price
+  without waiting for a bar. This includes 0.8.0. **The position is without a stop at the
+  exchange for as long as a cancel and a market order take.** A stop moved to break-even on a
+  spot account waits for the old one to be gone in the same way. Perpetuals are not affected.
+- **An entry is not sent a second time while the exchange has not answered the first.**
+  A strategy built on the toolkit that entered while flat sent the same entry again on
+  every signal until the exchange answered: two orders when the answer came after one
+  further bar, four after three. The runner's total limit was all that ended it, and not
+  reliably: after about 25 seconds without an answer the engine assumes that an order was
+  rejected, which gives its room in the limit back whatever the exchange did with it. The
+  first fill was then not recognised, and depending on the stop mode its stop came at the
+  next bar or, in `tick`, never. The strategy now waits for the answer, and the runner
+  holds new orders back when the engine assumes one (see below). Every release from 0.3.0
+  to 0.8.0 is affected. Until the upgrade, watch for an entry the exchange has not
+  answered, and stop the strategy and check its orders at the exchange when there is one.
+- **A Binance perpetual starts only at the leverage it was deployed with.** When Binance
+  refuses the leverage the engine sets, the engine logs a warning and goes on, and the
+  account keeps the leverage it had. The runner now reads the leverage of every pair back
+  after the engine has connected and before the strategy starts, on testnet and live, in
+  both lanes. Another leverage ends the start with `leverage_mismatch` before any order,
+  and a signed deployment is quarantined. A leverage that cannot be read ends it with
+  `leverage_unread`, and the start is tried again within the restart limit. Both are
+  reported as a signed runtime log of the component `custos.leverage`. This was tested
+  against a simulated exchange, not yet against Binance.
+- **An entry keeps its protection when the stop fires before the exchange answers it.**
+  An add that was unanswered while the stop closed the position used to fill without a
+  stop. The same held for an entry still resting when a tick exit or a refused close
+  cleared the strategy's orders.
+- **A start follows the entry an earlier run left resting, if it is its own.** Entry orders
+  now carry a mark in their id that is made from the deployment; the id is a lowercase UUID
+  as before. A marked one is followed: its fill is protected as it happens, and the next
+  entry withdraws it first. One in the toolkit's form without the mark, from an earlier
+  version or another deployment, is not followed and not cancelled, and the strategy sends
+  no entry on that instrument until it is gone (`unowned_at_start`). Any other order, such as
+  one placed by hand, is left alone. **Before upgrading,** cancel resting entry orders at the
+  exchange, and upgrade all deployments of an account together.
+- **An order the strategy does not follow no longer adds to its position unprotected.** When
+  one fills, the whole position is protected at once instead of at the next bar, and the
+  runner reports `unfollowed_fill`.
+- **On a cash account a flat strategy no longer cancels a sale placed by hand.** The sweep of
+  leftover orders took it for its own stop.
+- **On a cash account the move to break-even waits while new orders are held back.** The old
+  stop was cancelled first, and the new one could then be refused. The move is made once the
+  hold ends.
+- **A refused cancel of the strategy's own entry is sent again.** The runner retries it as
+  containment does, after 2, 4, 8, 16 and 32 seconds. When it gives up, when an order has
+  no answer for 30 seconds, or when the engine assumed an outcome, the runner refuses every
+  order that adds exposure with `custos_runner_new_exposure_held`, writes
+  `order_needs_attention` to the signed runtime log at ERROR and reports `degraded` in the
+  heartbeat. Exits, stops and cancels still go out. On Binance the runner asks the exchange
+  what became of an order whose outcome the engine assumed. See
+  [troubleshooting](https://custos.alephain.com/operator-guide/troubleshooting).
+- **A renewed or revoked runner safety policy is accepted.** Every revision after the
+  first names the one before it, and the runner required the keys of that reference in
+  an order that Crucible does not write. It refused each such revision, a revocation
+  and a lower limit included, and kept the policy it had until that expired. The
+  signature, the digest and the exact set of keys are checked as before.
+- **A runner that missed a policy revision takes the current one.** It refused any
+  revision that did not follow the recorded one directly, so a runner that was away
+  during two changes could not start again. A later revision is now recorded, and the log
+  names the revision it had before. A revision at odds with the recorded one (another
+  policy under the same number, a reused policy id, another settlement currency, or
+  a direct successor that names another predecessor) is refused and stops every
+  order that adds risk in that trading mode, until a later revision is recorded. Orders
+  that reduce risk stay allowed.
+- **New exposure is allowed again after a fill went over a cap.** A fill that went over the
+  per-order or the total cap, by however little, stopped every new position of the runner
+  in that trading mode for good: closing the position, restarting and a new policy all
+  left it so. All releases from 0.3.0 to 0.8.0 are affected. It now ends by itself, for the
+  per-order cap when that order's position is closed or back within the cap, for the total
+  when positions and waiting orders are. Until then closing and reducing go on, and a
+  restart keeps it. Every running deployment of the mode signs a runtime log fact of the
+  component `custos.new_exposure` at the start and at the end.
+  - Such a fill no longer freezes the breaker of its deployment as well. Only an operator
+    lifts that freeze, and it said that the fill could not be accounted for, which it was.
+  - A runner that is stopped this way continues after the upgrade with its records as they
+    are. A breaker frozen by an earlier release stays frozen: check the position, then run
+    `arx-runner breaker clear`.
+  - The breaker itself is as it was: it still closes and freezes a deployment whose own
+    positions are worth more than the total cap at the current price.
+- **A policy message that can never be accepted no longer blocks the ones behind it.**
+  The runner put an out-of-date or conflicting policy back on the control stream, which
+  delivers one message at a time, so a stop or an undeploy waited behind it. An
+  out-of-date policy is now acknowledged and a conflicting one is closed. Only a failure
+  to store the policy on the host is tried again.
 - **A strategy hears that a `flatten` stop was given up.** The stop cancels the
   protective orders before it closes, and one that timed out or failed left the strategy
   as one that is being flattened. A strategy in a stop mode that rests stops at the

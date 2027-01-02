@@ -71,7 +71,7 @@ def test_the_binance_ledger_sends_the_same_user_agent() -> None:
     opener = _RecordingOpener(b"{}")
     ledger._opener = opener  # type: ignore[assignment]
 
-    ledger._request_json("https://testnet.binance.vision/api/v3/time", headers={})
+    ledger._request_json("https://demo-api.binance.com/api/v3/time", headers={})
 
     (request,) = opener.requests
     assert request.get_header("User-agent") == EXPECTED

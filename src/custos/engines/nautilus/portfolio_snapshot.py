@@ -471,6 +471,33 @@ class NautilusPortfolioSnapshotProvider:
             )
 
     @staticmethod
+    def observed_free_balance(runtime: Any, currency: str) -> Decimal | None:
+        """A strategy may substitute configured capital for its balance display.
+        Only the venue account can supply an observed free balance for a signed fact.
+        """
+        try:
+            venues = {instrument.venue for instrument in runtime.cache.instrument_ids()}
+            if len(venues) != 1 or None in venues:
+                return None
+            account = runtime.portfolio.account(next(iter(venues)))
+            if account is None:
+                return None
+            matching = [
+                balance for key, balance in account.balances().items() if str(key) == currency
+            ]
+            if len(matching) != 1:
+                return None
+            money = matching[0].free
+            if str(getattr(money, "currency", currency)) != currency:
+                return None
+            free = money.as_decimal()
+        except Exception:  # noqa: BLE001 - sign an incomplete observation, never a substitute
+            return None
+        if not isinstance(free, Decimal) or not free.is_finite() or free < 0:
+            return None
+        return free
+
+    @staticmethod
     def _resolve_venue(cache: Any, positions: tuple[Any, ...]) -> object | None:
         if positions:
             instrument_id = positions[0].instrument_id

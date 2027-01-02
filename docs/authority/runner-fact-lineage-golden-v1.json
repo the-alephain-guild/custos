@@ -39,14 +39,20 @@
           "schema_revision": 1,
           "source_models": [
             "unavailable",
-            "sodex_public_account_v1"
+            "sodex_public_account_v1",
+            "binance-usdm-single-asset-one-way-v1"
           ],
           "capture_apis": [
-            "sodex_public_get_v1"
+            "sodex_public_get_v1",
+            "binance-usdm-rest-bracket-v1"
           ],
-          "mapping_revisions": [],
+          "mapping_revisions": [
+            "binance_usdm_asset_codes_v1"
+          ],
           "runtime_artifact_digests": [],
-          "complete_models": []
+          "complete_models": [
+            "binance-usdm-single-asset-one-way-v1"
+          ]
         },
         "position_snapshot": "v1",
         "heartbeat": "v1"
@@ -149,7 +155,7 @@
       "strategy_id": "40000000-0000-4000-8000-000000000004",
       "capability_version_id": "50000000-0000-4000-8000-000000000015",
       "capability_version": 1,
-      "capability_manifest_digest": "fbccfc64b44c5ac67bf8b6a37c678ecdd55bebb52aa557cd9893f26d75433438",
+      "capability_manifest_digest": "0b54677633b3b2e22819f43f13bc6122337e6fbc8d1a1559f7e6a6ed85d0101f",
       "key_id": "ed25519-65b60673d6ed884bf01c2c222d82ada0",
       "emitted_at": "2026-07-15T08:00:00Z",
       "source_seq_start": 1,
@@ -265,7 +271,7 @@
           "seq": 6
         }
       ],
-      "signature": "e7Zj8b13-sD6cslIJTQl5l6t9Yv-PcoOBLT38tCV4kfMImdHCRiHDESqQBujp-rI8uTFDYGMamOXpvtEuXQPBQ"
+      "signature": "fJSc8OWOzheUxuy_bb92DYjtnmZ4HMhTMkfrAjQO49tSMIdv452d-k19uFAGQm5kjGW9N2ioexnteEO0bga-CA"
     }
   ]
 }

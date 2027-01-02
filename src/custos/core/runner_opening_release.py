@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from decimal import Context, Decimal, localcontext
 from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -13,13 +14,16 @@ from custos.contracts.crucible_runner_command import (
 )
 from custos.core.nats_transport import RUNNER_OPENING_RELEASE_SUBJECT_PREFIX
 from custos.core.opening_inventory_contract import (
+    BINANCE_SETTLEMENT_CURRENCY,
     AccountIdentity,
+    BinanceIdentity,
     Digest,
     PapertradeIdentity,
     Timestamp,
     UnsignedMoney,
     UuidText,
 )
+from custos.core.platform_process_identity import specified_binance_uid
 from custos.core.runtime_authority import RuntimeAccountIdentity
 
 _EVENT_TYPE = "RunnerOpeningReleaseCommand.v1"
@@ -73,7 +77,21 @@ class RunnerOpeningReleaseCommandV1(BaseModel):
             self.trading_mode != "live" or self.currency != "USDC"
         ):
             raise ValueError("Papertrade opening release requires live USDC settlement")
+        if isinstance(self.account_identity, BinanceIdentity) and (
+            (self.trading_mode, self.account_identity.network)
+            not in {("testnet", "testnet"), ("live", "mainnet")}
+            or self.currency != BINANCE_SETTLEMENT_CURRENCY
+        ):
+            raise ValueError("Binance opening release requires its own network and USDT settlement")
         return self
+
+    def matches_opening_equity(self, equity: Decimal) -> bool:
+        basis = Decimal(self.basis_amount)
+        # Rounding tolerance cannot supply funds or an allocation to a Binance account.
+        if isinstance(self.account_identity, BinanceIdentity) and (basis <= 0 or equity <= 0):
+            return False
+        with localcontext(Context(prec=64)):
+            return abs(equity - basis) <= Decimal("0.00000001")
 
     @classmethod
     def from_verified_event(cls, subject: str, event_bytes: bytes) -> Self:
@@ -130,6 +148,14 @@ class RunnerOpeningReleaseCommandV1(BaseModel):
         identity = self.account_identity
         if (execution["connector"] == "papertrade") != isinstance(identity, PapertradeIdentity):
             raise ValueError("opening release account identity differs from the desired connector")
+        if self.trading_mode != "sandbox" and (
+            execution["connector"] == "binance_perpetual"
+        ) != isinstance(identity, BinanceIdentity):
+            raise ValueError("opening release account identity differs from the desired connector")
+        if isinstance(identity, BinanceIdentity) and identity.account_uid != specified_binance_uid(
+            execution
+        ):
+            raise ValueError("Binance opening release differs from the signed account")
         if isinstance(identity, PapertradeIdentity):
             try:
                 options = execution["nautilus_config"]["venue"]

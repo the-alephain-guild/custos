@@ -49,7 +49,7 @@ if TYPE_CHECKING:
 _DESCRIPTORS: set[int] = set()
 _DESCRIPTOR_GUARD = threading.RLock()
 _MAX_EPOCH = 2**63 - 1
-_REGISTRY_SCHEMA_VERSION = 4
+_REGISTRY_SCHEMA_VERSION = 5
 _REGISTRY_DDL = """
 CREATE TABLE platform_registry_meta(registry_id TEXT NOT NULL,host_scope_id TEXT NOT NULL,schema_version INTEGER NOT NULL);
 CREATE TABLE platform_registry_files(name TEXT PRIMARY KEY,device INTEGER NOT NULL,inode INTEGER NOT NULL);
@@ -83,6 +83,17 @@ CREATE TABLE platform_papertrade_stop_witnesses(
 """
 
 
+_PROBE_DDL = """
+CREATE TABLE platform_probe_holds(
+ approval_id TEXT PRIMARY KEY NOT NULL,
+ execution_id TEXT UNIQUE NOT NULL,
+ binding_digest TEXT NOT NULL CHECK(length(binding_digest)=64),
+ scope_alias TEXT NOT NULL CHECK(length(scope_alias)=64),
+ account_alias TEXT NOT NULL CHECK(length(account_alias)=64),
+ closed INTEGER NOT NULL DEFAULT 0 CHECK(closed IN (0,1)));
+"""
+
+
 def _registry_guards(version: int = _REGISTRY_SCHEMA_VERSION) -> dict[str, str]:
     guards = {}
     tables = (
@@ -98,6 +109,8 @@ def _registry_guards(version: int = _REGISTRY_SCHEMA_VERSION) -> dict[str, str]:
         tables += ("platform_papertrade_native_strategies",)
     if version >= 4:
         tables += ("platform_papertrade_stop_witnesses",)
+    if version >= 5:
+        tables += ("platform_probe_holds",)
     for table in tables:
         name = table + "_no_delete"
         guards[name] = (
@@ -112,8 +125,14 @@ def _registry_guards(version: int = _REGISTRY_SCHEMA_VERSION) -> dict[str, str]:
             "platform_papertrade_journals": "instance_id",
             "platform_papertrade_native_strategies": "journal_id",
             "platform_papertrade_stop_witnesses": "owner_id",
+            "platform_probe_holds": "approval_id",
         }.get(table)
         condition = "1" if key is None else f"{key}=NEW.{key}"
+        if table == "platform_probe_holds":
+            condition += (
+                " OR execution_id=NEW.execution_id OR NEW.closed<>0 "
+                "OR (closed=0 AND (scope_alias=NEW.scope_alias OR account_alias=NEW.account_alias))"
+            )
         guards[name] = (
             f"CREATE TRIGGER {name} BEFORE INSERT ON {table} WHEN EXISTS(SELECT 1 FROM {table} WHERE {condition}) BEGIN SELECT RAISE(ABORT,'platform history is retained'); END"
         )
@@ -136,6 +155,12 @@ def _registry_guards(version: int = _REGISTRY_SCHEMA_VERSION) -> dict[str, str]:
         updates["platform_papertrade_native_strategies"] = "1"
     if version >= 4:
         updates["platform_papertrade_stop_witnesses"] = "1"
+    if version >= 5:
+        updates["platform_probe_holds"] = (
+            "NEW.approval_id<>OLD.approval_id OR NEW.execution_id<>OLD.execution_id "
+            "OR NEW.binding_digest<>OLD.binding_digest OR NEW.scope_alias<>OLD.scope_alias "
+            "OR NEW.account_alias<>OLD.account_alias OR OLD.closed<>0 OR NEW.closed<>1"
+        )
     for table, condition in updates.items():
         name = table + "_guard_update"
         guards[name] = (
@@ -159,6 +184,7 @@ def _validate_registry_schema(connection) -> int:
         + (_JOURNAL_DDL if version >= 2 else "")
         + (_STRATEGY_DDL if version >= 3 else "")
         + (_STOP_WITNESS_DDL if version >= 4 else "")
+        + (_PROBE_DDL if version >= 5 else "")
     )
     for statement in schema.split(";"):
         if statement.strip():
@@ -358,7 +384,7 @@ class PlatformProcessRegistry:
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("PRAGMA synchronous=FULL")
             connection.executescript(
-                _REGISTRY_DDL + _JOURNAL_DDL + _STRATEGY_DDL + _STOP_WITNESS_DDL
+                _REGISTRY_DDL + _JOURNAL_DDL + _STRATEGY_DDL + _STOP_WITNESS_DDL + _PROBE_DDL
             )
             for statement in _registry_guards().values():
                 connection.execute(statement)
@@ -563,9 +589,10 @@ class PlatformProcessRegistry:
         self._require_current()
         if write and self._read_only:
             raise PlatformFenceError("platform_registry_unavailable")
-        mode = "ro" if self._read_only else "rw"
+        from custos.core.offline_sqlite import store_uri
+
         connection = sqlite3.connect(
-            (self.binding.authority_root / "registry.sqlite3").as_uri() + f"?mode={mode}",
+            store_uri(self.binding.authority_root / "registry.sqlite3", read_only=self._read_only),
             uri=True,
             timeout=5,
         )
@@ -595,7 +622,10 @@ class PlatformProcessRegistry:
                 connection.execute(_JOURNAL_DDL)
             if version < 3:
                 connection.execute(_STRATEGY_DDL)
-            connection.execute(_STOP_WITNESS_DDL)
+            if version < 4:
+                connection.execute(_STOP_WITNESS_DDL)
+            if version < 5:
+                connection.execute(_PROBE_DDL)
             present_guards = _registry_guards(version)
             for name, statement in _registry_guards().items():
                 if name not in present_guards:
@@ -831,6 +861,30 @@ class PlatformProcessRegistry:
             strategy_id,
         )
 
+    def require_registered_store(self, store) -> None:
+        """Check both identities before opening the writable command store."""
+        self._require_store(store)
+        snapshot = store.platform_storage_snapshot()
+        with self._mutex, self._transaction(write=False) as connection:
+            row = connection.execute(
+                "SELECT * FROM platform_store_bindings WHERE store_id=? OR path=?",
+                (str(snapshot.store_id), str(snapshot.path)),
+            ).fetchone()
+            if row is None:
+                raise PlatformFenceError("platform_storage_unregistered")
+            self._check_storage(row, snapshot)
+
+    def require_retired_store(self, store) -> None:
+        """A crashed, unresolved or running execution must not be reported offline."""
+        self.require_registered_store(store)
+        snapshot = store.platform_storage_snapshot()
+        with self._mutex, self._transaction(write=False) as connection:
+            if connection.execute(
+                "SELECT 1 FROM platform_process_claims WHERE store_id=? AND phase<>'retired' LIMIT 1",
+                (str(snapshot.store_id),),
+            ).fetchone():
+                raise PlatformFenceError("platform_account_occupied")
+
     def register_store(self, store) -> None:
         self._require_store(store)
         snapshot = store.platform_storage_snapshot()
@@ -902,14 +956,25 @@ class PlatformProcessRegistry:
                 if head is None or head[0] < mirror.process_epoch:
                     raise PlatformFenceError("platform_registry_continuity_regressed")
 
-    def _lock_aliases(self, account):
+    @staticmethod
+    def _require_no_open_probe(connection, aliases):
+        for alias in aliases:
+            if connection.execute(
+                "SELECT 1 FROM platform_probe_holds WHERE closed=0 AND (scope_alias=? OR account_alias=?)",
+                (alias.digest, alias.digest),
+            ).fetchone():
+                raise PlatformFenceError("platform_account_occupied")
+
+    def _lock_aliases(self, aliases, *, probe=False):
         acquired = []
         try:
-            for alias in account.aliases:
+            for alias in aliases:
                 with self._transaction(write=False) as connection:
                     head = connection.execute(
                         "SELECT * FROM platform_alias_heads WHERE digest=?", (alias.digest,)
                     ).fetchone()
+                    if not probe:
+                        self._require_no_open_probe(connection, (alias,))
                 name = alias.digest + ".lock"
                 flags = os.O_RDWR | (os.O_CREAT | os.O_EXCL if head is None else 0)
                 try:
@@ -1094,13 +1159,16 @@ class PlatformProcessRegistry:
                     raise PlatformFenceError("platform_handoff_account_unavailable") from error
             elif handoff_registry is not None or held_handoff is not None:
                 raise PlatformFenceError("platform_account_identity_invalid")
-            locks = self._lock_aliases(account)
+            locks = self._lock_aliases(account.aliases)
             try:
                 snapshot = current_snapshot()
                 owner = uuid4()
                 recovery_journal = None
                 with self._transaction() as connection:
                     self._check_snapshot(connection, snapshot)
+                    # A probe may have crashed after the pre-lock read. Check
+                    # again with the actual alias locks and transaction held.
+                    self._require_no_open_probe(connection, account.aliases)
                     if recovery is not None:
                         recovery_journal = self._recovery_journal(
                             connection, snapshot, account, recovery[1]
@@ -1331,6 +1399,13 @@ class PlatformProcessLease:
                     or capture["native_checkpoint_revision"] > journal.minimum_revision
                 ):
                     raise PlatformFenceError("platform_storage_binding_differs")
+        elif binding["connector"] == "binance_perpetual":
+            if source != {
+                "kind": "binance_usdm_account",
+                "network": binding["network"],
+                "account_uid": binding["account_uid"],
+            }:
+                raise PlatformFenceError("platform_adapter_identity_differs")
         elif (
             source["kind"] != "sodex_venue_account"
             or source["main_wallet"].lower() != binding["wallet_address"].lower()

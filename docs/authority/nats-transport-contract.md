@@ -15,6 +15,21 @@ runner, instance, spec identity and digest must agree with the command. Creation
 and later desired-state commands carry the complete spec, generation and
 lifecycle state; missing values are invalid.
 
+On startup the runner counts the messages waiting for its consumer, including
+unacknowledged deliveries. Recovery of a stored running command waits in the
+background while that mode processes this backlog. Only distinct settled
+stream sequences count. A stop can supersede the recovery without waiting
+for the engine or for a different mode. Local stop recovery does not wait on
+this check.
+
+A replacement consumer cannot establish what the original consumer held.
+If the runner observes a replacement or a shortfall while waiting, it skips
+the stored start and reports `startup_control_history_unavailable` locally.
+Check the current desired state against the signed outcomes before resuming.
+An empty queue at first contact cannot prove that a previous stream retained
+all its messages. This check does not replace the separate review of missing
+command outcomes.
+
 Transport authority remains V1, contract revision 2. Existing exact base
 command/policy authorizations keep their original documents and digests.
 A runner advertising opening release must have an authenticated authority that

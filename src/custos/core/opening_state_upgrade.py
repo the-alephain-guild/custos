@@ -13,6 +13,7 @@ from custos.core.platform_process_identity import (
     PLATFORM_STATE_TABLES,
     RECOVERED_OPENING_FACTS_TABLE,
     RUNNER_STATE_EXTENSION_DDL,
+    RUNNER_STATE_EXTENSION_STEPS,
     PlatformFenceError,
     platform_counter_triggers,
 )
@@ -56,10 +57,14 @@ def upgrade_known_opening_state(connection, validate_current):
     supported_extensions = opening_extensions | {
         extension | PLATFORM_HISTORY_TABLES for extension in opening_extensions
     }
-    # A store written before the later runner-state tables lacks them as well as
-    # whichever opening extensions it predates.
-    supported_extensions |= {
-        extension | frozenset(RUNNER_STATE_EXTENSION_DDL) for extension in supported_extensions
+    # A store written before one of the later runner-state steps lacks that step and every
+    # newer one, as well as whichever opening extensions it predates.
+    missing_steps = {
+        frozenset(table for step in RUNNER_STATE_EXTENSION_STEPS[first:] for table in step)
+        for first in range(len(RUNNER_STATE_EXTENSION_STEPS) + 1)
+    }
+    supported_extensions = {
+        extension | missing for extension in supported_extensions for missing in missing_steps
     }
     if (
         not (actual_tables - current_tables)

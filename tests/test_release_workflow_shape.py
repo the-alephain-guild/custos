@@ -182,6 +182,10 @@ def test_runtime_is_fully_tested_before_wheels_and_image_publication() -> None:
     wheel = text.index("make dist-release", release_pin)
     wheel_signature = text.index(".github/workflows/scripts/sign-wheel.sh")
     signature_tests = text.index("pytest tests/test_wheel_signature.py", wheel_signature)
+    identity = text.index('test -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}"')
+    recheck = text.index("sha256sum --strict --check dist/SHA256SUMS")
+    upload = text.index("Upload exact signed Python artifacts")
+    assert wheel < identity < wheel_signature < signature_tests < recheck < upload
     image = text.index("docker/build-push-action@")
     assert (
         install
@@ -247,9 +251,31 @@ def test_exact_digest_gate_requires_the_toolkit_identity_on_both_platforms() -> 
     assert step.index("make verify-runtime-existing") < amd64 < arm64_pull < arm64
 
 
+def test_uncertain_tag_lookup_cannot_reach_the_image_push() -> None:
+    steps = yaml.load(_read(), Loader=yaml.BaseLoader)["jobs"]["build-docker"]["steps"]
+    push = next(i for i, step in enumerate(steps) if step.get("id") == "push")
+    check = steps[push - 1]
+    assert check["name"] == "Reject an existing discovery tag"
+    # Both the old inspect command and the registry client can fail before
+    # establishing whether the tag exists. The shell must propagate that failure.
+    result = subprocess.run(
+        ["bash", "-c", "docker() { return 1; }\npython3() { return 2; }\n" + check["run"]],
+        env={"IMAGE_NAME": "ghcr.io/the-alephain-guild/custos", "IMAGE_TAG": "v0.9.0"},
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert set(check) == {"name", "shell", "run", "env"}
+    assert check["env"] == {"REGISTRY_TOKEN": "${{ secrets.GITHUB_TOKEN }}"}
+    assert check["run"].strip() == (
+        "set -euo pipefail\n"
+        'python3 scripts/runtime_candidate_observe.py unused-tag --image "$IMAGE_NAME" --tag "$IMAGE_TAG"'
+    )
+    assert steps[push]["with"]["tags"] == "${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}"
+
+
 def test_discovery_tags_are_immutable_but_never_runtime_authority() -> None:
     text = _read()
-    assert "release tag already exists and cannot be repointed" in text
+    assert "scripts/runtime_candidate_observe.py unused-tag" in text
     assert ":latest" not in text
     assert "imagetools create" not in text
     assert "IMAGE_REF: ${{ env.IMAGE_NAME }}@${{ needs.build-docker.outputs.digest }}" in text
@@ -288,9 +314,27 @@ def test_sigstore_verification_binds_workflow_identity() -> None:
 
 
 def test_published_runtime_probes_every_real_cli_command() -> None:
-    text = _read()
-    for command in _top_level_subcommands():
-        assert re.search(rf"for command in .*\b{re.escape(command)}\b", text)
+    jobs = yaml.load(_read(), Loader=yaml.BaseLoader)["jobs"]
+    for job, name in (
+        ("build-docker", "Gate the exact candidate digest"),
+        ("verify-release", "Verify exact image identity and runtime surface"),
+    ):
+        (step,) = (step for step in jobs[job]["steps"] if step["name"] == name)
+        run = step["run"]
+        (commands,) = re.findall(r"(?m)^ *for command in ([a-z0-9 -]+); do$", run)
+        assert sorted(commands.split()) == _top_level_subcommands(), name
+        assert '"$command" --help' in run
+        assert "platform-storage check --help" in run
+        assert "platform-storage publications --help" in run
+        subprocess.run(["bash", "-n"], input=run, text=True, check=True)
+        (revision_check,) = (
+            line.strip() for line in run.splitlines() if "org.opencontainers.image.revision" in line
+        )
+        assert revision_check.startswith('test "$(docker image inspect ')
+        assert revision_check.endswith(')" = "$GITHUB_SHA"')
+        assert run.index(revision_check) < run.index("for command in")
+        if job == "build-docker":
+            assert step["env"]["CUSTOS_EXPECTED_REVISION"] == "${{ github.sha }}"
 
 
 def test_dockerfile_uses_locked_inputs_and_one_production_state_root() -> None:

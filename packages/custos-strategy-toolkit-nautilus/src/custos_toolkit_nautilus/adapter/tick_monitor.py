@@ -22,6 +22,9 @@ if TYPE_CHECKING:
     from .config.risk import TradeRiskConfig
 
 
+# Where a take profit nobody configured is, on ticks.
+UNWRITTEN_TAKE_PROFIT_PCT = Decimal("0.04")
+
 # The level ledger lives in scaled_exit_ladder; these are re-exported because
 # callers and tests have always reached for them here.
 _TakeProfitLevel = TakeProfitLevelSpec
@@ -263,6 +266,8 @@ class TickMonitorManager:
     - "fixed": Exit 100% when pnl_pct >= tp_fixed_pct
     - "scaled": Partial exits at multiple target levels
     - "trailing": Use TrailingStopManager for dynamic trailing take profit
+    - "atr": Exit 100% when price has moved tp_atr_multiplier times the ATR of the entry
+    - "none": No take profit
 
     Example:
         manager = TickMonitorManager(
@@ -287,19 +292,22 @@ class TickMonitorManager:
         tp_levels: list[_TakeProfitLevel] | None = None,
         trailing_activation_pct: Decimal | None = None,
         trailing_pct: Decimal | None = None,
+        tp_atr_multiplier: Decimal | None = None,
     ) -> None:
         """
         Initialize TickMonitorManager.
 
         Args:
             mode: Monitoring mode ("exchange", "tick", or "hybrid")
-            tp_method: Take profit method ("fixed", "scaled", or "trailing")
+            tp_method: Take profit method ("fixed", "scaled", "trailing", "atr" or "none")
             tp_fixed_pct: Target profit percentage for fixed method
             tp_levels: List of scaled TP level dicts with target_pct and exit_pct
             trailing_activation_pct: Activation threshold for trailing method
             trailing_pct: Trailing stop percentage for trailing method
+            tp_atr_multiplier: Distance in ATRs for the atr method
         """
         self._mode = mode
+        self._tp_atr_multiplier = tp_atr_multiplier
         self._tp_method = tp_method
         self._tp_fixed_pct = tp_fixed_pct
         self._tp_levels = tp_levels or []
@@ -386,7 +394,13 @@ class TickMonitorManager:
         if self._trailing_manager is not None:
             self._trailing_manager.reset()
 
-    def check(self, current_price: Decimal | float) -> ExitAction | None:
+    @property
+    def uses_scaled_exits(self) -> bool:
+        return self._tp_method == "scaled"
+
+    def check(
+        self, current_price: Decimal | float, *, quantity_step: Decimal = Decimal(0)
+    ) -> ExitAction | None:
         """
         Check if take profit should trigger.
 
@@ -414,11 +428,25 @@ class TickMonitorManager:
         if self._tp_method == "fixed":
             return self._check_fixed_tp(current, pnl_pct)
         elif self._tp_method == "scaled":
-            return self._check_scaled_tp(current, pnl_pct)
+            return self._check_scaled_tp(current, pnl_pct, quantity_step)
         elif self._tp_method == "trailing":
             return self._check_trailing_tp(current)
+        elif self._tp_method == "atr":
+            return self._check_atr_tp(current)
 
         return None
+
+    @property
+    def lacks_atr(self) -> bool:
+        """Whether the take profit of the position followed waits for an ATR: the indicator
+        had none when it was opened, or it was found at a start."""
+        return (
+            self._tp_method == "atr" and self._entry_price is not None and self._entry_atr is None
+        )
+
+    def give_atr(self, atr: Decimal) -> None:
+        """The ATR the take profit is measured with from here on."""
+        self._entry_atr = atr
 
     def observe(self, current_price: Decimal | float) -> None:
         """Take in the current price without producing or consuming an exit.
@@ -455,9 +483,11 @@ class TickMonitorManager:
         """Credit a fill to the level its order carries. Returns True if one matched."""
         return self._ladder.confirm_order(order_id, self._to_decimal(filled_quantity))
 
-    def release_level_order(self, order_id: object) -> bool:
+    def release_level_order(
+        self, order_id: object, *, cumulative_fill: Decimal = Decimal(0)
+    ) -> bool:
         """The order is done at the venue: settle its level by what it still owes."""
-        return self._ladder.release_order(order_id)
+        return self._ladder.release_order(order_id, cumulative_fill=cumulative_fill)
 
     def release_level(self, level: int) -> None:
         """Return a level that was triggered but never dispatched (``level`` is 1-based)."""
@@ -480,10 +510,13 @@ class TickMonitorManager:
         """The quantity this 1-based level should take now."""
         return self._ladder.planned_exit_quantity(level, remaining)
 
+    def reserved_exit_quantity(self) -> Decimal:
+        """Scaled lots dispatched but not yet filled or released."""
+        return self._ladder.reserved_quantity()
+
     def record_dispatch(self, level: int, quantity: Decimal) -> None:
         """Record the quantity actually sent for a 1-based level."""
         self._ladder.record_dispatch(level, Decimal(str(quantity)))
-
 
     def _check_fixed_tp(self, current_price: Decimal, pnl_pct: Decimal) -> ExitAction | None:
         """Check fixed take profit trigger."""
@@ -498,9 +531,25 @@ class TickMonitorManager:
             )
         return None
 
-    def _check_scaled_tp(self, current_price: Decimal, pnl_pct: Decimal) -> ExitAction | None:
+    def _check_atr_tp(self, current_price: Decimal) -> ExitAction | None:
+        """Check the ATR take profit trigger, at the price exchange mode would rest it."""
+        if self._entry_price is None or not self._entry_atr or self._tp_atr_multiplier is None:
+            return None
+        distance = self._entry_atr * self._tp_atr_multiplier
+        gained = current_price - self._entry_price
+        if (gained if self._is_long else -gained) < distance:
+            return None
+        return ExitAction(
+            exit_type="take_profit",
+            price=current_price,
+            reason=f"ATR take profit reached: {self._tp_atr_multiplier} x {self._entry_atr}",
+        )
+
+    def _check_scaled_tp(
+        self, current_price: Decimal, pnl_pct: Decimal, quantity_step: Decimal
+    ) -> ExitAction | None:
         """Check scaled take profit levels."""
-        claimed = self._ladder.claim_next_reached(pnl_pct)
+        claimed = self._ladder.claim_next_reached(pnl_pct, quantity_step=quantity_step)
         if claimed is None:
             return None
         level, entry = claimed
@@ -508,8 +557,7 @@ class TickMonitorManager:
             exit_type="partial_tp",
             price=current_price,
             reason=(
-                f"Scaled take profit level {level} reached: "
-                f"{pnl_pct:.2%} >= {entry.target_pct:.2%}"
+                f"Scaled take profit level {level} reached: {pnl_pct:.2%} >= {entry.target_pct:.2%}"
             ),
             partial_pct=entry.exit_pct,
             level=level,
@@ -602,9 +650,15 @@ class TickMonitorManager:
                 trailing_pct=Decimal(str(trailing_config.callback_pct)),
             )
 
-        # Default to fixed with sensible default
-        return cls(
-            mode=mode,
-            tp_method="fixed",
-            tp_fixed_pct=Decimal("0.04"),
-        )
+        if tp_method == "none":
+            return cls(mode=mode, tp_method="none")
+
+        if tp_config.method_written:
+            return cls(
+                mode=mode,
+                tp_method="atr",
+                tp_atr_multiplier=Decimal(str(tp_config.atr.multiplier)),
+            )
+
+        # Nobody wrote a method down.
+        return cls(mode=mode, tp_method="fixed", tp_fixed_pct=UNWRITTEN_TAKE_PROFIT_PCT)

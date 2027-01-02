@@ -85,7 +85,7 @@ def test_fixed_source_export_has_truthful_metadata_without_touching_released_inp
         (source / "packages/custos-strategy-publisher/pyproject.toml").read_text()
     )
     assert base["project"]["version"] == adapter["project"]["version"] == VERSION
-    assert runner["project"]["version"] == "0.8.0.dev20261105+nt.papertrade.7"
+    assert runner["project"]["version"] == "0.9.0.dev20261105+nt.papertrade.7"
     assert publisher["project"]["version"] == VERSION
     assert f"custos-strategy-toolkit=={VERSION}" in runner["project"]["dependencies"]
     assert (

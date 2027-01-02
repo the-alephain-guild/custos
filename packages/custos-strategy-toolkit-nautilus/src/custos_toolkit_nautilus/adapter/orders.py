@@ -12,12 +12,14 @@ from dataclasses import dataclass, field
 from decimal import ROUND_DOWN, ROUND_UP, Decimal
 from typing import TYPE_CHECKING, cast
 
+from custos_toolkit.position.dust import floor_to_step
 from custos_toolkit.risk.orders import OrderPriceCalculator
 from custos_toolkit.signals.types import Signal, SignalDirection
 from nautilus_trader.model import (
     ClientOrderId,
     InstrumentId,
     OrderSide,
+    OrderType,
     Price,
     Quantity,
     TimeInForce,
@@ -25,7 +27,9 @@ from nautilus_trader.model import (
     TriggerType,
 )
 
-from .runtime_types import Cache, Logger, Order, OrderFactory, Position
+from .runtime_types import Cache, Instrument, Logger, Order, OrderFactory, Position
+from .scaled_exit_ladder import ScaledExitLadder
+from .spot_inventory import read_tradable_minimum
 from .strategy_core import order_only_reduces, read_order_form
 
 if TYPE_CHECKING:
@@ -56,6 +60,7 @@ class OrderTracker:
     # Protective orders whose submission raised while the cache could not be read: they
     # may have left, and are judged again once the cache can say whether it holds them.
     _submission_unknown: set[ClientOrderId] = field(default_factory=set, repr=False)
+    _at_loss_bound: set[ClientOrderId] = field(default_factory=set, repr=False)
     _entry_order_id: ClientOrderId | None = field(default=None, repr=False)
     # Direction of the pending entry order: 1 = long, -1 = short, 0 = none. Lets callers
     # tell a trend-aligned pending entry from a stale opposite one.
@@ -79,6 +84,8 @@ class OrderTracker:
     # protection) and to now+cooldown after a close is rejected (backoff retry). Prevents
     # a reduce-only close order from flooding every tick and triggering -2022.
     _closing_deadline_ns: int = field(default=0, repr=False)
+    # Whether that deadline is a close's that was sent, not a back-off after a refused one.
+    _close_sent: bool = field(default=False, repr=False)
     # Consecutive logical-reject count for reduce-only close orders (-2022 etc.).
     # Incremented per logical reject; reset only on confirmed position close. A position the
     # venue can never reduce accumulates rejects until the halt threshold pauses the strategy
@@ -88,9 +95,8 @@ class OrderTracker:
     # Set only on positive evidence that the venue refused reduce-only itself, and only
     # this may drop reduce_only from the next close. Cleared on a confirmed close.
     _reduce_only_refused: bool = field(default=False, repr=False)
-    # The lifecycle the refusal was recorded in (see ``observe_position``): a refusal is
-    # the evidence of the position it was recorded for and of no later one.
-    _reduce_only_refused_in: int | None = field(default=None, repr=False)
+    # Distinct orders refused in the current position, never the generic breaker count.
+    _refused_close_ids: set[ClientOrderId] = field(default_factory=set, repr=False)
     # The plain close is one attempt per position, so this records that it was spent.
     _plain_close_submitted: bool = field(default=False, repr=False)
     # When the position now held began, on the strategy's clock; None before one is seen.
@@ -125,9 +131,13 @@ class OrderTracker:
         if quantity is not None:
             self._protection_quantities[order_id] = self._protection_quantity(quantity)
 
-    def add_tp_order(self, order_id: ClientOrderId) -> None:
-        """Add a take profit order ID."""
+    def add_tp_order(
+        self, order_id: ClientOrderId, quantity: Quantity | Decimal | None = None
+    ) -> None:
+        """Add a take profit order ID, and what it is for."""
         self._tp_order_ids.append(order_id)
+        if quantity is not None:
+            self._protection_quantities[order_id] = self._protection_quantity(quantity)
 
     def set_tp_orders(self, order_ids: list[ClientOrderId]) -> None:
         """Set all take profit order IDs at once."""
@@ -266,6 +276,15 @@ class OrderTracker:
         self._exchange_sl_order_ids = []
         self._protection_quantities = {}
         self._submission_unknown = set()
+        self._at_loss_bound = set()
+        self._closing_deadline_ns = 0
+
+    def clear_all_but_stops(self) -> None:
+        """Clear the take-profits and the closes, whose cancels or ends are under way."""
+        for order_id in self._tp_order_ids:
+            self._protection_quantities.pop(order_id, None)
+        self._tp_order_ids = []
+        self._close_order_ids = []
         self._closing_deadline_ns = 0
 
     # Full-close in-flight / cooldown gate.
@@ -278,16 +297,22 @@ class OrderTracker:
         """
         return now_ns >= self._closing_deadline_ns
 
+    def close_is_on_its_way(self, now_ns: int) -> bool:
+        """Whether a close was sent and neither ended nor timed out."""
+        return self._close_sent and now_ns < self._closing_deadline_ns
+
     def mark_closing(self, now_ns: int, timeout_ns: int) -> None:
         """Mark a full-close order in-flight; block re-submission until timeout.
 
         The timeout is a safety net: if a close order neither fills nor is rejected (a
         lost order), a retry is allowed after it, so the position can't get stuck unclosed.
         """
+        self._close_sent = True
         self._closing_deadline_ns = now_ns + timeout_ns
 
     def set_close_cooldown(self, now_ns: int, cooldown_ns: int) -> None:
         """Apply a post-rejection backoff before the next close attempt."""
+        self._close_sent = False
         self._closing_deadline_ns = now_ns + cooldown_ns
 
     def clear_closing(self) -> None:
@@ -308,7 +333,7 @@ class OrderTracker:
         """
         self._close_reject_count = 0
         self._reduce_only_refused = False
-        self._reduce_only_refused_in = None
+        self._refused_close_ids.clear()
         self._plain_close_submitted = False
 
     # The position's lifecycle: from no position (or the other side) to one, until it is
@@ -319,8 +344,8 @@ class OrderTracker:
 
         A position seen for the first time, or with another ``ts_opened`` than the last
         one seen (a flip, or a netting position closed and opened again), begins a new
-        lifecycle at ``now_ns``. An add changes nothing. Nothing else is reset here: the
-        one plain close attempt stays spent until the position is confirmed closed.
+        lifecycle at ``now_ns`` without inheriting refusal evidence. An add changes nothing.
+        The one plain close attempt stays spent until the position is confirmed closed.
         """
         if ts_opened is None:
             self._lifecycle_opened_ns = None
@@ -328,6 +353,8 @@ class OrderTracker:
         if ts_opened != self._lifecycle_opened_ns:
             self._lifecycle_opened_ns = ts_opened
             self._lifecycle_start_ns = now_ns
+            self._reduce_only_refused = False
+            self._refused_close_ids.clear()
 
     @property
     def lifecycle_start_ns(self) -> int | None:
@@ -338,19 +365,23 @@ class OrderTracker:
     # there. Kept separate from the reject count above, because that count also rises on
     # rejections whose reason is unknown, and an unknown reason is not evidence.
 
-    def record_reduce_only_refusal(self) -> None:
-        """Record that the venue specifically refused the reduce-only form, for the
-        position whose lifecycle is current."""
+    def record_reduce_only_refusal(self, order_id: ClientOrderId | None = None) -> bool:
+        """Return true only for a new refusal after another distinct order was refused.
+
+        Evidence without an order id can inform the close form but cannot justify
+        withdrawing protection. A replay cannot justify a withdrawal either.
+        """
         self._reduce_only_refused = True
-        self._reduce_only_refused_in = self._lifecycle_start_ns
+        if order_id is None or order_id in self._refused_close_ids:
+            return False
+        self._refused_close_ids.add(order_id)
+        return len(self._refused_close_ids) > 1
 
     @property
     def reduce_only_refused(self) -> bool:
         """Whether reduce-only was refused for the position currently open: a refusal
         recorded in an earlier lifecycle is not evidence about this one."""
-        return self._reduce_only_refused and (
-            self._reduce_only_refused_in == self._lifecycle_start_ns
-        )
+        return self._reduce_only_refused
 
     def mark_plain_close_submitted(self) -> None:
         """Record that the one permitted plain close order has gone out."""
@@ -388,8 +419,16 @@ class OrderTracker:
             self._exchange_sl_order_ids.remove(order_id)
         self._protection_quantities.pop(order_id, None)
         self._submission_unknown.discard(order_id)
+        self._at_loss_bound.discard(order_id)
         if self._entry_order_id is not None and self._entry_order_id == order_id:
             self.clear_entry_order()
+
+    def mark_at_loss_bound(self, order_id: ClientOrderId) -> None:
+        """This stop was placed where the position has lost ``max_loss_pct``."""
+        self._at_loss_bound.add(order_id)
+
+    def at_loss_bound(self, order_id: ClientOrderId) -> bool:
+        return order_id in self._at_loss_bound
 
     def mark_submission_unknown(self, order_id: ClientOrderId) -> None:
         """The submission of a tracked protective order raised, and whether it left could
@@ -549,6 +588,23 @@ def is_stale_order(
     if order.side != protective_side:
         return True
     return False
+
+
+def minimum_scaled_quantity(instrument: Instrument) -> Decimal:
+    """The first whole size step meeting the instrument's quantity minimum."""
+    step = instrument.size_increment.as_decimal()
+    minimum = read_tradable_minimum(instrument).quantity
+    return step * (minimum / step).to_integral_value(rounding=ROUND_UP)
+
+
+def is_reduce_only_stop(order: Order) -> bool:
+    """An exchange guard may be visible before the restarted tracker knows its id."""
+    return order.is_reduce_only and order.order_type in (
+        OrderType.STOP_MARKET,
+        OrderType.STOP_LIMIT,
+        OrderType.TRAILING_STOP_MARKET,
+        OrderType.TRAILING_STOP_LIMIT,
+    )
 
 
 def align_stop_price_to_tick(price: Decimal, tick_size: Decimal, side: OrderSide) -> Decimal:
@@ -933,6 +989,7 @@ class TakeProfitSubmitter:
         position: Position,
         tags: list[str] | None = None,
         quantity: Quantity | Decimal | None = None,
+        price: Decimal | None = None,
     ) -> Order | None:
         """
         Create single take profit limit order.
@@ -948,17 +1005,20 @@ class TakeProfitSubmitter:
             atr: Current ATR value (Decimal, for ATR-based TP)
             stop_loss: Stop loss price (Decimal, for risk/reward calculation)
             position: Open position to take profit on
+            price: Where to take it, if that is known already; otherwise it is computed
 
         Returns:
             Limit order or None if price is None or instrument not found
         """
         # Calculate take profit price
-        tp_price = self._order_calculator.calculate_take_profit(
-            entry_price=entry_price,
-            direction=signal.direction,
-            atr=atr,
-            stop_loss=stop_loss,
-        )
+        tp_price = price
+        if tp_price is None:
+            tp_price = self._order_calculator.calculate_take_profit(
+                entry_price=entry_price,
+                direction=signal.direction,
+                atr=atr,
+                stop_loss=stop_loss,
+            )
 
         if tp_price is None:
             return None
@@ -1011,7 +1071,8 @@ class TakeProfitSubmitter:
 
         For each level up to `levels`:
         - Calculate TP price: entry * (1 + target_pct) for long, (1 - target_pct) for short
-        - Calculate qty: total_qty * exit_pct
+        - Floor each share to the venue step. The final level takes only the
+          unallocated portion of the plan, including any earlier rounding.
 
         Args:
             instrument_id: The instrument to trade
@@ -1057,9 +1118,25 @@ class TakeProfitSubmitter:
 
         form = read_order_form(self._cache, instrument_id, self._log.warning)
         orders: list[Order] = []
-        for level in scaled_levels:
-            target_pct = Decimal(str(level.target_pct))
-            exit_pct = Decimal(str(level.exit_pct))
+        # Use the same accounting as tick exits. Each limit remains capable
+        # of filling while we build the next one, including for partial entries.
+        ladder = ScaledExitLadder.from_specs(
+            [
+                {
+                    "target_pct": Decimal(str(level.target_pct)),
+                    "exit_pct": Decimal(str(level.exit_pct)),
+                }
+                for level in scaled_levels
+            ]
+        )
+        ladder.extend_base(total_qty)
+        step = instrument.size_increment.as_decimal()
+        minimum = minimum_scaled_quantity(instrument)
+        for index, tier in enumerate(ladder.levels, start=1):
+            target_pct = tier.target_pct
+            scale_qty = floor_to_step(ladder.planned_exit_quantity(index, total_qty), step)
+            if scale_qty < minimum:
+                continue
 
             # Calculate price based on direction
             if is_long:
@@ -1069,9 +1146,6 @@ class TakeProfitSubmitter:
 
             # Align take profit price to tick size
             aligned_tp_price = align_limit_price_to_tick(tp_price, tick_size, side)
-
-            # Calculate quantity for this level
-            scale_qty = total_qty * exit_pct
 
             order = self._order_factory.limit(
                 instrument_id=instrument_id,
@@ -1083,5 +1157,6 @@ class TakeProfitSubmitter:
                 tags=tags,  # pass-through signal_id tag
             )
             orders.append(order)
+            ladder.record_dispatch(index, scale_qty)
 
         return orders

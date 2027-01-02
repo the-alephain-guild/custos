@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
+from uuid import UUID
 
 from custos.artifacts.runtime import ArtifactRuntimeCapabilityV1
 from custos.core.engine_protocol import (
@@ -20,11 +21,13 @@ from custos.core.engine_protocol import (
     EngineLifecycleAuthority,
     EngineNodeCapacity,
     EngineReadyReceipt,
+    EngineStartEquity,
     EngineStopBoundary,
     EngineStopUnprotected,
     EngineTerminalEvent,
     ExecutionEngineProtocol,
 )
+from custos.core.live_admission import Entry, LiveAdmission, not_admitted
 from custos.core.log import get_logger
 from custos.core.runner_command_intake import CommandDeliveryPolicy, VerifiedRunnerCommand
 from custos.core.runner_fact import (
@@ -36,6 +39,28 @@ from custos.core.runner_fact import (
 from custos.core.runtime_log_fact import RuntimeLogFactError, RuntimeLogRedactor
 
 log = get_logger("custos.engine-lifecycle")
+
+
+# Said with every failed attempt to start a kept or crashed deployment again.
+UNWATCHED_AFTER_LAST_ATTEMPT = (
+    "if the last attempt fails, this deployment is not started again and nothing on this "
+    "runner watches any position or order it has at the venue"
+)
+
+
+def report_left_unwatched(logger: Any, verified: Any, reason_code: str) -> None:
+    """Say that a deployment is given up: what it has at the venue is on its own now."""
+
+    logger.error(
+        "deployment_given_up_positions_unwatched",
+        deployment_instance_id=str(verified.command.deployment_instance_id),
+        generation=verified.command.generation,
+        reason_code=reason_code,
+        action=(
+            "check the venue now for open positions and orders of this deployment and handle "
+            "them there: nothing on this runner watches them, and it is not started again"
+        ),
+    )
 
 
 class EngineLifecycleError(RuntimeError):
@@ -90,6 +115,63 @@ class EngineLifecycleRefused(EngineLifecycleError):
         return f"{self.refusal_kind}:{self.code.value}"
 
 
+def takes_a_position_over(runtime_spec: Mapping[str, Any], trading_mode: str) -> bool:
+    """Whether a restart of this deployment has to prove the account it goes on with."""
+
+    return runtime_spec.get("connector") == "binance_perpetual" and trading_mode in {
+        "testnet",
+        "live",
+    }
+
+
+class LiveTakeoverRefused(EngineLifecycleRefused):
+    """A deployment that was already trading may not go on. Its position is left as it is."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__("live_takeover_refused", code)
+
+
+class LiveAdmissionRefused(EngineLifecycleRefused):
+    """The runtime is not admitted for live, or not any more. Nothing was started."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__("live_admission_refused", code)
+
+
+class LiveTakeoverUnavailable(EngineLifecycleBlocked):
+    """The account could not be read, or kept changing. Nothing was written; ask again."""
+
+    def __init__(self, code: str, retry_after_secs: float | None = None) -> None:
+        super().__init__(f"live takeover reading unavailable: {code}")
+        self.code = _ClosedReasonCode(code)
+        self.retry_after_secs = retry_after_secs
+
+
+class PositionTakeover(Protocol):
+    """Takes the position of a released deployment over, in this order.
+
+    ``settle`` brings the runner's books up to the account before the engine starts,
+    ``begin`` signs that it starts, ``confirm`` compares the running engine with both and
+    continues the opening release, and ``finish`` lets the engine trade once it is recorded.
+    """
+
+    async def settle(
+        self, *, verified: Any, runtime_spec: Mapping[str, Any], credential: Mapping[str, Any]
+    ) -> Any: ...
+
+    async def begin(self, *, verified: Any, restart_count: int) -> None: ...
+
+    async def confirm(
+        self, *, verified: Any, runtime_spec: Mapping[str, Any], credential: Mapping[str, Any]
+    ) -> None: ...
+
+    async def finish(self, *, verified: Any) -> None: ...
+
+    async def differences(
+        self, *, verified: Any, runtime_spec: Mapping[str, Any], credential: Mapping[str, Any]
+    ) -> tuple[str, ...]: ...
+
+
 @dataclass(frozen=True, slots=True)
 class VenueCredentialRestrictions:
     """What the venue's reading of a credential's restrictions came to.
@@ -124,6 +206,13 @@ class VenueCredentialRestrictionsError(RuntimeError):
 VenueCredentialRestrictionsCheck = Callable[
     [str, str, Mapping[str, Any]], Awaitable[VenueCredentialRestrictions]
 ]
+
+
+# Compares the account the credential belongs to, as the venue names it, with the one
+# the signed specification names. It returns when they are the same or the venue has
+# no such reading, and raises VenueCredentialRestrictionsError otherwise.
+VenueAccountIdentityCheck = Callable[[Mapping[str, Any], Mapping[str, Any]], Awaitable[None]]
+_ACCOUNT_IDENTITY_CONNECTORS = frozenset({"binance", "binance_perpetual"})
 
 
 class EngineLifecycleCredentialRejected(EngineLifecycleRefused):
@@ -187,7 +276,6 @@ class EngineLifecycleConfig:
     restart_budget: int = 3
     restart_backoff_initial_secs: float = 1.0
     restart_backoff_max_secs: float = 30.0
-    live_execution_enabled: bool = False
     # How often, and how far apart, a crashed engine's restart retries a venue
     # credential reading that could not be taken: the attempts and back-off a
     # command delivery gets, so a restart tolerates a venue outage as long as a
@@ -219,6 +307,8 @@ class EngineLifecycleStateStore(Protocol):
         self, verified: VerifiedRunnerCommand
     ) -> EngineLifecycleDurableState: ...
 
+    async def load_released_generation(self, deployment_instance_id: UUID) -> int | None: ...
+
     async def record_in_progress_lease(
         self,
         *,
@@ -234,6 +324,7 @@ class EngineLifecycleStateStore(Protocol):
         verified: VerifiedRunnerCommand,
         reason_code: str,
         lease_until_ns: int,
+        runner_restarted: bool = False,
     ) -> int: ...
 
     async def commit_applied_and_enqueue_lifecycle(
@@ -308,6 +399,10 @@ class EngineLifecycleSupervisor:
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock_ns: Callable[[], int] = time.time_ns,
         venue_credential_restrictions: VenueCredentialRestrictionsCheck | None = None,
+        venue_account_identity: VenueAccountIdentityCheck | None = None,
+        live_admission: LiveAdmission | None = None,
+        restart_refusal: Callable[[VerifiedRunnerCommand], Awaitable[str | None]] | None = None,
+        position_takeover: PositionTakeover | None = None,
     ) -> None:
         self._engine = engine
         self._store = state_store
@@ -317,6 +412,11 @@ class EngineLifecycleSupervisor:
         # Without it a live start is refused: the operator's declared scope alone
         # does not admit live.
         self._venue_credential_restrictions = venue_credential_restrictions
+        self._venue_account_identity = venue_account_identity
+        # Without an admission every start of a live deployment is refused.
+        self._live_admission = live_admission or not_admitted()
+        self._restart_refusal = restart_refusal
+        self._position_takeover = position_takeover
         self._sleep = sleep
         self._clock_ns = clock_ns
         # (instance, generation, fingerprint) -> a stop whose node already stopped
@@ -334,6 +434,9 @@ class EngineLifecycleSupervisor:
         # its process, so one that is absent at a stop and was never started here
         # ended when an earlier process did.
         self._started_here: set[str] = set()
+        # Instances this process has counted a restart of. What it counts afterwards are
+        # the ends it sees itself; a command delivered again is not one of them.
+        self._counted_here: set[str] = set()
         # instance -> (generation, fingerprint) of the replacement whose apply last
         # stopped the instance's earlier generation in this process.
         self._replaced_earlier: dict[str, tuple[int, str]] = {}
@@ -347,6 +450,7 @@ class EngineLifecycleSupervisor:
         credential: dict[str, Any],
         artifact: ActivatedEngineArtifactV1,
         artifact_policy_id: str | None = None,
+        entry: Entry = "delivery",
     ) -> EngineReadyReceipt:
         authority = self._require_authorized_runtime(verified, runtime_spec, credential)
         artifact_activation_id = artifact.activation_id
@@ -361,22 +465,46 @@ class EngineLifecycleSupervisor:
             raise EngineLifecycleQuarantined(
                 state.quarantine_reason or "deployment lifecycle is durably quarantined"
             )
-        if self._matches_ready_applied(state, verified):
+        was_ready = self._matches_ready_applied(state, verified)
+        if was_ready:
             try:
+                # Asks the engine of this process. After a restart of the runner the record
+                # still says ready, while nothing runs.
                 receipt = await self._await_ready(authority)
-            except Exception:  # noqa: BLE001 - a lost prior engine enters bounded restart
-                await self._engine.stop(str(authority.deployment_instance_id))
-                restart_count = await self._record_restart(
-                    delivery_id=delivery_id,
-                    verified=verified,
-                    reason_code="engine_missing_after_restart",
+            except Exception as error:  # noqa: BLE001 - a lost prior engine enters bounded restart
+                log.info(
+                    "applied_engine_not_running",
+                    deployment_instance_id=str(authority.deployment_instance_id),
+                    generation=authority.generation,
+                    error_type=type(error).__name__,
                 )
-                recovered_applied = True
             else:
                 # A running instance's redelivery starts nothing and reads nothing,
-                # so a transient read can never refuse it.
+                # so a transient read can never refuse it. Neither can an admission that
+                # has meanwhile expired: nothing here stops a deployment that runs.
                 self._require_ready_identity(receipt, authority)
                 return receipt
+        # A record left at degraded says that the runner ended before the engine it was
+        # starting again was up. Uncounted, a start that ends the process each time, and a
+        # container that starts the process each time, would go on without an end.
+        instance = str(authority.deployment_instance_id)
+        ended_while_restarting = (
+            recovered_applied
+            and state.observed_status == "degraded"
+            and instance not in self._counted_here
+        )
+        # From here on something is stopped, counted, read with the key or started.
+        await self._require_live_admission(verified, entry)
+        await self._refuse_replacing_a_released_generation(verified, runtime_spec)
+        if was_ready or ended_while_restarting:
+            await self._engine.stop(instance)
+            restart_count = await self._record_restart(
+                delivery_id=delivery_id,
+                verified=verified,
+                reason_code="engine_missing_after_restart",
+                runner_restarted=instance not in self._started_here,
+            )
+            recovered_applied = True
             # The prior engine is already gone; the reading follows the budget check
             # below and precedes the restart.
             read_before_start = True
@@ -730,6 +858,23 @@ class EngineLifecycleSupervisor:
                 artifact_policy_id=artifact_policy_id,
             )
         await self._sleep(self._backoff(restart_count))
+        if authority.trading_mode == "live":
+            # Renewed first: a newer command that owns the instance ends the restart here,
+            # and the lease has to outlast the check.
+            await self._store.record_in_progress_lease(
+                delivery_id=delivery_id,
+                verified=verified,
+                lease_until_ns=self._lease_deadline_ns(),
+            )
+            withdrawn = await self._live_admission.withdrawn(verified=verified)
+            if withdrawn is not None:
+                await self._give_up_restart(
+                    delivery_id=delivery_id,
+                    verified=verified,
+                    reason_code=LiveAdmissionRefused(withdrawn).reason_code,
+                    artifact_activation_id=artifact_activation_id,
+                    artifact_policy_id=artifact_policy_id,
+                )
         restart_count = await self._read_before_supervised_restart(
             delivery_id=delivery_id,
             verified=verified,
@@ -740,18 +885,28 @@ class EngineLifecycleSupervisor:
             artifact_policy_id=artifact_policy_id,
             restart_count=restart_count,
         )
-        return await self._start_with_budget(
-            delivery_id=delivery_id,
-            verified=verified,
-            authority=authority,
-            runtime_spec=runtime_spec,
-            credential=credential,
-            artifact=artifact,
-            artifact_activation_id=artifact_activation_id,
-            artifact_policy_id=artifact_policy_id,
-            restart_count=restart_count,
-            recovered_applied=True,
-        )
+        try:
+            return await self._start_with_budget(
+                delivery_id=delivery_id,
+                verified=verified,
+                authority=authority,
+                runtime_spec=runtime_spec,
+                credential=credential,
+                artifact=artifact,
+                artifact_activation_id=artifact_activation_id,
+                artifact_policy_id=artifact_policy_id,
+                restart_count=restart_count,
+                recovered_applied=True,
+            )
+        except LiveTakeoverRefused as refusal:
+            await self._give_up_restart(
+                delivery_id=delivery_id,
+                verified=verified,
+                reason_code=refusal.reason_code,
+                artifact_activation_id=artifact_activation_id,
+                artifact_policy_id=artifact_policy_id,
+            )
+            raise
 
     async def _start_with_budget(
         self,
@@ -767,18 +922,74 @@ class EngineLifecycleSupervisor:
         restart_count: int,
         recovered_applied: bool = False,
     ) -> EngineReadyReceipt:
+        # Once a start is recorded its instance has reported an equity, and a recovery may
+        # find a position whose fills cannot wait for another one.
+        first_equity = (
+            not recovered_applied
+            and isinstance(self._engine, EngineStartEquity)
+            and self._engine.requires_start_equity(runtime_spec)
+        )
+        if first_equity:
+            self._store.hold_start_facts(verified)
         while True:
             await self._store.record_in_progress_lease(
                 delivery_id=delivery_id,
                 verified=verified,
                 lease_until_ns=self._lease_deadline_ns(),
             )
+            # A crashed engine reuses its artifact. The broker may have lost a
+            # newer command while this runner was away. Ask again on each retry,
+            # then renew the lease in case a local stop arrived during the read.
+            if (
+                authority.trading_mode == "live"
+                and (recovered_applied or restart_count > 0)
+                and self._restart_refusal is not None
+            ):
+                refusal = await self._restart_refusal(verified)
+                await self._store.record_in_progress_lease(
+                    delivery_id=delivery_id,
+                    verified=verified,
+                    lease_until_ns=self._lease_deadline_ns(),
+                )
+                if refusal is not None:
+                    await self._give_up_restart(
+                        delivery_id=delivery_id,
+                        verified=verified,
+                        reason_code=refusal,
+                        artifact_activation_id=artifact_activation_id,
+                        artifact_policy_id=artifact_policy_id,
+                    )
+            # Before every attempt: a stop can fill while a start fails.
+            takeover = await self._settle_position(
+                delivery_id=delivery_id,
+                verified=verified,
+                runtime_spec=runtime_spec,
+                credential=credential,
+            )
             handle: str | None = None
             self._started_here.add(str(authority.deployment_instance_id))
             try:
+                if takeover is not None:
+                    await takeover.begin(verified=verified, restart_count=restart_count)
                 handle = await self._engine.deploy(runtime_spec, credential, artifact)
                 receipt = await self._await_ready(authority)
                 self._require_ready_identity(receipt, authority)
+                if takeover is not None:
+                    # After the wait for the engine, whose bound it does not share: a slow
+                    # reading is not an engine that failed to start.
+                    await self._store.record_in_progress_lease(
+                        delivery_id=delivery_id,
+                        verified=verified,
+                        lease_until_ns=self._lease_deadline_ns(),
+                    )
+                    await takeover.confirm(
+                        verified=verified, runtime_spec=runtime_spec, credential=credential
+                    )
+                start_equity = (
+                    {"start_equity": await self._engine.observe_start_equity(authority)}
+                    if first_equity
+                    else {}
+                )
                 # Recording the engine is the last thing that can fail while it is
                 # already running, so it belongs in the same cleanup scope. Outside it,
                 # a failed commit left an engine nobody had a handle for: the retry's
@@ -792,7 +1003,15 @@ class EngineLifecycleSupervisor:
                     recovered_applied=recovered_applied,
                     artifact_activation_id=artifact_activation_id,
                     artifact_policy_id=artifact_policy_id,
+                    **start_equity,
                 )
+                if takeover is not None:
+                    await takeover.finish(verified=verified)
+            except LiveTakeoverRefused:
+                # What it holds is not what the runner recorded. It goes on nowhere, and
+                # nothing is closed for it: the stop leaves the position and its stops.
+                await self._stop_start_leftover(authority)
+                raise
             except EngineDependencyUnavailable as exc:
                 raise EngineLifecycleBlocked(str(exc)) from exc
             except EngineDeploymentRefused as exc:
@@ -889,6 +1108,7 @@ class EngineLifecycleSupervisor:
         recovered_applied: bool,
         artifact_activation_id: str,
         artifact_policy_id: str | None,
+        **start_equity: Any,
     ) -> None:
         """Record a started engine. Both exits are the same step, so both are guarded."""
         if recovered_applied:
@@ -907,6 +1127,7 @@ class EngineLifecycleSupervisor:
             observed_status="ready",
             artifact_activation_id=artifact_activation_id,
             artifact_policy_id=artifact_policy_id,
+            **start_equity,
         )
 
     async def _quarantine(
@@ -938,6 +1159,15 @@ class EngineLifecycleSupervisor:
             artifact_policy_id=artifact_policy_id,
         )
         raise EngineLifecycleQuarantined(reason_code)
+
+    async def _give_up_restart(self, *, verified: Any, reason_code: str, **outcome: Any) -> None:
+        """Quarantine a crashed engine that is not started again, and say what that leaves."""
+
+        try:
+            await self._quarantine(verified=verified, reason_code=reason_code, **outcome)
+        except EngineLifecycleQuarantined:
+            report_left_unwatched(log, verified, reason_code)
+            raise
 
     async def refuse_before_activation(
         self,
@@ -1011,13 +1241,17 @@ class EngineLifecycleSupervisor:
         delivery_id: str,
         verified: Any,
         reason_code: str,
+        runner_restarted: bool = False,
     ) -> int:
-        return await self._store.record_engine_restart(
+        count = await self._store.record_engine_restart(
             delivery_id=delivery_id,
             verified=verified,
             reason_code=reason_code,
             lease_until_ns=self._lease_deadline_ns(),
+            runner_restarted=runner_restarted,
         )
+        self._counted_here.add(str(verified.command.deployment_instance_id))
+        return count
 
     async def _await_ready(self, authority: EngineLifecycleAuthority) -> EngineReadyReceipt:
         return await asyncio.wait_for(
@@ -1052,10 +1286,6 @@ class EngineLifecycleSupervisor:
                 "real-venue credential must be scoped to trade_no_withdraw"
             )
         if mode == "live":
-            if not self._config.live_execution_enabled:
-                raise EngineLifecycleBlocked(
-                    "live execution is disabled until the immutable runtime receipt is accepted"
-                )
             if not runtime_spec.get("promotion_id") or not runtime_spec.get(
                 "promotion_evidence_digest"
             ):
@@ -1063,6 +1293,92 @@ class EngineLifecycleSupervisor:
                     "live execution lacks signed control-plane promotion evidence"
                 )
         return authority
+
+    async def _refuse_replacing_a_released_generation(
+        self, verified: Any, runtime_spec: Mapping[str, Any]
+    ) -> None:
+        """Refuse for good a newer generation of a deployment whose opening was released.
+
+        Nothing here can show that a new generation goes on with the orders and the position
+        of the released one, so it would trade beside them. A new deployment instance opens
+        its account anew; the same generation may still be started again.
+        """
+
+        if not takes_a_position_over(runtime_spec, str(verified.command.trading_mode)):
+            return
+        released = await self._store.load_released_generation(
+            verified.command.deployment_instance_id
+        )
+        if released is not None and verified.command.generation > released:
+            raise LiveTakeoverRefused("new_generation_unsupported")
+
+    @property
+    def position_takeover(self) -> PositionTakeover | None:
+        return self._position_takeover
+
+    async def _settle_position(
+        self,
+        *,
+        delivery_id: str,
+        verified: Any,
+        runtime_spec: Mapping[str, Any],
+        credential: Mapping[str, Any],
+    ) -> PositionTakeover | None:
+        """Settle a released deployment's books with its account; raise only a final refusal.
+
+        Returns what takes the position over, or None where there is none to take over.
+
+        A reading that could not be taken is repeated here, with the attempts and back-off of
+        a command delivery and the lease refreshed each time. It is no engine failure and
+        spends no restart; once the attempts are gone the refusal is final, because nobody
+        can say what the engine would start on.
+        """
+
+        command = verified.command
+        if not takes_a_position_over(runtime_spec, str(command.trading_mode)):
+            return None
+        if await self._store.load_released_generation(command.deployment_instance_id) is None:
+            return None  # It never traded: the opening release judges the account it starts on.
+        if self._position_takeover is None:
+            raise LiveTakeoverRefused("unsupported_takeover_scope")
+        policy = self._config.credential_read_policy
+        attempt = 0
+        while True:
+            attempt += 1
+            await self._store.record_in_progress_lease(
+                delivery_id=delivery_id, verified=verified, lease_until_ns=self._lease_deadline_ns()
+            )
+            try:
+                await self._position_takeover.settle(
+                    verified=verified, runtime_spec=runtime_spec, credential=credential
+                )
+                return self._position_takeover
+            except LiveTakeoverUnavailable as unavailable:
+                fields = {
+                    "deployment_instance_id": str(command.deployment_instance_id),
+                    "generation": command.generation,
+                    "reason_code": unavailable.code.value,
+                    "attempt": attempt,
+                    "max_attempts": policy.max_deliver,
+                }
+                asked = unavailable.retry_after_secs or 0.0
+                # A venue that bans the address can ask for days. Nobody watches the position
+                # meanwhile, so past the policy's longest wait a person is told instead.
+                if attempt >= policy.max_deliver or asked > max(policy.backoff_seconds):
+                    log.error("live_takeover_reading_given_up", **fields, asked_to_wait_secs=asked)
+                    raise LiveTakeoverRefused("venue_snapshot_unavailable") from unavailable
+                delay = max(policy.backoff_for(attempt), asked)
+                log.warning("live_takeover_reading_retry_scheduled", **fields, retry_in_secs=delay)
+            await self._sleep(delay)
+
+    async def _require_live_admission(self, verified: Any, entry: Entry) -> None:
+        """Refuse a live start for good unless the runtime is admitted at this moment."""
+
+        if str(verified.command.trading_mode) != "live":
+            return
+        code = await self._live_admission.refusal(entry=entry, verified=verified)
+        if code is not None:
+            raise LiveAdmissionRefused(code)
 
     async def _require_venue_credential_restrictions(
         self,
@@ -1140,6 +1456,53 @@ class EngineLifecycleSupervisor:
             )
             raise EngineLifecycleCredentialRejected(reason_code)
         log.info(f"venue_credential_restrictions_{status}", reason_code=reason_code, **context)
+        await self._require_venue_account_identity(runtime_spec, credential, context)
+
+    async def _require_venue_account_identity(
+        self,
+        runtime_spec: dict[str, Any],
+        credential: dict[str, Any],
+        context: dict[str, Any],
+    ) -> None:
+        """Start only on the account the specification names, in testnet as in live.
+
+        A sealed credential can be replaced by another account's under the same
+        reference. Everything a started engine reports is recorded against the named
+        account, so an account that could not be read refuses the start as well: the
+        first failed reading is already an error, because after the attempts run out
+        nothing here watches the positions the account may hold.
+        """
+
+        if context["connector"] not in _ACCOUNT_IDENTITY_CONNECTORS:
+            return
+        if self._venue_account_identity is None:
+            reason_code = _closed_reason("venue_account_identity_check_not_composed")
+            log.error("venue_account_identity_refused", reason_code=reason_code, **context)
+            raise EngineLifecycleCredentialRejected(reason_code)
+        try:
+            await self._venue_account_identity(runtime_spec, credential)
+        except VenueCredentialRestrictionsError as error:
+            reason_code = _closed_reason(error.reason_code)
+            log.error(
+                "venue_account_identity_refused"
+                if error.violation
+                else "venue_account_identity_unread",
+                reason_code=reason_code,
+                final=error.violation,
+                **context,
+            )
+            if error.violation:
+                raise EngineLifecycleCredentialRejected(reason_code) from None
+            raise EngineLifecycleCredentialUnavailable(reason_code) from None
+        except Exception as error:
+            log.error(
+                "venue_account_identity_check_failed",
+                error_type=type(error).__name__,
+                **context,
+            )
+            raise EngineLifecycleCredentialUnavailable(
+                "venue_account_identity_check_failed"
+            ) from None
 
     async def _read_before_supervised_restart(
         self,
@@ -1174,7 +1537,7 @@ class EngineLifecycleSupervisor:
                 )
                 return restart_count
             except EngineLifecycleRefused as refusal:
-                await self._quarantine(
+                await self._give_up_restart(
                     delivery_id=delivery_id,
                     verified=verified,
                     reason_code=refusal.reason_code,
@@ -1184,7 +1547,7 @@ class EngineLifecycleSupervisor:
             except EngineLifecycleBlocked as unavailable:
                 code = getattr(getattr(unavailable, "code", None), "value", "unavailable")
                 if attempt >= policy.max_deliver:
-                    await self._quarantine(
+                    await self._give_up_restart(
                         delivery_id=delivery_id,
                         verified=verified,
                         reason_code=f"venue_credential_unavailable:{code}",
@@ -1200,6 +1563,8 @@ class EngineLifecycleSupervisor:
                     attempt=attempt,
                     max_attempts=policy.max_deliver,
                     retry_in_seconds=delay,
+                    last_attempt_in_seconds=policy.waits_before_last(attempt),
+                    consequence=UNWATCHED_AFTER_LAST_ATTEMPT,
                 )
                 # Renewed before the wait, and for the wait as well as the reading
                 # after it, so the lease never lapses while the restart is pending. A

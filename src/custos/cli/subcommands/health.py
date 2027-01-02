@@ -7,7 +7,12 @@ import json
 import sys
 from pathlib import Path
 
-from custos.core.readiness import is_ready_state, read_health_file
+from custos.core.readiness import (
+    commands_overdue,
+    credential_expired,
+    is_ready_state,
+    read_health_file,
+)
 
 DEFAULT_READY_FILE = Path.home() / ".arx" / "state" / "runner-ready.json"
 
@@ -32,10 +37,20 @@ def _health(args: argparse.Namespace) -> int:
         return 1
     ready = is_ready_state(state)
     if json_output:
+        # Command and credential deadlines can pass between publications.
+        state["ready"] = ready
         print(json.dumps(state, separators=(",", ":"), sort_keys=True))
         return 0 if ready else 1
     if not ready:
         print(f"runner is not ready: {args.ready_file}", file=sys.stderr)
+        if commands_overdue(state):
+            print(
+                "Commands, including stop requests, may not have reached the runner. "
+                "Check the control connection and confirm the strategy state.",
+                file=sys.stderr,
+            )
+        if credential_expired(state):
+            print("Check the machine credential and renew it if expired.", file=sys.stderr)
         return 1
     print(f"runner is ready: {args.ready_file}")
     return 0
