@@ -69,7 +69,9 @@ def _load_module(path: Path) -> ModuleType:
     if spec is None or spec.loader is None:
         raise ReleaseDistError(f"cannot load {path}")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    # Read the reviewed source directly. Loading through the bytecode cache
+    # can both dirty a clean checkout and reuse a stale same-size helper.
+    exec(compile(path.read_bytes(), str(path), "exec", dont_inherit=True), module.__dict__)
     return module
 
 

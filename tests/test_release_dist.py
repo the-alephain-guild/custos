@@ -29,6 +29,23 @@ def _load() -> ModuleType:
 release = _load()
 
 
+def test_helper_reads_source_without_creating_or_reusing_bytecode(tmp_path: Path) -> None:
+    import os
+    import py_compile
+
+    helper = tmp_path / "pin-check.py"
+    helper.write_text("version = 1\n")
+    stamp = helper.stat().st_mtime_ns
+    assert release._load_module(helper).version == 1
+    assert list(tmp_path.iterdir()) == [helper]
+    py_compile.compile(
+        str(helper), doraise=True, invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP
+    )
+    helper.write_text("version = 2\n")
+    os.utime(helper, ns=(stamp, stamp))
+    assert release._load_module(helper).version == 2
+
+
 def _wheel(path: Path, name: str, version: str, requires: list[str]) -> None:
     metadata = "\n".join(
         ["Metadata-Version: 2.1", f"Name: {name}", f"Version: {version}"]
