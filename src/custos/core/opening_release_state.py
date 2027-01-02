@@ -454,9 +454,7 @@ def commit_acknowledged(store, authenticator, release_id, lease, manifest, obser
         if utc_timestamp_key(sample.observed_at) < utc_timestamp_key(command.issued_at):
             raise RunnerStateAuthorityError("opening observation predates release")
         if not command.matches_opening_equity(sample.equity):
-            raise RunnerStateAuthorityError(
-                "opening observation does not match the frozen basis"
-            )
+            raise RunnerStateAuthorityError("opening observation does not match the frozen basis")
         if connection.execute(
             "SELECT 1 FROM runner_opening_trade_events WHERE stream_key=?", (authority.stream_key,)
         ).fetchone():
